@@ -11,6 +11,7 @@ import { chatItems, chatRows, keyHints } from '../chat.js';
 import { answerKeys, pressDrawn } from '../board.js';
 import { rule, hints, block, keepVisible, hintKey, spansOf, hitAt } from '../ui.js';
 import { truncate, oneLine, sanitize } from '../width.js';
+import { parseSettingsCommand, settingsOp, settingsReply, completeSettingsArg, SETTINGS_USAGE, SETTINGS_COMMAND_WORDS } from '../../ui/manager-commands.js';
 
 const THREAD = /^[A-Za-z0-9_.:@%-]{1,64}$/;   // the daemon's thread names (core/openclaw.js THREAD_RE)
 const COMMANDS = [
@@ -19,6 +20,9 @@ const COMMANDS = [
   ['/look', '[target]', 'attach the last 60 lines of the window you came from to the next message'],
   ['/sweep', '', 'ask the manager to sweep the fleet now'],
   ['/status', '', "the manager's service, gateway, model, cost and automations"],
+  ['/model', '[name|default]', "this conversation's model: no name shows DEFAULT, EFFECTIVE and the choices; default clears the override"],
+  ['/effort', '[level|default]', "this conversation's effort (also /think, /thinking); default clears the override"],
+  ['/settings', '[default model|effort <v> | default reset]', "DEFAULT vs EFFECTIVE model and effort; change the manager's saved defaults"],
   ['/board', '', 'the board'],
   ['/help', '', 'these commands and the keys'],
 ];
@@ -82,8 +86,9 @@ export class ManagerView {
   }
 
   async command(line) {
-    const [cmd, ...rest] = line.split(/\s+/); const arg = rest.join(' ').trim();
-    switch (cmd) {
+    const [word, ...rest] = line.split(/\s+/); const arg = rest.join(' ').trim();
+    const cmd = word.replace(/^(\/(?:think|thinking|effort|model)):.*$/i, '$1');   // the gateway's /think:high spelling
+    switch (cmd.toLowerCase()) {
       case '/thread': {
         if (!arg) { this.convo.system(`thread ${this.thread}. /thread <name> switches; main is the conversation every client shares.`); return; }
         if (!THREAD.test(arg)) { this.convo.system('a thread name is 1 to 64 letters, digits, _ . : @ % or -', 'err'); return; }
@@ -97,6 +102,7 @@ export class ManagerView {
         return;
       }
       case '/status': return this.status();
+      case '/model': case '/effort': case '/think': case '/thinking': case '/settings': return this.settings(line);
       case '/board': this.app.go('board'); return;
       case '/help': case '/?': this.app.help(); return;
       case '/quit': this.app.quit(); return;
@@ -131,12 +137,51 @@ export class ManagerView {
         `  service   ${u.active ?? '?'}${up ? `, up ${up}` : ''}${u.restarts ? `, ${u.restarts} restarts` : ''}`,
         `  gateway   ${s.gateway?.up ? 'answering' : 'not answering'}  ${s.gateway?.url ?? ''}`,
         `  health    ${s.health?.ok ? 'ok' : `not ok${s.health?.error ? `: ${s.health.error}` : ''}`}`,
-        `  model     ${m.primary ?? '?'}${m.fallbacks?.length ? `, then ${m.fallbacks.join(', ')}` : ''}`,
+        `  model     ${m.primary ?? '?'}${m.thinking ? ` at ${m.thinking} effort` : ''}${m.fallbacks?.length ? `, then ${m.fallbacks.join(', ')}` : ''}  (/settings shows DEFAULT and EFFECTIVE)`,
         `  last run  ${a.lastRunAt ?? 'none recorded'}${a.nextRunAt ? `, next ${a.nextRunAt}` : ''}`,
         `  cost      ${c.todayUsd != null ? `$${Number(c.todayUsd).toFixed(2)} today` : 'unknown'} (no spend cap)`,
         `  24 h      ${s.wal24h?.notes ?? 0} notes, ${s.wal24h?.pins ?? 0} pins, ${s.wal24h?.chats ?? 0} chat replies`,
       ].join('\n'));
     } catch (e) { this.convo.system(`status: ${e.message}`, 'err'); }
+  }
+
+  /**
+   * /model, /effort (/think, /thinking) and /settings: parsed by ui/manager-commands.js, answered by the openclaw.settings
+   * ops for exactly this conversation (the thread this view is on). The daemon checks the value and says why it refused;
+   * a refusal is shown as one, never as a change.
+   */
+  async settings(line) {
+    const cmd = parseSettingsCommand(line);
+    if (!cmd) { this.convo.system(`unknown command ${line.split(/\s+/)[0]}; /help lists them`, 'err'); return; }
+    if (cmd.kind === 'error') { this.convo.system(cmd.message, 'err'); return; }
+    if (cmd.kind === 'help') { this.convo.system(SETTINGS_USAGE); return; }
+    const { op, args } = settingsOp(cmd);
+    try {
+      const r = await this.app.client.call(op, { ...args, thread: this.thread, ...this.host });
+      this.choices = { models: (r?.catalog ?? []).map((x) => x.ref), efforts: r?.effective?.efforts ?? [] };
+      this.convo.system(settingsReply(cmd, r), r?.configured === false ? 'err' : undefined);
+    } catch (e) {
+      this.convo.system(e.unknownOp || /unknown op/i.test(e.message) ? 'this daemon predates model and effort settings: update it (drover-sync) and try again' : `${line.split(/\s+/)[0]}: ${e.message}`, e.unknownOp || /unknown op/i.test(e.message) ? 'dim' : 'err');
+    }
+  }
+
+  /** Tab on the argument of a settings command: the choices from the last answer (asked now when there is none yet). */
+  completeArg() {
+    const v = this.composer.value;
+    if (!/^\/(model|effort|think|thinking|settings)\s/i.test(v)) return false;
+    if (!this.choices) { this.primeChoices(); return true; }
+    const c = completeSettingsArg(v, this.choices);
+    if (!c || !c.matches.length) return true;
+    if (c.matches.length === 1) { this.composer.set(`${c.prefix} ${c.matches[0]} `); return true; }
+    this.convo.system(`${c.matches.length} choices: ${c.matches.join(', ')}`, 'dim');
+    return true;
+  }
+  async primeChoices() {
+    try {
+      const r = await this.app.client.call('openclaw.settings', { thread: this.thread, ...this.host });
+      this.choices = { models: (r?.catalog ?? []).map((x) => x.ref), efforts: r?.effective?.efforts ?? [] };
+      this.app.invalidate();
+    } catch { this.choices = { models: [], efforts: [] }; }
   }
 
   /** /look: capture the window the owner came from and hold it for the next message. */
@@ -164,7 +209,8 @@ export class ManagerView {
     if (ev.id === 'pgdn') { this.scroll(page); return true; }
     if (this.focus === 'input') {
       if (ev.id === 'escape') { this.focus = 'chat'; return true; }
-      if (ev.id === 'tab' && /^\/\w*$/.test(this.composer.value)) { const m = COMMANDS.map(([c]) => c).filter((c) => c.startsWith(this.composer.value)); if (m.length === 1) { this.composer.set(`${m[0]} `); return true; } }
+      if (ev.id === 'tab' && /^\/\w*$/.test(this.composer.value)) { const m = [...new Set([...COMMANDS.map(([c]) => c), ...SETTINGS_COMMAND_WORDS])].filter((c) => c.startsWith(this.composer.value)); if (m.length === 1) { this.composer.set(`${m[0]} `); return true; } }
+      if (ev.id === 'tab' && this.completeArg()) return true;
       if (ev.id === 'C-up') { this.scroll(-1); return true; }
       if (ev.id === 'C-down') { this.scroll(1); return true; }
       const r = this.composer.handle(ev, this.lastLayout?.inputW ?? 80);

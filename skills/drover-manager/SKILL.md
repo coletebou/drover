@@ -46,7 +46,8 @@ showing it). It returns at once and the popup stays up; the user closes it with 
 ## In the manager view
 
 Enter sends, Ctrl-J or Alt-Enter adds a line, Up and Down recall history, PgUp and PgDn scroll. `/thread <name>`,
-`/threads`, `/look [target]`, `/sweep`, `/status`, `/board`, `/help`. Esc leaves the composer; then `w` selects
+`/threads`, `/look [target]`, `/sweep`, `/status`, `/model [name|default]`, `/effort [level|default]` (`/think`, `/thinking`),
+`/settings` (DEFAULT, EFFECTIVE and the override; `/settings default model|effort <v>` changes the saved defaults), `/board`, `/help`. Esc leaves the composer; then `w` selects
 what waits on the user (left and right choose, digits, Enter and Esc press that dialog's keys through
 `sessions.answer`, guarded by the screen hash), digits switch views, `?` lists every key. The mouse works too: click a tab, a row or a key hint in the bottom bar,
 the wheel scrolls; a dialog option answers only on a second click (the first picks it). `drover tui --no-mouse` (or

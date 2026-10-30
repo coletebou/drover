@@ -23,6 +23,7 @@ import { localShortName } from '../core/hosts.js';
 import { fileURLToPath } from 'node:url';
 import { startFakeGateway } from './fake-gateway.js';
 import { startFakeHermes } from './fake-hermes.js';
+import * as install from '../core/openclaw-install.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(HERE, '..');
@@ -83,15 +84,22 @@ mkdirSync(MANAGER, { recursive: true });
 for (const f of ['token', 'widget-token']) if (existsSync(path.join(REAL_STATE, f))) { copyFileSync(path.join(REAL_STATE, f), path.join(DIR, 'state', f)); chmodSync(path.join(DIR, 'state', f), 0o600); }
 writeFileSync(path.join(DIR, 'dotfiles', 'claude', 'fleet-hosts.txt'), '');
 writeFileSync(path.join(DIR, 'dotfiles', 'claude', 'drover-events.jsonl'), '');
-writeFileSync(path.join(MANAGER, 'openclaw.json'), '{}\n');
+// The manager's config is the one the repo's template renders (the real catalog and defaults), so the Manager view's model and
+// effort settings have something to show and change; the stand-in CLI below edits it like `openclaw config set` would.
+const devManifest = { schema: 1, role: 'manager', profile: 'default', actor: 'manager-dev', scope: { hosts: 'local', exclude: [], digest: false }, node: { path: process.execPath, version: process.version }, openclaw: { version: 'dev-world', mjs: path.join(MANAGER, 'fake-openclaw.mjs'), dir: MANAGER }, source: { commit: 'dev-world', dirty: false } };
+writeFileSync(path.join(MANAGER, 'openclaw.json'), `${JSON.stringify(install.expectedConfig({ manifest: devManifest, live: null, lay: install.layout({ home: DIR }), settings: {} }) ?? {}, null, 2)}\n`);
+writeFileSync(path.join(MANAGER, '.env'), 'OPENCLAW_GATEWAY_TOKEN=dev\n', { mode: 0o600 });
 // A stand-in for the manager's OpenClaw CLI (core/openclaw.js status and sweep), named by an install manifest.
 writeFileSync(path.join(MANAGER, 'fake-openclaw.mjs'), `const a = process.argv.slice(2).join(' ');
+// config set and sessions.patch (the model and effort settings) are test/fake-openclaw-cli.mjs: it edits the config and tells the fake gateway.
+if (/^(config set|gateway call sessions\\.patch)/.test(a)) await import(${JSON.stringify(path.join(HERE, 'fake-openclaw-cli.mjs'))}); else {
 const out = /system event/.test(a) ? { ok: true, queued: true } : /health/.test(a) ? { ok: true, plugins: { loaded: ['dev-world'], errors: [], unavailable: [] }, configReload: { hotReloadStatus: 'active' } }
   : /automations/.test(a) ? { jobs: [{ id: 'sweep', displayName: 'Sweep (dev world)', enabled: true, status: 'idle', schedule: { kind: 'every', everyMs: 300000 } }] }
   : /usage-cost/.test(a) ? { totals: { totalCost: ${SHOWCASE ? 1.84 : 0}, totalTokens: ${SHOWCASE ? 412000 : 0} }, cacheStatus: { status: 'fresh' } } : {};
 process.stdout.write(JSON.stringify(out));
+}
 `);
-writeFileSync(path.join(MANAGER, 'drover-install.json'), JSON.stringify({ schema: 1, role: 'manager', profile: 'default', actor: 'manager-dev', node: { path: process.execPath, version: process.version }, openclaw: { version: 'dev-world', mjs: path.join(MANAGER, 'fake-openclaw.mjs'), dir: MANAGER }, source: { commit: 'dev-world', dirty: false } }));
+writeFileSync(path.join(MANAGER, 'drover-install.json'), JSON.stringify(devManifest));
 // The stand-ins. A real docker would show (and restart) real stacks, and a real ssh would reach real machines.
 writeFileSync(path.join(DIR, 'bin', 'claude'), '#!/bin/sh\n# dev world: `claude agents --json` lists nothing beyond the registry\necho "[]"\n');
 for (const b of ['codex', 'docker', 'ssh']) writeFileSync(path.join(DIR, 'bin', b), `#!/bin/sh\nexec "${process.execPath}" "${path.join(HERE, 'showcase', `fake-${b}.js`)}" "$@"\n`);
@@ -254,6 +262,7 @@ for (const r of remotes) {
 const gateway = await startFakeGateway({ port: GW, token: 'dev', ...(show ? { replies: show.replies } : {}) });
 // The showcase's Hermes gateway: run as a service would be (not --idle-exit), so the daemon reads its live state with no Hermes client running.
 const hermesGw = show?.hermes ? await startFakeHermes(show.hermes.home, { live: show.hermes.live, idleExit: false }) : null;
+writeFileSync(path.join(MANAGER, 'fake-gateway-url'), `http://127.0.0.1:${gateway.port}`);
 const env = {
   ...tmuxEnv,
   DROVER_STATE: path.join(DIR, 'state'), DROVER_CACHE: path.join(DIR, 'cache'), DROVER_SHARE: path.join(DIR, 'share'),

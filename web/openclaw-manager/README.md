@@ -65,6 +65,7 @@ While the gateway is still inspecting its databases, setup reports `health: star
 | `roles/<r>/role.json`: default profile, the `automations` every install owns (the `sweep`: Program 1's cron, prompt, model and thinking — an ordinary Automation since heartbeat config was retired in OpenClaw 2026.11.5, migrated by `openclaw doctor --fix` on an upgrade and created directly by setup on a fresh install), and duties with their own automations, model and thinking (setup creates, edits in place, enables and disables them) | the rendered config, `bin/run-gateway` and `openclaw automations` |
 | `roles/<r>/AGENTS.md` (standing orders, every run), `roles/<r>/MEMORY.md` and `workspace/{SOUL,USER,IDENTITY}.md` (seeded once; the manager's own memory afterwards) | `~/.openclaw-manager/workspace/` |
 | `workspace/<profile>/<file>`: a profile's own seed, used instead of `workspace/<file>` | `~/.openclaw-manager/workspace/` |
+| `drover-settings.json` (written by Drover, 0600): the owner's saved default model and effort; `setup` applies it over the template's two paths | `~/.openclaw-manager/drover-settings.json` |
 | `bin/ro`: a read-only helper shell (`ro help`), kept as a quick way to look without side effects | `~/.openclaw-manager/bin/ro` |
 | `exec-approvals.json`: the exec policy (full, ask off, full fallback); setup keeps the stored policy at it (`openclaw approvals set --stdin`) | the state database (`openclaw approvals get`) |
 | `systemd/openclaw-manager.service` (Linux; static, runs the launcher) or the plist `setup` renders (macOS, `dev.drover.manager`) | `~/.config/systemd/user/` or `~/Library/LaunchAgents/` |
@@ -78,6 +79,38 @@ starts that CLI with a clean environment plus the gateway token: never the daemo
 which holds other providers' keys (OpenClaw itself reads the manager's `.env` from its state dir). The
 generated wrappers do the same for the gateway and for `oc` run by hand: they re-run themselves under
 `env -i` with an allowlist before loading `.env`, so a shell that exports `OPENAI_API_KEY` cannot hand it on.
+
+## Model and effort
+
+The two defaults live in the config template: `agents.defaults.model.primary` (with its `fallbacks`) and
+`agents.defaults.thinkingDefault`. The model catalog is whatever `models.providers.*.models` lists (each row's
+`compat.supportedReasoningEfforts` is its allowed efforts; a run lowers a level the row does not list to the highest
+listed one below it). From Drover:
+
+| What | How |
+|---|---|
+| See DEFAULT, EFFECTIVE and the override for a conversation | `drover op openclaw.settings '{"thread":"main"}'`, the Manager view's *Model and effort* card, or `/settings` in the TUI and web composers |
+| Override one conversation | `/model <name>`, `/effort <level>` (`/think`, `/thinking`); `/model default` and `/effort default` clear it. Op: `openclaw.settings.set` with `scope: "session"` (the default), `thread`, `model`, `effort` |
+| Change the manager's defaults | `/settings default model <name>`, `/settings default effort <level>` or `drover op openclaw.settings.set '{"scope":"default","model":"...","effort":"...","actor":"owner"}'`. Only the owner's own clients; `"dryRun": true` checks and prints the plan |
+| Put the defaults back to the template | `/settings default reset [model\|effort\|all]` or `openclaw.settings.reset` with `scope: "default"` |
+
+How it takes effect (checked against OpenClaw 2026.10.1's docs and gateway source, not guessed):
+
+- A **conversation override** is kept by Drover (`<drover state>/manager-overrides.json`) under that conversation's
+  gateway user (`drover:<owner>` for main, `drover:<actor>:<thread>` otherwise). Before each message of that
+  conversation the model goes on the request as `x-openclaw-model` (the gateway checks it against the agent's model
+  policy and answers 400 for a model it does not allow) and, for an effort, Drover has the gateway session hold it
+  with `openclaw gateway call sessions.patch` (`thinkingLevel`; the chat-completions endpoint has no per-request
+  thinking field). If either is refused the message is not sent at the wrong setting: it fails and the failure is the
+  turn's reply. The gateway lowercases the session key it derives from the user, so threads that differ only in case
+  are one conversation there and here.
+- A **default change** is `openclaw config set --batch-json` (schema-validated, all or nothing, hot-reloaded) on the
+  live `openclaw.json`, plus `~/.openclaw-manager/drover-settings.json` (0600) holding the choice. `drover manager
+  setup` renders the template and then applies that file over its two paths only, so a refresh keeps the choice;
+  a saved model the rendered catalog no longer has is skipped with a `settings` step saying so, never written.
+  `drover manager status` does not count the saved choice as drift. If `config set` refuses, the saved file is put back.
+- Nothing is restarted. Nothing here prints a token, a base URL or a key: the catalog shows each model's name,
+  reasoning flag and efforts only.
 
 ## One role, a scope per install, and profiles
 

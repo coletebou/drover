@@ -72,7 +72,7 @@ export function layout({ home = process.env.HOME ?? os.homedir(), platform = _de
     home, platform, state, bin,
     launcher: path.join(bin, 'run-gateway'), oc: path.join(bin, 'oc'), ro: path.join(bin, 'ro'),
     env: path.join(state, '.env'), config: path.join(state, 'openclaw.json'), workspace: path.join(state, 'workspace'),
-    manifest: path.join(state, 'drover-install.json'), approvalsFile: path.join(state, 'exec-approvals.json'),
+    manifest: path.join(state, 'drover-install.json'), userSettings: path.join(state, 'drover-settings.json'), approvalsFile: path.join(state, 'exec-approvals.json'),
     log: path.join(home, '.local', 'state', 'logs', 'openclaw-manager.log'),
     installs: path.join(envvar('SHARE', env) ?? path.join(home, '.local', 'share', 'drover'), 'openclaw'),
     droverBin: path.join(home, '.local', 'bin', 'drover'),
@@ -380,20 +380,60 @@ export function fillTokens(value, vars) {
   return value;
 }
 
-/** The gateway config for this host and role: the template with its tokens filled and the OpenClaw-owned keys from the live file. Pure. */
-export function renderConfig({ template, role, vars, live = null }) {
+// The owner's saved manager defaults (drover-settings.json, written by core/manager-settings.js): the two config paths
+// they own. Everything else in the rendered file stays the template's, so a refresh never flattens a hand-made choice.
+export const USER_SETTING_PATHS = { model: ['agents', 'defaults', 'model', 'primary'], thinking: ['agents', 'defaults', 'thinkingDefault'] };
+
+/** The model refs a rendered config can run: provider/id for every row of models.providers.*.models. */
+export function configModelRefs(cfg) {
+  const out = [];
+  for (const [prov, p] of Object.entries(cfg?.models?.providers ?? {})) for (const m of p?.models ?? []) if (m?.id) out.push(`${prov}/${m.id}`);
+  return out;
+}
+
+/** The saved defaults read from the state dir: { model?, thinking? } with only well-formed values; {} when none or unreadable. */
+export function readUserSettings(lay = layout()) {
+  let j = null;
+  try { j = JSON.parse(readFileSync(lay.userSettings, 'utf8')); } catch { return {}; }
+  const m = j?.manager ?? {};
+  return {
+    ...(typeof m.model === 'string' && /^[A-Za-z0-9_.:\/@-]{1,200}$/.test(m.model) ? { model: m.model } : {}),
+    ...(typeof m.thinking === 'string' && THINK_LEVELS.includes(m.thinking) ? { thinking: m.thinking } : {}),
+  };
+}
+
+/**
+ * Apply saved defaults to a rendered config. A saved model the rendered catalog no longer has is skipped (a refresh must
+ * never write a config the gateway refuses); `skipped` names what was left at the template's value and why. Pure.
+ */
+export function applyUserSettings(config, settings) {
+  const skipped = [];
+  if (!settings || !Object.keys(settings).length) return { config, skipped };
+  const c = structuredClone(config);
+  if (settings.model) {
+    if (configModelRefs(c).includes(settings.model)) {
+      if (!isObj(getPath(c, ['agents', 'defaults', 'model']))) { const prev = getPath(c, ['agents', 'defaults', 'model']); setPath(c, ['agents', 'defaults', 'model'], typeof prev === 'string' ? { primary: prev } : {}); }
+      setPath(c, USER_SETTING_PATHS.model, settings.model);
+    } else skipped.push(`model ${settings.model} (not in the rendered model catalog)`);
+  }
+  if (settings.thinking) setPath(c, USER_SETTING_PATHS.thinking, settings.thinking);
+  return { config: c, skipped };
+}
+
+/** The gateway config for this host and role: the template with its tokens filled, the OpenClaw-owned keys from the live file, and the owner's saved defaults. Pure. */
+export function renderConfig({ template, role, vars, live = null, settings = null }) {
   const c = fillTokens(structuredClone(template), { ACTOR: role.actor, ...vars });
   if (live) for (const p of OPENCLAW_OWNED) { const v = getPath(live, p); if (v !== undefined && getPath(c, p) === undefined) setPath(c, p, structuredClone(v)); }
-  return c;
+  return applyUserSettings(c, settings).config;
 }
 
 /** The config this install would write for a manifest's role, scope and overlay, or null when the role or template is gone. */
-export function expectedConfig({ manifest, live, lay = layout(), src = SRC, overlay = resolveOverlay(undefined, { manifest }) }) {
+export function expectedConfig({ manifest, live, lay = layout(), src = SRC, overlay = resolveOverlay(undefined, { manifest }), settings = readUserSettings(lay) }) {
   try {
     const role = loadRole(LEGACY_ROLES[manifest.role] ? 'manager' : manifest.role, src, overlay); const profile = loadProfile(manifest.profile ?? role.profile, src, overlay);
     const template = JSON.parse(readFileSync(profile.config, 'utf8'));
     const view = roleView(role, resolveScope({ prev: manifest, host: lay.host }), lay.host, { repo: droverRepo(lay, src), flags: profile.flags, automations: profile.automations });
-    return renderConfig({ template, role: view, vars: { ...profile.vars, NODE: manifest.node.path, DROVER_BIN: lay.droverBin, HOME: lay.home }, live });
+    return renderConfig({ template, role: view, vars: { ...profile.vars, NODE: manifest.node.path, DROVER_BIN: lay.droverBin, HOME: lay.home }, live, settings });
   } catch { return null; }
 }
 
@@ -1154,7 +1194,9 @@ export async function setup({ role: name = 'manager', profile: profileName, over
   const liveText = await readText(lay.config);
   let live = null;
   try { live = liveText ? JSON.parse(liveText) : null; } catch { throw new Error(`${lay.config} is not valid JSON; fix or move it, then re-run`); }
-  const config = renderConfig({ template, role: view, vars: { ...profile.vars, NODE: node.path, DROVER_BIN: lay.droverBin, HOME: lay.home }, live });
+  const saved = readUserSettings(lay);
+  const { config, skipped } = applyUserSettings(renderConfig({ template, role: view, vars: { ...profile.vars, NODE: node.path, DROVER_BIN: lay.droverBin, HOME: lay.home }, live }), saved);
+  if (Object.keys(saved).length) step('settings', skipped.length ? 'partly kept' : 'kept', `saved defaults ${Object.entries(saved).map(([k, v]) => `${k}=${v}`).join(', ')}${skipped.length ? `; left at the template: ${skipped.join(', ')}` : ''}`);
   if (live && canonical(live) === canonical(config)) step('config', 'unchanged', lay.config);
   else {
     const paths = live ? diffPaths(live, config) : [];

@@ -121,6 +121,7 @@ export class ChatView {
   #system(it) {
     if (it.sub === 'stdout') return h('div', { class: 'turn system' }, h('pre', { class: 'tc-out' }, it.text));
     if (it.sub === 'command') return h('div', { class: 'turn system' }, h('span', { class: 'mono' }, it.text));
+    if (it.pre) return h('div', { class: `turn system${it.error ? ' error' : ''}` }, h('pre', { class: 'tc-out' }, it.text));   // a command's answer: its lines stay lines
     return h('div', { class: `turn system${it.turn?.local ? ' local' : ''}${it.error ? ' error' : ''}` }, it.text);
   }
 }
