@@ -341,6 +341,23 @@ describe('dialogs in a session\'s pane (permission prompts, questions, plan appr
     const r = await dispatch('tmux.answer', { target: 'work:@11', key: '1', expect: 'h-m', actor: 'manager' });
     assert.equal(r.refused, true); assert.match(r.reason, /only the owner/);
   });
+  test('a prompt a session reports itself (no pane) is held to the same rules', async () => {
+    const calls = [], pages = [];
+    items._deps.dispatch = async (op, args) => { calls.push({ op, args }); return { ok: true }; };
+    items._deps.page = async (p) => { pages.push(p); return { pageId: `pg-r${pages.length}` }; };
+    const mk = (body, key) => items.fromAlert({ category: 'needs-you', kind: 'dialog', host: 'hub', sessionId: 'hermes-1', target: null, name: 'hermes', title: 'hermes needs a decision', body, key, meta: { reported: true, hash: 'rh-1', options: ['Allow once', 'Allow this session', 'Always allow', 'Deny'] } });
+    const a = await mk('run: ls /srv', 'k-r1');
+    assert.equal((await call('/api/delegate/key', { item: a.id, key: '2' })).status, 403, 'this session loosens');
+    const b = await mk('run: ls /srv', 'k-r2');
+    assert.equal((await call('/api/delegate/key', { item: b.id, key: '3' })).status, 403, 'always loosens');
+    const c = await mk('run: rm -rf /srv/data', 'k-r3');
+    assert.equal((await call('/api/delegate/key', { item: c.id, key: '1' })).status, 403, 'yes to a destructive command');
+    const d = await mk('run: ls /srv', 'k-r4');
+    const ok = await call('/api/delegate/key', { item: d.id, key: '1' });
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.deepEqual(calls.filter((x) => x.op === 'sessions.answer').map((x) => x.args), [{ id: 'hermes-1', key: '1', expect: 'rh-1', actor: 'delegate:aide' }]);
+    assert.equal(pages.length, 3);
+  });
   test('a session stopped on a question gets the delegate\'s reply as a message', async () => {
     const calls = [];
     items._deps.dispatch = async (op, args) => { calls.push({ op, args }); return {}; };

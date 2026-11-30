@@ -52,9 +52,15 @@ export function _reset() { items = new Map(); }
 
 // ------------------------------------------------------------------ the answer rules
 // An option that grants more than this one answer: it changes how every later prompt is asked.
-export const LOOSENS = /don'?t ask again|\balways\b|allow all|for (this|the) session|bypass|auto-?accept|accept all|auto[- ]?mode|skip (all )?permissions|yolo|dangerously/i;
+export const LOOSENS = /don'?t ask again|\balways\b|allow all|\b(this|the|whole|entire) session\b|bypass|auto-?accept|accept all|auto[- ]?mode|skip (all )?permissions|yolo|dangerously/i;
 // A command that cannot be taken back, or that ships: a yes to it is the owner's.
 export const DESTRUCTIVE = /\brm\s+-[a-z]*(rf|fr)\b|\brm\s+-[a-z]*r[a-z]*\s+-[a-z]*f|git\s+push\b[^\n]*(--force|\s-f\b|--force-with-lease)|git\s+reset\s+--hard|git\s+clean\s+-[a-z]*f|git\s+branch\s+-D|\bdrop\s+(table|database|schema)\b|\btruncate\s+table\b|\bdelete\s+from\b|terraform\s+(apply|destroy)|kubectl\s+delete|helm\s+uninstall|gh\s+(pr\s+merge|repo\s+delete|release\s+delete)|aws\s+\S+\s+(delete|terminate|remove)-|\bmkfs\b|\bdd\s+if=|docker\s+(system\s+prune|volume\s+rm|rm\s+-f)|systemctl\s+(stop|disable|mask)\b|\b(shutdown|reboot|halt)\b|launchctl\s+(unload|bootout)|\bsecurity\s+delete-|\bbw\s+(delete|edit)|deploy[-_a-z]*\.sh\b|npm\s+publish|cargo\s+publish|chmod\s+-R\s+777/i;
+
+/** A reported prompt drawn as a dialog: its text, then its options numbered as the session numbers its keys. */
+export function reportedScreen(it) {
+  const label = (o) => (typeof o === 'string' ? o : o?.label ?? o?.text ?? '');
+  return `${it.title ?? ''}\n${it.body ?? ''}\n${(it.options ?? []).map((o, i) => `${i + 1}. ${label(o)}`).join('\n')}`;
+}
 
 /** The numbered options a dialog draws, and the one its cursor is on. */
 export function dialogOptions(screen) {
@@ -194,8 +200,10 @@ export async function pressKey(id, { delegate, key, reason }) {
   if (!it) return fail(404, `no item ${id}`);
   if (it.state !== 'open') return fail(409, `${id} is ${it.state}`);
   if (it.answer !== 'keys') return fail(400, `${id} is a ${it.kind}: reply to it (or mark it done), keys are for dialogs`);
-  if (!it.reported) {
-    const rule = dialogRule(it.screen, key);
+  {
+    // A prompt a session reports itself (no pane to read) is checked on the options and text Drover recorded for it,
+    // under the same rules: its "this session" and "always" choices loosen prompts too.
+    const rule = dialogRule(it.reported ? reportedScreen(it) : it.screen, key);
     if (!rule.ok) {
       await delegates.audit(delegate, 'refused', { item: it.id, tried: 'key', key: String(key), why: rule.why });
       const esc = await escalateItem(it, { delegate, reason: `refused for ${delegates.labelOf(delegate)}: ${rule.why}` });
