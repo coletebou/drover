@@ -51,7 +51,7 @@ export function _reset() { items = new Map(); }
 
 // ------------------------------------------------------------------ the answer rules
 // An option that grants more than this one answer: it changes how every later prompt is asked.
-export const LOOSENS = /don'?t ask again|\balways\b|allow all|for (this|the) session|bypass|auto-?accept|accept all|skip (all )?permissions|yolo|dangerously/i;
+export const LOOSENS = /don'?t ask again|\balways\b|allow all|for (this|the) session|bypass|auto-?accept|accept all|auto[- ]?mode|skip (all )?permissions|yolo|dangerously/i;
 // A command that cannot be taken back, or that ships: a yes to it is the owner's.
 export const DESTRUCTIVE = /\brm\s+-[a-z]*(rf|fr)\b|\brm\s+-[a-z]*r[a-z]*\s+-[a-z]*f|git\s+push\b[^\n]*(--force|\s-f\b|--force-with-lease)|git\s+reset\s+--hard|git\s+clean\s+-[a-z]*f|git\s+branch\s+-D|\bdrop\s+(table|database|schema)\b|\btruncate\s+table\b|\bdelete\s+from\b|terraform\s+(apply|destroy)|kubectl\s+delete|helm\s+uninstall|gh\s+(pr\s+merge|repo\s+delete|release\s+delete)|aws\s+\S+\s+(delete|terminate|remove)-|\bmkfs\b|\bdd\s+if=|docker\s+(system\s+prune|volume\s+rm|rm\s+-f)|systemctl\s+(stop|disable|mask)\b|\b(shutdown|reboot|halt)\b|launchctl\s+(unload|bootout)|\bsecurity\s+delete-|\bbw\s+(delete|edit)|deploy[-_a-z]*\.sh\b|npm\s+publish|cargo\s+publish|chmod\s+-R\s+777/i;
 
@@ -95,7 +95,7 @@ const onHost = (h, args) => (isLocal(h) ? args : { ...args, host: h });
 /** The delegate's view of an item: what came in, the screen, and what it may do. */
 export function view(it) {
   return {
-    id: it.id, type: 'notice', kind: it.kind, category: it.category, state: it.state, host: it.host, target: it.target ?? null,
+    id: it.id, type: 'notice', delegate: it.delegate, kind: it.kind, category: it.category, state: it.state, host: it.host, target: it.target ?? null,
     sessionId: it.sessionId ?? null, name: it.name ?? null, engine: it.engine ?? null, title: it.title, body: it.body ?? '',
     untrusted: it.untrusted === true, source: it.source ?? null, createdAt: it.createdAt, holdUntil: it.holdUntil,
     answer: it.answer, ...(it.options?.length ? { options: it.options } : {}), screen: it.screen ?? null, hash: it.hash ?? null,
@@ -223,9 +223,9 @@ export async function sweep() {
     const off = !delegates.active().some((d) => d.id === it.delegate);
     if (!off && Date.parse(it.holdUntil) > now) continue;
     if (it.target && it.hash && _deps.dispatch) {
-      const c = await _deps.dispatch('tmux.capture', onHost(it.host, { target: it.target, lines: CAPTURE_LINES })).catch(() => null);
-      if (c && c.hash !== it.hash && c.screen !== 'dialog') {
-        close(it, { state: 'resolved', reason: 'the screen moved on' }, 'drover');
+      const c = await _deps.dispatch('tmux.capture', onHost(it.host, { target: it.target, lines: CAPTURE_LINES })).catch((e) => (/can't find|no such|not found|no server/i.test(String(e?.message)) ? { gone: true } : null));
+      if (c?.gone || (c && c.hash !== it.hash && c.screen?.state !== 'dialog' && c.screen !== 'dialog')) {
+        close(it, { state: 'resolved', reason: c.gone ? 'the pane is gone' : 'the screen moved on' }, 'drover');
         await delegates.audit(it.delegate, 'timeout', { item: it.id, kind: it.kind, resolved: true });
         continue;
       }

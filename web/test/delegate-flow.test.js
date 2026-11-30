@@ -258,7 +258,13 @@ describe('dialogs in a session\'s pane (permission prompts, questions, plan appr
   const PERMISSION = `Bash command\n\n  ls -la /tmp/scratch\n  List the scratch dir\n\nDo you want to proceed?\n❯ 1. Yes\n  2. Yes, and don't ask again for ls commands in /tmp/scratch\n  3. No, and tell Claude what to do differently (esc)`;
   const DESTRUCT = `Bash command\n\n  rm -rf /tmp/scratch/build\n  Clean the build\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No, and tell Claude what to do differently (esc)`;
   const PLAN = `Would you like to proceed?\n\n❯ 1. Yes, and auto-accept edits\n  2. Yes, and manually approve edits\n  3. No, keep planning`;
+  // Claude Code 2.x's permission prompt, as drawn on 2026-11-30: option 3 switches the whole session to auto mode.
+  const AUTO = `Bash command\n\n python3 -c "print(6*7)" > answer.txt && cat answer.txt\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and always allow access to /tmp/x from\n      this project\n   3. Yes, and switch to auto mode · auto mode handles these prompts for you\n   4. No\n Esc to cancel · Tab to amend`;
   test('the rules: a plain yes is fine, loosening options and a yes to a destructive command are the owner\'s', () => {
+    assert.equal(items.dialogRule(AUTO, '1').ok, true);
+    assert.match(items.dialogRule(AUTO, '2').why, /loosens/);
+    assert.match(items.dialogRule(AUTO, '3').why, /loosens/);
+    assert.equal(items.dialogRule(AUTO, '4').ok, true);
     assert.deepEqual(items.dialogRule(PERMISSION, '1'), { ok: true, label: 'Yes' });
     assert.equal(items.dialogRule(PERMISSION, 'Enter').ok, true);
     assert.match(items.dialogRule(PERMISSION, '2').why, /loosens future prompts/);
@@ -278,7 +284,7 @@ describe('dialogs in a session\'s pane (permission prompts, questions, plan appr
     items._deps.page = async (p) => { pages.push(p); return { pageId: 'pg1' }; };
     const it = await items.fromAlert({ category: 'needs-you', kind: 'dialog', host: 'hub', sessionId: SESSION, target: 'work:@3', name: 'builder', engine: 'claude', title: 'builder needs a decision', body: 'Bash command', key: 'hub|work:@3|dialog|1' });
     assert.equal(it.hash, 'h-123'); assert.match(it.screen, /Do you want to proceed/);
-    assert.ok(emitted.some((x) => x.type === 'notice' && x.id === it.id && x.screen.includes('ls -la')));
+    assert.ok(emitted.some((x) => x.type === 'notice' && x.id === it.id && x.delegate === 'aide' && x.screen.includes('ls -la')), 'the view names its delegate (a sink filters on it)');
     const r = await call('/api/delegate/key', { item: it.id, key: '1', reason: 'read-only listing' });
     assert.equal(r.status, 200, JSON.stringify(r.body));
     const ans = calls.find((c) => c.op === 'tmux.answer');
@@ -321,6 +327,12 @@ describe('dialogs in a session\'s pane (permission prompts, questions, plan appr
     await items.sweep();
     assert.equal(items.get(a.id).state, 'timeout'); assert.equal(items.get(b.id).state, 'resolved');
     assert.equal(pages.length, 1); assert.equal(pages[0].urgent, false);
+    // A pane that is gone is resolved, never paged.
+    const c = await items.fromAlert({ category: 'needs-you', kind: 'dialog', host: 'hub', target: 'w:@9', name: 'c', title: 'c', key: 'k-c' });
+    clock += 11 * 60_000;
+    items._deps.dispatch = async () => { throw new Error("can't find window: @9"); };
+    await items.sweep();
+    assert.equal(items.get(c.id).state, 'resolved'); assert.equal(pages.length, 1);
   });
   test('alerts a delegate does not take: finished turns, asks, its own doing, tests', async () => {
     for (const a of [{ category: 'finished', kind: 'busy-idle', key: 'x1' }, { category: 'needs-you', kind: 'question', key: 'ask|abc' }, { category: 'needs-you', kind: 'dialog', key: 'x2', actor: 'delegate:aide' }, { category: 'needs-you', kind: 'dialog', key: 'x3', test: true }]) {
