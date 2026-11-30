@@ -214,8 +214,14 @@ export function botTools(grant, { dispatch, host = eventsMod.shortHost(), readEv
         const project = args.project === undefined ? undefined : repoArg(args.project);
         const lim = Math.max(1, Math.min(25, Math.round(Number(args.limit) || 10)));
         // Asks for more than lim: other bots' messages are dropped after the search.
-        const r = await dispatch('search.fleet', { query: args.query, limit: Math.min(100, lim * 3), kinds: args.kinds?.length ? args.kinds : SEARCH_KINDS, ...(args.days ? { days: args.days } : {}), ...(project ? { project } : {}) });
-        const hits = (r?.results ?? []).filter((h) => !othersThread(h)).slice(0, lim);
+        // Only the kinds a bot may search, enforced here and again on the way out: the schema's enum is advisory to a
+        // client, and a kind search does not know (or none at all) would search every kind, private ones included.
+        const asked = Array.isArray(args.kinds) ? args.kinds : [];
+        const bad = asked.filter((k) => !SEARCH_KINDS.includes(k));
+        if (bad.length) throw new Error(`kinds must be among ${SEARCH_KINDS.join(', ')}`);
+        const kinds = asked.length ? asked : SEARCH_KINDS;
+        const r = await dispatch('search.fleet', { query: args.query, limit: Math.min(100, lim * 3), kinds, ...(args.days ? { days: args.days } : {}), ...(project ? { project } : {}) });
+        const hits = (r?.results ?? []).filter((h) => kinds.includes(h.kind) && !othersThread(h)).slice(0, lim);
         const receipts = me ? await ownReceipts(hits) : [];
         return { query: args.query, results: sanitizeSearchHits(hits).map((h, i) => (receipts[i] ? { ...h, ...receipts[i] } : h)), searched: r?.coverage?.searched ?? [] };
       },

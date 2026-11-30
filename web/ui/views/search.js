@@ -7,7 +7,7 @@
 import { h, clear, btn, empty, loading, fmtTime, debounce, plural, seg, chip, engine, kv } from '../dom.js';
 import { hostTime, hostTimeTitle, slowHost } from '../fleet-time.js';
 
-const KINDS = [['claude', 'Claude'], ['subagent', 'Subagents'], ['codex', 'Codex'], ['wal', 'Notes and messages'], ['memory', 'Memory'], ['doc', 'Docs'], ['reflection', 'Reflections'], ['preserved', 'Preserved refs'], ['brain', 'Brain']];
+const KINDS = [['claude', 'Claude'], ['subagent', 'Subagents'], ['codex', 'Codex'], ['wal', 'Notes and messages'], ['memory', 'Memory'], ['doc', 'Docs'], ['reflection', 'Reflections'], ['preserved', 'Preserved refs'], ['openclaw', 'OpenClaw'], ['brain', 'Brain']];
 /** The badge on a hit that is not from an agent session; any other kind is a truth-file event (WAL). */
 const BADGES = new Map([['memory', 'MEM'], ['doc', 'DOC'], ['reflection', 'REFL'], ['preserved', 'REF'], ['brain', 'BRAIN']]);
 const PREF = 'drover.search.prefs';
@@ -19,6 +19,8 @@ export function resumeCommand(r) {
   if (r.kind === 'claude' || r.kind === 'subagent') return `claude --resume ${r.sessionId}`;
   // A Codex rollout summary (kind doc) carries the thread it summarizes.
   if (r.kind === 'codex' || r.kind === 'doc') return `codex resume ${r.sessionId}`;
+  // An OpenClaw window is read, not resumed: its sessionId is openclaw:<window id>.
+  if (r.kind === 'openclaw') return `drover transcript ${r.sessionId}${r.host && r.host !== 'brain' ? ` --host ${r.host}` : ''}`;
   return null;
 }
 

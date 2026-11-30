@@ -274,6 +274,8 @@ export function walEvent(ev) {
     case 'feature': text = pick(ev.title, ev.notes, ev.state ? `state: ${ev.state}` : '', Array.isArray(ev.links) ? ev.links.join(' ') : ''); title = `feature ${ev.fid ?? ''}${ev.title ? ': ' + ev.title : ''}`; break;
     case 'message': text = pick(ev.text); title = `message to ${ev.to?.name ?? ev.to?.id ?? 'a session'}${ev.to?.host ? ' on ' + ev.to.host : ''}`; sessionId = ev.to?.id ?? null; break;
     case 'chat': text = pick(ev.text); title = `chat from ${ev.from ?? 'agent'}`; sessionId = ev.to?.id ?? null; break;
+    // A Grok bot's check-in (core/bots/tools.js drover_status): its state, what it is on and its summary, in its thread.
+    case 'status': text = pick(ev.summary, ev.task, ev.text); title = `status from ${ev.actor ?? ev.source ?? 'agent'}${ev.state ? ': ' + ev.state : ''}`; sessionId = typeof ev.actor === 'string' && ev.actor.startsWith('grok:') ? ev.actor : ev.to?.id ?? null; break;
     case 'handoff': text = pick(ev.text, ev.summary, ev.path); title = 'handoff'; break;
     // A Grok bot's approval request (its words carry their untrusted mark) and the owner's answer, in the bot's thread.
     case 'approval': text = pick(ev.question, ev.details, ev.decision?.label ? `answer: ${ev.decision.label}` : '', ev.outcome ? (ev.outcome.ok ? 'done' : ev.outcome.unknown ? `not known whether done: ${ev.outcome.error ?? ''}` : `not done: ${ev.outcome.error ?? ''}`) : '', ev.state === 'withdrawn' ? 'withdrawn' : ''); title = `approval ${ev.state ?? ''} ${ev.aid ?? ''}${ev.action?.channel ? ` (post to ${ev.action.channel})` : ''}`; sessionId = typeof ev.bot === 'string' ? ev.bot : null; break;
@@ -287,6 +289,9 @@ export function walEvent(ev) {
     default: return null;
   }
   text = tidy(text);
+  // Words a Grok bot wrote carry their untrusted mark into every snippet, the way its transcript shows them.
+  const by = ev.untrusted === true ? String(ev.source ?? ev.actor ?? 'bot') : null;
+  if (text && by && !text.startsWith('[untrusted:')) text = `[untrusted: ${by}] ${text}`;
   return text ? { id: ev.id, ts: ev.ts ?? null, role: ev.type, text, title: tidy(title).slice(0, 200), sessionId } : null;
 }
 

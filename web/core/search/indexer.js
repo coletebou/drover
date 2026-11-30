@@ -9,6 +9,8 @@
 //   reflection  items from the reflections CLI (`reflections export --since`), not a file: one chunk per item
 //   preserved   preserved refs from the plugin that keeps them (core/plugins.js search.preserved), not a file: one
 //               item per ref, rebuilt only when the plugin's generation changes
+//   openclaw    OpenClaw session windows in the SQLite stores of an allowlist of state dirs (openclaw-source.js): one
+//               virtual source per window, read from the event seq it stopped at
 // then embeds chunks that have no vector yet, newest first, within a time budget.
 // Transcripts also give one keyword-only "command" chunk per run of tool calls (what the agent ran or wrote).
 // The daemon runs a tick every minute; the event loop is yielded to often so
@@ -28,6 +30,8 @@ import { envvar } from '../envvars.js';
 import { reflectionsBin, reflectionsExport } from '../memory.js';
 import * as plugins from '../plugins.js';
 import { storeFiles } from '../segments.js';
+import * as oc from './openclaw-source.js';
+import { openclawEntries, briefLine } from '../transcript-export.js';
 
 /**
  * Bump when extraction changes what a transcript yields: every transcript is then read again once, its chunks
@@ -39,6 +43,8 @@ import { storeFiles } from '../segments.js';
  */
 export const EXTRACT_VERSION = 5;
 const TRANSCRIPTS = new Set(['claude', 'subagent', 'codex']);
+/** Bump when what an OpenClaw event yields changes: every window is then read again once (openclaw-source.js). */
+export const OPENCLAW_VERSION = 1;
 /** Consecutive tool calls share one command chunk up to about this many characters. */
 const COMMAND_CHUNK = 1200;
 
@@ -163,7 +169,14 @@ export function defaultRoots(env = process.env) {
     // Preserved refs come from the plugin that keeps them (core/plugins.js search.preserved), if one is loaded.
     preserved: async () => (await plugins.preservedSearch()?.preserved?.()) ?? null,
     archive: archiveRoots(env),
+    // OpenClaw state dirs: this host's own manager and the ones DROVER_SEARCH_OPENCLAW names (openclaw-source.js).
+    openclaw: async () => oc.openclawDirs(env, { managerDir: await managerStateDir() }),
   };
+}
+
+/** The state dir of the fleet manager Drover installs on this host (core/openclaw-install.js), or null. */
+async function managerStateDir() {
+  try { return (await import('../openclaw-install.js')).layout().state ?? null; } catch { return null; }
 }
 
 /**
@@ -328,6 +341,7 @@ export class Indexer {
     this.busy = false;
     this.state = { ticks: 0, lastTick: null, lastMs: null, lastError: null, scanned: 0, readBytes: 0, added: 0, embedded: 0, purged: 0, vectorsDropped: false,
       reflections: { lastRun: null, lastFull: null, full: null, exported: 0, changed: 0, removed: 0, ms: null, lastError: null },
+      openclaw: { dirs: [], rejected: [], stores: 0, windows: 0, failed: [], ms: null, lastError: null },
       preserved: { lastRun: null, refs: null, changed: 0, removed: 0, ms: null, lastError: null } };
   }
 
@@ -342,7 +356,15 @@ export class Indexer {
       const scope = this.scope = this.#scope();
       const homes = this.memoryHomes ? await this.memoryHomes().catch(() => null) : null;
       let list = (await listSources(this.roots, { homes, scope, docs: scope.docs })).filter((s) => scope.kinds.has(s.kind));
-      run.purged = this.store.purgeMissing(new Set(list.map((s) => s.path)));
+      // OpenClaw windows are rows, not files: a store whose listing failed keeps every window it had (held), since its
+      // virtual paths would otherwise read as deleted and cost a full re-read and re-embed once it answers again.
+      const held = new Set();
+      if (this.roots.openclaw && scope.kinds.has(oc.KIND)) {
+        const got = await this.#listOpenclaw();
+        list = list.concat(got.sources).sort((a, b) => b.mtime_ms - a.mtime_ms);
+        for (const s of this.store.sourcesOfKind(oc.KIND)) if (got.failed.has(oc.parseWindowPath(s.path)?.file)) held.add(s.path);
+      }
+      run.purged = this.store.purgeMissing(new Set([...list.map((s) => s.path), ...held]));
       run.purged += this.#purgeOutOfScope(scope, homes);
       // Reflections first: one quick export, so they are searchable after the first pass even while a large
       // transcript backfill is still reading (and a transcript that fails to read does not keep them out).
@@ -354,7 +376,7 @@ export class Indexer {
         run.scanned++;
         const prev = this.store.source(src.path);
         // A transcript read by an older extractor is read again once, even though the file did not change.
-        const stale = Boolean(prev && TRANSCRIPTS.has(src.kind) && !prev.skipped && (prev.xv ?? 1) < EXTRACT_VERSION);
+        const stale = Boolean(prev && !prev.skipped && ((TRANSCRIPTS.has(src.kind) && (prev.xv ?? 1) < EXTRACT_VERSION) || (src.kind === oc.KIND && (prev.xv ?? 1) < OPENCLAW_VERSION)));
         if (prev && !stale && prev.size === src.size && prev.mtime_ms === src.mtime_ms && prev.ino === src.ino) continue;
         run.changed++;
         run.added += await this.#indexSource(src, prev);
@@ -405,6 +427,7 @@ export class Indexer {
     if (src.kind === 'memory') return this.#indexMemory(src);
     if (src.kind === 'doc') return this.#indexDoc(src);
     if (src.kind === 'wal') return this.#indexWal(src);
+    if (src.kind === oc.KIND) return this.#indexOpenclaw(src, prev);
     const xv = EXTRACT_VERSION;
     // A skipped session stays skipped; only its read position moves, nothing is parsed.
     if (prev?.skipped && src.size >= prev.offset && prev.ino === src.ino) { this.store.upsertSource({ ...src, ...prev, size: src.size, mtime_ms: src.mtime_ms, offset: src.size, decided: true, xv }); return 0; }
@@ -496,6 +519,87 @@ export class Indexer {
     // A replaced file's chunks all come from this pass, so its old title says nothing about theirs.
     if (!skipped && meta.title && (replaced || meta.title !== prev?.title)) this.store.retitle(src.path, meta.title);
     this.store.upsertSource({ ...src, ...meta, offset: end, skipped, decided, xv });
+    return n;
+  }
+
+  /**
+   * The windows of every store in the allowlisted OpenClaw state dirs: { sources, failed } where failed holds the
+   * store files that could not be listed this pass (busy, unreadable, an OpenClaw schema this reader does not know).
+   * A failure is logged once per distinct error and never fails the pass.
+   */
+  async #listOpenclaw() {
+    const st = this.state.openclaw, t0 = Date.now();
+    const sources = [], failed = new Set(), errors = [];
+    let dirs = [];
+    try { dirs = await this.roots.openclaw(); }
+    catch (e) { st.lastError = String(e.message ?? e).slice(0, 300); return { sources, failed }; }
+    let stores = 0;
+    for (const { dir, label } of dirs) {
+      for (const store of oc.storesOf(dir)) {
+        stores++;
+        try { sources.push(...await oc.listWindows(store, { label })); }
+        catch (e) { failed.add(store.file); errors.push(`${store.file}: ${String(e.message ?? e).slice(0, 200)}`); }
+        await yieldNow();
+      }
+    }
+    const msg = errors.length ? errors.join('; ').slice(0, 600) : null;
+    if (msg && msg !== st.lastError) this.log(`search: openclaw stores not listed: ${msg}`);
+    Object.assign(st, { dirs: dirs.map((d) => ({ dir: d.dir, label: d.label, from: d.from })), rejected: dirs.rejected ?? [], stores, windows: sources.length, failed: [...failed], ms: Date.now() - t0, lastError: msg });
+    return { sources, failed };
+  }
+
+  /**
+   * One OpenClaw session window, read from the event seq the last pass stopped at (offset) up to the seq the listing
+   * saw (size). A window whose key changed or whose events went backwards was replaced: it is read again from the
+   * start. Chunks carry session id openclaw:<window id> (it feeds sessions.transcript), no cwd (an OpenClaw turn has no
+   * checkout, so a search scoped to one never admits them) and project <label>/<agent>.
+   */
+  async #indexOpenclaw(src, prev) {
+    const xv = OPENCLAW_VERSION;
+    const { file, sessionId } = oc.parseWindowPath(src.path);
+    let offset = prev?.offset ?? 0, title = src.title ?? prev?.title ?? null;
+    const replaced = Boolean(prev && (src.size < prev.offset || (prev.ino ?? null) !== (src.ino ?? null) || (prev.xv ?? 1) < xv));
+    if (replaced) { this.store.purgeSource(src.path); offset = 0; title = src.title ?? null; }
+    if (prev?.skipped && !replaced) { this.store.upsertSource({ ...src, ...prev, size: src.size, mtime_ms: src.mtime_ms, offset: src.size, xv }); return 0; }
+    const sid = `${oc.PATH_PREFIX}${sessionId}`;
+    let n = 0, firstUser = null, decided = Boolean(prev?.decided) && !replaced;
+    const base = { path: src.path, kind: oc.KIND, session_id: sid, project: src.project, cwd: null, host: null };
+    for await (const win of oc.readWindow(file, sessionId, offset, { upTo: src.size })) {
+      const rows = [];
+      let cmd = null;
+      const flush = () => { if (cmd) rows.push({ ...base, role: 'command', ts: cmd.ts, text: cmd.lines.join('\n'), ref: cmd.ref }); cmd = null; };
+      for (const { seq, d } of win.events) {
+        const got = oc.eventUnits(d, { entries: openclawEntries, briefLine });
+        if (!got) continue;
+        for (const u of got.units) {
+          if (u.role === 'command') {
+            if (cmd && cmd.len + u.text.length + 1 > COMMAND_CHUNK) flush();
+            cmd ??= { lines: [], len: 0, ts: got.ts, ref: `seq:${seq}` };
+            cmd.lines.push(u.text); cmd.len += u.text.length + 1;
+            continue;
+          }
+          flush();
+          if (!firstUser && u.role === 'user') firstUser = u.text;
+          for (const text of chunkText(u.text)) rows.push({ ...base, role: u.role, ts: got.ts, text, ref: `seq:${seq}` });
+        }
+      }
+      flush();
+      if (!title && firstUser) title = firstUser.replace(/\s+/g, ' ').slice(0, 120);
+      if (!decided && firstUser) {
+        decided = true;
+        const skipped = skipReason({ firstUser }, this.env);
+        if (skipped) { this.store.purgeSource(src.path); this.store.upsertSource({ ...src, title, size: src.size, offset: src.size, skipped, decided: true, xv }); return 0; }
+      }
+      for (const row of rows) row.title = title;
+      n += this.store.addChunks(rows);
+      this.state.readBytes += win.bytes;
+      offset = win.last;
+      // size -1 = still reading: a pass that stops here resumes from offset.
+      this.store.upsertSource({ ...src, title, size: -1, offset, decided, xv });
+      await yieldNow();
+    }
+    if (title && title !== prev?.title && !replaced) this.store.retitle(src.path, title);
+    this.store.upsertSource({ ...src, title, size: src.size, offset: Math.max(offset, src.size), decided, xv });
     return n;
   }
 
