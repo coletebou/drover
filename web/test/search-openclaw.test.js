@@ -208,6 +208,29 @@ describe('Grok bots in the truth file', () => {
     assert.equal(walEvent({ id: 'e4', type: 'note', untrusted: true, source: 'grok:alpha', text: '[untrusted: grok:alpha] x' }).text, '[untrusted: grok:alpha] x');
   });
 
+  test('events the index saw before it covered status reports are read again once, without duplicating the rest', async () => {
+    const wal = path.join(dir, 'drover-events.jsonl');
+    await writeFile(wal, [
+      { id: 'n1', ts: ts(1), type: 'note', about: 'deploy', text: 'osprey rollout done' },
+      { id: 's1', ts: ts(2), type: 'status', actor: 'grok:alpha', source: 'grok:alpha', untrusted: true, state: 'working', summary: 'kittiwake disk check' },
+    ].map((e) => JSON.stringify(e)).join('\n') + '\n');
+    const s2 = new Store(path.join(dir, 'wal-index.sqlite'));
+    try {
+      const idx = new Indexer({ store: s2, embedder: null, env: { HOME: '/nonexistent', DROVER_SEARCH_KINDS: 'wal' }, roots: { claude: null, codex: null, wal, openclaw: null } });
+      await idx.tick({ embed: false });
+      const texts = () => s2.db.prepare("SELECT role, text FROM chunks WHERE kind = 'wal' ORDER BY role").all();
+      assert.deepEqual(texts().map((r) => r.role), ['note', 'status']);
+      // As an index built before status reports were covered left it: the status event seen, its chunk never made.
+      s2.db.prepare("DELETE FROM chunks WHERE role = 'status'").run();
+      s2.setMeta('wal_xv', '1');
+      await idx.tick({ embed: false });
+      assert.deepEqual(texts().map((r) => r.role), ['note', 'status']);
+      assert.match(texts()[1].text, /^\[untrusted: grok:alpha\] kittiwake/);
+      await idx.tick({ embed: false });
+      assert.equal(texts().length, 2);
+    } finally { s2.close(); }
+  });
+
   test("a Grok bot's own search never reaches OpenClaw conversations", async () => {
     const { botTools } = await import('../core/bots/tools.js');
     let asked = null;

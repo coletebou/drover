@@ -45,6 +45,12 @@ export const EXTRACT_VERSION = 5;
 const TRANSCRIPTS = new Set(['claude', 'subagent', 'codex']);
 /** Bump when what an OpenClaw event yields changes: every window is then read again once (openclaw-source.js). */
 export const OPENCLAW_VERSION = 1;
+/**
+ * Bump when walEvent changes what a truth-file event yields: the truth file is then read again once. Its events are
+ * marked seen whether or not they gave a chunk, so without this an event type walEvent starts covering (2: Grok bot
+ * status reports, untrusted marks on bot text) would stay out for good. Vectors are keyed by text: unchanged events keep theirs.
+ */
+export const WAL_VERSION = 2;
 /** Consecutive tool calls share one command chunk up to about this many characters. */
 const COMMAND_CHUNK = 1200;
 
@@ -354,6 +360,10 @@ export class Indexer {
     try {
       if (this.embedder && this.store.ensureModel(this.embedder.modelId?.() ?? MODEL_ID)) this.state.vectorsDropped = true;
       const scope = this.scope = this.#scope();
+      if (scope.kinds.has('wal') && this.store.getMeta('wal_xv') !== String(WAL_VERSION)) {
+        for (const s of this.store.sourcesOfKind('wal')) this.store.purgeSource(s.path);
+        this.store.setMeta('wal_xv', String(WAL_VERSION));
+      }
       const homes = this.memoryHomes ? await this.memoryHomes().catch(() => null) : null;
       let list = (await listSources(this.roots, { homes, scope, docs: scope.docs })).filter((s) => scope.kinds.has(s.kind));
       // OpenClaw windows are rows, not files: a store whose listing failed keeps every window it had (held), since its
