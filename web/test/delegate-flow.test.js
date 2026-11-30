@@ -252,6 +252,82 @@ describe('pages (a bot needs the owner)', () => {
     assert.equal(es.status, 200, JSON.stringify({ es: es.body, p2 }));
     assert.ok(sentTexts().some((x) => x.args.text.includes('Merlin wants a card number')));
   });
+
+  // A bot that needs the owner raises an alert and pages (core/bots/tools.js): the delegate gets two items for one need.
+  const botNeed = async (n, pageOwner, { alertAfterMs = 0 } = {}) => {
+    const source = `grok:bot${n}`;
+    const page = await pageOwner({ source, key: `bot${n}|needs|1`, title: `Bot${n} needs you`, body: 'three merges wait' });
+    clock += alertAfterMs;   // an alert from another host reaches the hub on its next pull
+    const item = await items.fromAlert({ category: 'needs-you', kind: 'agent', source: 'agent', host: 'hub', sessionId: source, name: `Bot${n}`, title: `Bot${n} needs you`, body: 'three merges wait', key: `agent|${source}|${n}` });
+    return { page, item };
+  };
+
+  test('one need, one text: the delegate sends on the alert and then the page, and the owner is texted once', async () => {
+    const { pageOwner } = await import('../core/ask/ops.js');
+    items._deps.page = pageOwner;
+    const { page, item } = await botNeed(1, pageOwner);
+    assert.equal(sentTexts().length, 0);
+    const e1 = await call('/api/delegate/escalate', { item: item.id, reason: 'merges are the owner\'s' });
+    assert.equal(e1.status, 200, JSON.stringify(e1.body));
+    await settle();
+    assert.equal(sentTexts().length, 1);
+    assert.match(sentTexts()[0].args.text, /Aide: Bot1 on hub needs you/);
+    const e2 = await call('/api/delegate/escalate', { item: page.pageId, reason: 'same need' });
+    assert.equal(e2.status, 200, JSON.stringify(e2.body));
+    clock += 11 * 60_000;
+    await router.tick();
+    assert.equal(sentTexts().length, 1, 'the bot\'s own page went with the delegate\'s text, not after it');
+  });
+
+  test('one need, one text: the page first, then the alert', async () => {
+    const { pageOwner } = await import('../core/ask/ops.js');
+    items._deps.page = pageOwner;
+    const { page, item } = await botNeed(2, pageOwner);
+    const e1 = await call('/api/delegate/escalate', { item: page.pageId, reason: 'merges are the owner\'s' });
+    assert.equal(e1.status, 200, JSON.stringify(e1.body));
+    await settle();
+    assert.equal(sentTexts().length, 1);
+    assert.match(sentTexts()[0].args.text, /Bot2 needs you/);
+    const e2 = await call('/api/delegate/escalate', { item: item.id, reason: 'same need' });
+    assert.equal(e2.status, 200, JSON.stringify(e2.body));
+    await settle();
+    // Past every hold and the per-source gap: nothing for this need is still waiting to go out.
+    clock += 61 * 60_000;
+    await router.tick();
+    assert.equal(sentTexts().length, 1, 'the owner already has this need');
+    assert.equal(items.get(item.id).state, 'escalated');
+  });
+
+  test('the delegate\'s escalations go out at once, one after another, never held for the page gap', async () => {
+    const { pageOwner } = await import('../core/ask/ops.js');
+    items._deps.page = pageOwner;
+    const a = await items.fromAlert({ category: 'needs-you', kind: 'agent', source: 'agent', host: 'hub', sessionId: 'sess-a', name: 'a', title: 'a wants prod creds', key: 'gap-a' });
+    const b = await items.fromAlert({ category: 'needs-you', kind: 'agent', source: 'agent', host: 'hub', sessionId: 'sess-b', name: 'b', title: 'b wants to spend', key: 'gap-b' });
+    assert.equal((await call('/api/delegate/escalate', { item: a.id, reason: 'credentials' })).status, 200);
+    clock += 60_000;
+    assert.equal((await call('/api/delegate/escalate', { item: b.id, reason: 'money' })).status, 200);
+    await settle();
+    assert.equal(sentTexts().length, 2, JSON.stringify(sentTexts().map((x) => x.args.text)));
+    assert.match(sentTexts()[1].args.text, /b on hub needs you/);
+  });
+
+  test('one need, one text: neither acted on, the hold runs out once', async () => {
+    const { pageOwner } = await import('../core/ask/ops.js');
+    items._deps.page = pageOwner;
+    items._deps.dispatch = async () => ({});
+    const { item } = await botNeed(3, pageOwner, { alertAfterMs: 60_000 });
+    clock += 10 * 60_000;   // the page's hold is over, the alert item's not yet
+    await router.tick();
+    clock += 2 * 60_000;
+    await items.sweep();
+    await router.tick();
+    await settle();
+    assert.equal(items.get(item.id).state, 'timeout');
+    clock += 61 * 60_000;
+    await router.tick();
+    assert.equal(sentTexts().length, 1, 'the hold ran out on the page and on the alert: the owner is texted once');
+    assert.match(sentTexts()[0].args.text, /Bot3 needs you/);
+  });
 });
 
 describe('dialogs in a session\'s pane (permission prompts, questions, plan approvals)', () => {

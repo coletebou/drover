@@ -218,7 +218,7 @@ const fail = (status, error, extra = {}) => ({ ok: false, status, error, ...extr
 async function escalateItem(it, { delegate, reason, urgent = true }) {
   const who = delegates.labelOf(delegate);
   const where = [it.name, it.host].filter(Boolean).join(' on ');
-  const r = _deps.page ? await _deps.page({ source: delegates.actorOf(delegate), key: `delegate|${it.id}`, title: `${who}: ${where || it.title} needs you`, body: `${String(reason).slice(0, 300)} · ${it.title}`, urgent, byDelegate: delegate }) : { skipped: 'no ask hub here' };
+  const r = _deps.page ? await _deps.page({ source: delegates.actorOf(delegate), key: `delegate|${it.id}`, title: `${who}: ${where || it.title} needs you`, body: `${String(reason).slice(0, 300)} · ${it.title}`, urgent, byDelegate: delegate, covers: it.sessionId ?? null }) : { skipped: 'no ask hub here' };
   close(it, { state: 'escalated', reason: String(reason).slice(0, 300), page: r?.pageId ?? null }, delegates.actorOf(delegate));
   await delegates.audit(delegate, 'escalate', { item: it.id, kind: it.kind, reason: String(reason).slice(0, 300), paged: Boolean(r?.pageId), ...(r?.skipped || r?.error ? { pageError: r.skipped ?? r.error } : {}) });
   return { ok: true, escalated: it.id, page: r };
@@ -336,7 +336,7 @@ export async function sweep() {
         continue;
       }
     }
-    const r = _deps.page ? await _deps.page({ source: delegates.actorOf(it.delegate), key: `delegate|${it.id}`, title: `${[it.name, it.host].filter(Boolean).join(' on ') || it.title} needs you`, body: `${off ? 'Your delegate is off' : `${delegates.labelOf(it.delegate)} did not act in time`} · ${it.title}`, urgent: false, byDelegate: it.delegate }) : null;
+    const r = _deps.page ? await _deps.page({ source: delegates.actorOf(it.delegate), key: `delegate|${it.id}`, title: `${[it.name, it.host].filter(Boolean).join(' on ') || it.title} needs you`, body: `${off ? 'Your delegate is off' : `${delegates.labelOf(it.delegate)} did not act in time`} · ${it.title}`, urgent: false, byDelegate: it.delegate, covers: it.sessionId ?? null }) : null;
     close(it, { state: 'timeout', page: r?.pageId ?? null }, 'drover');
     await delegates.audit(it.delegate, 'timeout', { item: it.id, kind: it.kind, paged: Boolean(r?.pageId) });
   }
