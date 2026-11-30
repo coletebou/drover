@@ -21,6 +21,7 @@ import { trustFolder, onboardClaude, answerClaudeApiKey } from './trust.js';
 // Cycle: credpool.js imports loadProfiles from here. Neither module uses the
 // other at module load, so the cycle is safe.
 import * as credentials from './credpool.js';
+import { runBudget, checkClass, BUDGET_ENGINES } from './budget.js';
 
 function expandHome(s) { return typeof s === 'string' ? s.replace(/^~(?=$|\/)/, process.env.HOME) : s; }
 
@@ -238,6 +239,58 @@ async function failover(entry, detail) {
   entry.status = 'busy';
 }
 
+/** Request fields only a Claude session has: they are dropped, and the result says so, when a budget pick moves the launch to another engine. */
+const CLAUDE_ONLY_FIELDS = ['model', 'effort', 'apiKey'];
+
+/**
+ * A launch on a profile with a `budget` class (profiles.json) asks the budget check (core/budget.js) which route has
+ * room, then launches as the answer says: a Claude route keeps the engine and takes the pick's profile; a Codex or
+ * Cursor route switches the engine, keeping the prompt, cwd, name, mode and tmux session, and drops the Claude-only
+ * fields (model, effort, apiKey). The pick's credential is `auto` for a Bedrock route and none otherwise, so the pool
+ * hands no Bedrock key to a subscription launch. Returns { req, budget }: the request to launch and what to record.
+ *
+ * Only the profile decides: a request that names a profile without `budget`, or a credential id or none, is launched
+ * as asked (an explicit credential on the budget profile goes to its fallbackProfile), so the budget never overrides
+ * a caller. credential auto, or none named, defers to the budget. A check that failed (no script, error, timeout,
+ * unreadable or unusable answer) launches the profile's fallbackProfile and says why; one that says nothing fits
+ * refuses the launch, never silently on Bedrock. A resumed session, or one with a completion text, stays on Claude, and
+ * a headless one is never sent to Cursor, which only runs in tmux.
+ */
+async function planBudget(req) {
+  const engine = ENGINES.has(req.engine) ? req.engine : 'claude';
+  if (engine !== 'claude') return { req, budget: null };
+  const profile = await resolveProfile(engine, req.profile);
+  if (profile.budget === undefined || profile.budget === null) return { req, budget: null };
+  const cls = checkClass(profile.id, profile.budget);
+  const all = await loadProfiles();
+  const fallbackId = profile.fallbackProfile;
+  const fallback = fallbackId ? all.claude.profiles.find((p) => p.id === fallbackId) : null;
+  if (!fallback || fallback.budget !== undefined) throw new Error(`profile ${profile.id}: fallbackProfile must name another Claude profile without a budget${fallbackId ? ` (${fallbackId} is not one)` : ''}; nothing was started`);
+  const credential = req.credential == null || req.credential === '' ? 'auto' : String(req.credential);
+  const onFallback = (budget) => ({ req: { ...req, profile: fallback.id }, budget: { class: cls, ...budget, profile: fallback.id } });
+  if (credential !== 'auto') return onFallback({ skipped: `credential ${credential} named in the request` });
+  const cwd = expandHome(req.cwd) || process.env.HOME;
+  const engines = req.resume || req.done ? ['claude'] : req.mode === 'headless' ? BUDGET_ENGINES.filter((e) => e !== 'cursor') : BUDGET_ENGINES;
+  const res = await runBudget({ cls, engines, repo: cwd });
+  if (res.status === 'none') throw new Error(`the budget check found no route with room: ${res.reason}; nothing was started`);
+  let why = res.status === 'failed' ? res.reason : null;
+  const pick = res.pick;
+  const target = pick && all[pick.engine]?.profiles?.find((p) => p.id === pick.profile);
+  if (pick && !target) why = `agent-budget picked profile ${pick.profile}, which this host's profiles file has no ${pick.engine} profile for`;
+  if (why) return onFallback({ check: 'failed', reason: `budget check failed: ${why}` });
+  const switched = pick.engine !== engine;
+  const dropped = switched ? CLAUDE_ONLY_FIELDS.filter((k) => req[k] !== undefined && req[k] !== null && req[k] !== '') : [];
+  const next = { ...req, engine: pick.engine, profile: pick.profile, credential: pick.credential === 'auto' ? 'auto' : 'none' };
+  for (const k of dropped) delete next[k];
+  return {
+    req: next,
+    budget: {
+      class: cls, route: pick.route, engine: pick.engine, profile: pick.profile, reason: pick.reason, credential: next.credential,
+      ...(switched ? { engineSwitched: { from: engine, to: pick.engine }, ...(dropped.length ? { dropped, note: `${dropped.join(', ')} are Claude-only and were not passed to ${pick.engine}` } : {}) } : {}),
+    },
+  };
+}
+
 /** A launch's completion text (done), checked before anything starts: a trimmed string of 1 to 200 characters, or null. */
 export function checkDone(engine, req) {
   if (req.done === undefined || req.done === null || req.done === '') return null;
@@ -254,6 +307,9 @@ export function checkDone(engine, req) {
  *
  * credential (Claude only, core/credpool.js): auto, a pool id or none. When the profile names a route, every mode is limited
  * to pool entries on that route, and an explicit id on another route is refused before anything starts.
+ *
+ * A request on a profile with a `budget` class (the shipped default claude-budget) is first turned into the route the
+ * budget check picks (planBudget): the engine, profile and credential below are the pick's, and the result and event carry `budget`.
  *
  * effort (core/effort.js) is the reasoning effort of this one session: claude `--effort <level>`, codex
  * `-c model_reasoning_effort="<level>"` (a headless Codex thread gets the same key in thread/start config), hermes
@@ -275,7 +331,10 @@ export function checkDone(engine, req) {
  * dialog. trust: false leaves the config alone. apiKey (approve | reject | ask) overrides how a Claude launch answers the
  * "Detected a custom API key" question (default: as the host already answers; ask leaves it). Runs where the launch runs, so a remote launch writes that host's file.
  */
-export async function launch(req, { actor = 'drover' } = {}) {
+export async function launch(asked, { actor = 'drover' } = {}) {
+  // A profile with a budget class is turned into the route the budget check picks (planBudget); the rest of the launch is the request it returns.
+  const { req, budget } = await planBudget(asked);
+  const withBudget = budget ? { budget } : {};
   const engine = ENGINES.has(req.engine) ? req.engine : 'claude';
   const mode = req.mode === 'headless' ? 'headless' : 'tmux';
   const effort = checkEffort(engine, req.effort);
@@ -307,7 +366,7 @@ export async function launch(req, { actor = 'drover' } = {}) {
   // Cursor login; a launch to a host without cursor-agent would open a window that only says "command not found".
   if (engine === 'cursor' && mode !== 'tmux') throw new Error('cursor launches run in a tmux window only (mode tmux); nothing was started');
   if (engine === 'cursor' && !cursor.findBin(profile.env.PATH ?? agentPath)) throw new Error(`cursor-agent is not on this host's PATH (${cursor.cursorBin()}): install the Cursor CLI there (curl https://cursor.com/install -fsS | bash), or set DROVER_CURSOR_BIN to it; nothing was started`);
-  const base = { type: 'launch', engine, mode, profile: profile.id, model: model ?? null, ...withEffort, cwd, prompt: req.prompt ? String(req.prompt).slice(0, 2000) : null, credential: cred?.id ?? null, ...withDone };
+  const base = { type: 'launch', engine, mode, profile: profile.id, model: model ?? null, ...withEffort, cwd, prompt: req.prompt ? String(req.prompt).slice(0, 2000) : null, credential: cred?.id ?? null, ...withDone, ...withBudget };
 
   if (mode === 'tmux') {
     const session = tmux.assertName(req.tmuxSession || defaultTmuxSession(await loadProfiles()));
@@ -348,7 +407,7 @@ export async function launch(req, { actor = 'drover' } = {}) {
     const withTitle = title ? { title } : {};
     const withSession = sessionId ? { sessionId } : {};
     const ev = await append({ ...base, argv, ...withTrust, result: { tmux: target, name, ...withTitle, ...withSession } }, { actor });
-    return { ok: true, mode, target, name, argv, ...withTitle, ...withSession, ...withEffort, ...withDone, ...withTrust, credential: cred?.id ?? null, credentialReason, event: ev.id };
+    return { ok: true, mode, target, name, argv, ...withTitle, ...withSession, ...withEffort, ...withDone, ...withTrust, credential: cred?.id ?? null, credentialReason, ...withBudget, event: ev.id };
   }
 
   // headless
@@ -364,7 +423,7 @@ export async function launch(req, { actor = 'drover' } = {}) {
     if (cred) await credentials.acquire(cred.id, id);
     if (req.prompt) { h.send(req.prompt); entry.status = 'busy'; }
     const ev = await append({ ...base, argv: [...claude.claudeCommand(profile), ...h.argv], result: { headlessId: id, sessionId: h.sessionId } }, { actor });
-    return { ok: true, mode, headlessId: id, sessionId: h.sessionId, ...withEffort, ...withDone, credential: cred?.id ?? null, credentialReason, event: ev.id };
+    return { ok: true, mode, headlessId: id, sessionId: h.sessionId, ...withEffort, ...withDone, credential: cred?.id ?? null, credentialReason, ...withBudget, event: ev.id };
   }
   if (engine === 'hermes') {
     const h = new _deps.HeadlessHermes({
@@ -376,7 +435,7 @@ export async function launch(req, { actor = 'drover' } = {}) {
     if (req.resume) entry.sessionId = req.resume;
     if (req.prompt) { recordHeadlessEvent(entry, { type: 'hermes/user', text: req.prompt }); h.send(req.prompt); }
     const ev = await append({ ...base, argv: h.argv, result: { headlessId: id, ...(req.resume ? { sessionId: req.resume } : {}) } }, { actor });
-    return { ok: true, mode, headlessId: id, sessionId: entry.sessionId ?? null, ...withEffort, credential: null, credentialReason, event: ev.id };
+    return { ok: true, mode, headlessId: id, sessionId: entry.sessionId ?? null, ...withEffort, credential: null, credentialReason, ...withBudget, event: ev.id };
   }
   // codex headless: thread on the shared app-server
   const started = await _deps.startCodexThread({ cwd, model, ...withEffort, prompt: req.prompt });
@@ -389,7 +448,7 @@ export async function launch(req, { actor = 'drover' } = {}) {
     recordHeadlessEvent(entry, { type: method, params });
   });
   const ev = await append({ ...base, argv: ['codex', 'app-server', 'thread/start'], result: { headlessId: id, threadId: started.threadId } }, { actor });
-  return { ok: true, mode, headlessId: id, threadId: started.threadId, ...withEffort, credential: null, credentialReason, event: ev.id };
+  return { ok: true, mode, headlessId: id, threadId: started.threadId, ...withEffort, credential: null, credentialReason, ...withBudget, event: ev.id };
 }
 
 export async function headlessSend(id, text) {

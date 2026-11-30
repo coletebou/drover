@@ -429,6 +429,29 @@ launch that names no profile. Set it in a host-local file under `~/.config/drove
 have is reported as `hostDefaultMissing` on that engine's section, and a launch that names no profile is refused
 rather than silently falling back; a launch that names a profile is unaffected. The file on disk is never changed.
 
+## Budget launch profile (subscriptions first)
+
+The shipped default Claude profile, `claude-budget`, carries `"budget": "important"`: it is not launched as written. A
+launch on it first runs `agent-budget pick --class important --engines claude,codex,cursor --repo <cwd> --json` on the
+host that starts the agent (`DROVER_AGENT_BUDGET_BIN`, default `~/.dotfiles/scripts/agent-budget`; 60 s at most) and
+launches the route it picks: the owner's consumer subscriptions first (Claude, Codex, Cursor), rotated by each one's
+remaining limits, and Bedrock Mantle only as the last resort. A work repo (the launch's `cwd`) is Bedrock only; that
+rule lives in `agent-budget`, not here. Hosts that name their own default with `DROVER_CLAUDE_PROFILE` never reach it.
+
+| The check says | The launch |
+|---|---|
+| a Claude route (`claude-sub`, `claude-yub`, `claude-openrouter`) | Claude with that route's profile; `credential: auto` reaches the pool only for the Bedrock route, every other pick launches with `none`, so no Bedrock key is handed to a subscription launch |
+| a Codex or Cursor route | that engine and the pick's profile, with the same prompt, cwd, name, mode and tmux session; `model`, `effort` and `apiKey` are Claude-only and are dropped, and the result says so (`budget.dropped`) |
+| nothing fits (exit 3) | refused, nothing started, with the reason; it is never moved to Bedrock quietly |
+| it failed (no script, error, timeout, unreadable or unusable answer) | the profile's `fallbackProfile` (a Claude profile without a budget), and `budget.reason` says why |
+
+A request that names a profile other than the budget one (`profile: "claude-yub"` still launches Mantle), or a credential
+id or `none`, is launched as asked and skips the check; naming `credential: auto` or nothing defers to it. A resumed
+session, or one with a `done` text, stays on Claude, and a headless launch is never sent to Cursor (tmux only). The result
+and the `launch` event carry `budget`: `{ class, route, engine, profile, reason, credential, engineSwitched?, dropped? }`, or
+`{ class, check: "failed", reason, profile }`, or `{ class, skipped, profile }` when the request bypassed it. To use this in
+your own profiles file, copy the `claude-budget` profile and name an existing profile as its `fallbackProfile`.
+
 ## Finding the session a launch named
 
 A tmux launch's `name` is always the window name (`core/launch.js` `newWindow`). For an
@@ -1132,6 +1155,7 @@ value already in the environment wins. The settings a fleet usually sets:
 | `DROVER_DEFAULT_REPO` | none | the repo memory, handoff and reflection ops use when a call names none |
 | `DROVER_PROFILES` | `web/profiles.json` | launch profiles, models, the tmux session a launch opens in (`tmuxSession`, else the first of `tmuxSessions`, else `agents`), cwd suggestions and the credential pool |
 | `DROVER_CLAUDE_PROFILE`, `DROVER_CODEX_PROFILE`, `DROVER_HERMES_PROFILE`, `DROVER_CURSOR_PROFILE` | the file's `default` | this host's default launch profile for that engine (Launch commands and host defaults); set per host, in its own env file, since the profiles file is shared |
+| `DROVER_AGENT_BUDGET_BIN`, `DROVER_AGENT_BUDGET_TIMEOUT_MS` | `~/.dotfiles/scripts/agent-budget`, 60000 | the `agent-budget` executable a launch on a `budget` profile asks which route has room, and how long it may take before the launch falls back (Budget launch profile) |
 | `DROVER_CURSOR_BIN` | `cursor-agent` | the Cursor CLI binary an `engine: cursor` launch runs. An absolute path must exist on that host |
 | `DROVER_OPENCLAW_OVERLAY` | none | a private overlay for the OpenClaw manager's profiles, roles and seeds (`openclaw-manager/README.md`) |
 | `DROVER_TENANT_PREFIX` | `tenant` | native bot tenants connect as `<prefix>-<tenant>` (Native tenants) |
@@ -1751,7 +1775,7 @@ server/http.js  HTTP + SSE front, bearer token, static ui/
 server/botgate.js  the bot gateway: OAuth endpoints, authorize page, routine setup page, MCP over Streamable HTTP for Grok bots; on the ask hub, the Telegram and Twilio webhooks (server/ask-hooks.js)
 ui/             single-page app, vanilla ES modules
 mcp/server.js   MCP over stdio, maps tools onto core/api.js
-profiles.json   default launch profiles (claude: default, plan, yolo; codex: default, read-only, workspace, yolo; hermes: default, classic, yolo; cursor: default, yolo), model aliases, tmux sessions; DROVER_PROFILES points at a fleet's own copy
+profiles.json   default launch profiles (claude: budget (the default; subscriptions first, see Budget launch profile), default, plan, yolo; codex: default, read-only, workspace, yolo; hermes: default, classic, yolo; cursor: default, yolo), model aliases, tmux sessions; DROVER_PROFILES points at a fleet's own copy
 test/           node --test test/*.test.js
 ```
 

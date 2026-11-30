@@ -211,7 +211,7 @@ export const TOOLS = [
     inputSchema: schema({
       engine: { type: 'string', enum: ['claude', 'codex', 'hermes', 'cursor'], description: 'Which agent to start. Default claude. hermes needs Hermes Agent (`hermes` on the PATH, or DROVER_HERMES_BIN) on that host. cursor needs the Cursor CLI (`cursor-agent` on the PATH, or DROVER_CURSOR_BIN) logged in on that host, and runs in tmux mode only.' },
       mode: { type: 'string', enum: ['tmux', 'headless'], description: 'tmux window (default) or headless inside this process.' },
-      profile: { type: 'string', description: 'Launch profile id from profiles.json. Omit for the engine default.' },
+      profile: { type: 'string', description: 'Launch profile id from profiles.json. Omit for the engine default (claude-budget for Claude: subscriptions first, see the tool description); a profile you name is launched as named.' },
       model: { type: 'string', description: 'Model alias (e.g. opus, sonnet, haiku, a Codex model name, or a model id the host\'s Hermes provider takes).' },
       effort: { type: 'string', enum: [...ALL_EFFORTS], description: `Reasoning effort for this session only. claude: ${EFFORT_LEVELS.claude.join(', ')}. codex: ${EFFORT_LEVELS.codex.join(', ')}. hermes: ${EFFORT_LEVELS.hermes.join(', ')}. Omit for the profile default.` },
       cwd: { type: 'string', description: 'Working directory for the agent (tilde allowed). Default the home directory.' },

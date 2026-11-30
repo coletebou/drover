@@ -177,6 +177,8 @@ export default {
     function preview() {
       const eng = v.engine; const p = currentProfiles().find((x) => x.id === f.profile.value);
       // A Claude profile's command runs instead of `claude` (core/claude.js claudeCommand).
+      // A budget profile is not run as written: the daemon asks agent-budget at launch and starts the route it picks.
+      if (p?.budget) { previewEl.textContent = `chosen at launch: agent-budget (${p.budget}) picks the route and engine, subscriptions first, Bedrock last${p.fallbackProfile ? `; if it cannot answer, ${p.fallbackProfile}` : ''}`; return; }
       const lead = eng === 'codex' ? ['codex'] : eng === 'hermes' ? ['hermes', 'chat'] : (Array.isArray(p?.command) && p.command.length ? p.command : ['claude']);
       const argv = [...lead, ...(p?.argv ?? [])];
       const model = f.model.value;
