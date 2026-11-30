@@ -21,7 +21,7 @@ export const CHANNELS = ['telegram', 'imessage', 'sms'];
 export const URGENCY = ['normal', 'urgent'];
 export const SEND_KINDS = ['ask', 'batch', 'reminder', 'escalation', 'ack', 'notice', 'page'];
 // optin: the owner's START/UNSTOP by SMS, the carrier's opt-in (SMS back in rotation; no pause or stop of Drover's lifted).
-export const CONTROL = ['pause', 'resume', 'stop', 'optin', 'delegate-off', 'delegate-on'];
+export const CONTROL = ['pause', 'resume', 'stop', 'optin', 'delegate-off', 'delegate-on', 'undo'];
 export const TERMINAL = new Set(['answered', 'cancelled', 'expired']);
 export const LIMITS = Object.freeze({ questions: 9, options: 9, question: 600, option: 80, raw: 2000, answer: 2000, total: 1200 });
 // What one text may hold on each channel (Twilio refuses a body over 1600 characters, Telegram a message over 4096).

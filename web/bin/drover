@@ -846,7 +846,7 @@ async function delegateRpc(id) {
   for await (const chunk of process.stdin) { raw += chunk; if (raw.length > 64 * 1024) throw new Error('request too large'); }
   let q;
   try { q = JSON.parse(raw || '{}'); } catch { console.log(JSON.stringify({ ok: false, error: 'stdin must be one JSON object' })); process.exitCode = 2; return; }
-  const routes = { whoami: ['GET', 'whoami'], items: ['GET', 'items'], decisions: ['GET', 'decisions'], answer: ['POST', 'answer'], key: ['POST', 'key'], reply: ['POST', 'reply'], done: ['POST', 'done'], escalate: ['POST', 'escalate'] };
+  const routes = { whoami: ['GET', 'whoami'], items: ['GET', 'items'], decisions: ['GET', 'decisions'], policy: ['GET', 'policy'], 'policy-set': ['POST', 'policy'], answer: ['POST', 'answer'], key: ['POST', 'key'], reply: ['POST', 'reply'], done: ['POST', 'done'], escalate: ['POST', 'escalate'] };
   const r = routes[q?.action];
   if (!r) { console.log(JSON.stringify({ ok: false, error: `action must be one of ${Object.keys(routes).join(', ')}` })); process.exitCode = 2; return; }
   const f = path.join(STATE_DIR, 'daemon.json');

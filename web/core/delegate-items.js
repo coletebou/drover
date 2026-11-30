@@ -77,7 +77,7 @@ export function dialogOptions(screen) {
  * Whether a delegate may press `key` on this dialog: { ok: true, label } or { ok: false, why }. The label is what the
  * key picks as the screen draws it.
  */
-export function dialogRule(screen, key) {
+export function dialogRule(screen, key, policy = {}) {
   const { opts, selected } = dialogOptions(screen);
   const k = String(key);
   let label = null;
@@ -87,10 +87,10 @@ export function dialogRule(screen, key) {
   else if (/^(y|Y)$/.test(k)) label = 'Yes';
   else if (/^(a|A)$/.test(k)) label = 'Always';
   if (label === null) return { ok: false, why: `cannot tell which option ${k} picks on this screen` };
-  if (LOOSENS.test(label)) return { ok: false, why: `"${label}" loosens future prompts: only the owner grants that`, label };
+  if (LOOSENS.test(label) && policy.loosen !== 'delegate') return { ok: false, why: `"${label}" loosens future prompts: only the owner grants that`, label };
   const no = /^\s*(no\b|cancel|reject|deny|decline|keep planning|stop|esc)/i.test(label);
   const region = String(screen ?? '').split('\n').slice(-25).join('\n');
-  if (!no && DESTRUCTIVE.test(region)) return { ok: false, why: `a yes to a destructive or shipping command (${(region.match(DESTRUCTIVE) ?? [''])[0]}) is the owner's`, label };
+  if (!no && policy.destructive !== 'delegate' && DESTRUCTIVE.test(region)) return { ok: false, why: `a yes to a destructive or shipping command (${(region.match(DESTRUCTIVE) ?? [''])[0]}) is the owner's`, label };
   return { ok: true, label };
 }
 
@@ -114,7 +114,7 @@ export function view(it) {
 export async function fromAlert(alert) {
   const h = delegates.holdFor(alert.urgent ? 'urgent' : 'normal');
   if (!h) return null;
-  if (!CATEGORIES.has(alert.category)) return null;
+  if (!CATEGORIES.has(alert.category) || !(h.policy?.categories ?? [...CATEGORIES]).includes(alert.category)) return null;
   if (alert.test) return null;
   if (String(alert.key ?? '').startsWith('ask|')) return null;   // asks come through the ask hub (core/ask/router.js)
   if (delegates.isDelegateActor(alert.actor)) return null;
@@ -203,7 +203,7 @@ export async function pressKey(id, { delegate, key, reason }) {
   {
     // A prompt a session reports itself (no pane to read) is checked on the options and text Drover recorded for it,
     // under the same rules: its "this session" and "always" choices loosen prompts too.
-    const rule = dialogRule(it.reported ? reportedScreen(it) : it.screen, key);
+    const rule = dialogRule(it.reported ? reportedScreen(it) : it.screen, key, delegates.policyOf(delegate));
     if (!rule.ok) {
       await delegates.audit(delegate, 'refused', { item: it.id, tried: 'key', key: String(key), why: rule.why });
       const esc = await escalateItem(it, { delegate, reason: `refused for ${delegates.labelOf(delegate)}: ${rule.why}` });

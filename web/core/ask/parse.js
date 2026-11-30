@@ -31,6 +31,8 @@ export function parseCommand(text) {
   // Telegram's first message to a bot is /start: a greeting, not a resume (only start after a stop is one).
   if (/^start$/.test(t)) return { command: 'start' };
   if (/^(help|\?)$/.test(t)) return { command: 'help' };
+  // Undo the delegate's last policy change (its confirmation text says to reply undo).
+  if (/^undo$/.test(t)) return { command: 'undo' };
   if (/^(status|asks|list|open)$/.test(t)) return { command: 'status' };
   const m = /^pause(?:\s+asks)?(?:\s+for)?(?:\s+(\d{1,4})\s*([a-z]+)?)?$/.exec(t);
   if (m) {

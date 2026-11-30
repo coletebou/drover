@@ -21,7 +21,7 @@ import { envvar } from './envvars.js';
 import * as events from './events.js';
 
 export const ID_RE = /^[a-z][a-z0-9-]{0,30}$/;
-export const ACTIONS = ['notice', 'answer', 'escalate', 'timeout', 'refused', 'suspend', 'resume', 'add', 'revoke', 'rotate'];
+export const ACTIONS = ['notice', 'answer', 'escalate', 'timeout', 'refused', 'suspend', 'resume', 'add', 'revoke', 'rotate', 'policy', 'undo'];
 const DEFAULT_HOLD_MIN = 10, DEFAULT_URGENT_HOLD_MIN = 3;
 
 export const _deps = { now: () => Date.now(), stateDir: () => stateDir(), env: process.env, append: (ev, opts) => events.append(ev, opts) };
@@ -84,8 +84,9 @@ export const labelOf = (id) => load().delegates[id]?.label ?? (id ? id[0].toUppe
 export function holdFor(urgency = 'normal') {
   const d = active()[0];
   if (!d) return null;
-  const min = urgency === 'urgent' ? d.urgentHoldMinutes ?? DEFAULT_URGENT_HOLD_MIN : d.holdMinutes ?? DEFAULT_HOLD_MIN;
-  return { delegate: d.id, ms: Math.max(0, Number(min) || 0) * 60_000 };
+  const p = policyOf(d);
+  const min = urgency === 'urgent' ? p.urgentHoldMinutes : p.holdMinutes;
+  return { delegate: d.id, ms: Math.max(0, Number(min) || 0) * 60_000, policy: p };
 }
 
 // ------------------------------------------------------------------ the owner's commands (CLI and text controls)
@@ -143,6 +144,74 @@ export function audit(id, action, fields = {}) {
   return _deps.append({ type: 'delegate', delegate: id, action, ...fields }, { actor: fields.by === 'owner' ? undefined : actorOf(id) });
 }
 
+// ------------------------------------------------------------------ policy: what the delegate may do, changed on the owner's word
+// The keys a policy change may touch. Credentials, pairing, the delegate's own existence and its off switch are not
+// policy: only the owner changes those, at a terminal or by text.
+export const ALERT_CATEGORIES = ['needs-you', 'error', 'held', 'manager'];
+export const DEFAULT_POLICY = Object.freeze({ holdMinutes: DEFAULT_HOLD_MIN, urgentHoldMinutes: DEFAULT_URGENT_HOLD_MIN, loosen: 'owner', destructive: 'owner', categories: ALERT_CATEGORIES });
+export function policyOf(idOrRecord) {
+  const d = typeof idOrRecord === 'string' ? load().delegates[idOrRecord] : idOrRecord;
+  return { holdMinutes: d?.holdMinutes ?? DEFAULT_POLICY.holdMinutes, urgentHoldMinutes: d?.urgentHoldMinutes ?? DEFAULT_POLICY.urgentHoldMinutes, loosen: d?.policy?.loosen ?? 'owner', destructive: d?.policy?.destructive ?? 'owner', categories: d?.policy?.categories ?? [...ALERT_CATEGORIES] };
+}
+/** A patch checked key by key: unknown keys and bad values are refused, never ignored. */
+export function checkPolicyPatch(patch) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch) || !Object.keys(patch).length) throw new Error('a policy change needs a patch with at least one key');
+  const out = {};
+  for (const [k, v] of Object.entries(patch)) {
+    if (k === 'holdMinutes' || k === 'urgentHoldMinutes') {
+      const n = Number(v); const max = k === 'holdMinutes' ? 120 : 60;
+      if (!Number.isFinite(n) || n < 0 || n > max) throw new Error(`${k} must be 0 to ${max} minutes`);
+      out[k] = n;
+    } else if (k === 'loosen' || k === 'destructive') {
+      if (!['owner', 'delegate'].includes(v)) throw new Error(`${k} must be owner or delegate (who decides those dialogs)`);
+      out[k] = v;
+    } else if (k === 'categories') {
+      if (!Array.isArray(v) || v.some((c) => !ALERT_CATEGORIES.includes(c))) throw new Error(`categories must be a list from ${ALERT_CATEGORIES.join(', ')}`);
+      out[k] = [...new Set(v)];
+    } else throw new Error(`${k} is not a policy key (holdMinutes, urgentHoldMinutes, loosen, destructive, categories)`);
+  }
+  return out;
+}
+const describePatch = (before, after) => Object.keys(after).filter((k) => JSON.stringify(before[k]) !== JSON.stringify(after[k])).map((k) => `${k} ${JSON.stringify(before[k])} → ${JSON.stringify(after[k])}`).join(', ') || 'no change';
+function writePolicy(x, p) {
+  x.holdMinutes = p.holdMinutes; x.urgentHoldMinutes = p.urgentHoldMinutes;
+  x.policy = { loosen: p.loosen, destructive: p.destructive, categories: p.categories };
+}
+/**
+ * Change a delegate's policy on the owner's word. `instruction` is what verified it ({ channel, messageId, text, at }),
+ * found by the caller in the owner's own verified messages; this records it with the change. Returns the change.
+ */
+export async function setPolicy(id, patch, { instruction, by }) {
+  const clean = checkPolicyPatch(patch);
+  let change;
+  const d = load();
+  const x = d.delegates[id];
+  if (!x || inactiveWhy(x)) throw new Error(`delegate ${id} cannot act: ${inactiveWhy(x)}`);
+  const before = policyOf(x);
+  const after = { ...before, ...clean };
+  change = { changeId: `pc_${randomBytes(5).toString('hex')}`, at: new Date(_deps.now()).toISOString(), before, after, summary: describePatch(before, after), instruction };
+  writePolicy(x, after);
+  x.policyHistory = [...(x.policyHistory ?? []), change].slice(-50);
+  save(d);
+  await audit(id, 'policy', { item: change.changeId, summary: change.summary, before, after, instruction, by: by ?? actorOf(id) });
+  return change;
+}
+/** The owner's undo: the delegate's last policy change of the last day goes back. Returns it, or null. */
+export async function undoPolicy(id = null) {
+  const d = load();
+  const now = _deps.now();
+  const cands = Object.values(d.delegates).filter((x) => (!id || x.id === id) && (x.policyHistory ?? []).some((c) => !c.undoneAt && now - Date.parse(c.at) < 86_400_000));
+  if (!cands.length) return null;
+  const last = (x) => x.policyHistory.filter((c) => !c.undoneAt).at(-1);
+  const x = cands.sort((a, b) => (last(a).at < last(b).at ? 1 : -1))[0];
+  const c = last(x);
+  writePolicy(x, c.before);
+  c.undoneAt = new Date(now).toISOString();
+  save(d);
+  await audit(x.id, 'undo', { item: c.changeId, summary: c.summary, by: 'owner' });
+  return { delegate: x.id, ...c };
+}
+
 // ------------------------------------------------------------------ decisions (the delegate's digest)
 // One record per item since a time: what came in (the notice), what the delegate did with it (answered, handled,
 // escalated) and why, or that it was refused or ran out of time. Read from the delegate events in the truth file.
@@ -178,6 +247,7 @@ export const LIMITS = {
   escalate: [[10, 60_000], [30, 3_600_000]],
   read: [[60, 60_000]],
   refused: [[20, 3_600_000]],
+  policy: [[3, 3_600_000]],
 };
 const hits = new Map();   // `${id}|${cls}` -> timestamps
 const breaches = new Map();   // id -> timestamps

@@ -94,7 +94,7 @@ export function validateEvent(ev) {
     // What a delegate did or was refused, or what the owner did to one (core/delegates.js).
     case 'delegate':
       if (typeof ev.delegate !== 'string' || !/^[a-z][a-z0-9-]{0,30}$/.test(ev.delegate)) throw new Error('delegate.delegate (the delegate id) required');
-      if (!['notice', 'answer', 'escalate', 'timeout', 'refused', 'suspend', 'resume', 'add', 'revoke', 'rotate'].includes(ev.action)) throw new Error('delegate.action must be notice, answer, escalate, timeout, refused, suspend, resume, add, revoke or rotate');
+      if (!['notice', 'answer', 'escalate', 'timeout', 'refused', 'suspend', 'resume', 'add', 'revoke', 'rotate', 'policy', 'undo'].includes(ev.action)) throw new Error('delegate.action must be notice, answer, escalate, timeout, refused, suspend, resume, add, revoke, rotate, policy or undo');
       break;
     // The owner's word on whether prompts are theirs (core/prompts.js prompts.mark): mine true or false, null to clear.
     case 'prompt-mark':

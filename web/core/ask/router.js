@@ -32,6 +32,7 @@ const RECENT_MS = 3_600_000;
 
 export const _deps = {
   append: null,          // (event) => stored event       (core/ask/ops.js wires these)
+  since: async (ts) => (await import('../events.js')).since(ts),   // truth-file events after a time
   readEvents: null,      // () => events
   call: null,            // (host, op, args, {timeoutMs}) => result; host 'local' runs here
   askHosts: async () => [],
@@ -511,6 +512,10 @@ export class Router {
     }
     // A reply to one of our messages is bound to the asks it carried, whatever their age (a reply to an acknowledgement
     // or a notice carries none: then it is read like any other message).
+    // "<delegate>: ..." is the owner talking to the delegate, never an answer to an ask: it goes to the delegate as the
+    // owner's verified words (the only words a delegate may change its own rules on).
+    const toDelegate = !editAsks && !msg.replyTo ? this.delegateAddressed(msg.text) : null;
+    if (toDelegate) return this.#toDelegate(msg, toDelegate);
     const tied = !editAsks && msg.replyTo ? sentWith(msg.replyTo) : null;
     const tiedAsks = editAsks ?? (tied?.askIds ?? (tied?.askId ? [tied.askId] : [])).map((id) => st.asks.get(id)).filter(Boolean);
     const target = tiedAsks.length === 1 ? tiedAsks[0].askId : null;
@@ -524,6 +529,8 @@ export class Router {
       return { ambiguous: r.ambiguous.codes };
     }
     if (r.unmatched || !r.answers.length) {
+      const d = delegates.active()[0];
+      if (d) return this.#toDelegate(msg, d);
       await _deps.append({ type: 'ask', phase: 'inbound', channel: msg.channel, untrusted: false, sender: msg.sender, reason: 'no open ask', providerMessageId: msg.providerMessageId ?? null, text: clip(oneLine(msg.text), 200) });
       await this.ack(msg.channel, 'No open asks right now. (Reply status to list them.)');
       return { unmatched: true };
@@ -536,6 +543,37 @@ export class Router {
     for (const { a, x, ans } of recorded) lines.push(await this.#answer(a, x.answers, msg, { followUp: a.status !== 'open' || Boolean(editAsks), ans }));
     await this.ack(msg.channel, lines.join('\n'));
     return { answered: r.answers.map((x) => x.code) };
+  }
+
+  /** The active delegate a message names first ("lux: ..." or "lux, ..."), or null. */
+  delegateAddressed(text) {
+    const m = /^\s*([a-z][a-z0-9-]{0,30})\s*[:,]\s*\S/i.exec(String(text ?? ''));
+    if (!m) return null;
+    return delegates.active().find((d) => d.id === m[1].toLowerCase()) ?? null;
+  }
+
+  /** The owner's verified message for the delegate: recorded with its id and words, handed over, acknowledged. */
+  async #toDelegate(msg, d) {
+    const text = clip(String(msg.text ?? '').trim(), 1000);
+    const ev = await _deps.append({ type: 'ask', phase: 'inbound', channel: msg.channel, untrusted: false, sender: msg.sender, reason: `for ${d.id}`, providerMessageId: msg.providerMessageId ?? null, text });
+    delegates.emitItem({ type: 'instruction', delegate: d.id, channel: msg.channel, messageId: msg.providerMessageId ?? null, text, at: ev?.ts ?? new Date(_deps.now()).toISOString() });
+    delegates.audit(d.id, 'notice', { item: `instruction:${msg.channel}:${msg.providerMessageId ?? ''}`, kind: 'instruction', title: clip(oneLine(text), 200) }).catch(() => {});
+    await this.ack(msg.channel, `Passed to ${delegates.labelOf(d.id)}.`);
+    return { toDelegate: d.id };
+  }
+
+  /**
+   * The owner's own verified message a delegate cites for a policy change: found in the hub's record of verified
+   * inbound messages, sent to that delegate, under 30 minutes old and not used for a change before. Else null.
+   */
+  async ownerInstruction(delegate, { channel, messageId }) {
+    if (!channel || !messageId) return null;
+    const from = new Date(_deps.now() - 30 * 60_000).toISOString();
+    const evs = await _deps.since(from);
+    const m = evs.find((e) => e.type === 'ask' && e.phase === 'inbound' && e.untrusted === false && e.channel === channel && String(e.providerMessageId) === String(messageId) && e.reason === `for ${delegate}`);
+    if (!m) return null;
+    const used = evs.some((e) => e.type === 'delegate' && e.action === 'policy' && e.instruction?.channel === channel && String(e.instruction?.messageId) === String(messageId));
+    return used ? null : { channel, messageId: String(messageId), text: m.text, at: m.ts, source: sourceFor(channel) };
   }
 
   async #command(c0, msg, st) {
@@ -564,6 +602,12 @@ export class Router {
       await this.ack(msg.channel, c.command === 'delegate-off' ? `${who} off: everything comes to you directly now. Reply ${c.who === '*' ? 'delegates' : c.who} on to resume.` : `${who} on: asks go to ${c.who === '*' ? 'your delegates' : who} first again.`);
       if (c.command === 'delegate-off') setTimeout(() => this.tick().catch(() => {}), 10).unref?.();
       return { command: c.command, ...r };
+    }
+    if (c.command === 'undo') {
+      const u = await delegates.undoPolicy();
+      await _deps.append({ type: 'ask', phase: 'control', command: 'undo', source: sourceFor(msg.channel), sender: msg.sender, providerMessageId: msg.providerMessageId ?? null, ...(u ? { change: u.changeId } : {}) });
+      await this.ack(msg.channel, u ? `Undone: ${delegates.labelOf(u.delegate)} is back to ${clip(u.summary.replace(/(\S+) (\S+) → (\S+)/g, '$1 $2'), 200)}.` : 'Nothing to undo: no delegate rule changed in the last day.');
+      return { command: 'undo', undone: u?.changeId ?? null };
     }
     if (c.command === 'help') {
       await this.ack(msg.channel, `Drover texts you agents' questions here, each with a code like K7. Answer with the code and a letter (K7 b, or 7b), any words (K7 after lunch), several at once (1a 2b 3 yes), or a button. Also: status, pause asks 2h, stop, resume${msg.channel === 'sms' ? ' (after STOP on SMS: START)' : ''}.${open.length ? ` ${open.length} open now: reply status.` : ''}`);
