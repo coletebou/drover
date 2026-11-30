@@ -393,6 +393,12 @@ describe('dialogs in a session\'s pane (permission prompts, questions, plan appr
     assert.equal(r.status, 200, JSON.stringify(r.body));
     const m = calls.find((c) => c.op === 'sessions.message');
     assert.deepEqual(m.args, { id: SESSION, text: '[Aide for the owner, delegate] B, it is shorter', actor: 'delegate:aide' });
+    // A session in a pane takes it typed in, as its user's answer, openly marked as the delegate's.
+    calls.length = 0;
+    const p = await items.fromAlert({ category: 'needs-you', kind: 'question', host: 'hub', sessionId: SESSION, target: 'work:@30', name: 'writer2', title: 'writer2 asks', body: 'Red or blue?', key: 'hub|s|q|2' });
+    assert.equal((await call('/api/delegate/reply', { item: p.id, text: 'Blue.' })).status, 200);
+    assert.deepEqual(calls.find((c) => c.op === 'tmux.send').args, { target: 'work:@30', text: '(Aide, answering for the owner) Blue.', enter: true, actor: 'delegate:aide' });
+    assert.equal(calls.filter((c) => c.op === 'sessions.message').length, 0);
   });
   test('an item nobody acted on goes to the owner after the hold, unless the screen moved on', async () => {
     const pages = [];

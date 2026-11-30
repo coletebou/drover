@@ -288,7 +288,15 @@ export async function reply(id, { delegate, text, reason }) {
   const words = String(text ?? '').trim();
   if (!words) return fail(400, 'a reply needs text');
   const actor = delegates.actorOf(delegate);
-  await _deps.dispatch('sessions.message', onHost(it.host, { id: it.sessionId, text: `[${delegates.labelOf(delegate)} for the owner, delegate] ${words}`, actor }));
+  // A session takes its user's answer only as input typed into it: a message from another session is a teammate's
+  // word, never the user's (Claude Code says so and keeps waiting, seen live). So a session in a tmux pane gets the
+  // reply typed there, openly marked as the delegate's (tmux.send refuses while a dialog is on the screen); one with
+  // no pane gets it as a message.
+  const typed = `(${delegates.labelOf(delegate)}, answering for the owner) ${words}`;
+  if (it.target) {
+    const r = await _deps.dispatch('tmux.send', onHost(it.host, { target: it.target, text: typed, enter: true, actor }));
+    if (r?.ok === false || r?.refused) return fail(409, `the pane refused the reply: ${r.reason ?? r.error ?? 'a dialog is on screen'}`);
+  } else await _deps.dispatch('sessions.message', onHost(it.host, { id: it.sessionId, text: `[${delegates.labelOf(delegate)} for the owner, delegate] ${words}`, actor }));
   close(it, { state: 'answered', reply: words.slice(0, 500), reason: reason ?? null }, actor);
   await delegates.audit(delegate, 'answer', { item: it.id, kind: it.kind, host: it.host, sessionId: it.sessionId, reply: words.slice(0, 500), ...(reason ? { reason: String(reason).slice(0, 500) } : {}) });
   return { ok: true, answered: it.id };
