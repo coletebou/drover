@@ -210,7 +210,7 @@ async function delegateRoute(req, res, url) {
   const b = await body();
   const item = String(b.item ?? '').trim();
   const reason = typeof b.reason === 'string' ? b.reason.slice(0, 500) : undefined;
-  if (!item) return refuse(400, 'item is required (an ask code like K7, a dn_ notice id, or a page id)');
+  if (!item && p !== '/api/delegate/pane') return refuse(400, 'item is required (an ask code like K7, a dn_ notice id, or a page id)');
   const kind = /^dn_[0-9a-f]{10}$/.test(item) ? 'notice' : /^[A-HJ-NP-Z]\d{1,2}$/i.test(item) || /^[0-9a-f-]{36}$/i.test(item) && (await askRouter.state()).asks.has(item) ? 'ask' : 'page';
   const who = { delegate: d.id, reason };
   switch (p) {
@@ -218,6 +218,7 @@ async function delegateRoute(req, res, url) {
       if (kind === 'ask') return done(await askRouter.delegateAnswer(item, { ...who, text: b.answer }).then(async (r) => { if (r.ok) await delegates.audit(d.id, 'answer', { item: `ask:${r.askId}`, kind: 'ask', code: r.code, answer: String(b.answer ?? '').slice(0, 300), ...(reason ? { reason } : {}) }); return r; }));
       if (kind === 'notice') return done(delegateItems.get(item)?.answer === 'keys' ? await delegateItems.pressKey(item, { ...who, key: b.answer }) : await delegateItems.reply(item, { ...who, text: b.answer }));
       return refuse(400, 'a page is not answered: mark it done or escalate it');
+    case '/api/delegate/pane': return done(await delegateItems.fromPane(d.id, { host: b.host, target: b.target }));
     case '/api/delegate/key': return kind === 'notice' ? done(await delegateItems.pressKey(item, { ...who, key: b.key ?? b.answer })) : refuse(400, 'keys are for notice items (dn_)');
     case '/api/delegate/reply': return kind === 'notice' ? done(await delegateItems.reply(item, { ...who, text: b.text ?? b.answer })) : refuse(400, 'reply is for notice items (dn_); answer an ask with /answer');
     case '/api/delegate/done':

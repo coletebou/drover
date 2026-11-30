@@ -305,18 +305,44 @@ describe('dialogs in a session\'s pane (permission prompts, questions, plan appr
     assert.equal(pages.length, 1); assert.equal(pages[0].urgent, true); assert.equal(pages[0].byDelegate, 'aide');
     assert.equal(items.get(it.id).state, 'escalated');
   });
-  test('a screen that changed: the pane refuses the key, the item takes the current screen, and the next key goes through', async () => {
+  test('the same dialog redrawn (a new hash): Drover reads the pane again right before the key and presses on the fresh screen', async () => {
     let hash = 'h-old';
     const calls = [];
-    items._deps.dispatch = async (op, args) => { calls.push({ op, args }); if (op === 'tmux.capture') return { text: PERMISSION + (hash === 'h-new' ? '\n' : ''), hash, screen: 'dialog' }; if (op === 'tmux.answer') return args.expect === hash ? { ok: true } : { ok: false, refused: true, reason: 'the screen changed since you read it; read it again' }; return {}; };
+    items._deps.dispatch = async (op, args) => { calls.push({ op, args }); if (op === 'tmux.capture') return { text: PERMISSION + (hash === 'h-new' ? '\n  ✻ Thinking… 3s' : ''), hash, screen: { state: 'dialog' } }; if (op === 'tmux.answer') return args.expect === hash ? { ok: true } : { ok: false, refused: true, reason: 'the screen changed since you read it; read it again' }; return {}; };
     const it = await items.fromAlert({ category: 'needs-you', kind: 'dialog', host: 'hub', target: 'work:@7', name: 'p', title: 'p', key: 'k-p' });
     hash = 'h-new';
-    const r1 = await call('/api/delegate/key', { item: it.id, key: '1' });
-    assert.equal(r1.status, 409); assert.match(r1.body.error, /decide again/);
-    assert.equal(items.get(it.id).hash, 'h-new');
-    const r2 = await call('/api/delegate/key', { item: it.id, key: '1' });
-    assert.equal(r2.status, 200, JSON.stringify(r2.body));
+    const r = await call('/api/delegate/key', { item: it.id, key: '1' });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
     assert.equal(calls.filter((c) => c.op === 'tmux.answer').at(-1).args.expect, 'h-new');
+  });
+  test('a race: the screen changes between the fresh read and the key; the press is retried, at most 3 times', async () => {
+    let n = 0;
+    const answers = [];
+    items._deps.dispatch = async (op, args) => { if (op === 'tmux.capture') { n++; return { text: PERMISSION, hash: `h-${n}`, screen: 'dialog' }; } if (op === 'tmux.answer') { answers.push(args.expect); return answers.length < 2 ? { ok: false, refused: true, reason: 'the screen changed since you read it; read it again' } : { ok: true }; } return {}; };
+    const it = await items.fromAlert({ category: 'needs-you', kind: 'dialog', host: 'hub', target: 'work:@12', name: 'r', title: 'r', key: 'k-r' });
+    const r = await call('/api/delegate/key', { item: it.id, key: '1' });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(answers.length, 2);
+    assert.notEqual(answers[0], answers[1], 'each try uses the hash of its own fresh read');
+  });
+  test('a different dialog on the pane is never answered: the item takes it and the delegate decides again', async () => {
+    let text = PERMISSION;
+    const calls = [];
+    items._deps.dispatch = async (op, args) => { calls.push({ op, args }); if (op === 'tmux.capture') return { text, hash: text === PERMISSION ? 'h-a' : 'h-b', screen: 'dialog' }; return { ok: true }; };
+    const it = await items.fromAlert({ category: 'needs-you', kind: 'dialog', host: 'hub', target: 'work:@13', name: 's', title: 's', key: 'k-s' });
+    text = DESTRUCT;
+    const r = await call('/api/delegate/key', { item: it.id, key: '1' });
+    assert.equal(r.status, 409); assert.match(r.body.error, /different dialog/);
+    assert.equal(calls.filter((c) => c.op === 'tmux.answer').length, 0);
+    assert.equal(items.get(it.id).hash, 'h-b');
+  });
+  test('the delegate opens an item for a pane it heard of: only when that pane shows a dialog', async () => {
+    items._deps.dispatch = async (op, args) => (op === 'tmux.capture' ? (args.target === 'w:@20' ? { text: PERMISSION, hash: 'h-p', screen: { state: 'dialog' } } : { text: '$ ', hash: 'x', screen: { state: 'idle' } }) : { ok: true });
+    const r = await call('/api/delegate/pane', { host: 'hub', target: 'w:@20' });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(r.body.result.item.answer, 'keys'); assert.equal(r.body.result.item.hash, 'h-p');
+    assert.equal((await call('/api/delegate/pane', { host: 'hub', target: 'w:@21' })).status, 409);
+    assert.equal((await call('/api/delegate/key', { item: r.body.result.item.id, key: '1' })).status, 200);
   });
   test('the same alert again refreshes the open item and hands it to the delegate again', async () => {
     let hash = 'h-1';

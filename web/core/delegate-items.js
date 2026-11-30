@@ -15,6 +15,7 @@ import path from 'node:path';
 import * as delegates from './delegates.js';
 import * as hosts from './hosts.js';
 import { isOwner, isOwnerClient } from './owner.js';
+import { dialogSummary } from './tmux.js';
 
 export const _deps = {
   now: () => Date.now(),
@@ -147,6 +148,35 @@ export async function fromAlert(alert) {
   return it;
 }
 
+const clean = (t) => String(t ?? '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').slice(-8000);
+const isDialog = (c) => (c?.screen?.state ?? c?.screen) === 'dialog';
+/** What makes two screens the same dialog: its question and options, not the lines around them. */
+export function sig(screen) {
+  const d = dialogSummary(screen);
+  return JSON.stringify([d?.question ?? null, (d?.options ?? []).map((o) => (typeof o === 'string' ? o : o?.label ?? o?.text ?? JSON.stringify(o)))]);
+}
+
+/**
+ * The delegate heard of a dialog some other way (a manager's note, a bot, the owner): Drover reads that pane and,
+ * only when it shows a dialog, opens an item for it the delegate can answer under the same rules.
+ */
+export async function fromPane(delegate, { host, target }) {
+  if (!target || typeof target !== 'string') return fail(400, 'target (a tmux target such as work:@3) is required');
+  const h = host && !isLocal(host) ? host : hosts.localShortName();
+  const open = [...loadItems().values()].find((x) => x.state === 'open' && x.target === target && (x.host === h || (isLocal(x.host) && isLocal(h))));
+  if (open) { await refresh(open); saveItems(); return { ok: true, item: view(open), existing: true }; }
+  const c = await _deps.dispatch('tmux.capture', onHost(h, { target, lines: CAPTURE_LINES })).catch((e) => ({ error: e.message }));
+  if (c?.error) return fail(404, `cannot read ${target} on ${h}: ${String(c.error).slice(0, 120)}`);
+  if (!isDialog(c)) return fail(409, `${target} on ${h} shows no dialog now (${c?.screen?.state ?? c?.screen ?? 'unknown'})`);
+  const p = delegates.holdFor('normal');
+  const now = _deps.now();
+  const it = { id: newId(), key: `pane|${h}|${target}|${c.hash}`, kind: 'dialog', category: 'needs-you', host: h, target, sessionId: null, name: target, engine: null, title: `${target} on ${h} shows a dialog`, body: '', untrusted: false, source: delegates.actorOf(delegate), reported: false, options: [], answer: 'keys', createdAt: new Date(now).toISOString(), holdUntil: new Date(now + (p?.ms ?? 600_000)).toISOString(), delegate, state: 'open', screen: clean(c.text), hash: c.hash };
+  loadItems().set(it.id, it);
+  saveItems();
+  await delegates.audit(delegate, 'notice', { item: it.id, kind: 'dialog', host: h, target, title: it.title, opened: true });
+  return { ok: true, item: view(it) };
+}
+
 /** Read the item's pane again: true when its screen changed (screen and hash updated). */
 async function refresh(it) {
   if (!it.target || !_deps.dispatch) return false;
@@ -211,9 +241,32 @@ export async function pressKey(id, { delegate, key, reason }) {
     }
   }
   const actor = delegates.actorOf(delegate);
-  const r = it.reported
-    ? await _deps.dispatch('sessions.answer', onHost(it.host, { id: it.sessionId, key: String(key), expect: it.hash, actor }))
-    : await _deps.dispatch('tmux.answer', onHost(it.host, { target: it.target, key: String(key), expect: it.hash, actor }));
+  let r;
+  if (it.reported) r = await _deps.dispatch('sessions.answer', onHost(it.host, { id: it.sessionId, key: String(key), expect: it.hash, actor }));
+  else {
+    // The pane is read again right before each press: a Claude Code screen redraws lines that are not the dialog (a
+    // spinner, a clock), which changes its hash between the delegate's read and its key. The same dialog (its question
+    // and options) is answered on the fresh screen, checked again by the rules; a different dialog is never answered,
+    // the item takes it and the delegate decides again. At most 3 tries.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const c = await _deps.dispatch('tmux.capture', onHost(it.host, { target: it.target, lines: CAPTURE_LINES })).catch(() => null);
+      const text = c ? clean(c.text) : '';
+      if (!c || !c.hash || !isDialog(c)) { r = { refused: true, reason: 'no dialog on the pane now' }; break; }
+      if (sig(text) !== sig(it.screen)) {
+        it.screen = text; it.hash = c.hash; saveItems();
+        await delegates.audit(delegate, 'refused', { item: it.id, tried: 'key', key: String(key), why: 'a different dialog is on the pane now' });
+        return fail(409, 'a different dialog is on the pane now: the item holds it. Read it (drover-lux items) and decide again.', { item: view(it) });
+      }
+      const again = dialogRule(text, key, delegates.policyOf(delegate));
+      if (!again.ok) {
+        await delegates.audit(delegate, 'refused', { item: it.id, tried: 'key', key: String(key), why: again.why });
+        const esc = await escalateItem(it, { delegate, reason: `refused for ${delegates.labelOf(delegate)}: ${again.why}` });
+        return fail(403, `refused: ${again.why}. Sent to the owner.`, { escalated: esc.escalated });
+      }
+      r = await _deps.dispatch('tmux.answer', onHost(it.host, { target: it.target, key: String(key), expect: c.hash, actor }));
+      if (!(r?.refused && /screen changed/i.test(String(r.reason ?? '')))) break;
+    }
+  }
   if (r?.refused) {
     await delegates.audit(delegate, 'refused', { item: it.id, tried: 'key', key: String(key), why: String(r.reason ?? r.error ?? 'the pane refused it').slice(0, 300) });
     // The screen moved since Drover read it: the item takes the screen as it is now, and the delegate decides again.
