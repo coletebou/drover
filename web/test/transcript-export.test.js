@@ -276,3 +276,28 @@ test('transcripts.list: sessions, subagents with their meta, Codex exec, OpenCla
   assert.deepEqual((await api.dispatch('transcripts.list', { parent: SID })).transcripts.map((t) => t.id), [AGENT]);
   assert.ok((await api.dispatch('transcripts.list', { engine: 'openclaw' })).transcripts.every((t) => t.engine === 'openclaw'));
 });
+
+test('sessions.transcript: openclaw:<id> also opens a window in a state dir search allowlists, and never one beside it', async () => {
+  const mk = async (dir, sid, text) => {
+    const file = path.join(tmp, dir, 'agents', 'main', 'agent', 'openclaw-agent.sqlite');
+    await mkdir(path.dirname(file), { recursive: true });
+    const db = new DatabaseSync(file);
+    db.exec(`create table session_nodes (session_key text primary key, current_session_id text, created_via text, category text, label text);
+      create table session_windows (session_id text primary key, session_key text, reason text, created_at integer, started_at integer, ended_at integer, status text, model text, display_name text);
+      create table transcript_events (session_id text, seq integer, event_json text, created_at integer, event_zstd blob, event_utf8_bytes integer, primary key (session_id, seq));`);
+    db.prepare('insert into session_windows (session_id, session_key, created_at) values (?, ?, ?)').run(sid, `agent:main:imessage:direct:${sid}`, Date.now());
+    db.prepare('insert into transcript_events (session_id, seq, event_json, created_at) values (?, ?, ?, ?)').run(sid, 1, L({ type: 'message', timestamp: ts(1), message: { role: 'user', content: text } }), Date.now());
+    db.close();
+  };
+  await mk('tenants/mine/openclaw', 'w-mine', 'allowlisted words');
+  await mk('tenants/stranger/openclaw', 'w-stranger', 'never shown');
+  const was = process.env.DROVER_SEARCH_OPENCLAW;
+  process.env.DROVER_SEARCH_OPENCLAW = path.join(tmp, 'tenants', 'mine', 'openclaw');
+  try {
+    const r = await T({ id: 'openclaw:w-mine', format: 'messages' });
+    assert.deepEqual(r.entries.map((e) => e.text), ['allowlisted words']);
+    await assert.rejects(T({ id: 'openclaw:w-stranger', format: 'messages' }), /session not found/);
+    // The manager's own windows still open as before.
+    assert.equal((await T({ id: 'openclaw:w-beat', format: 'messages' })).entries[0].from, 'heartbeat');
+  } finally { if (was === undefined) delete process.env.DROVER_SEARCH_OPENCLAW; else process.env.DROVER_SEARCH_OPENCLAW = was; }
+});

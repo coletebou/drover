@@ -10,7 +10,7 @@ import { isRepoIdentity } from '../bots/access.js';
 
 const RRF_K = 60;
 const LEG = 200;           // candidates per leg
-export const KINDS = ['claude', 'subagent', 'codex', 'wal', 'memory', 'doc', 'reflection', 'preserved'];
+export const KINDS = ['claude', 'subagent', 'codex', 'wal', 'memory', 'doc', 'reflection', 'preserved', 'openclaw'];
 /** Kinds a plugin's remote source serves at query time (core/search/remote.js): never indexed, so never in KINDS. */
 export const REMOTE_KINDS = ['brain'];
 /** Every kind a search may ask for. */
