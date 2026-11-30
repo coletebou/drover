@@ -567,7 +567,9 @@ function alertsFromFleet(v) {
 function startAlerts() {
   notifier.daemon = true;
   const offPush = subscriptions.start({ notifier });
-  const offFan = notifier.on((items) => { broadcast('alerts', { items, ts: Date.now() }); lightSoon(200); });
+  // The owner's devices: with a delegate active, only its escalations (core/delegates.js forOwnerDevices).
+  const offFan = notifier.on((items) => { const shown = delegates.forOwnerDevices(items); if (shown.length) broadcast('alerts', { items: shown, ts: Date.now() }); lightSoon(200); });
+  const offEsc = delegates.onEscalation((x) => { Promise.resolve(notifier.emit([{ category: 'needs-you', kind: 'escalation', actor: delegates.actorOf(x.delegate), source: delegates.actorOf(x.delegate), title: x.title, body: x.body, key: `escalation|${x.key}`, urgent: x.urgent === true }])).catch(() => {}); });
   // Alerts sent while no daemon was up were recorded but never shown: show them now (core/notify.js replayOffline).
   notifier.replayOffline().catch(() => {});
   const offAppend = events.onAppend((ev) => {
@@ -576,7 +578,7 @@ function startAlerts() {
     if (ev.type === 'notify' && (!ev.category || ev.category === 'needs-you') && (!ev.source || ev.source === 'hook' || ev.source === 'agent' || (ev.source === 'detector' && ev.ask?.kind === 'question')) && !ev.test && (ev.ask ? ev.ask.kind !== 'finished' : ev.kind !== 'idle_prompt')) broadcast('notify', ev);
   });
   const offSettings = settingsMod.onChange((s) => broadcast('settings', s));
-  return () => { offFan(); offAppend(); offSettings(); offPush(); notifier.daemon = false; };
+  return () => { offFan(); offEsc(); offAppend(); offSettings(); offPush(); notifier.daemon = false; };
 }
 
 export { events, sseClients };

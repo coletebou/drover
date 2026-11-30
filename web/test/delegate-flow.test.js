@@ -489,6 +489,23 @@ describe('policy changes on the owner\'s own words', () => {
   });
 });
 
+describe('the owner\'s devices', () => {
+  test('with a delegate active they show only its escalations; off, everything', async () => {
+    const items = [{ category: 'needs-you', kind: 'dialog', actor: 'drover' }, { category: 'finished', kind: 'busy-idle' }, { category: 'needs-you', kind: 'escalation', actor: 'delegate:aide' }, { category: 'needs-you', kind: 'note', actor: 'delegate:aide' }];
+    assert.deepEqual(delegates.forOwnerDevices(items).map((x) => x.kind), ['escalation']);
+    process.env.DROVER_DELEGATE_QUIET_DEVICES = 'off';
+    try { assert.equal(delegates.forOwnerDevices(items).length, 4); } finally { delete process.env.DROVER_DELEGATE_QUIET_DEVICES; }
+    const seen = [];
+    const off = delegates.onEscalation((x) => seen.push(x));
+    try {
+      const r = await ask({ question: 'Escalate me to the devices?', options: ['yes', 'no'] });
+      await settle();
+      await call('/api/delegate/escalate', { item: r.code, reason: 'owner call' });
+      assert.ok(seen.some((x) => x.delegate === 'aide' && /needs you/.test(x.title) && /owner call/.test(x.body)));
+    } finally { off(); }
+  });
+});
+
 describe('limits', () => {
   test('past the answer limit a call gets 429; repeated breaches suspend the delegate', async () => {
     let last;

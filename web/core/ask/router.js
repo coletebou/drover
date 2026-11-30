@@ -146,6 +146,7 @@ export class Router {
       const after = (await this.state()).asks.get(a.askId);
       const texted = after.sends.some((s) => s.ok && ['ask', 'batch', 'escalation'].includes(s.kind));
       const r = texted ? { sent: [], held: [], already: true } : await this.textOut([after]);
+      if (!texted) delegates.emitEscalation({ delegate, key: `ask|${a.askId}`, title: `${delegates.labelOf(delegate)}: ${a.code} needs you`, body: `${clip(oneLine(reason || ''), 200)} · ${clip(a.questions[0]?.question ?? '', 200)}`, urgent: a.urgency === 'urgent' });
       return { ok: true, askId: a.askId, code: a.code, sentTo: r.sent ?? [], held: r.held ?? [], ...(texted ? { alreadyWithOwner: true } : {}) };
     });
   }
@@ -662,6 +663,8 @@ export class Router {
       if (same) return { deduped: true, pageId: same.pageId, sentAt: same.sentAt };
       const pageId = uuidv7();
       await _deps.append({ type: 'ask', phase: 'page', pageId, source: String(source).slice(0, 120), key: k, title: clip(oneLine(title), 200), body: clip(oneLine(body), 600), urgent: urgent === true, ...(byDelegate ? { escalatedBy: delegates.actorOf(byDelegate) } : {}) });
+      // What a delegate sends on also reaches the owner's devices: the one alert they still show (core/delegates.js).
+      if (byDelegate) delegates.emitEscalation({ delegate: byDelegate, key: k, title: clip(oneLine(title), 200), body: clip(oneLine(body), 600), urgent: urgent === true });
       // A delegate sees the page first (it may handle it or send it on); its own escalations go straight out.
       const h = byDelegate ? null : delegates.holdFor(urgent ? 'urgent' : 'normal');
       if (h) {

@@ -19,6 +19,7 @@
 // targets, transcript paths or anything that looks like a secret; native.board names
 // windows and working dirs and needs the main token. Text goes through clean() first.
 import { homedir } from 'node:os';
+import * as delegates from './delegates.js';
 import { notifier } from './notify.js';
 import { stripsFor } from '../ui/lanes.js';
 import { OWNER } from './owner.js';
@@ -383,7 +384,8 @@ export const ops = {
     if (since != null && typeof since !== 'string') throw new Error('since must be a string');
     const lim = numish(limit, 'limit');
     const w = Math.max(0, Math.min(25, numish(wait, 'wait') ?? 0));
-    const compute = async () => buildNotifications((await _deps.dispatch('notify.recent', { limit: 400 }))?.items ?? [], { since: since || undefined, limit: lim, now: _deps.now(), localNames: _deps.localNames() });
+    // With a delegate active, the owner's devices show only its escalations (core/delegates.js forOwnerDevices).
+    const compute = async () => buildNotifications(delegates.forOwnerDevices((await _deps.dispatch('notify.recent', { limit: 400 }))?.items ?? []), { since: since || undefined, limit: lim, now: _deps.now(), localNames: _deps.localNames() });
     // Subscribe before the first read so an alert landing in between wakes the wait. A waiter lives
     // at most 25 s, so a client that disconnects early is not tracked.
     let off = null, timer = null, woke = false, wake = null;
