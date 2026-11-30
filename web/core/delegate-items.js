@@ -14,6 +14,7 @@ import { readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import * as delegates from './delegates.js';
 import * as hosts from './hosts.js';
+import { isOwner, isOwnerClient } from './owner.js';
 
 export const _deps = {
   now: () => Date.now(),
@@ -151,6 +152,23 @@ async function refresh(it) {
 }
 
 export const get = (id) => loadItems().get(String(id ?? '')) ?? null;
+
+/**
+ * Why another agent may not press a key on this pane now, or null. While the delegate holds a dialog it answers
+ * first; once it sent the dialog to the owner, only the owner answers that screen (a manager or an agent that answers
+ * it anyway would undo the escalation). The owner and the delegate itself are never stopped here.
+ */
+export function answerBlock(target, actor, expect) {
+  if (!target || isOwner(actor) || isOwnerClient(actor) || delegates.isDelegateActor(actor)) return null;
+  const now = _deps.now();
+  for (const it of loadItems().values()) {
+    if (it.target !== target || !isLocal(it.host)) continue;
+    if (it.state === 'open') return `refused: this dialog is with the owner's delegate (${it.id}), which answers it first`;
+    const recent = now - Date.parse(it.closedAt ?? it.createdAt) < 6 * 3_600_000;
+    if (it.state === 'escalated' && recent && (!expect || expect === it.hash)) return `refused: the owner's delegate sent this dialog to the owner (${it.id}); only the owner answers it`;
+  }
+  return null;
+}
 export const open = () => [...loadItems().values()].filter((x) => x.state === 'open').map(view);
 
 function close(it, outcome, by) {

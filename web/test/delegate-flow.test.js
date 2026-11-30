@@ -328,6 +328,19 @@ describe('dialogs in a session\'s pane (permission prompts, questions, plan appr
     assert.equal(items.get(it.id).hash, 'h-2');
     assert.ok(emitted.some((x) => x.id === it.id && x.hash === 'h-2'));
   });
+  test('another agent (a manager) cannot answer a dialog the delegate holds or sent to the owner; the owner can', async () => {
+    items._deps.dispatch = async (op) => (op === 'tmux.capture' ? { text: PERMISSION, hash: 'h-m', screen: 'dialog' } : {});
+    items._deps.page = async () => ({ pageId: 'pg-m' });
+    const it = await items.fromAlert({ category: 'needs-you', kind: 'dialog', host: 'hub', target: 'work:@11', name: 'm', title: 'm', key: 'k-m' });
+    assert.match(items.answerBlock('work:@11', 'manager', 'h-m'), /with the owner's delegate/);
+    assert.equal(items.answerBlock('work:@11', 'delegate:aide', 'h-m'), null);
+    assert.equal(items.answerBlock('work:@11', 'owner', 'h-m'), null);
+    await items.escalate(it.id, { delegate: 'aide', reason: 'money' });
+    assert.match(items.answerBlock('work:@11', 'manager', 'h-m'), /only the owner answers it/);
+    assert.equal(items.answerBlock('work:@11', 'manager', 'h-other'), null, 'a new screen on that pane is fair game');
+    const r = await dispatch('tmux.answer', { target: 'work:@11', key: '1', expect: 'h-m', actor: 'manager' });
+    assert.equal(r.refused, true); assert.match(r.reason, /only the owner/);
+  });
   test('a session stopped on a question gets the delegate\'s reply as a message', async () => {
     const calls = [];
     items._deps.dispatch = async (op, args) => { calls.push({ op, args }); return {}; };

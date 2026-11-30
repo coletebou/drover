@@ -2,6 +2,7 @@
 // server all call dispatch(op, args). Ops that take `host` are forwarded to
 // that host's `drover rpc` by callOn(); everything here runs on the local box.
 import { hostname } from 'node:os';
+import * as delegateItems from './delegate-items.js';
 import { existsSync } from 'node:fs';
 import { realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
@@ -526,6 +527,9 @@ export const local = {
   },
   async 'tmux.keys'({ target, keys }) { return tmux.sendKeys(target, keys); },
   async 'tmux.answer'({ target, key, expect, actor = OWNER }) {
+    // A dialog the owner's delegate holds, or sent on to the owner, is not another agent's to answer (core/delegate-items.js).
+    const blocked = delegateItems.answerBlock(target, actor, expect);
+    if (blocked) return { ok: false, refused: true, reason: blocked };
     const r = await tmux.answer(target, str(key, 'key', { max: 20 }), { expect });
     if (r.ok) await events.append({ type: 'message', to: { kind: 'tmux', host: hosts.localShortName(), id: target }, text: `[key ${key}]`, delivery: { ok: true, via: 'tmux answer', question: r.dialog?.question ?? null } }, { actor });
     return r;
