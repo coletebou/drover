@@ -567,6 +567,7 @@ export function validateArgs(inputSchema, raw) {
     if (want && typeOf(v) !== want) throw new Error(`argument ${JSON.stringify(k)} must be a ${want}, got ${typeOf(v)}`);
     if (p.enum && !p.enum.includes(v)) throw new Error(`argument ${JSON.stringify(k)} must be one of ${p.enum.join(', ')}`);
     if (want === 'array' && p.items?.type) for (const item of v) if (typeOf(item) !== p.items.type) throw new Error(`argument ${JSON.stringify(k)} must contain only ${p.items.type}s`);
+    if (want === 'array' && Array.isArray(p.items?.enum)) for (const item of v) if (!p.items.enum.includes(item)) throw new Error(`argument ${JSON.stringify(k)} must contain only ${p.items.enum.join(', ')}`);
     if (want === 'object' && p.required) for (const r of p.required) if (v[r] === undefined) throw new Error(`argument ${JSON.stringify(k)} is missing ${JSON.stringify(r)}`);
   }
   return args;

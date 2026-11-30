@@ -13,8 +13,10 @@
 //   DROVER_SEARCH_OPENCLAW_MANAGER=off   leaves out the manager's own state dir
 //
 // Stores are opened read-only and read in short statements (no transaction held across a pass), so the running
-// gateway's writes and WAL checkpoints are never held up for longer than one batch.
-import { existsSync, statSync, readdirSync } from 'node:fs';
+// gateway's writes and WAL checkpoints are never held up for longer than one batch. Inside a named state dir no
+// symlink is followed (agents/, an agent's directory, its agent/ directory, the store or its -wal/-shm): an agent
+// with a shell in a named dir must not be able to point a store at a tenant that was not named.
+import { lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { envvar } from '../envvars.js';
@@ -45,12 +47,12 @@ export function openclawDirs(env = process.env, { managerDir = null } = {}) {
   const take = (dir, label, from) => {
     const why = rejectReason(dir);
     if (why) { rejected.push({ dir, from, reason: why }); return; }
-    const real = path.resolve(dir);
+    let real; try { real = realpathSync(dir); } catch { rejected.push({ dir, from, reason: 'not readable' }); return; }
     if (seen.has(real)) return;
     seen.add(real);
     out.push({ dir: real, label: label ?? dirLabel(real), from });
   };
-  if (managerDir && !OFF.test(String(envvar('SEARCH_OPENCLAW_MANAGER', env) ?? '')) && existsSync(path.join(managerDir, 'agents'))) take(managerDir, 'manager', 'manager');
+  if (managerDir && !OFF.test(String(envvar('SEARCH_OPENCLAW_MANAGER', env) ?? '')) && realDir(path.join(managerDir, 'agents'))) take(managerDir, 'manager', 'manager');
   const raw = String(envvar('SEARCH_OPENCLAW', env) ?? '').trim();
   if (raw && !OFF.test(raw)) {
     for (const part of raw.split('|').map((x) => x.trim()).filter(Boolean)) {
@@ -75,15 +77,31 @@ function rejectReason(dir) {
   return null;
 }
 
-/** The agent stores of one state dir: <dir>/agents/<agent>/agent/openclaw-agent.sqlite, nothing deeper or wider. */
+/** True when p is a real directory (not a symlink to one). */
+const realDir = (p) => { try { return lstatSync(p).isDirectory(); } catch { return false; } };
+/** True when p is a regular file, not a symlink; also true for a sidecar (-wal, -shm) that does not exist. */
+const realFile = (p, { optional = false } = {}) => { try { return lstatSync(p).isFile(); } catch (e) { return optional && e?.code === 'ENOENT'; } };
+
+/**
+ * The agent stores of one state dir: <dir>/agents/<agent>/agent/openclaw-agent.sqlite, nothing deeper or wider, and
+ * no symlink anywhere below dir. A store whose resolved path leaves dir is dropped as well.
+ */
 export function storesOf(dir) {
   const out = [];
+  const agentsDir = path.join(dir, 'agents');
+  if (!realDir(agentsDir)) return out;
   let agents = [];
-  try { agents = readdirSync(path.join(dir, 'agents'), { withFileTypes: true }); } catch { return out; }
+  try { agents = readdirSync(agentsDir, { withFileTypes: true }); } catch { return out; }
+  let root; try { root = realpathSync(dir) + path.sep; } catch { return out; }
   for (const e of agents) {
+    // A Dirent of a symlink is not a directory: a symlinked agent dir is never entered.
     if (!e.isDirectory() || e.name.startsWith('.')) continue;
-    const file = path.join(dir, 'agents', e.name, 'agent', 'openclaw-agent.sqlite');
-    if (existsSync(file)) out.push({ agent: e.name, file });
+    const agentDir = path.join(agentsDir, e.name, 'agent');
+    const file = path.join(agentDir, 'openclaw-agent.sqlite');
+    if (!realDir(agentDir) || !realFile(file) || !realFile(`${file}-wal`, { optional: true }) || !realFile(`${file}-shm`, { optional: true })) continue;
+    let real; try { real = realpathSync(file); } catch { continue; }
+    if (!real.startsWith(root)) continue;
+    out.push({ agent: e.name, file });
   }
   return out;
 }

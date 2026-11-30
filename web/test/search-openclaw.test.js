@@ -4,7 +4,7 @@
 // search nor a Grok bot's search reaches them. Also: Grok bot status reports in the truth file, marked untrusted.
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, rm, rename } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm, rename, symlink, realpath } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import zlib from 'node:zlib';
 import { tmpdir } from 'node:os';
@@ -58,7 +58,7 @@ const indexerFor = (env) => new Indexer({ store, embedder: null, env, roots: { c
 const chunkTexts = () => store.db.prepare("SELECT text FROM chunks WHERE kind = 'openclaw' ORDER BY id").all().map((r) => r.text);
 
 before(async () => {
-  dir = await mkdtemp(path.join(tmpdir(), 'drover-openclaw-'));
+  dir = await realpath(await mkdtemp(path.join(tmpdir(), 'drover-openclaw-')));
   tenants = path.join(dir, 'tenants');
   owner = path.join(tenants, 'owner', 'openclaw');
   stranger = path.join(tenants, 'stranger', 'openclaw');
@@ -78,6 +78,16 @@ before(async () => {
   });
   await makeStateDir(stranger, { 'w-private': { key: 'agent:main:imessage:direct:2', events: [user('stranger secret about the narwhal', 1)] } });
   await makeStateDir(managerDir, { 'w-mgr': { key: 'agent:main:openai-user:drover:owner', events: [user('manager asked about the puffin queue', 1)] } });
+  // What an agent with a shell in the owner's dir could plant to reach the stranger: a symlinked store, a symlinked
+  // agent dir, a symlinked agent/ dir, and a real store whose -wal is a symlink.
+  const strangerStore = path.join(stranger, 'agents', 'main', 'agent', 'openclaw-agent.sqlite');
+  await mkdir(path.join(owner, 'agents', 'planted', 'agent'), { recursive: true });
+  await symlink(strangerStore, path.join(owner, 'agents', 'planted', 'agent', 'openclaw-agent.sqlite'));
+  await symlink(path.join(stranger, 'agents', 'main'), path.join(owner, 'agents', 'linked'));
+  await mkdir(path.join(owner, 'agents', 'inner'), { recursive: true });
+  await symlink(path.join(stranger, 'agents', 'main', 'agent'), path.join(owner, 'agents', 'inner', 'agent'));
+  await makeStateDir(owner, { 'w-side': { key: 'k', events: [user('sidecar words', 1)] } }, 'sidecar');
+  await symlink(strangerStore, path.join(owner, 'agents', 'sidecar', 'agent', 'openclaw-agent.sqlite-wal'));
   store = new Store(path.join(dir, 'index.sqlite'));
 });
 after(async () => { store.close(); await rm(dir, { recursive: true, force: true }); });
@@ -96,6 +106,11 @@ describe('the OpenClaw state-dir allowlist', () => {
     const got = oc.openclawDirs({ DROVER_SEARCH_OPENCLAW: `${tenants}|${tenants}/*/openclaw|tenants/owner/openclaw|/|bad label=${owner}` });
     assert.equal(got.length, 0);
     assert.deepEqual(got.rejected.map((r) => r.reason.split(' ')[0]), ['no', 'globs', 'not', 'the', 'label']);
+  });
+
+  test('no symlink below a named dir is followed: a planted store, agent dir, agent/ dir or -wal is not a store', () => {
+    assert.deepEqual(oc.storesOf(owner).map((x) => x.agent), ['main']);
+    assert.deepEqual(oc.storesOf(stranger).map((x) => x.agent), ['main']);
   });
 
   test('a state dir is named by its own name, or its parent when it is called openclaw', () => {
@@ -200,5 +215,19 @@ describe('Grok bots in the truth file', () => {
     await t.run(null, { query: 'albatross' });
     assert.equal(asked.op, 'search.fleet');
     assert.ok(!asked.args.kinds.includes('openclaw'));
+    // Asking for it, or for a kind search does not know (which would search every kind), is refused at run time.
+    for (const kinds of [['openclaw'], ['not-a-kind'], ['wal', 'openclaw']]) {
+      asked = null;
+      await assert.rejects(t.run(null, { query: 'albatross', kinds }), /kinds must be among/);
+      assert.equal(asked, null);
+    }
+  });
+
+  test('a hit of a kind a bot may not see is dropped even if a peer returns one', async () => {
+    const { botTools } = await import('../core/bots/tools.js');
+    const fake = { results: [{ kind: 'openclaw', sessionId: 'openclaw:w-dm', snippet: 'private' }, { kind: 'wal', sessionId: null, snippet: 'public note', role: 'note' }] };
+    const tools = botTools({ grantId: 'g', clientId: 'c', clientName: 'Grok Bot', bot: 'alpha', scopes: ['drover.read'] }, { dispatch: async () => fake, host: 'box-a' });
+    const r = await tools.find((x) => x.name === 'drover_search').run(null, { query: 'anything' });
+    assert.deepEqual(r.results.map((h) => h.kind), ['wal']);
   });
 });

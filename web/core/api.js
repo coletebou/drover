@@ -26,7 +26,7 @@ import * as survey from './survey.js';
 import { ops as credentialOps } from './credpool.js';
 import * as openclaw from './openclaw.js';
 import * as tx from './transcript-export.js';
-import { openclawDirs as openclawSearchDirs } from './search/openclaw-source.js';
+import { openclawDirs as openclawSearchDirs, storesOf as openclawStoresOf } from './search/openclaw-source.js';
 import * as grok from './bots/grok.js';
 import * as hermes from './hermes.js';
 import * as approvals from './bots/approvals.js';
@@ -210,7 +210,7 @@ async function transcriptSource(id, { thread } = {}) {
     // openclaw:<window> opens wherever it was indexed, and nowhere that was not allowlisted.
     const dirs = [...new Set([openclaw.stateDir(), ...openclawSearchDirs(process.env).map((d) => d.dir)])];
     const stores = [];
-    for (const dir of dirs) stores.push(...await tx.openclawStores(dir));
+    for (const dir of dirs) stores.push(...openclawStoresOf(dir));
     for (const st of stores) {
       let ids = await tx.openclawSessionIds(st.file, { sessionId: want });
       if (!ids.length) ids = await tx.openclawSessionIds(st.file, { key: want });

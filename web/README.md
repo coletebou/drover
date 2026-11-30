@@ -911,12 +911,15 @@ read is an allowlist, never a discovery: this host's own fleet manager (`DROVER_
 it out) and each directory `DROVER_SEARCH_OPENCLAW` names (`|`-separated, `label=dir` sets the hit's project prefix,
 `~` expanded). An entry must be an absolute path to a state dir, meaning one holding `agents/` directly: a glob, a
 relative path or a directory of tenants is refused and reported in `search.status` (`indexer.openclaw.rejected`). Name
-each state dir. On a host that runs OpenClaw for other people, the ones not named are never opened. Stores are opened
+each state dir. On a host that runs OpenClaw for other people, the ones not named are never opened. No symlink
+below a named dir is followed (`agents/`, an agent's directory, its `agent/` directory, the store, its `-wal` or
+`-shm`), so an agent with a shell in a named dir cannot point a store at a tenant that was not named. Stores are opened
 read-only and read in short statements, so the running gateway is never held up. A store that cannot be listed (busy,
 unreadable, an unknown schema) keeps what was indexed and is retried on the next pass. A hit's `sessionId` is
 `openclaw:<window>`, which `drover transcript` and `drover_session_transcript` open on that host. Its project is
 `<label>/<agent>` and it has no checkout, so a tenant search never admits it. Neither the Grok bots' `drover_search`
-nor a native tenant's asks for this kind.
+nor a native tenant's asks for this kind. A bot that asks for it, or for a kind search does not know (which would
+search every kind), is refused, and a hit of a kind it may not see is dropped on the way out.
 
 Grok bots run in VMs Drover cannot reach, so their side of the conversation is what they send through the gateway:
 replies (`chat`), notes, approvals and `status` check-ins (state, task and summary). All of these are truth-file

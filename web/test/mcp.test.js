@@ -169,6 +169,13 @@ describe('tools/call', () => {
     assert.equal(dispatch.calls.length, 0);
   });
 
+  test('an array argument whose items are an enum refuses an item outside it, before dispatch', async () => {
+    const { validateArgs } = await import('../mcp/server.js');
+    const schema = { type: 'object', properties: { kinds: { type: 'array', items: { type: 'string', enum: ['claude', 'wal'] } } } };
+    assert.doesNotThrow(() => validateArgs(schema, { kinds: ['claude', 'wal'] }));
+    assert.throws(() => validateArgs(schema, { kinds: ['claude', 'openclaw'] }), /"kinds" must contain only claude, wal/);
+  });
+
   test('drover_learned_skills: every action maps onto its skills.workshop op; writes carry actor mcp, reads do not', async () => {
     const dispatch = fakeDispatch();
     const s = createServer({ dispatch, log: quiet });
