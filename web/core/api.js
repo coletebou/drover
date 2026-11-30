@@ -656,7 +656,17 @@ export const local = {
   async 'headless.stop'({ id }) { return launchMod.headlessStop(str(id, 'id')); },
 
   // ---- truth file
-  async 'events.state'() { const all = await events.readAll(); return { ...events.fold(all), file: await events.fileInfo() }; },
+  async 'events.state'({ keys } = {}) {
+    const all = await events.readAll();
+    const state = { ...events.fold(all), file: await events.fileInfo() };
+    if (keys === undefined || keys === null || keys === '') return state;
+    // keys narrows the answer to the sections asked for (the whole state is tens of MB on a busy fleet); a comma
+    // list works too, for `drover op events.state keys=features,pins`.
+    const want = (Array.isArray(keys) ? keys : String(keys).split(',')).map((k) => String(k).trim()).filter(Boolean);
+    const unknown = want.filter((k) => !Object.hasOwn(state, k));
+    if (unknown.length) throw new Error(`unknown events.state key${unknown.length > 1 ? 's' : ''} ${unknown.join(', ')}; the keys are ${Object.keys(state).join(', ')}`);
+    return Object.fromEntries(want.map((k) => [k, state[k]]));
+  },
   async 'events.tail'({ since, limit = 200 }) { const r = await events.since(since); return r.slice(-limit); },
   async 'events.append'({ event, actor = OWNER }) {
     // Receipts are Drover's own record of who read what (core/bots/grok.js writes them as the reader): an append that

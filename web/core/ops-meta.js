@@ -56,7 +56,7 @@ export const META = {
   'headless.send': { m: true, d: 'Send a prompt to a headless agent.', s: S({ host, id: str('headless id'), text: str('prompt') }, ['id', 'text']) },
   'headless.stop': { m: true, d: 'Stop a headless agent.', s: S({ host, id: str('headless id') }, ['id']) },
   // truth file
-  'events.state': { m: false, d: 'The folded truth file: features, notes, pins, chats, launches, surveys, handoff marker, op log.', s: S({ host }) },
+  'events.state': { m: false, d: 'The folded truth file: features, notes, pins, chats, launches, surveys, handoff marker, op log. keys returns only the sections named (the whole state is tens of MB on a busy fleet).', s: S({ host, keys: arr('top-level sections to return (features, pins, notes, chats, launches, ...); omit for all') }) },
   'events.tail': { m: false, d: 'Raw events after an id or timestamp (append-only JSONL).', s: S({ host, since: str('event id or ISO timestamp'), limit: num('max events, default 200') }) },
   'events.append': { m: true, d: 'Append one event to the truth file (types: feature, note, pin, unpin, message, launch, handoff, review..., plus the types plugins add). Validated by type.', s: S({ host, event: { type: 'object', description: 'the event body', additionalProperties: true }, actor: str('who (default the owner)') }, ['event']) },
   'events.importLegacy': { m: true, d: 'Import the legacy claude/feature-log.jsonl once (idempotent).', s: S({ host }) },
