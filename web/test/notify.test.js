@@ -120,6 +120,10 @@ describe('detector: diffSnapshots', () => {
   test('first look is only a baseline', () => {
     assert.deepEqual(diffSnapshots(undefined, snap([sess('a', 'busy')]), { host: 'mac' }), []);
   });
+  test('asking -> idle (a turn that ended right after its dialog was answered) is finished too', () => {
+    const a = diffSnapshots(snap([sess('a', 'waiting for permission')]), snap([sess('a', 'idle', { statusUpdatedAt: 7 })]), { host: 'mac' });
+    assert.deepEqual(a.map((x) => [x.sessionId, x.category, x.kind]), [['a', 'finished', 'busy-idle']]);
+  });
   test('busy -> idle is finished; idle -> idle and idle -> busy are nothing', () => {
     const a = diffSnapshots(snap([sess('a', 'busy'), sess('b', 'idle'), sess('c', 'idle')]), snap([sess('a', 'idle', { statusUpdatedAt: 5 }), sess('b', 'idle'), sess('c', 'busy')]), { host: 'mac' });
     assert.equal(a.length, 1);
