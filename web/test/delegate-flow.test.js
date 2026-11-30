@@ -305,6 +305,29 @@ describe('dialogs in a session\'s pane (permission prompts, questions, plan appr
     assert.equal(pages.length, 1); assert.equal(pages[0].urgent, true); assert.equal(pages[0].byDelegate, 'aide');
     assert.equal(items.get(it.id).state, 'escalated');
   });
+  test('a screen that changed: the pane refuses the key, the item takes the current screen, and the next key goes through', async () => {
+    let hash = 'h-old';
+    const calls = [];
+    items._deps.dispatch = async (op, args) => { calls.push({ op, args }); if (op === 'tmux.capture') return { text: PERMISSION + (hash === 'h-new' ? '\n' : ''), hash, screen: 'dialog' }; if (op === 'tmux.answer') return args.expect === hash ? { ok: true } : { ok: false, refused: true, reason: 'the screen changed since you read it; read it again' }; return {}; };
+    const it = await items.fromAlert({ category: 'needs-you', kind: 'dialog', host: 'hub', target: 'work:@7', name: 'p', title: 'p', key: 'k-p' });
+    hash = 'h-new';
+    const r1 = await call('/api/delegate/key', { item: it.id, key: '1' });
+    assert.equal(r1.status, 409); assert.match(r1.body.error, /decide again/);
+    assert.equal(items.get(it.id).hash, 'h-new');
+    const r2 = await call('/api/delegate/key', { item: it.id, key: '1' });
+    assert.equal(r2.status, 200, JSON.stringify(r2.body));
+    assert.equal(calls.filter((c) => c.op === 'tmux.answer').at(-1).args.expect, 'h-new');
+  });
+  test('the same alert again refreshes the open item and hands it to the delegate again', async () => {
+    let hash = 'h-1';
+    items._deps.dispatch = async (op) => (op === 'tmux.capture' ? { text: PERMISSION, hash, screen: 'dialog' } : {});
+    const it = await items.fromAlert({ category: 'needs-you', kind: 'dialog', host: 'hub', target: 'work:@8', name: 'q', title: 'q', key: 'k-q' });
+    emitted.length = 0;
+    hash = 'h-2';
+    assert.equal(await items.fromAlert({ category: 'needs-you', kind: 'dialog', host: 'hub', target: 'work:@8', name: 'q', title: 'q', key: 'k-q' }), null);
+    assert.equal(items.get(it.id).hash, 'h-2');
+    assert.ok(emitted.some((x) => x.id === it.id && x.hash === 'h-2'));
+  });
   test('a session stopped on a question gets the delegate\'s reply as a message', async () => {
     const calls = [];
     items._deps.dispatch = async (op, args) => { calls.push({ op, args }); return {}; };

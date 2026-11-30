@@ -112,7 +112,13 @@ export async function fromAlert(alert) {
   if (String(alert.key ?? '').startsWith('ask|')) return null;   // asks come through the ask hub (core/ask/router.js)
   if (delegates.isDelegateActor(alert.actor)) return null;
   const all = loadItems();
-  if (alert.key && [...all.values()].some((x) => x.key === alert.key && x.state === 'open')) return null;
+  // The same alert again (a new dialog on a pane that still has an open item): the item takes the new screen and goes
+  // to the delegate again, so it never acts on a screen that is gone.
+  const same = alert.key ? [...all.values()].find((x) => x.key === alert.key && x.state === 'open') : null;
+  if (same) {
+    if (await refresh(same)) { saveItems(); delegates.emitItem(view(same)); }
+    return null;
+  }
   if ([...all.values()].filter((x) => x.state === 'open').length >= MAX_OPEN) return null;
   const now = _deps.now();
   const it = {
@@ -132,6 +138,16 @@ export async function fromAlert(alert) {
   await delegates.audit(h.delegate, 'notice', { item: it.id, kind: it.kind, category: it.category, host: it.host, target: it.target, sessionId: it.sessionId, title: it.title.slice(0, 200) }).catch(() => {});
   delegates.emitItem(view(it));
   return it;
+}
+
+/** Read the item's pane again: true when its screen changed (screen and hash updated). */
+async function refresh(it) {
+  if (!it.target || !_deps.dispatch) return false;
+  const c = await _deps.dispatch('tmux.capture', onHost(it.host, { target: it.target, lines: CAPTURE_LINES })).catch(() => null);
+  if (!c || !c.hash || c.hash === it.hash) return false;
+  it.screen = String(c.text ?? '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').slice(-8000);
+  it.hash = c.hash;
+  return true;
 }
 
 export const get = (id) => loadItems().get(String(id ?? '')) ?? null;
@@ -174,7 +190,10 @@ export async function pressKey(id, { delegate, key, reason }) {
     : await _deps.dispatch('tmux.answer', onHost(it.host, { target: it.target, key: String(key), expect: it.hash, actor }));
   if (r?.refused) {
     await delegates.audit(delegate, 'refused', { item: it.id, tried: 'key', key: String(key), why: String(r.reason ?? r.error ?? 'the pane refused it').slice(0, 300) });
-    return fail(409, `the pane refused it: ${r.reason ?? r.error ?? 'its screen changed'}`);
+    // The screen moved since Drover read it: the item takes the screen as it is now, and the delegate decides again.
+    const changed = await refresh(it);
+    if (changed) saveItems();
+    return fail(409, `the pane refused it: ${r.reason ?? r.error ?? 'its screen changed'}${changed ? '. The item now holds the current screen: read it (drover-lux items) and decide again.' : ''}`, changed ? { item: view(it) } : {});
   }
   close(it, { state: 'answered', key: String(key), reason: reason ?? null }, actor);
   await delegates.audit(delegate, 'answer', { item: it.id, kind: it.kind, host: it.host, target: it.target, key: String(key), ...(reason ? { reason: String(reason).slice(0, 500) } : {}) });
