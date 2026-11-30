@@ -25,6 +25,7 @@ drover op sessions.message '{"id":"webapp-f8","text":"status?"}'
 drover op sessions.message '{"host":"devbox","id":"manager","text":"who is waiting on me?"}'   # the OpenClaw fleet manager; reply in the result
 drover op launch.start '{"engine":"claude","mode":"tmux","profile":"claude-default","cwd":"~/code/webapp","prompt":"hi","name":"demo"}'
 drover op launch.start '{"engine":"codex","mode":"tmux","profile":"codex-workspace","effort":"xhigh","cwd":"~/code/webapp","prompt":"hi"}'   # one session at that reasoning effort
+drover op launch.start '{"engine":"cursor","mode":"tmux","profile":"cursor-default","cwd":"~/code/webapp","prompt":"hi","name":"demo"}'   # Cursor CLI, tmux only, billed to that host's Cursor login
 drover op launch.efforts       # effort levels launch.start accepts, per engine
 drover import-survey ~/survey/state-survey
 drover mcp                     # MCP server on stdio (Claude Code: mcp.base.json, Codex: config.toml, both wired by install.sh)
@@ -181,6 +182,24 @@ Drover was called apx-web (CLI `apxw`) until 2026-10-15. The compatibility shim 
   `hermes-yolo` profile, runs it). One that cannot go on without a person (exit 3) leaves its prompt to the gateway,
   and the headless entry waits with it. `hermes` on the PATH, or `DROVER_HERMES_BIN`;
   `hermes.status` says what Drover sees.
+- Cursor CLI (`core/cursor.js`, `cursor-agent`): a tmux launch only. Headless is refused before anything starts
+  (`cursor launches run in a tmux window only`). The binary is `cursor-agent` on the host's PATH, or
+  `DROVER_CURSOR_BIN` (an absolute path must exist). A host without it is refused with nothing started; the
+  install line in that error is `curl https://cursor.com/install -fsS | bash`. The window's argv is the binary,
+  the profile's argv, `--model` when the launch names one, `--workspace` set to `cwd`, `--trust` unless the
+  launch passed `trust: false` or the profile argv already contains `--trust`, then `--resume <id>` (which
+  replaces the prompt) or `--` and the prompt so a prompt that starts with a dash stays a prompt. Shipped
+  profiles are `cursor-default` (asks before it runs commands) and `cursor-yolo` (`--force`). It bills the
+  Cursor login already on that host. Drover passes no API key. The shipped credential pool applies to
+  Claude only, so a cursor launch inherits the daemon environment and no pool entry. On macOS the keychain
+  that login reads must be unlocked in the session the window runs in. Whether the login is live is
+  `cursor-agent status` on that host. There is no
+  reasoning-effort flag: `effort` is refused, and a model's own bracket goes in the model name (`--model`
+  `x[effort=high]`). Cursor records no folder trust in a file Drover writes. With trust left on, the launch
+  result's `trust` is `{ engine: "cursor", skipped: "Cursor is trusted with --trust on its command line" }`.
+  `trust: false` omits `--trust` and reports no `trust`. A Cursor window is
+  not a `sessions.list` engine and `sessions.message` does not find it. Read and type with `tmux.capture` and
+  `tmux.send`.
 - While a call is in flight, `drover rpc` writes a blank line every 30 s (`DROVER_RPC_BEAT_MS`); callers skip blank
   lines. It keeps an hour-long `files.wait` from looking idle, and when the write fails (the caller's ssh session is
   gone) the waits it left end at once instead of polling for nobody. Everything else in flight still runs to its end.
@@ -272,6 +291,7 @@ default in `~/.claude/settings.json`; a launch flag does not).
 |---|---|---|
 | claude | `--effort <level>` (tmux and headless) | low, medium, high, xhigh, max |
 | codex | `-c model_reasoning_effort="<level>"`; a headless thread gets the same key in thread/start `config` | low, medium, high, xhigh, max, ultra |
+| cursor | refused. The CLI has no effort flag; a bracket belongs in `--model` (for example `x[effort=high]`) | none |
 
 - The lists live in `core/effort.js` and were checked against Claude Code 2.1.301
   (`claude --help`) and Codex 0.162.1 (`codex debug models`). Anything else is refused
@@ -327,6 +347,7 @@ key or any part of it.
 |---|---|---|
 | claude | `projects[<key>].hasTrustDialogAccepted = true` in `~/.claude.json` (`$CLAUDE_CONFIG_DIR/.claude.json`, or the legacy `.config.json` while in use) | the folder's real path (Claude Code keys its physical cwd: a symlinked cwd counts as its target), NFC; inside git the checkout root, and for a linked worktree its main checkout, plus the worktree's own root |
 | codex | `[projects."<root>"]` with `trust_level = "trusted"` in `$CODEX_HOME/config.toml` (`~/.codex`) | the repository root, a worktree's main checkout, real path; outside git Codex does not ask, so nothing is written |
+| cursor | nothing. `--trust` is added to the tmux argv unless `trust: false` or the profile argv already has it | Cursor keeps workspace trust where Drover does not write |
 
 - Checked against Claude Code 2.1.308 (its bundle, then accepting the dialog in scratch folders: in a worktree it
   wrote the main checkout's key, and through a symlink the real path) and Codex 0.163.0 ("Trusting will apply to the
@@ -388,7 +409,7 @@ a wrapper that starts Claude Code itself, for example a launcher that points it 
 own `--settings`. Claude's argv follows it unchanged (profile `argv`, `--model`, `--effort`, `--resume=`,
 `--name=`, then `--` and the prompt), in tmux windows and headless sessions alike, and the launch event, the
 result and the launch view's preview show the real command. A leading `~` is the user's home. It must be a
-non-empty array of non-empty strings; anything else, or a `command` on a Codex or Hermes profile, is refused
+non-empty array of non-empty strings; anything else, or a `command` on a Codex, Hermes, or Cursor profile, is refused
 before anything starts. A wrapper that reads options of its own should take `--` as "the rest is Claude's", and
 the profile then ends its command with `--`, so Claude's own `--` before the prompt survives:
 
@@ -402,7 +423,7 @@ is set in its environment (Credential routes).
 
 One profiles file usually serves every host, but hosts want different defaults (a work box whose Claude goes
 through a wrapper, a personal box that runs plain `claude`). `DROVER_CLAUDE_PROFILE` (likewise
-`DROVER_CODEX_PROFILE`, `DROVER_HERMES_PROFILE`), read from the daemon environment on every call, names this
+`DROVER_CODEX_PROFILE`, `DROVER_HERMES_PROFILE`, `DROVER_CURSOR_PROFILE`), read from the daemon environment on every call, names this
 host's default: that profile becomes the only one marked `default` in `launch.profiles`, the launch view and a
 launch that names no profile. Set it in a host-local file under `~/.config/drover/` (for example `50-host.env`, next to a shared settings file): every drover process reads those, the daemon, `drover rpc` peers that remote launches go through, and MCP servers. An env file that only the daemon's service sources never reaches an rpc peer, so a launch dispatched from another host would keep the file default. A name the file does not
 have is reported as `hostDefaultMissing` on that engine's section, and a launch that names no profile is refused
@@ -1110,7 +1131,8 @@ value already in the environment wins. The settings a fleet usually sets:
 | `DROVER_OWNER`, `DROVER_OWNER_NAME` | `owner`, "the owner" | the actor the owner's own clients write as, and how prompts and prose name them |
 | `DROVER_DEFAULT_REPO` | none | the repo memory, handoff and reflection ops use when a call names none |
 | `DROVER_PROFILES` | `web/profiles.json` | launch profiles, models, the tmux session a launch opens in (`tmuxSession`, else the first of `tmuxSessions`, else `agents`), cwd suggestions and the credential pool |
-| `DROVER_CLAUDE_PROFILE`, `DROVER_CODEX_PROFILE`, `DROVER_HERMES_PROFILE` | the file's `default` | this host's default launch profile for that engine (Launch commands and host defaults); set per host, in its own env file, since the profiles file is shared |
+| `DROVER_CLAUDE_PROFILE`, `DROVER_CODEX_PROFILE`, `DROVER_HERMES_PROFILE`, `DROVER_CURSOR_PROFILE` | the file's `default` | this host's default launch profile for that engine (Launch commands and host defaults); set per host, in its own env file, since the profiles file is shared |
+| `DROVER_CURSOR_BIN` | `cursor-agent` | the Cursor CLI binary an `engine: cursor` launch runs. An absolute path must exist on that host |
 | `DROVER_OPENCLAW_OVERLAY` | none | a private overlay for the OpenClaw manager's profiles, roles and seeds (`openclaw-manager/README.md`) |
 | `DROVER_TENANT_PREFIX` | `tenant` | native bot tenants connect as `<prefix>-<tenant>` (Native tenants) |
 | `DROVER_SSH_EXCLUDE` | `-ssm$\|jump$\|^github\.com$` | ssh-config aliases the host list leaves out (a regular expression) |
@@ -1719,7 +1741,7 @@ ops, so no MCP tool and no ssh rpc can approve a pairing.
 ```
 bin/drover      CLI: serve (alias up) | open | status | clients | widget-token | pair | bots | ask | rpc | mcp | op | ops | search | prompts | stacks | embed | import-survey | import-legacy
 bin/drover-embed-setup  builds llama-server (pinned) and installs EmbeddingGemma 2 for search
-core/           api.js (op table) and adapters: tmux, claude, codex, hosts, events, memory (incl. the reflections CLI), launch, effort, trust (launch trust), credpool (credential routes), mailbox (messages for hosts with no inbound ssh), remote, terminals, filewait (files.wait), session-filter (sessions.list filters), lineage (handoff successors); plugins (the plugin loader), owner (DROVER_OWNER), env (settings and secrets files)
+core/           api.js (op table) and adapters: tmux, claude, codex, cursor (Cursor CLI, tmux only), hermes, hosts, events, memory (incl. the reflections CLI), launch, effort, trust (launch trust), credpool (credential routes), mailbox (messages for hosts with no inbound ssh), remote, terminals, filewait (files.wait), session-filter (sessions.list filters), lineage (handoff successors); plugins (the plugin loader), owner (DROVER_OWNER), env (settings and secrets files)
 core/search/    the search index: extract, chunk, store (node:sqlite), indexer, embed (llama-server), query
 core/prompts.js the prompt spool (collector, labels, prompts.* ops); core/prompt-sinks.js its git and command sinks
 core/ask/       asks (docs/ask.md): model (events, fold, codes, texts), parse (the reply grammar), policy (quiet hours, rate, pause), router (the hub), ops, caller (the asking session), channels/ (telegram, sms, imessage)
@@ -1729,7 +1751,7 @@ server/http.js  HTTP + SSE front, bearer token, static ui/
 server/botgate.js  the bot gateway: OAuth endpoints, authorize page, routine setup page, MCP over Streamable HTTP for Grok bots; on the ask hub, the Telegram and Twilio webhooks (server/ask-hooks.js)
 ui/             single-page app, vanilla ES modules
 mcp/server.js   MCP over stdio, maps tools onto core/api.js
-profiles.json   default launch profiles (claude: default, plan, yolo; codex: default, read-only, workspace, yolo), model aliases, tmux sessions; DROVER_PROFILES points at a fleet's own copy
+profiles.json   default launch profiles (claude: default, plan, yolo; codex: default, read-only, workspace, yolo; hermes: default, classic, yolo; cursor: default, yolo), model aliases, tmux sessions; DROVER_PROFILES points at a fleet's own copy
 test/           node --test test/*.test.js
 ```
 
