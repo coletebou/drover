@@ -16,12 +16,12 @@
 //              not texted yet (the bot moved on). Texted by the hub like an ask (kind page), never answered.
 import { OWNER_NAME } from '../owner.js';
 
-export const PHASES = ['created', 'routed', 'sent', 'answered', 'delivered', 'cancelled', 'expired', 'inbound', 'control', 'page'];
+export const PHASES = ['created', 'routed', 'sent', 'answered', 'delivered', 'cancelled', 'expired', 'inbound', 'control', 'page', 'escalated'];
 export const CHANNELS = ['telegram', 'imessage', 'sms'];
 export const URGENCY = ['normal', 'urgent'];
 export const SEND_KINDS = ['ask', 'batch', 'reminder', 'escalation', 'ack', 'notice', 'page'];
 // optin: the owner's START/UNSTOP by SMS, the carrier's opt-in (SMS back in rotation; no pause or stop of Drover's lifted).
-export const CONTROL = ['pause', 'resume', 'stop', 'optin'];
+export const CONTROL = ['pause', 'resume', 'stop', 'optin', 'delegate-off', 'delegate-on'];
 export const TERMINAL = new Set(['answered', 'cancelled', 'expired']);
 export const LIMITS = Object.freeze({ questions: 9, options: 9, question: 600, option: 80, raw: 2000, answer: 2000, total: 1200 });
 // What one text may hold on each channel (Twilio refuses a body over 1600 characters, Telegram a message over 4096).
@@ -90,8 +90,13 @@ export function validateAskEvent(ev) {
       break;
     case 'answered':
       if (!Array.isArray(ev.answers) || !ev.answers.length) throw new Error('ask answered needs answers');
-      if (!isStr(ev.source) || !/^[a-z][a-z0-9_-]{0,40}:(telegram|imessage|sms)$/.test(ev.source)) throw new Error('ask answered needs a source like <owner>:<channel>');
+      // The owner on a verified channel, or a delegate (core/delegates.js) through its own credential.
+      if (!isStr(ev.source) || !(/^[a-z][a-z0-9_-]{0,40}:(telegram|imessage|sms)$/.test(ev.source) || (/^delegate:[a-z][a-z0-9-]{0,30}$/.test(ev.source) && ev.channel === 'delegate'))) throw new Error('ask answered needs a source like <owner>:<channel> (or delegate:<id> with channel delegate)');
       if (ev.untrusted !== false) throw new Error('only a verified answer is an answer; record an unverified reply as phase inbound');
+      break;
+    // A delegate sent the ask to the owner at once (it could not or should not answer it).
+    case 'escalated':
+      if (!isStr(ev.by) || !isStr(ev.reason)) throw new Error('ask escalated needs by and reason');
       break;
     case 'inbound':
       if (!CHANNELS.includes(ev.channel)) throw new Error('ask inbound needs a channel');
@@ -104,6 +109,8 @@ export function validateAskEvent(ev) {
       if (!isStr(ev.source) || !ev.source) throw new Error('ask page needs a source');
       if (ev.withdraw === true) break;
       if (!isStr(ev.pageId) || !ev.pageId) throw new Error('ask page needs pageId');
+      // A delegate closed a held page (handled) or sent it to the owner now (escalate): the page's id is enough.
+      if (ev.handled === true || ev.escalate === true) { if (!isStr(ev.by)) throw new Error('a delegate\'s page event needs by'); break; }
       if (!isStr(ev.key) || !ev.key) throw new Error('ask page needs key');
       if (!isStr(ev.title) || !ev.title.trim()) throw new Error('ask page needs a title');
       break;
@@ -114,7 +121,7 @@ export function validateAskEvent(ev) {
 
 /** A blank ask, filled by the events that name it. */
 function blank(askId) {
-  return { askId, answeredQs: new Set(), merged: [], status: 'open', code: null, origin: null, deliverTo: null, sessionId: null, sessionName: null, questions: [], urgency: 'normal', expiresAt: null, channels: null, createdAt: null, createdBy: null, routedAt: null, closedAt: null, answers: [], followUps: [], deliveries: [], sends: [], inbound: [], why: null };
+  return { askId, answeredQs: new Set(), merged: [], status: 'open', code: null, origin: null, deliverTo: null, sessionId: null, sessionName: null, questions: [], urgency: 'normal', expiresAt: null, channels: null, createdAt: null, createdBy: null, routedAt: null, closedAt: null, escalation: null, answers: [], followUps: [], deliveries: [], sends: [], inbound: [], why: null };
 }
 
 /** The ask's own fields from a created or routed event (routed carries a copy for asks made on another host). */
@@ -184,11 +191,14 @@ export function foldAsks(events = []) {
         if (a.status === 'open') { a.status = e.phase; a.closedAt = e.ts; a.why = e.reason ?? null; }
         break;
       }
+      case 'escalated': { const a = get(e.askId); a.escalation ??= { by: e.by, reason: e.reason ?? '', ts: e.ts }; break; }
       case 'inbound': if (e.askId) get(e.askId).inbound.push({ ts: e.ts, channel: e.channel, sender: e.sender ?? null, untrusted: e.untrusted, reason: e.reason ?? null }); break;
       case 'control': controls.push(e); break;
       case 'page': {
         if (e.withdraw === true) { withdrawals.push({ source: e.source, ts: e.ts }); break; }
-        if (!pages.has(e.pageId)) pages.set(e.pageId, { pageId: e.pageId, source: e.source, key: e.key, title: e.title, body: e.body ?? '', urgent: e.urgent === true, ts: e.ts, sentAt: null, withdrawnAt: null, failures: [] });
+        if (e.handled === true) { const p = pages.get(e.pageId); if (p && !p.withdrawnAt && !p.sentAt) { p.withdrawnAt = e.ts; p.handledBy = e.by; } break; }
+        if (e.escalate === true) { const p = pages.get(e.pageId); if (p) p.escalatedBy ??= e.by; break; }
+        if (!pages.has(e.pageId)) pages.set(e.pageId, { pageId: e.pageId, source: e.source, key: e.key, title: e.title, body: e.body ?? '', urgent: e.urgent === true, ts: e.ts, sentAt: null, withdrawnAt: null, failures: [], escalatedBy: e.escalatedBy ?? null });
         break;
       }
       default: break;
@@ -265,6 +275,8 @@ export function whoLabel(a) {
 export function askText(a, { channel = 'telegram', reminder = false, escalation = false } = {}) {
   const head = `${reminder ? 'Reminder: ' : escalation ? 'Still waiting: ' : ''}Drover ask ${a.code} · ${whoLabel(a)}${a.urgency === 'urgent' ? ' (urgent)' : ''}${a.questions.length > 1 ? ` · ${a.questions.length} questions` : ''}`;
   const lines = [head];
+  // Sent on by a delegate: its reason first (its own words, so marked as the delegate's).
+  if (a.escalation) lines.push(`(${String(a.escalation.by).replace(/^delegate:/, '')} sends this to you: ${clip(oneLine(a.escalation.reason), 200)})`);
   if (a.questions.length === 1) {
     const q = a.questions[0];
     lines.push(q.question);
@@ -316,7 +328,11 @@ export function deliveryText(a, ans, { followUp = false, channel, ownerName = OW
   const parts = a.questions.length === 1
     ? [answerWords(a.questions[0], ans.answers[0] ?? {})]
     : ans.answers.map((x) => `${x.q + 1}: ${answerWords(a.questions[x.q], x)}${again(x)}`);
-  const head = `[${ownerName} via ${via}, verified${followUp ? ', follow-up' : ''}] ${a.code ?? 'ask'} → ${parts.join(' · ')}`;
+  // A delegate's answer says whose it is: never the owner's verified header.
+  const dlg = /^delegate:([a-z][a-z0-9-]{0,30})$/.exec(String(ans.source ?? ''));
+  const head = dlg
+    ? `[${dlg[1][0].toUpperCase()}${dlg[1].slice(1)} for ${ownerName}, delegate${followUp ? ', follow-up' : ''}] ${a.code ?? 'ask'} → ${parts.join(' · ')}`
+    : `[${ownerName} via ${via}, verified${followUp ? ', follow-up' : ''}] ${a.code ?? 'ask'} → ${parts.join(' · ')}`;
   const q = a.questions.length === 1 ? `Question: ${clip(a.questions[0].question, 300)}` : `Questions: ${a.questions.map((x, i) => `${i + 1}) ${clip(x.question, 120)}`).join(' ')}`;
   const still = remaining.length ? `\nStill open: ${remaining.map((i) => `${i + 1}) ${clip(a.questions[i]?.question ?? '', 80)}`).join(' ')}` : '';
   return `${head}\n${q}${still}\n(ask ${a.askId}; check it with drover_ask_get)`;

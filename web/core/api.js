@@ -683,6 +683,8 @@ export const local = {
     if (event && typeof event === 'object' && (event.type === 'approval' || Object.hasOwn(event, 'approval'))) throw new Error('refused: approval events are written by Drover itself (a bot asks with drover_request_approval; the owner answers in Drover)');
     // Asks the same: an answer counts as the owner's word only when a channel verified it (core/ask/router.js).
     if (event?.type === 'ask') throw new Error('refused: ask events are written by Drover itself (ask.create asks; only a verified reply on a channel answers)');
+    // A delegate's record is Drover's: an append could otherwise forge what a delegate did, or that it was suspended.
+    if (event?.type === 'delegate') throw new Error('refused: delegate events are written by Drover itself (core/delegates.js)');
     // Who, when and where are the op's to stamp: a body that named them could pass as another actor (the owner, a bot)
     // or sort itself before an earlier event.
     const { id: _id, ts: _ts, host: _host, actor: _actor, ...body } = event && typeof event === 'object' ? event : {};

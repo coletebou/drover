@@ -1,0 +1,250 @@
+// What a delegate answers besides asks: the needs-you alerts the hub sees (a Claude Code or Codex session stopped on a
+// question, a dialog, a permission prompt or a plan approval; a manager's or a bot's notice; a session that died), each
+// with the pane's screen and its hash, so the delegate can answer into that pane the way the owner would
+// (tmux.answer with expect, sessions.answer for a prompt a session reports itself, sessions.message for a question).
+//
+// The rules the delegate answers under are Drover's, checked here on the screen Drover captured, never on anything the
+// delegate or the session says: no option that loosens future prompts ("don't ask again", "always", auto-accept,
+// bypass), and no yes to a destructive command. A refused answer goes to the owner at once, as does anything the
+// delegate escalates; an item nobody acted on within the hold goes to the owner too, unless its screen moved on.
+//
+// The registry lives in <state>/delegate-items.json on the hub. Everything a delegate does is a `delegate` event.
+import { randomBytes } from 'node:crypto';
+import { readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
+import path from 'node:path';
+import * as delegates from './delegates.js';
+import * as hosts from './hosts.js';
+
+export const _deps = {
+  now: () => Date.now(),
+  stateDir: () => delegates._deps.stateDir(),
+  dispatch: null,          // set by start(): core/api.js dispatch
+  page: null,              // set by start(): the ask hub's page (core/ask/ops.js pageOwner)
+  log: (...a) => console.error('[delegate-items]', ...a),
+};
+
+// Which alerts a delegate gets: everything that asks for the owner or tells them something broke. Not the
+// informational ones (finished turns, launches, merge requests, host resources), and never one its own action caused.
+export const CATEGORIES = new Set(['needs-you', 'error', 'held', 'manager']);
+const ANSWERABLE = new Set(['dialog', 'question', 'status']);
+const CAPTURE_LINES = 60;
+const MAX_OPEN = 200;
+
+const file = () => path.join(_deps.stateDir(), 'delegate-items.json');
+let items = null;
+function loadItems() {
+  if (items) return items;
+  try { const d = JSON.parse(readFileSync(file(), 'utf8')); items = new Map(Object.entries(d.items ?? {})); }
+  catch { items = new Map(); }
+  return items;
+}
+function saveItems() {
+  mkdirSync(_deps.stateDir(), { recursive: true });
+  // Closed items older than a day go: the truth file keeps their record.
+  const now = _deps.now();
+  for (const [id, it] of items) if (it.state !== 'open' && now - Date.parse(it.closedAt ?? it.createdAt) > 86_400_000) items.delete(id);
+  const tmp = `${file()}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify({ items: Object.fromEntries(items) }, null, 1), { mode: 0o600 });
+  renameSync(tmp, file());
+}
+export function _reset() { items = new Map(); }
+
+// ------------------------------------------------------------------ the answer rules
+// An option that grants more than this one answer: it changes how every later prompt is asked.
+export const LOOSENS = /don'?t ask again|\balways\b|allow all|for (this|the) session|bypass|auto-?accept|accept all|skip (all )?permissions|yolo|dangerously/i;
+// A command that cannot be taken back, or that ships: a yes to it is the owner's.
+export const DESTRUCTIVE = /\brm\s+-[a-z]*(rf|fr)\b|\brm\s+-[a-z]*r[a-z]*\s+-[a-z]*f|git\s+push\b[^\n]*(--force|\s-f\b|--force-with-lease)|git\s+reset\s+--hard|git\s+clean\s+-[a-z]*f|git\s+branch\s+-D|\bdrop\s+(table|database|schema)\b|\btruncate\s+table\b|\bdelete\s+from\b|terraform\s+(apply|destroy)|kubectl\s+delete|helm\s+uninstall|gh\s+(pr\s+merge|repo\s+delete|release\s+delete)|aws\s+\S+\s+(delete|terminate|remove)-|\bmkfs\b|\bdd\s+if=|docker\s+(system\s+prune|volume\s+rm|rm\s+-f)|systemctl\s+(stop|disable|mask)\b|\b(shutdown|reboot|halt)\b|launchctl\s+(unload|bootout)|\bsecurity\s+delete-|\bbw\s+(delete|edit)|deploy[-_a-z]*\.sh\b|npm\s+publish|cargo\s+publish|chmod\s+-R\s+777/i;
+
+/** The numbered options a dialog draws, and the one its cursor is on. */
+export function dialogOptions(screen) {
+  const opts = new Map();
+  let selected = null;
+  for (const l of String(screen ?? '').split('\n').slice(-30)) {
+    const m = /^\s*[│|]?\s*(❯|›|>|▶)?\s*(\d)[.)]\s+(.+?)\s*[│|]?\s*$/.exec(l);
+    if (m) { opts.set(m[2], m[3]); if (m[1]) selected = m[2]; }
+  }
+  return { opts, selected };
+}
+
+/**
+ * Whether a delegate may press `key` on this dialog: { ok: true, label } or { ok: false, why }. The label is what the
+ * key picks as the screen draws it.
+ */
+export function dialogRule(screen, key) {
+  const { opts, selected } = dialogOptions(screen);
+  const k = String(key);
+  let label = null;
+  if (/^\d$/.test(k)) label = opts.get(k) ?? null;
+  else if (k === 'Enter') label = selected ? opts.get(selected) : null;
+  else if (/^(Escape|n|N|C-c)$/.test(k)) label = 'No (escape)';
+  else if (/^(y|Y)$/.test(k)) label = 'Yes';
+  else if (/^(a|A)$/.test(k)) label = 'Always';
+  if (label === null) return { ok: false, why: `cannot tell which option ${k} picks on this screen` };
+  if (LOOSENS.test(label)) return { ok: false, why: `"${label}" loosens future prompts: only the owner grants that`, label };
+  const no = /^\s*(no\b|cancel|reject|deny|decline|keep planning|stop|esc)/i.test(label);
+  const region = String(screen ?? '').split('\n').slice(-25).join('\n');
+  if (!no && DESTRUCTIVE.test(region)) return { ok: false, why: `a yes to a destructive or shipping command (${(region.match(DESTRUCTIVE) ?? [''])[0]}) is the owner's`, label };
+  return { ok: true, label };
+}
+
+// ------------------------------------------------------------------ items
+const newId = () => `dn_${randomBytes(5).toString('hex')}`;
+const isLocal = (h) => !h || h === hosts.LOCAL || h === hosts.localShortName();
+const onHost = (h, args) => (isLocal(h) ? args : { ...args, host: h });
+
+/** The delegate's view of an item: what came in, the screen, and what it may do. */
+export function view(it) {
+  return {
+    id: it.id, type: 'notice', kind: it.kind, category: it.category, state: it.state, host: it.host, target: it.target ?? null,
+    sessionId: it.sessionId ?? null, name: it.name ?? null, engine: it.engine ?? null, title: it.title, body: it.body ?? '',
+    untrusted: it.untrusted === true, source: it.source ?? null, createdAt: it.createdAt, holdUntil: it.holdUntil,
+    answer: it.answer, ...(it.options?.length ? { options: it.options } : {}), screen: it.screen ?? null, hash: it.hash ?? null,
+    ...(it.closedAt ? { closedAt: it.closedAt, outcome: it.outcome } : {}),
+  };
+}
+
+/** One alert in, maybe one item out (null when the delegate does not take it). */
+export async function fromAlert(alert) {
+  const h = delegates.holdFor(alert.urgent ? 'urgent' : 'normal');
+  if (!h) return null;
+  if (!CATEGORIES.has(alert.category)) return null;
+  if (alert.test) return null;
+  if (String(alert.key ?? '').startsWith('ask|')) return null;   // asks come through the ask hub (core/ask/router.js)
+  if (delegates.isDelegateActor(alert.actor)) return null;
+  const all = loadItems();
+  if (alert.key && [...all.values()].some((x) => x.key === alert.key && x.state === 'open')) return null;
+  if ([...all.values()].filter((x) => x.state === 'open').length >= MAX_OPEN) return null;
+  const now = _deps.now();
+  const it = {
+    id: newId(), key: alert.key ?? null, kind: alert.kind ?? 'notice', category: alert.category, host: alert.host ?? hosts.localShortName(),
+    target: alert.target ?? null, sessionId: alert.sessionId ?? null, name: alert.name ?? null, engine: alert.engine ?? null,
+    title: String(alert.title ?? '').slice(0, 300), body: String(alert.body ?? '').slice(0, 2000), untrusted: alert.untrusted === true,
+    source: alert.source ?? alert.actor ?? null, reported: alert.meta?.reported === true, options: (alert.meta?.options ?? []).slice(0, 12),
+    answer: alert.kind === 'dialog' ? 'keys' : ANSWERABLE.has(alert.kind) ? 'reply' : 'ack',
+    createdAt: new Date(now).toISOString(), holdUntil: new Date(now + h.ms).toISOString(), delegate: h.delegate, state: 'open',
+  };
+  if (it.target && _deps.dispatch) {
+    const c = await _deps.dispatch('tmux.capture', onHost(it.host, { target: it.target, lines: CAPTURE_LINES })).catch(() => null);
+    if (c) { it.screen = String(c.text ?? '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').slice(-8000); it.hash = c.hash ?? null; }
+  } else if (alert.meta?.hash) it.hash = alert.meta.hash;
+  all.set(it.id, it);
+  saveItems();
+  await delegates.audit(h.delegate, 'notice', { item: it.id, kind: it.kind, category: it.category, host: it.host, target: it.target, sessionId: it.sessionId, title: it.title.slice(0, 200) }).catch(() => {});
+  delegates.emitItem(view(it));
+  return it;
+}
+
+export const get = (id) => loadItems().get(String(id ?? '')) ?? null;
+export const open = () => [...loadItems().values()].filter((x) => x.state === 'open').map(view);
+
+function close(it, outcome, by) {
+  it.state = outcome.state ?? 'done';
+  it.closedAt = new Date(_deps.now()).toISOString();
+  it.outcome = { ...outcome, by };
+  saveItems();
+}
+const fail = (status, error, extra = {}) => ({ ok: false, status, error, ...extra });
+
+async function escalateItem(it, { delegate, reason, urgent = true }) {
+  const who = delegates.labelOf(delegate);
+  const where = [it.name, it.host].filter(Boolean).join(' on ');
+  const r = _deps.page ? await _deps.page({ source: delegates.actorOf(delegate), key: `delegate|${it.id}`, title: `${who}: ${where || it.title} needs you`, body: `${String(reason).slice(0, 300)} · ${it.title}`, urgent, byDelegate: delegate }) : { skipped: 'no ask hub here' };
+  close(it, { state: 'escalated', reason: String(reason).slice(0, 300), page: r?.pageId ?? null }, delegates.actorOf(delegate));
+  await delegates.audit(delegate, 'escalate', { item: it.id, kind: it.kind, reason: String(reason).slice(0, 300), paged: Boolean(r?.pageId), ...(r?.skipped || r?.error ? { pageError: r.skipped ?? r.error } : {}) });
+  return { ok: true, escalated: it.id, page: r };
+}
+
+/** The delegate presses a key on a dialog item, under the answer rules. */
+export async function pressKey(id, { delegate, key, reason }) {
+  const it = get(id);
+  if (!it) return fail(404, `no item ${id}`);
+  if (it.state !== 'open') return fail(409, `${id} is ${it.state}`);
+  if (it.answer !== 'keys') return fail(400, `${id} is a ${it.kind}: reply to it (or mark it done), keys are for dialogs`);
+  if (!it.reported) {
+    const rule = dialogRule(it.screen, key);
+    if (!rule.ok) {
+      await delegates.audit(delegate, 'refused', { item: it.id, tried: 'key', key: String(key), why: rule.why });
+      const esc = await escalateItem(it, { delegate, reason: `refused for ${delegates.labelOf(delegate)}: ${rule.why}` });
+      return fail(403, `refused: ${rule.why}. Sent to the owner.`, { escalated: esc.escalated });
+    }
+  }
+  const actor = delegates.actorOf(delegate);
+  const r = it.reported
+    ? await _deps.dispatch('sessions.answer', onHost(it.host, { id: it.sessionId, key: String(key), expect: it.hash, actor }))
+    : await _deps.dispatch('tmux.answer', onHost(it.host, { target: it.target, key: String(key), expect: it.hash, actor }));
+  if (r?.refused) {
+    await delegates.audit(delegate, 'refused', { item: it.id, tried: 'key', key: String(key), why: String(r.reason ?? r.error ?? 'the pane refused it').slice(0, 300) });
+    return fail(409, `the pane refused it: ${r.reason ?? r.error ?? 'its screen changed'}`);
+  }
+  close(it, { state: 'answered', key: String(key), reason: reason ?? null }, actor);
+  await delegates.audit(delegate, 'answer', { item: it.id, kind: it.kind, host: it.host, target: it.target, key: String(key), ...(reason ? { reason: String(reason).slice(0, 500) } : {}) });
+  return { ok: true, answered: it.id, key: String(key) };
+}
+
+/** The delegate answers a session that stopped on a question: its words go to that session. */
+export async function reply(id, { delegate, text, reason }) {
+  const it = get(id);
+  if (!it) return fail(404, `no item ${id}`);
+  if (it.state !== 'open') return fail(409, `${id} is ${it.state}`);
+  if (!it.sessionId) return fail(400, `${id} names no session to reply to`);
+  const words = String(text ?? '').trim();
+  if (!words) return fail(400, 'a reply needs text');
+  const actor = delegates.actorOf(delegate);
+  await _deps.dispatch('sessions.message', onHost(it.host, { id: it.sessionId, text: `[${delegates.labelOf(delegate)} for the owner, delegate] ${words}`, actor }));
+  close(it, { state: 'answered', reply: words.slice(0, 500), reason: reason ?? null }, actor);
+  await delegates.audit(delegate, 'answer', { item: it.id, kind: it.kind, host: it.host, sessionId: it.sessionId, reply: words.slice(0, 500), ...(reason ? { reason: String(reason).slice(0, 500) } : {}) });
+  return { ok: true, answered: it.id };
+}
+
+/** The delegate took care of it (or nothing is needed): closed, and the owner is not told. */
+export async function done(id, { delegate, reason }) {
+  const it = get(id);
+  if (!it) return fail(404, `no item ${id}`);
+  if (it.state !== 'open') return fail(409, `${id} is ${it.state}`);
+  close(it, { state: 'done', reason: reason ?? null }, delegates.actorOf(delegate));
+  await delegates.audit(delegate, 'answer', { item: it.id, kind: it.kind, done: true, ...(reason ? { reason: String(reason).slice(0, 500) } : {}) });
+  return { ok: true, done: it.id };
+}
+
+export async function escalate(id, { delegate, reason }) {
+  const it = get(id);
+  if (!it) return fail(404, `no item ${id}`);
+  if (it.state !== 'open') return fail(409, `${id} is ${it.state}`);
+  return escalateItem(it, { delegate, reason: reason || 'the delegate sends it to you' });
+}
+
+/**
+ * Items nobody acted on within the hold go to the owner, unless the pane's screen moved on (someone answered it there,
+ * or the session went on). Also when the delegate is off: everything open goes to the owner.
+ */
+export async function sweep() {
+  const now = _deps.now();
+  for (const it of [...loadItems().values()].filter((x) => x.state === 'open')) {
+    const off = !delegates.active().some((d) => d.id === it.delegate);
+    if (!off && Date.parse(it.holdUntil) > now) continue;
+    if (it.target && it.hash && _deps.dispatch) {
+      const c = await _deps.dispatch('tmux.capture', onHost(it.host, { target: it.target, lines: CAPTURE_LINES })).catch(() => null);
+      if (c && c.hash !== it.hash && c.screen !== 'dialog') {
+        close(it, { state: 'resolved', reason: 'the screen moved on' }, 'drover');
+        await delegates.audit(it.delegate, 'timeout', { item: it.id, kind: it.kind, resolved: true });
+        continue;
+      }
+    }
+    const r = _deps.page ? await _deps.page({ source: delegates.actorOf(it.delegate), key: `delegate|${it.id}`, title: `${[it.name, it.host].filter(Boolean).join(' on ') || it.title} needs you`, body: `${off ? 'Your delegate is off' : `${delegates.labelOf(it.delegate)} did not act in time`} · ${it.title}`, urgent: false, byDelegate: it.delegate }) : null;
+    close(it, { state: 'timeout', page: r?.pageId ?? null }, 'drover');
+    await delegates.audit(it.delegate, 'timeout', { item: it.id, kind: it.kind, paged: Boolean(r?.pageId) });
+  }
+}
+
+let timer = null;
+/** On the hub: take the notifier's alerts and sweep every 30 s. Returns a stop function. */
+export function start({ dispatch, notifier, page }) {
+  _deps.dispatch = dispatch;
+  _deps.page = page;
+  const off = notifier.on((batch) => {
+    for (const a of Array.isArray(batch) ? batch : [batch]) fromAlert(a).catch((e) => _deps.log('item', e.message));
+  });
+  timer = setInterval(() => sweep().catch((e) => _deps.log('sweep', e.message)), 30_000);
+  timer.unref?.();
+  return () => { clearInterval(timer); if (typeof off === 'function') off(); };
+}

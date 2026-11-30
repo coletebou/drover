@@ -17,8 +17,9 @@
 // answered twice by this daemon. Network pulls run outside it.
 import { foldAsks, normalizeQuestions, nextCode, askText, batchText, answerWords, whoLabel, forChannel, clip, oneLine, pageText, TERMINAL, TEXT_LIMITS } from './model.js';
 import { uuidv7 } from '../ids.js';
-import { parseReply } from './parse.js';
 import { readConfig, mayText, channelOrder, reminderAt, pauseState, rateState } from './policy.js';
+import { parseReply } from './parse.js';
+import * as delegates from '../delegates.js';
 import * as hubkey from './hubkey.js';
 import { ADAPTERS, usableChannels } from './channels/index.js';
 import { OWNER } from '../owner.js';
@@ -105,7 +106,80 @@ export class Router {
       const mark = { askId: ask.askId, phase: 'routed', code, hub: _deps.hostName() };
       hubkey.signCall('ask.mark', mark).then((sig) => _deps.call(alias, 'ask.mark', { ...mark, sig }, { timeoutMs: PULL_TIMEOUT_MS })).catch((e) => _deps.log('ask.mark routed', origin, e.message));
     }
-    return { ...copy, askId: ask.askId, code, deliverTo: origin, status: 'open', routedAt: new Date(now).toISOString(), sends: [], answers: [], followUps: [], deliveries: [] };
+    const taken = { ...copy, askId: ask.askId, code, deliverTo: origin, status: 'open', routedAt: new Date(now).toISOString(), escalation: null, sends: [], answers: [], followUps: [], deliveries: [] };
+    const hold = this.delegateHold(taken, now);
+    if (hold) {
+      delegates.emitItem({ type: 'ask', delegate: hold.delegate, askId: ask.askId, code, origin, sessionId: copy.sessionId, sessionName: copy.sessionName, cwd: copy.cwd, createdBy: copy.createdBy, urgency: copy.urgency, expiresAt: copy.expiresAt, holdUntil: new Date(hold.until).toISOString(), questions: questions.map((q) => ({ question: q.question, options: q.options })) });
+      delegates.audit(hold.delegate, 'notice', { item: `ask:${ask.askId}`, code, kind: 'ask', holdUntil: new Date(hold.until).toISOString() }).catch(() => {});
+    }
+    return taken;
+  }
+
+  /** While a delegate may answer an ask first: { delegate, until }, or null when the ask goes to the owner now. */
+  delegateHold(a, now = _deps.now()) {
+    if (a.escalation) return null;
+    const h = delegates.holdFor(a.urgency);
+    if (!h) return null;
+    const until = Date.parse(a.routedAt ?? a.createdAt ?? new Date(now).toISOString()) + h.ms;
+    if (now < until) return { delegate: h.delegate, until };
+    if (!this.holdsOver) this.holdsOver = new Set();
+    if (!this.holdsOver.has(a.askId)) { this.holdsOver.add(a.askId); delegates.audit(h.delegate, 'timeout', { item: `ask:${a.askId}`, code: a.code ?? null, kind: 'ask' }).catch(() => {}); }
+    return null;
+  }
+
+  /** The open ask a delegate names, by code (K7) or id. */
+  async openAsk(ref) {
+    const st = await this.state();
+    const r = String(ref ?? '').trim();
+    const a = st.asks.get(r) ?? [...st.asks.values()].find((x) => x.code && x.code === r.toUpperCase() && x.status === 'open');
+    return a ?? null;
+  }
+
+  /** A delegate sends an ask to the owner now, with its reason. */
+  delegateEscalate(ref, { delegate, reason }) {
+    return this.exclusive(async () => {
+      const a = await this.openAsk(ref);
+      if (!a) return { ok: false, status: 404, error: `no open ask ${ref}` };
+      if (a.status !== 'open') return { ok: false, status: 409, error: `${a.code} is ${a.status}` };
+      if (!a.escalation) await _deps.append({ type: 'ask', phase: 'escalated', askId: a.askId, by: delegates.actorOf(delegate), reason: clip(oneLine(reason || 'no reason given'), 300) });
+      const after = (await this.state()).asks.get(a.askId);
+      const texted = after.sends.some((s) => s.ok && ['ask', 'batch', 'escalation'].includes(s.kind));
+      const r = texted ? { sent: [], held: [], already: true } : await this.textOut([after]);
+      return { ok: true, code: a.code, sentTo: r.sent ?? [], held: r.held ?? [], ...(texted ? { alreadyWithOwner: true } : {}) };
+    });
+  }
+
+  /**
+   * A delegate's answer to an ask: read like the owner's reply (a letter, a number, words), recorded as the delegate's
+   * (source delegate:<id>), and delivered to the asking session under the delegate's own header. An asking host whose
+   * Drover predates delegate answers would refuse it: such an ask goes to the owner instead.
+   */
+  delegateAnswer(ref, { delegate, text, reason }) {
+    return this.exclusive(async () => {
+      const a = await this.openAsk(ref);
+      if (!a) return { ok: false, status: 404, error: `no open ask ${ref}` };
+      if (a.status !== 'open') return { ok: false, status: 409, error: `${a.code} is ${a.status}` };
+      const words = String(text ?? '').trim();
+      if (!words) return { ok: false, status: 400, error: 'an answer is required' };
+      const r = parseReply(`${a.code} ${words}`, { asks: [a], target: a.askId });
+      const mine = r.answers.find((x) => x.askId === a.askId);
+      if (!mine) return { ok: false, status: 400, error: `could not read "${clip(words, 80)}" as an answer to ${a.code}` };
+      const origin = targetOf(a);
+      if (origin !== 'local') {
+        const s = await _deps.call(origin, 'ask.status', {}, { timeoutMs: 10_000 }).catch(() => null);
+        if (s?.delegateAnswers !== true) {
+          await _deps.append({ type: 'ask', phase: 'escalated', askId: a.askId, by: delegates.actorOf(delegate), reason: `the asking host (${origin}) runs a Drover that cannot take a delegate's answer` });
+          const after = (await this.state()).asks.get(a.askId);
+          const t = await this.textOut([after]);
+          return { ok: false, status: 409, error: `${origin} cannot take a delegate's answer yet: sent to the owner instead`, sentTo: t.sent };
+        }
+      }
+      const pid = `delegate:${uuidv7()}`;
+      const ev = await _deps.append({ type: 'ask', phase: 'answered', askId: a.askId, answers: mine.answers, source: delegates.actorOf(delegate), channel: 'delegate', providerMessageId: pid, sender: delegates.actorOf(delegate), raw: clip(words, 2000), untrusted: false, ...(reason ? { reason: clip(oneLine(reason), 500) } : {}) });
+      const ans = { answers: mine.answers, source: ev.source, channel: 'delegate', providerMessageId: pid, sender: ev.sender, raw: ev.raw };
+      const line = await this.#answer(a, mine.answers, { channel: 'delegate', providerMessageId: pid, sender: ev.sender }, { followUp: false, ans });
+      return { ok: true, code: a.code, result: line };
+    });
   }
 
   /** Text the asks that may go now, together per channel; failures fall over to the next channel. */
@@ -119,6 +193,9 @@ export class Router {
     // Quiet hours, pauses and stops per ask here; the rate limit per text below, as each one goes.
     const unlimited = { ...cfg, ratePerHour: Infinity };
     for (const a of list) {
+      // A delegate answers first: the ask waits for it (core/delegates.js), unless it was sent on, or the hold is over.
+      const hold = this.delegateHold(a, now);
+      if (hold) { held.push({ askId: a.askId, code: a.code, why: `with ${hold.delegate}`, until: hold.until }); continue; }
       const may = mayText(a, { now, config: unlimited, sends: [], controls: st.controls });
       if (!may.send) { held.push({ askId: a.askId, code: a.code, why: may.why, until: may.until }); continue; }
       const chans = channelOrder(a, { order: cfg.order, usable });
@@ -477,6 +554,17 @@ export class Router {
     }
     // Otherwise start resumes only after a stop; elsewhere it is hello.
     const c = c0.command === 'start' ? (stopped ? { command: 'resume' } : { command: 'help' }) : c0;
+    if (c.command === 'delegate-off' || c.command === 'delegate-on') {
+      // The owner's switch for a delegate, from a verified channel: off sends every held ask to them from now on.
+      let r;
+      try { r = c.command === 'delegate-off' ? await delegates.suspend(c.who, 'the owner texted off', 'owner') : await delegates.resume(c.who, 'owner'); }
+      catch (e) { await this.ack(msg.channel, `Could not: ${clip(e.message, 120)}`); return { command: c.command, error: e.message }; }
+      await _deps.append({ type: 'ask', phase: 'control', command: c.command, who: c.who, source: sourceFor(msg.channel), sender: msg.sender, providerMessageId: msg.providerMessageId ?? null });
+      const who = c.who === '*' ? 'Delegates' : delegates.labelOf(c.who);
+      await this.ack(msg.channel, c.command === 'delegate-off' ? `${who} off: everything comes to you directly now. Reply ${c.who === '*' ? 'delegates' : c.who} on to resume.` : `${who} on: asks go to ${c.who === '*' ? 'your delegates' : who} first again.`);
+      if (c.command === 'delegate-off') setTimeout(() => this.tick().catch(() => {}), 10).unref?.();
+      return { command: c.command, ...r };
+    }
     if (c.command === 'help') {
       await this.ack(msg.channel, `Drover texts you agents' questions here, each with a code like K7. Answer with the code and a letter (K7 b, or 7b), any words (K7 after lunch), several at once (1a 2b 3 yes), or a button. Also: status, pause asks 2h, stop, resume${msg.channel === 'sms' ? ' (after STOP on SMS: START)' : ''}.${open.length ? ` ${open.length} open now: reply status.` : ''}`);
       return { command: 'help' };
@@ -519,7 +607,7 @@ export class Router {
    * pages that may go), urgent skips them, nothing skips a stop. The same key within the cooldown is the same page.
    * source: who it is about (a bot's id); key: what makes two pages the same (source, state, summary).
    */
-  page({ source, key, title, body = '', urgent = false }) {
+  page({ source, key, title, body = '', urgent = false, byDelegate = null }) {
     return this.exclusive(async () => {
       const cfg = this.config();
       if (!cfg.pages) return { skipped: 'pages are off (DROVER_ASK_PAGES)' };
@@ -529,9 +617,32 @@ export class Router {
       const same = [...st.pages.values()].find((p) => p.key === k && !p.withdrawnAt && now - Date.parse(p.ts) < cfg.pageCooldownMs);
       if (same) return { deduped: true, pageId: same.pageId, sentAt: same.sentAt };
       const pageId = uuidv7();
-      await _deps.append({ type: 'ask', phase: 'page', pageId, source: String(source).slice(0, 120), key: k, title: clip(oneLine(title), 200), body: clip(oneLine(body), 600), urgent: urgent === true });
+      await _deps.append({ type: 'ask', phase: 'page', pageId, source: String(source).slice(0, 120), key: k, title: clip(oneLine(title), 200), body: clip(oneLine(body), 600), urgent: urgent === true, ...(byDelegate ? { escalatedBy: delegates.actorOf(byDelegate) } : {}) });
+      // A delegate sees the page first (it may handle it or send it on); its own escalations go straight out.
+      const h = byDelegate ? null : delegates.holdFor(urgent ? 'urgent' : 'normal');
+      if (h) {
+        const holdUntil = new Date(_deps.now() + h.ms).toISOString();
+        delegates.emitItem({ type: 'page', delegate: h.delegate, pageId, source: String(source).slice(0, 120), title: clip(oneLine(title), 200), body: clip(oneLine(body), 600), urgent: urgent === true, holdUntil });
+        delegates.audit(h.delegate, 'notice', { item: `page:${pageId}`, kind: 'page', source: String(source).slice(0, 120), title: clip(oneLine(title), 200), holdUntil }).catch(() => {});
+      }
       const r = await this.#sendPages();
       return { pageId, sent: r.sent.some((x) => x.pageIds.includes(pageId)), held: r.held.find((x) => x.pageId === pageId) ?? null };
+    });
+  }
+
+  /** A delegate closes a held page (handled: the owner is not told) or sends it on now (escalate). */
+  delegatePage(pageId, { delegate, action, reason }) {
+    return this.exclusive(async () => {
+      const st = await this.state();
+      const p = st.pages.get(String(pageId ?? ''));
+      if (!p) return { ok: false, status: 404, error: `no page ${pageId}` };
+      if (p.sentAt) return { ok: false, status: 409, error: 'that page already went to the owner' };
+      if (p.withdrawnAt) return { ok: false, status: 409, error: 'that page is closed' };
+      const by = delegates.actorOf(delegate);
+      await _deps.append({ type: 'ask', phase: 'page', pageId: p.pageId, source: p.source, by, ...(action === 'escalate' ? { escalate: true } : { handled: true }), ...(reason ? { reason: clip(oneLine(reason), 300) } : {}) });
+      if (action !== 'escalate') return { ok: true, handled: p.pageId };
+      const r = await this.#sendPages();
+      return { ok: true, escalated: p.pageId, sent: r.sent.some((x) => x.pageIds.includes(p.pageId)), held: r.held.find((x) => x.pageId === p.pageId) ?? null };
     });
   }
 
@@ -555,6 +666,13 @@ export class Router {
     if (!cfg.pages) return out;
     const all = [...st.pages.values()];
     const pending = all.filter((p) => !p.sentAt && !p.withdrawnAt && now - Date.parse(p.ts) < cfg.pageStaleMs && retryDue(p.failures.length, p.failures.at(-1), now));
+    // A page a delegate holds waits until it is sent on or its hold is over (core/delegates.js).
+    for (let i = pending.length - 1; i >= 0; i--) {
+      const p = pending[i];
+      if (p.escalatedBy) continue;
+      const h = delegates.holdFor(p.urgent ? 'urgent' : 'normal');
+      if (h && now < Date.parse(p.ts) + h.ms) { out.held.push({ pageId: p.pageId, why: `with ${h.delegate}`, until: Date.parse(p.ts) + h.ms }); pending.splice(i, 1); }
+    }
     if (!pending.length) return out;
     const usable = this.usable(cfg);
     const chans = cfg.pageChannels.filter((c) => usable.includes(c));

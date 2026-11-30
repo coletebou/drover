@@ -11,6 +11,7 @@
 // number of an open ask. A letter is an option when the question in hand has that many options and none chosen yet;
 // anything else is the answer's text. A word equal to an option's label (yes, no, go) picks that option.
 import { CODE_RE, numberOf } from './model.js';
+import { load as loadDelegates } from '../delegates.js';
 
 const TRIM = /^[("'[]+|[)"'\],;:.!?]+$/g;
 const UNITS = { m: 60_000, min: 60_000, mins: 60_000, minute: 60_000, minutes: 60_000, h: 3_600_000, hr: 3_600_000, hrs: 3_600_000, hour: 3_600_000, hours: 3_600_000, d: 86_400_000, day: 86_400_000, days: 86_400_000 };
@@ -21,6 +22,10 @@ export const MAX_PAUSE_MS = 7 * 86_400_000;
 export function parseCommand(text) {
   // Telegram sends commands as /stop, or /stop@SomeBot in a group: the same words.
   const t = String(text ?? '').trim().toLowerCase().replace(/^\/([a-z]+)(@[a-z0-9_]+)?/, '$1').replace(/[.!]+$/, '');
+  // A delegate off or on: `<delegate id> off`, or `delegates off` for every one. Only a real delegate's id counts, so a
+  // reply like `b off` to an ask stays an answer.
+  const dm = /^([a-z][a-z0-9-]{0,30}) (off|on)$/.exec(t);
+  if (dm && (dm[1] === 'delegate' || dm[1] === 'delegates' || Object.hasOwn(loadDelegates().delegates, dm[1]))) return { command: dm[2] === 'off' ? 'delegate-off' : 'delegate-on', who: dm[1] === 'delegate' || dm[1] === 'delegates' ? '*' : dm[1] };
   if (/^(stop|stop asks|stopall|unsubscribe|cancel all)$/.test(t)) return { command: 'stop' };
   if (/^(resume|unpause|unstop|resume asks|start asks)$/.test(t)) return { command: 'resume' };
   // Telegram's first message to a bot is /start: a greeting, not a resume (only start after a stop is one).

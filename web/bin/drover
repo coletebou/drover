@@ -108,6 +108,13 @@ const help = `drover: browser control plane for the agent fleet
                                                             the tmux binding for the popup (--install writes ~/.config/drover/manager.tmux.conf and loads it)
   drover manager uninstall [--purge] [--dry-run]               stop and remove it (--purge also deletes its state, memory and secrets)
 
+  drover delegate list                                        delegates: another identity that answers for you (core/delegates.js)
+  drover delegate add <id> [--label L] [--hold-minutes 10] [--urgent-hold-minutes 3]
+                                                            a new delegate; its token goes to <state>/delegates/<id>.token (needs a terminal)
+  drover delegate suspend <id|all> [reason] | resume <id|all> | revoke <id> | rotate <id>
+                                                            off at once (everything comes to you), back on, ended, a new token (resume and rotate need a terminal)
+  drover delegate rpc <id>                                    one JSON request on stdin as that delegate (the forced command of its ssh key)
+
 apxw is the old name of this command; it still works until 2026-11-15.
 `;
 
@@ -174,6 +181,7 @@ async function main() {
     }
     case 'bots': return botsCli();
     case 'approvals': return approvalsCli();
+    case 'delegate': case 'delegates': return delegateCli();
     case 'ask': return askCli();
     case 'channels': return channelsCli();
     case 'ops': { const { OPS } = await import(path.join(ROOT, 'core', 'api.js')); console.log(OPS.join('\n')); return; }
@@ -793,6 +801,66 @@ async function botsCli() {
  * drover approvals ...: Grok bots' approval requests (core/bots/approvals.js), on the daemon that keeps the bots.
  * Answering is the owner's: the main token, and an interactive terminal, so an agent's shell (no terminal) cannot.
  */
+// Delegates (core/delegates.js). Adding, resuming and rotating give the delegate power, so they need a terminal (an
+// agent's tool call has none); suspending and revoking take it away, so they never do.
+async function delegateCli() {
+  const delegates = await import(path.join(ROOT, 'core', 'delegates.js'));
+  const sub = argv[1] ?? 'list';
+  const id = argv[2];
+  const tty = () => { if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error(`refused: drover delegate ${sub} needs an interactive terminal (it gives a delegate power)`); };
+  const all = (x) => (x === 'all' ? '*' : x);
+  switch (sub) {
+    case 'list': {
+      const ds = delegates.list();
+      if (!ds.length) { console.log('No delegates.'); return; }
+      for (const d of ds) console.log(`${d.id.padEnd(12)} ${d.label.padEnd(14)} ${d.active ? 'active' : d.why}   hold ${d.holdMinutes} min (urgent ${d.urgentHoldMinutes})   since ${d.createdAt}`);
+      if (!delegates.enabled()) console.log('DROVER_DELEGATES is off: no delegate acts.');
+      return;
+    }
+    case 'add': {
+      tty();
+      const hm = flag('hold-minutes'), uh = flag('urgent-hold-minutes');
+      const r = await delegates.add(id, { label: flag('label'), holdMinutes: hm === undefined ? undefined : Number(hm), urgentHoldMinutes: uh === undefined ? undefined : Number(uh) });
+      console.log(`Delegate ${r.id} added. Its token is in ${r.tokenFile} (0600); give it to the delegate's client, never print it.`);
+      return;
+    }
+    case 'suspend': console.log(JSON.stringify(await delegates.suspend(all(id), argv.slice(3).join(' ') || 'by the owner'))); return;
+    case 'resume': tty(); console.log(JSON.stringify(await delegates.resume(all(id)))); return;
+    case 'revoke': console.log(JSON.stringify(await delegates.revoke(id))); return;
+    case 'rotate': { tty(); const r = await delegates.rotate(id); console.log(`New token in ${r.tokenFile}; the old one stopped working.`); return; }
+    case 'rpc': return delegateRpc(id);
+    default: throw new Error(`unknown: drover delegate ${sub} (list, add, suspend, resume, revoke, rotate, rpc)`);
+  }
+}
+
+/**
+ * One request from a delegate's client, as the forced command of its ssh key: a JSON object on stdin, sent to the
+ * daemon with the delegate's own token (never the main one), the daemon's answer on stdout. Actions: whoami, items,
+ * answer {item, answer}, key {item, key}, reply {item, text}, done {item}, escalate {item, reason}; reason on any.
+ */
+async function delegateRpc(id) {
+  const delegates = await import(path.join(ROOT, 'core', 'delegates.js'));
+  if (!delegates.ID_RE.test(String(id ?? ''))) throw new Error('usage: drover delegate rpc <id>');
+  let raw = '';
+  for await (const chunk of process.stdin) { raw += chunk; if (raw.length > 64 * 1024) throw new Error('request too large'); }
+  let q;
+  try { q = JSON.parse(raw || '{}'); } catch { console.log(JSON.stringify({ ok: false, error: 'stdin must be one JSON object' })); process.exitCode = 2; return; }
+  const routes = { whoami: ['GET', 'whoami'], items: ['GET', 'items'], answer: ['POST', 'answer'], key: ['POST', 'key'], reply: ['POST', 'reply'], done: ['POST', 'done'], escalate: ['POST', 'escalate'] };
+  const r = routes[q?.action];
+  if (!r) { console.log(JSON.stringify({ ok: false, error: `action must be one of ${Object.keys(routes).join(', ')}` })); process.exitCode = 2; return; }
+  const f = path.join(STATE_DIR, 'daemon.json');
+  if (!existsSync(f)) { console.log(JSON.stringify({ ok: false, error: 'Drover is not running on the hub' })); process.exitCode = 1; return; }
+  const d = JSON.parse(await readFile(f, 'utf8'));
+  const tok = (await readFile(delegates.tokenFile(id), 'utf8')).trim();
+  const { action: _a, ...body } = q;
+  const res = await fetch(new URL(`api/delegate/${r[1]}`, d.url), r[0] === 'GET'
+    ? { headers: { authorization: `Bearer ${tok}` } }
+    : { method: 'POST', headers: { authorization: `Bearer ${tok}`, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const j = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+  console.log(JSON.stringify(j));
+  if (!res.ok || j.ok === false) process.exitCode = 1;
+}
+
 async function approvalsCli() {
   const call = await daemonApi();
   if (!call) return;
