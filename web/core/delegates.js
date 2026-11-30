@@ -278,6 +278,17 @@ export function emitItem(view) {
   for (const fn of askListeners) { try { Promise.resolve(fn(view)).catch(() => {}); } catch { /* a sink never breaks routing */ } }
 }
 
+// ------------------------------------------------------------------ the owner's devices
+// While a delegate is active, the owner's devices (the native apps' banners, the browser's alerts) carry only what
+// the delegate sends on: its escalations. Everything else is the delegate's to handle; the alert ring and the truth
+// file keep it all. DROVER_DELEGATE_QUIET_DEVICES=off restores every alert on the devices.
+export const quietDevices = (env = _deps.env) => !/^(off|0|false|no)$/i.test(String(envvar('DELEGATE_QUIET_DEVICES', env) ?? 'on')) && active().length > 0;
+export const forOwnerDevices = (items) => (quietDevices() ? (items ?? []).filter((a) => isDelegateActor(a?.actor) && a?.kind === 'escalation') : items);
+const escListeners = new Set();
+/** The daemon's sink for a delegate's escalations: it raises each as a device alert (server/http.js). */
+export function onEscalation(fn) { escListeners.add(fn); return () => escListeners.delete(fn); }
+export function emitEscalation(x) { for (const fn of escListeners) { try { fn(x); } catch { /* never breaks paging */ } } }
+
 // ------------------------------------------------------------------ provenance
 // Text an agent or a bot wrote reaches a delegate and sessions inside an untrusted block. Inside it, anything shaped
 // like the headers Drover itself writes (an owner's verified answer, a delegate's answer, a fence) is defused so it
