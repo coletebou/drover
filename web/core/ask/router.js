@@ -145,7 +145,7 @@ export class Router {
       const after = (await this.state()).asks.get(a.askId);
       const texted = after.sends.some((s) => s.ok && ['ask', 'batch', 'escalation'].includes(s.kind));
       const r = texted ? { sent: [], held: [], already: true } : await this.textOut([after]);
-      return { ok: true, code: a.code, sentTo: r.sent ?? [], held: r.held ?? [], ...(texted ? { alreadyWithOwner: true } : {}) };
+      return { ok: true, askId: a.askId, code: a.code, sentTo: r.sent ?? [], held: r.held ?? [], ...(texted ? { alreadyWithOwner: true } : {}) };
     });
   }
 
@@ -178,7 +178,7 @@ export class Router {
       const ev = await _deps.append({ type: 'ask', phase: 'answered', askId: a.askId, answers: mine.answers, source: delegates.actorOf(delegate), channel: 'delegate', providerMessageId: pid, sender: delegates.actorOf(delegate), raw: clip(words, 2000), untrusted: false, ...(reason ? { reason: clip(oneLine(reason), 500) } : {}) });
       const ans = { answers: mine.answers, source: ev.source, channel: 'delegate', providerMessageId: pid, sender: ev.sender, raw: ev.raw };
       const line = await this.#answer(a, mine.answers, { channel: 'delegate', providerMessageId: pid, sender: ev.sender }, { followUp: false, ans });
-      return { ok: true, code: a.code, result: line };
+      return { ok: true, askId: a.askId, code: a.code, result: line };
     });
   }
 

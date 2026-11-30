@@ -190,6 +190,8 @@ async function delegateRoute(req, res, url) {
     const pages = [...st.pages.values()].filter((x) => !x.sentAt && !x.withdrawnAt).map((x) => ({ type: 'page', id: x.pageId, source: x.source, title: x.title, body: x.body, urgent: x.urgent, ts: x.ts }));
     return json(res, 200, { ok: true, result: { asks, pages, notices: delegateItems.open() } });
   }
+  // The delegate's own record since a time (default the last hour), for its digest to the owner.
+  if (p === '/api/delegate/decisions' && req.method === 'GET') return json(res, 200, { ok: true, result: await delegates.decisions(d.id, { since: url.searchParams.get('since') || undefined }) });
   if (req.method !== 'POST') return json(res, 405, { ok: false, error: 'use POST' });
   const b = await body();
   const item = String(b.item ?? '').trim();
@@ -199,7 +201,7 @@ async function delegateRoute(req, res, url) {
   const who = { delegate: d.id, reason };
   switch (p) {
     case '/api/delegate/answer':
-      if (kind === 'ask') return done(await askRouter.delegateAnswer(item, { ...who, text: b.answer }));
+      if (kind === 'ask') return done(await askRouter.delegateAnswer(item, { ...who, text: b.answer }).then(async (r) => { if (r.ok) await delegates.audit(d.id, 'answer', { item: `ask:${r.askId}`, kind: 'ask', code: r.code, answer: String(b.answer ?? '').slice(0, 300), ...(reason ? { reason } : {}) }); return r; }));
       if (kind === 'notice') return done(delegateItems.get(item)?.answer === 'keys' ? await delegateItems.pressKey(item, { ...who, key: b.answer }) : await delegateItems.reply(item, { ...who, text: b.answer }));
       return refuse(400, 'a page is not answered: mark it done or escalate it');
     case '/api/delegate/key': return kind === 'notice' ? done(await delegateItems.pressKey(item, { ...who, key: b.key ?? b.answer })) : refuse(400, 'keys are for notice items (dn_)');
@@ -209,7 +211,7 @@ async function delegateRoute(req, res, url) {
       if (kind === 'page') return done(await askRouter.delegatePage(item, { ...who, action: 'handled' }).then(async (r) => { if (r.ok) await delegates.audit(d.id, 'answer', { item: `page:${item}`, kind: 'page', done: true, ...(reason ? { reason } : {}) }); return r; }));
       return refuse(400, 'an ask needs an answer (or escalate it)');
     case '/api/delegate/escalate':
-      if (kind === 'ask') return done(await askRouter.delegateEscalate(item, { delegate: d.id, reason: reason ?? b.text ?? 'needs the owner' }).then(async (r) => { if (r.ok) await delegates.audit(d.id, 'escalate', { item: `ask:${item}`, kind: 'ask', reason: reason ?? '' }); return r; }));
+      if (kind === 'ask') return done(await askRouter.delegateEscalate(item, { delegate: d.id, reason: reason ?? b.text ?? 'needs the owner' }).then(async (r) => { if (r.ok) await delegates.audit(d.id, 'escalate', { item: `ask:${r.askId}`, kind: 'ask', code: r.code, reason: reason ?? '' }); return r; }));
       if (kind === 'notice') return done(await delegateItems.escalate(item, { delegate: d.id, reason: reason ?? 'needs the owner' }));
       return done(await askRouter.delegatePage(item, { ...who, action: 'escalate' }).then(async (r) => { if (r.ok) await delegates.audit(d.id, 'escalate', { item: `page:${item}`, kind: 'page', reason: reason ?? '' }); return r; }));
     default: return refuse(404, 'no such delegate route');

@@ -143,6 +143,33 @@ export function audit(id, action, fields = {}) {
   return _deps.append({ type: 'delegate', delegate: id, action, ...fields }, { actor: fields.by === 'owner' ? undefined : actorOf(id) });
 }
 
+// ------------------------------------------------------------------ decisions (the delegate's digest)
+// One record per item since a time: what came in (the notice), what the delegate did with it (answered, handled,
+// escalated) and why, or that it was refused or ran out of time. Read from the delegate events in the truth file.
+const itemKey = (x) => String(x ?? '').replace(/^notice-/, '').replace(/^(ask|page)-/, '$1:');
+export async function decisions(id, { since, limit = 500 } = {}) {
+  const from = since ? new Date(since).toISOString() : new Date(_deps.now() - 3_600_000).toISOString();
+  const evs = (await events.since(from)).filter((e) => e.type === 'delegate' && e.delegate === id && e.item);
+  const byItem = new Map();
+  for (const e of evs) {
+    const k = itemKey(e.item);
+    const d = byItem.get(k) ?? { item: k, kind: null, came: null, pushed: null, did: null, refused: [] };
+    if (e.action === 'notice') {
+      if (e.pushed === true || e.pushed === false) d.pushed = e.pushed;
+      else d.came ??= { at: e.ts, kind: e.kind ?? null, title: e.title ?? null, code: e.code ?? null, source: e.source ?? null, host: e.host ?? null };
+      d.kind ??= e.kind ?? null;
+    } else if (e.action === 'refused') d.refused.push({ at: e.ts, why: e.why ?? null, key: e.key ?? null });
+    else if (['answer', 'escalate', 'timeout'].includes(e.action)) {
+      d.kind ??= e.kind ?? null;
+      d.did = { action: e.done ? 'handled' : e.action === 'answer' ? 'answered' : e.action === 'escalate' ? 'escalated' : e.resolved ? 'resolved' : 'timed out', at: e.ts, reason: e.reason ?? null, ...(e.key ? { key: e.key } : {}), ...(e.answer ? { answer: e.answer } : {}), ...(e.reply ? { reply: e.reply } : {}), ...(e.paged !== undefined ? { paged: e.paged } : {}) };
+    }
+    byItem.set(k, d);
+  }
+  const list = [...byItem.values()].slice(-limit);
+  const count = (a) => list.filter((d) => d.did?.action === a).length;
+  return { delegate: id, since: from, items: list, totals: { items: list.length, answered: count('answered'), handled: count('handled'), escalated: count('escalated'), timedOut: count('timed out'), open: list.filter((d) => !d.did).length } };
+}
+
 // ------------------------------------------------------------------ rate limits and the breaker
 // Per delegate, a sliding window per class. Passing one refuses that call; the refusals class passing its limit, or two
 // limits passed within an hour, suspends the delegate (the owner resumes it).

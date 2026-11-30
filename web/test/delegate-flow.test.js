@@ -139,7 +139,7 @@ describe('asks go to the delegate first', () => {
     assert.equal(froms.at(-1), 'drover (delegate:aide)');
     const got = await dispatch('ask.get', { askId: r.askId });
     assert.equal(got.status, 'answered'); assert.equal(got.answer.source, 'delegate:aide');
-    assert.deepEqual((await audits()).filter((e) => e.item === `ask:${r.askId}` || e.path).map((e) => e.action).filter((x) => x !== 'refused'), ['notice']);
+    assert.deepEqual((await audits()).filter((e) => e.item === `ask:${r.askId}`).map((e) => e.action), ['notice', 'answer']);
     const ans = (await allEvents()).find((e) => e.type === 'ask' && e.phase === 'answered' && e.askId === r.askId);
     assert.equal(ans.actor ?? null, ans.actor ?? null);
     assert.equal(ans.reason, 'not today: tests are red');
@@ -155,7 +155,7 @@ describe('asks go to the delegate first', () => {
     assert.ok(t, 'texted');
     assert.match(t.args.text, /aide sends this to you: money: the owner decides/);
     assert.match(t.args.text, /Renew the domain for \$14\?/);
-    assert.ok((await audits('escalate')).some((x) => x.item === `ask:${r.code}`));
+    assert.ok((await audits('escalate')).some((x) => x.item === `ask:${r.askId}` && x.code === r.code));
   });
   test('the hold runs out: an ask nobody answered goes to the owner, and the timeout is recorded', async () => {
     const r = await ask({ question: 'Which port for the new service?' });
@@ -391,6 +391,24 @@ describe('dialogs in a session\'s pane (permission prompts, questions, plan appr
     for (const a of [{ category: 'finished', kind: 'busy-idle', key: 'x1' }, { category: 'needs-you', kind: 'question', key: 'ask|abc' }, { category: 'needs-you', kind: 'dialog', key: 'x2', actor: 'delegate:aide' }, { category: 'needs-you', kind: 'dialog', key: 'x3', test: true }]) {
       assert.equal(await items.fromAlert({ title: 't', ...a }), null, JSON.stringify(a));
     }
+  });
+});
+
+describe('the digest', () => {
+  test('decisions since a time: what came in, what the delegate did, and why', async () => {
+    const since = new Date(Date.now() - 1000).toISOString();
+    const r = await ask({ question: 'Digest me?', options: ['yes', 'no'] });
+    await settle();
+    await call('/api/delegate/answer', { item: r.code, answer: 'a', reason: 'harmless' });
+    const r2 = await ask({ question: 'Spend $500?', options: ['yes', 'no'] });
+    await settle();
+    await call('/api/delegate/escalate', { item: r2.code, reason: 'money' });
+    const dg = (await call(`/api/delegate/decisions?since=${encodeURIComponent(since)}`)).body.result;
+    const one = dg.items.find((x) => x.item === `ask:${r.askId}`);
+    assert.equal(one.came.code, r.code); assert.equal(one.did.action, 'answered'); assert.equal(one.did.reason, 'harmless'); assert.equal(one.did.answer, 'a');
+    const two = dg.items.find((x) => x.item === `ask:${r2.askId}`);
+    assert.equal(two.did.action, 'escalated'); assert.equal(two.did.reason, 'money');
+    assert.ok(dg.totals.answered >= 1 && dg.totals.escalated >= 1);
   });
 });
 

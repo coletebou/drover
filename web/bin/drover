@@ -836,7 +836,8 @@ async function delegateCli() {
 /**
  * One request from a delegate's client, as the forced command of its ssh key: a JSON object on stdin, sent to the
  * daemon with the delegate's own token (never the main one), the daemon's answer on stdout. Actions: whoami, items,
- * answer {item, answer}, key {item, key}, reply {item, text}, done {item}, escalate {item, reason}; reason on any.
+ * answer {item, answer}, key {item, key}, reply {item, text}, done {item}, escalate {item, reason}; reason on any;
+ * decisions {since}: its record since a time, for its digest.
  */
 async function delegateRpc(id) {
   const delegates = await import(path.join(ROOT, 'core', 'delegates.js'));
@@ -845,7 +846,7 @@ async function delegateRpc(id) {
   for await (const chunk of process.stdin) { raw += chunk; if (raw.length > 64 * 1024) throw new Error('request too large'); }
   let q;
   try { q = JSON.parse(raw || '{}'); } catch { console.log(JSON.stringify({ ok: false, error: 'stdin must be one JSON object' })); process.exitCode = 2; return; }
-  const routes = { whoami: ['GET', 'whoami'], items: ['GET', 'items'], answer: ['POST', 'answer'], key: ['POST', 'key'], reply: ['POST', 'reply'], done: ['POST', 'done'], escalate: ['POST', 'escalate'] };
+  const routes = { whoami: ['GET', 'whoami'], items: ['GET', 'items'], decisions: ['GET', 'decisions'], answer: ['POST', 'answer'], key: ['POST', 'key'], reply: ['POST', 'reply'], done: ['POST', 'done'], escalate: ['POST', 'escalate'] };
   const r = routes[q?.action];
   if (!r) { console.log(JSON.stringify({ ok: false, error: `action must be one of ${Object.keys(routes).join(', ')}` })); process.exitCode = 2; return; }
   const f = path.join(STATE_DIR, 'daemon.json');
@@ -853,7 +854,8 @@ async function delegateRpc(id) {
   const d = JSON.parse(await readFile(f, 'utf8'));
   const tok = (await readFile(delegates.tokenFile(id), 'utf8')).trim();
   const { action: _a, ...body } = q;
-  const res = await fetch(new URL(`api/delegate/${r[1]}`, d.url), r[0] === 'GET'
+  const qs = r[0] === 'GET' && typeof body.since === 'string' ? `?since=${encodeURIComponent(body.since)}` : '';
+  const res = await fetch(new URL(`api/delegate/${r[1]}${qs}`, d.url), r[0] === 'GET'
     ? { headers: { authorization: `Bearer ${tok}` } }
     : { method: 'POST', headers: { authorization: `Bearer ${tok}`, 'content-type': 'application/json' }, body: JSON.stringify(body) });
   const j = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
