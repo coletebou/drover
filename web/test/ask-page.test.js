@@ -6,6 +6,14 @@ import assert from 'node:assert/strict';
 import { Router, _deps } from '../core/ask/router.js';
 import { foldAsks, validateAskEvent, pageText } from '../core/ask/model.js';
 import { readConfig } from '../core/ask/policy.js';
+import * as delegates from '../core/delegates.js';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+// No delegate here, whatever this machine's own state holds: a delegate would hold every page (core/delegates.js).
+const noDelegates = mkdtempSync(path.join(tmpdir(), 'drover-page-state-'));
+delegates._deps.stateDir = () => noDelegates;
 
 const T0 = Date.parse('2026-11-10T15:00:00Z');   // 10:00 in New York: outside quiet hours
 let now = T0, events = [], texts = [], failSms = false;

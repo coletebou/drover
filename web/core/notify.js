@@ -135,8 +135,13 @@ export function diffSnapshots(prev, next, { host }) {
     }
     // A turn shorter than the poll (idle -> busy -> idle between two looks) still moves
     // the registry's statusUpdatedAt; that is a finish too.
-    const quick = IDLE(was.status) && IDLE(s.status) && s.statusAt && was.statusAt && s.statusAt > was.statusAt;
-    if ((BUSY(was.status) || quick) && IDLE(s.status) && !dialogSessions.has(sid) && s.engine !== 'openclaw') {   // a manager reply raises its own alert
+    // statusAt, or statusUpdatedAt where the compact session list (the daemon's own warm read) carries only that.
+    const at = (x) => x.statusAt ?? x.statusUpdatedAt ?? null;
+    const quick = IDLE(was.status) && IDLE(s.status) && at(s) && at(was) && at(s) > at(was);
+    // A turn that ends right after a dialog is answered goes from asking straight to idle between two looks: a finish
+    // too (its last reply may ask something, and then it is a question for the owner).
+    const afterAsk = ASKING(was.status) && IDLE(s.status);
+    if ((BUSY(was.status) || quick || afterAsk) && IDLE(s.status) && !dialogSessions.has(sid) && s.engine !== 'openclaw') {   // a manager reply raises its own alert
       // A screen still showing a dialog means it is not finished, it is asking.
       const w = target ? next.windows.get(target) : null;
       if (w?.state === 'dialog' || w?.held) continue;

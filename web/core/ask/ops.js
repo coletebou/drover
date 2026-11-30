@@ -249,6 +249,8 @@ export const ops = {
     const open = [...st.asks.values()].filter((a) => a.status === 'open');
     return {
       host: _deps.hostName(), hub: cfg.hub, isHub: isHub(), routing: isHub() ? router.running : null,
+      // This host takes a delegate's answer to its asks (core/delegates.js): the hub checks before it sends one.
+      delegateAnswers: true,
       order: cfg.order, quietHours: cfg.quiet ? `${String(Math.floor(cfg.quiet.start / 60)).padStart(2, '0')}:${String(cfg.quiet.start % 60).padStart(2, '0')}-${String(Math.floor(cfg.quiet.end / 60)).padStart(2, '0')}:${String(cfg.quiet.end % 60).padStart(2, '0')}` : 'off', tz: cfg.tz, ratePerHour: cfg.ratePerHour,
       stopped: p.stopped, pausedUntil: p.pausedUntil ? new Date(p.pausedUntil).toISOString() : null,
       open: open.length, unrouted: open.filter((a) => !a.code).length, channels,

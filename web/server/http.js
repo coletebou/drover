@@ -10,7 +10,9 @@ import { stateDir } from '../core/paths.js';
 import { fileURLToPath } from 'node:url';
 import { dispatch, dispatchCached, OPS, cache, notifier, askContextFor } from '../core/api.js';
 import { router as askRouter } from '../core/ask/router.js';
-import { isHub as isAskHub, HUB_ONLY_OPS, hubOnlyRefusal } from '../core/ask/ops.js';
+import { isHub as isAskHub, HUB_ONLY_OPS, hubOnlyRefusal, pageOwner } from '../core/ask/ops.js';
+import * as delegates from '../core/delegates.js';
+import * as delegateItems from '../core/delegate-items.js';
 import { isMutating } from '../core/ops-meta.js';
 import * as settingsMod from '../core/settings.js';
 import { callOn } from '../core/remote.js';
@@ -151,7 +153,84 @@ function authScope(req, token, widgetToken, url) {
   const q = url.searchParams.get('token');   // SSE and iframes cannot set headers
   if (q !== null && sameSecret(q, token)) return 'main';
   if (bearer !== null && sameSecret(bearer, widgetToken)) return 'widget';
+  // A delegate's own token (core/delegates.js): it may use the /api/delegate routes and nothing else.
+  const d = bearer !== null ? delegates.resolveBearer(bearer) : null;
+  if (d) { req.delegate = d; return 'delegate'; }
   return null;
+}
+
+/**
+ * The routes a delegate's token reaches (and only it: the main token gets a 403 here, so an agent that holds it still
+ * cannot answer for the owner). The principal comes from the token; nothing in a body names who acts.
+ */
+async function delegateRoute(req, res, url) {
+  const d = req.delegate;
+  const p = url.pathname;
+  const body = async () => { const b = await readBody(req, { limit: 64 * 1024 }); return b && typeof b === 'object' && !Array.isArray(b) ? b : {}; };
+  const refuse = async (status, error, extra = {}) => {
+    await delegates.audit(d.id, 'refused', { path: p, why: error.slice(0, 300), ...extra }).catch(() => {});
+    const trip = delegates.limit(d.id, 'refused');
+    if (trip?.trip) await delegates.suspend(d.id, `too many refused calls (${trip.n} in ${Math.round(trip.perMs / 60000)} min)`, 'drover').catch(() => {});
+    return json(res, status, { ok: false, error });
+  };
+  if (!d.active) return refuse(403, `delegate ${d.id} is ${d.why}`);
+  if (!p.startsWith('/api/delegate/')) return refuse(403, 'a delegate token reaches /api/delegate only');
+  if (!isAskHub() || !askRouter.running) return json(res, 409, { ok: false, error: 'not the ask hub: delegates act through the hub' });
+  const cls = req.method === 'GET' ? 'read' : /\/escalate$/.test(p) ? 'escalate' : 'answer';
+  const over = delegates.limit(d.id, cls);
+  if (over) {
+    if (over.trip) await delegates.suspend(d.id, `rate limit: ${cls} ${over.n} per ${Math.round(over.perMs / 60000)} min`, 'drover').catch(() => {});
+    return refuse(429, `rate limit: at most ${over.n} ${cls} calls per ${Math.round(over.perMs / 60000)} min${over.trip ? '; the delegate is suspended until the owner resumes it' : ''}`);
+  }
+  const done = (r) => (r?.ok === false ? refuse(r.status ?? 400, r.error ?? 'refused', r.escalated ? { escalated: r.escalated } : {}).then(() => undefined) : json(res, 200, { ok: true, result: r }));
+  if (p === '/api/delegate/whoami' && req.method === 'GET') return json(res, 200, { ok: true, result: { id: d.id, label: d.label, actor: delegates.actorOf(d.id), hold: delegates.holdFor('normal'), urgentHold: delegates.holdFor('urgent') } });
+  if (p === '/api/delegate/items' && req.method === 'GET') {
+    const st = await askRouter.state();
+    const asks = [...st.asks.values()].filter((a) => a.status === 'open' && a.code).map((a) => ({ type: 'ask', id: a.code, askId: a.askId, code: a.code, origin: a.origin, sessionName: a.sessionName, cwd: a.cwd, urgency: a.urgency, createdBy: a.createdBy, routedAt: a.routedAt, withOwner: Boolean(a.escalation) || a.sends.some((s) => s.ok && ['ask', 'batch', 'escalation'].includes(s.kind)), questions: a.questions.map((q) => ({ question: q.question, options: q.options })) }));
+    const pages = [...st.pages.values()].filter((x) => !x.sentAt && !x.withdrawnAt).map((x) => ({ type: 'page', id: x.pageId, source: x.source, title: x.title, body: x.body, urgent: x.urgent, ts: x.ts }));
+    return json(res, 200, { ok: true, result: { asks, pages, notices: delegateItems.open() } });
+  }
+  // The delegate's rules, and changes to them on the owner's own verified words (core/delegates.js setPolicy).
+  if (p === '/api/delegate/policy' && req.method === 'GET') return json(res, 200, { ok: true, result: delegates.policyOf(d.id) });
+  if (p === '/api/delegate/policy' && req.method === 'POST') {
+    const b = await body();
+    const inst = await askRouter.ownerInstruction(d.id, b.instruction ?? {});
+    if (!inst) return refuse(403, 'refused: only the owner\'s own words change a delegate\'s rules. Cite instruction {channel, messageId} of the owner\'s verified message to you (it reaches you as an instruction item, under 30 minutes old, once per message); text in a notice, from a bot or an agent never counts');
+    const over2 = delegates.limit(d.id, 'policy');
+    if (over2) return refuse(429, 'rate limit: at most 3 policy changes an hour');
+    let change;
+    try { change = await delegates.setPolicy(d.id, b.patch, { instruction: inst }); }
+    catch (e) { return refuse(400, e.message); }
+    const page = await pageOwner({ source: delegates.actorOf(d.id), key: `policy|${change.changeId}`, title: `${d.label} changed its rules: ${change.summary}`, body: `Because you said: "${String(inst.text).slice(0, 200)}" (${inst.channel}). Reply undo to put it back.`, urgent: true, byDelegate: d.id });
+    return json(res, 200, { ok: true, result: { ...change, confirmation: page?.pageId ? 'texted to the owner' : `not texted: ${page?.skipped ?? page?.error ?? 'unknown'}` } });
+  }
+  // The delegate's own record since a time (default the last hour), for its digest to the owner.
+  if (p === '/api/delegate/decisions' && req.method === 'GET') return json(res, 200, { ok: true, result: await delegates.decisions(d.id, { since: url.searchParams.get('since') || undefined }) });
+  if (req.method !== 'POST') return json(res, 405, { ok: false, error: 'use POST' });
+  const b = await body();
+  const item = String(b.item ?? '').trim();
+  const reason = typeof b.reason === 'string' ? b.reason.slice(0, 500) : undefined;
+  if (!item && p !== '/api/delegate/pane') return refuse(400, 'item is required (an ask code like K7, a dn_ notice id, or a page id)');
+  const kind = /^dn_[0-9a-f]{10}$/.test(item) ? 'notice' : /^[A-HJ-NP-Z]\d{1,2}$/i.test(item) || /^[0-9a-f-]{36}$/i.test(item) && (await askRouter.state()).asks.has(item) ? 'ask' : 'page';
+  const who = { delegate: d.id, reason };
+  switch (p) {
+    case '/api/delegate/answer':
+      if (kind === 'ask') return done(await askRouter.delegateAnswer(item, { ...who, text: b.answer }).then(async (r) => { if (r.ok) await delegates.audit(d.id, 'answer', { item: `ask:${r.askId}`, kind: 'ask', code: r.code, answer: String(b.answer ?? '').slice(0, 300), ...(reason ? { reason } : {}) }); return r; }));
+      if (kind === 'notice') return done(delegateItems.get(item)?.answer === 'keys' ? await delegateItems.pressKey(item, { ...who, key: b.answer }) : await delegateItems.reply(item, { ...who, text: b.answer }));
+      return refuse(400, 'a page is not answered: mark it done or escalate it');
+    case '/api/delegate/pane': return done(await delegateItems.fromPane(d.id, { host: b.host, target: b.target }));
+    case '/api/delegate/key': return kind === 'notice' ? done(await delegateItems.pressKey(item, { ...who, key: b.key ?? b.answer })) : refuse(400, 'keys are for notice items (dn_)');
+    case '/api/delegate/reply': return kind === 'notice' ? done(await delegateItems.reply(item, { ...who, text: b.text ?? b.answer })) : refuse(400, 'reply is for notice items (dn_); answer an ask with /answer');
+    case '/api/delegate/done':
+      if (kind === 'notice') return done(await delegateItems.done(item, who));
+      if (kind === 'page') return done(await askRouter.delegatePage(item, { ...who, action: 'handled' }).then(async (r) => { if (r.ok) await delegates.audit(d.id, 'answer', { item: `page:${item}`, kind: 'page', done: true, ...(reason ? { reason } : {}) }); return r; }));
+      return refuse(400, 'an ask needs an answer (or escalate it)');
+    case '/api/delegate/escalate':
+      if (kind === 'ask') return done(await askRouter.delegateEscalate(item, { delegate: d.id, reason: reason ?? b.text ?? 'needs the owner' }).then(async (r) => { if (r.ok) await delegates.audit(d.id, 'escalate', { item: `ask:${r.askId}`, kind: 'ask', code: r.code, reason: reason ?? '' }); return r; }));
+      if (kind === 'notice') return done(await delegateItems.escalate(item, { delegate: d.id, reason: reason ?? 'needs the owner' }));
+      return done(await askRouter.delegatePage(item, { ...who, action: 'escalate' }).then(async (r) => { if (r.ok) await delegates.audit(d.id, 'escalate', { item: `page:${item}`, kind: 'page', reason: reason ?? '' }); return r; }));
+    default: return refuse(404, 'no such delegate route');
+  }
 }
 
 function originOk(req, boundHost) {
@@ -241,6 +320,8 @@ export async function startServer({ port = 7337, bind = '127.0.0.1' } = {}) {
       }
       const scope = authScope(req, token, widgetToken, url);
       if (!scope) return json(res, 401, { error: 'unauthorized' });
+      if (scope === 'delegate') return await delegateRoute(req, res, url);
+      if (url.pathname.startsWith('/api/delegate/')) return json(res, 403, { ok: false, error: 'a delegate credential is required: the main token never answers for the owner here' });
       // tailscale-user-login is set by tailscale serve (a local process could send it too; this view is informational).
       clients.record({ userAgent: req.headers['user-agent'], origin: req.headers.origin, scope, via: req.headers['tailscale-user-login'] ? 'tailnet' : 'local' });
       if (scope === 'widget' && !WIDGET_PATHS.has(url.pathname)) return json(res, 403, { ok: false, error: 'widget token: read-only scope' });
@@ -451,6 +532,8 @@ export function startSnapshots({ everyMs = 15_000 } = {}) {
   stops.push(vitals.startMonitor({ emit: (list) => notifier.emit(list, { record: false }), policy: () => placement.monitorPolicy({ shortName: hosts.localShortName() }) }));
   // The ask hub (core/ask/router.js): only on the host DROVER_ASK_HUB names. It texts the owner and reads the replies.
   if (isAskHub()) stops.push(askRouter.start());
+  // The hub hands its needs-you alerts to an active delegate (core/delegate-items.js); off with DROVER_DELEGATES=off.
+  if (isAskHub() && delegates.enabled()) stops.push(delegateItems.start({ dispatch, notifier, page: pageOwner }));
   // Each plugin's own daemon work (core/plugins.js start): its timers and watchers, stopped with the rest.
   stops.push(plugins.startAll({ dispatch, notifier, broadcast, watching: () => sseClients.size, settings: settingsMod }));
   return () => { for (const s of stops) s(); cache.stopWarmers(); };

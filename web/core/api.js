@@ -2,6 +2,7 @@
 // server all call dispatch(op, args). Ops that take `host` are forwarded to
 // that host's `drover rpc` by callOn(); everything here runs on the local box.
 import { hostname } from 'node:os';
+import * as delegateItems from './delegate-items.js';
 import { existsSync } from 'node:fs';
 import { realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
@@ -526,6 +527,9 @@ export const local = {
   },
   async 'tmux.keys'({ target, keys }) { return tmux.sendKeys(target, keys); },
   async 'tmux.answer'({ target, key, expect, actor = OWNER }) {
+    // A dialog the owner's delegate holds, or sent on to the owner, is not another agent's to answer (core/delegate-items.js).
+    const blocked = delegateItems.answerBlock(target, actor, expect);
+    if (blocked) return { ok: false, refused: true, reason: blocked };
     const r = await tmux.answer(target, str(key, 'key', { max: 20 }), { expect });
     if (r.ok) await events.append({ type: 'message', to: { kind: 'tmux', host: hosts.localShortName(), id: target }, text: `[key ${key}]`, delivery: { ok: true, via: 'tmux answer', question: r.dialog?.question ?? null } }, { actor });
     return r;
@@ -683,6 +687,8 @@ export const local = {
     if (event && typeof event === 'object' && (event.type === 'approval' || Object.hasOwn(event, 'approval'))) throw new Error('refused: approval events are written by Drover itself (a bot asks with drover_request_approval; the owner answers in Drover)');
     // Asks the same: an answer counts as the owner's word only when a channel verified it (core/ask/router.js).
     if (event?.type === 'ask') throw new Error('refused: ask events are written by Drover itself (ask.create asks; only a verified reply on a channel answers)');
+    // A delegate's record is Drover's: an append could otherwise forge what a delegate did, or that it was suspended.
+    if (event?.type === 'delegate') throw new Error('refused: delegate events are written by Drover itself (core/delegates.js)');
     // Who, when and where are the op's to stamp: a body that named them could pass as another actor (the owner, a bot)
     // or sort itself before an earlier event.
     const { id: _id, ts: _ts, host: _host, actor: _actor, ...body } = event && typeof event === 'object' ? event : {};
