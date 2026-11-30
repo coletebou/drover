@@ -48,8 +48,10 @@ const where = ({ kinds, days, project, repoIdentity, originHosts, role, session,
   const sql = [], args = [];
   const asked = list(kinds), ks = asked.filter((k) => KINDS.includes(k));
   if (ks.length) { sql.push(`${alias}.kind IN (${ks.map(() => '?').join(',')})`); args.push(...ks); }
-  // Only remote kinds asked for: the index holds none of them (the front asks their sources itself).
-  else if (asked.length && asked.every((k) => REMOTE_KINDS.includes(k))) sql.push('0 = 1');
+  // Kinds asked for but none the index holds (remote kinds, whose sources the front asks itself, or a kind this
+  // daemon does not know, such as one a newer peer added): nothing matches. Never every kind: a caller that asked for
+  // one source must not get every other source, the private ones included.
+  else if (asked.length) sql.push('0 = 1');
   // A reflection's status lives beside its chunk (the reflections table), so a status filter keeps only reflections.
   const st = list(status).filter((x) => REFLECTION_STATUSES.includes(x));
   if (st.length) { sql.push(`${alias}.kind = 'reflection' AND ${alias}.ref IN (SELECT id FROM reflections WHERE status IN (${st.map(() => '?').join(',')}))`); args.push(...st); }

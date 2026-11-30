@@ -909,7 +909,9 @@ its own source, read from the event it stopped at: user and assistant text, comp
 as a keyword-only command line. Tool output and `NO_REPLY`/`HEARTBEAT_OK` replies are left out. Which state dirs are
 read is an allowlist, never a discovery: this host's own fleet manager (`DROVER_SEARCH_OPENCLAW_MANAGER=off` leaves
 it out) and each directory `DROVER_SEARCH_OPENCLAW` names (`|`-separated, `label=dir` sets the hit's project prefix,
-`~` expanded). An entry must be an absolute path to a state dir, meaning one holding `agents/` directly: a glob, a
+`~` expanded). In `~/.local/state/drover/env` quote the value
+(`DROVER_SEARCH_OPENCLAW='a=/x|b=/y'`): the daemon's unit sources that file with a shell, where an unquoted `|` is a
+pipe and the setting never reaches the daemon. The same goes for `DROVER_SEARCH_DOCS` and `DROVER_SEARCH_ARCHIVE`. An entry must be an absolute path to a state dir, meaning one holding `agents/` directly: a glob, a
 relative path or a directory of tenants is refused and reported in `search.status` (`indexer.openclaw.rejected`). Name
 each state dir. On a host that runs OpenClaw for other people, the ones not named are never opened. No symlink
 below a named dir is followed (`agents/`, an agent's directory, its `agent/` directory, the store, its `-wal` or
