@@ -196,7 +196,7 @@ export function foldAsks(events = []) {
       case 'control': controls.push(e); break;
       case 'page': {
         if (e.withdraw === true) { withdrawals.push({ source: e.source, ts: e.ts }); break; }
-        if (e.handled === true) { const p = pages.get(e.pageId); if (p && !p.withdrawnAt && !p.sentAt) { p.withdrawnAt = e.ts; p.handledBy = e.by; } break; }
+        if (e.handled === true) { const p = pages.get(e.pageId); if (p && !p.withdrawnAt && !p.sentAt) { p.withdrawnAt = e.ts; p.handledBy = e.by; if (isStr(e.coveredBy)) p.coveredBy = e.coveredBy; } break; }
         if (e.escalate === true) { const p = pages.get(e.pageId); if (p) p.escalatedBy ??= e.by; break; }
         if (!pages.has(e.pageId)) pages.set(e.pageId, { pageId: e.pageId, source: e.source, key: e.key, title: e.title, body: e.body ?? '', urgent: e.urgent === true, ts: e.ts, sentAt: null, withdrawnAt: null, failures: [], escalatedBy: e.escalatedBy ?? null });
         break;

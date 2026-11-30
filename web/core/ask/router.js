@@ -652,7 +652,7 @@ export class Router {
    * pages that may go), urgent skips them, nothing skips a stop. The same key within the cooldown is the same page.
    * source: who it is about (a bot's id); key: what makes two pages the same (source, state, summary).
    */
-  page({ source, key, title, body = '', urgent = false, byDelegate = null }) {
+  page({ source, key, title, body = '', urgent = false, byDelegate = null, covers = null }) {
     return this.exclusive(async () => {
       const cfg = this.config();
       if (!cfg.pages) return { skipped: 'pages are off (DROVER_ASK_PAGES)' };
@@ -661,8 +661,20 @@ export class Router {
       const k = String(key ?? '').slice(0, 300);
       const same = [...st.pages.values()].find((p) => p.key === k && !p.withdrawnAt && now - Date.parse(p.ts) < cfg.pageCooldownMs);
       if (same) return { deduped: true, pageId: same.pageId, sentAt: same.sentAt };
+      // A delegate's page about a source (covers: a bot that raised an alert and paged for the same need) is one text
+      // with that source's own page: when the owner already got the source's page, this one is not sent again.
+      const about = byDelegate && covers ? String(covers).slice(0, 120) : null;
+      const told = about && [...st.pages.values()].find((p) => p.source === about && p.sentAt && now - Date.parse(p.sentAt) < cfg.pageCooldownMs);
+      if (told) return { deduped: true, pageId: told.pageId, sentAt: told.sentAt, covered: true };
       const pageId = uuidv7();
       await _deps.append({ type: 'ask', phase: 'page', pageId, source: String(source).slice(0, 120), key: k, title: clip(oneLine(title), 200), body: clip(oneLine(body), 600), urgent: urgent === true, ...(byDelegate ? { escalatedBy: delegates.actorOf(byDelegate) } : {}) });
+      // ...and the source's pages still held go with this text instead of after it.
+      if (about) {
+        for (const p of st.pages.values()) {
+          if (p.source !== about || p.sentAt || p.withdrawnAt || p.escalatedBy) continue;
+          await _deps.append({ type: 'ask', phase: 'page', pageId: p.pageId, source: p.source, by: delegates.actorOf(byDelegate), handled: true, coveredBy: pageId, reason: `sent on in ${pageId}` });
+        }
+      }
       // What a delegate sends on also reaches the owner's devices: the one alert they still show (core/delegates.js).
       if (byDelegate) delegates.emitEscalation({ delegate: byDelegate, key: k, title: clip(oneLine(title), 200), body: clip(oneLine(body), 600), urgent: urgent === true });
       // A delegate sees the page first (it may handle it or send it on); its own escalations go straight out.
@@ -684,6 +696,8 @@ export class Router {
       const p = st.pages.get(String(pageId ?? ''));
       if (!p) return { ok: false, status: 404, error: `no page ${pageId}` };
       if (p.sentAt) return { ok: false, status: 409, error: 'that page already went to the owner' };
+      // Sent on already, in the delegate's own page about the same need: escalating it again is that same text.
+      if (p.coveredBy) return action === 'escalate' ? { ok: true, escalated: p.pageId, coveredBy: p.coveredBy, sent: false, held: null } : { ok: true, handled: p.pageId, coveredBy: p.coveredBy };
       if (p.withdrawnAt) return { ok: false, status: 409, error: 'that page is closed' };
       const by = delegates.actorOf(delegate);
       await _deps.append({ type: 'ask', phase: 'page', pageId: p.pageId, source: p.source, by, ...(action === 'escalate' ? { escalate: true } : { handled: true }), ...(reason ? { reason: clip(oneLine(reason), 300) } : {}) });
@@ -731,7 +745,9 @@ export class Router {
     for (const p of pending.sort((a, b) => (a.ts < b.ts ? -1 : 1))) {
       const may = mayText({ urgency: p.urgent ? 'urgent' : 'normal' }, { now, config: unlimited, sends: [], controls: st.controls });
       if (!may.send) { out.held.push({ pageId: p.pageId, why: may.why, until: may.until }); continue; }
-      const gapEnds = (lastSent.get(p.source) ?? -Infinity) + cfg.pageGapMs;
+      // A delegate's escalation is its own decision that the owner is needed now: never held for the gap (the
+      // delegate's escalation limit, core/delegates.js LIMITS, is what keeps those few).
+      const gapEnds = p.escalatedBy ? -Infinity : (lastSent.get(p.source) ?? -Infinity) + cfg.pageGapMs;
       if (gapEnds > now) { out.held.push({ pageId: p.pageId, why: 'one text per source per gap', until: gapEnds }); continue; }
       if (!chans.length) { out.held.push({ pageId: p.pageId, why: 'no page channel is configured on the hub', until: null }); continue; }
       go[p.urgent ? 'urgent' : 'normal'].push(p);
@@ -740,7 +756,7 @@ export class Router {
       if (!group.length) continue;
       // Several pages of one source in one batch: only its newest goes, the board has the rest.
       const bySource = new Map();
-      for (const p of group) bySource.set(p.source, p);
+      for (const p of group) bySource.set(p.escalatedBy ? p.pageId : p.source, p);   // each escalation is its own need
       const pages = [...bySource.values()];
       const covered = group.map((p) => p.pageId);
       if (kind === 'normal') {
