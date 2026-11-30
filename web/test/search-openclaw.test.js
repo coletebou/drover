@@ -175,6 +175,8 @@ describe('indexing OpenClaw windows', () => {
     assert.equal(resumeHint({ kind: 'openclaw', sessionId: 'openclaw:w-dm', host: 'box-a' }), 'drover transcript openclaw:w-dm --host box-a');
     const scoped = (await search(store, null, { query: 'albatross storefront', mode: 'keyword', repoIdentity: '/home/u/code/webapp' })).results;
     assert.equal(scoped.length, 0);
+    // A kind this index does not know (one a newer peer added) matches nothing, never every kind.
+    assert.equal((await search(store, null, { query: 'albatross storefront', mode: 'keyword', kinds: ['some-future-kind'] })).results.length, 0);
   });
 
   test('turning the kind off, or dropping a dir from the allowlist, forgets its windows', async () => {
