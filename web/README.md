@@ -517,6 +517,10 @@ drover op files.wait '{"host":"box-a","path":"~/runs/status","glob":"WS-*.md","s
 - Over MCP (`drover_files_wait`, or `drover_op`) a call waits at most 110 s, since a tool call holds its session
   and the daemon call behind it gives up at 130 s. A long wait is `drover op files.wait` under Claude Code's
   background Bash, which tells the session when the command exits (`../skills/drover/SKILL.md`).
+- One MCP reply carries at most 8 MB (`DROVER_MCP_MAX_REPLY_BYTES`). Claude Code disconnects a stdio server that
+  writes 16 MB without a line break, and the session then has no `drover_*` tool until it restarts; a whole
+  `events.state` is tens of MB on a busy fleet. A bigger answer is an error for that one call, naming its size and
+  its largest top-level keys; `drover_state` / `events.state` take `keys` (`["features"]`) to ask for less.
 
 ## Alerts, sounds and the browser
 

@@ -57,6 +57,26 @@ const schema = (properties, required = []) => ({
 /** Copy only the keys that are defined (so op defaults still apply). */
 const pick = (args, keys) => Object.fromEntries(keys.filter((k) => args[k] !== undefined).map((k) => [k, args[k]]));
 
+// Claude Code drops a stdio MCP server that writes 16 MB without a line break ("wrote >16MB to stdout without a
+// JSON-RPC message boundary"), and the session then has no drover_* tool until it restarts. A whole events.state is
+// tens of MB on a busy fleet, so one oversized answer must cost that one call, never the connection: past this many
+// bytes of reply line, the call answers with an error that says how big it was and how to ask for less.
+const envMaxReply = Number(process.env.DROVER_MCP_MAX_REPLY_BYTES);
+export const MAX_REPLY_BYTES = Number.isFinite(envMaxReply) && envMaxReply > 0 ? envMaxReply : 8 * 1024 * 1024;
+const mb = (n) => `${(n / (1024 * 1024)).toFixed(1)} MB`;
+/** Bytes `text` takes once escaped into a JSON-RPC line. */
+export const wireBytes = (text) => Buffer.byteLength(JSON.stringify(text));
+/** The answer for a result too large to send: its size, its biggest parts, and how to narrow the call. */
+export function tooLargeMessage(what, bytes, value) {
+  let parts = '';
+  if (Array.isArray(value)) parts = ` It is a list of ${value.length} items.`;
+  else if (value && typeof value === 'object') {
+    const sizes = Object.entries(value).map(([k, v]) => [k, Buffer.byteLength(JSON.stringify(v) ?? '')]).sort((a, b) => b[1] - a[1]);
+    parts = ` Its largest top-level keys: ${sizes.slice(0, 8).map(([k, n]) => `${k} ${mb(n)}`).join(', ')}.`;
+  }
+  return `${what} answered ${mb(bytes)}, over the ${mb(MAX_REPLY_BYTES)} one MCP reply may carry (a stdio client disconnects the server past 16 MB).${parts} Ask for less: narrow the arguments (drover_state and events.state take keys, events.tail takes limit), or run \`drover op <op>\` in a shell and filter it with jq.`;
+}
+
 // Who this MCP server acts as in the WAL: 'mcp' by default; the OpenClaw manager runs with DROVER_MCP_ACTOR=manager.
 const ACTOR = /^[a-z][a-z0-9:_-]{0,40}$/i.test(envvar('MCP_ACTOR') ?? '') ? envvar('MCP_ACTOR') : 'mcp';
 // A manager's server writes as the manager, whatever actor a call names: the WAL shows who did what, so a
@@ -235,9 +255,9 @@ export const TOOLS = [
   {
     name: 'drover_state',
     title: 'Truth file state',
-    description: 'The folded truth file (claude/drover-events.jsonl in the dotfiles repo, synced across the fleet): current features (fid, state, title, repo, notes, links), pins, notes, launches, message and chat index, plus file info. This is the fleet-wide source of truth the Drover web UI shows.',
-    inputSchema: schema({}),
-    run: (dispatch, args) => dispatch('events.state', pick(args, ['host'])),
+    description: 'The folded truth file (claude/drover-events.jsonl in the dotfiles repo, synced across the fleet): current features (fid, state, title, repo, notes, links), pins, notes, launches, message and chat index, plus file info. This is the fleet-wide source of truth the Drover web UI shows. The whole state runs to tens of MB on a busy fleet, more than one reply carries: name the sections you need in keys (features alone is the usual ask).',
+    inputSchema: schema({ keys: { type: 'array', items: { type: 'string' }, description: 'top-level sections to return, e.g. ["features"] or ["features", "pins"]; omit for all (often too large to send)' } }),
+    run: (dispatch, args) => dispatch('events.state', pick(args, ['host', 'keys'])),
   },
   {
     name: 'drover_events_tail',
@@ -618,6 +638,11 @@ export function createServer({ dispatch = coreDispatch, log = stderrLog, tools =
       return { result: { content: [{ type: 'text', text: errMessage(e) }], isError: true } };
     }
     const text = result === undefined ? 'null' : JSON.stringify(result, null, 2);
+    const bytes = wireBytes(text);
+    if (bytes > MAX_REPLY_BYTES) {
+      log('tool result too large', name, mb(bytes));
+      return { result: { content: [{ type: 'text', text: tooLargeMessage(name, bytes, result) }], isError: true } };
+    }
     return { result: { content: [{ type: 'text', text }], isError: false } };
   }
 
@@ -627,6 +652,11 @@ export function createServer({ dispatch = coreDispatch, log = stderrLog, tools =
     if (!res) return { error: fail(undefined, RPC.RESOURCE_NOT_FOUND, `unknown resource ${JSON.stringify(uri)}`, { uri }) };
     try {
       const text = await res.read(dispatch);
+      const bytes = wireBytes(text);
+      if (bytes > MAX_REPLY_BYTES) {
+        log('resource too large', uri, mb(bytes));
+        return { error: fail(undefined, RPC.INTERNAL, tooLargeMessage(uri, bytes), { uri, bytes }) };
+      }
       return { result: { contents: [{ uri: res.uri, mimeType: res.mimeType, text }] } };
     } catch (e) {
       log('resource error', uri, errMessage(e));
@@ -729,7 +759,14 @@ export async function serve(deps = {}) {
     if (outputDead) { resolve(); return; }
     writers.add(resolve);
     const settle = () => { writers.delete(resolve); resolve(); };
-    try { output.write(JSON.stringify(obj) + '\n', settle); } catch { settle(); }
+    let line = JSON.stringify(obj);
+    // The backstop for an oversized reply the handlers did not catch: an error for that request, never a line the
+    // client disconnects on.
+    if (Buffer.byteLength(line) > MAX_REPLY_BYTES) {
+      log('reply too large', mb(Buffer.byteLength(line)));
+      line = JSON.stringify(fail(obj?.id ?? null, RPC.INTERNAL, tooLargeMessage('this request', Buffer.byteLength(line))));
+    }
+    try { output.write(line + '\n', settle); } catch { settle(); }
   });
   const releaseWriters = () => { outputDead = true; for (const r of writers) r(); writers.clear(); };
 
