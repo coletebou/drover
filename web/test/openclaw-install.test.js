@@ -453,7 +453,14 @@ function fakeHost(home) {
     run: async (file, argv, opts) => {
       host.calls.push([file, ...argv].join(' '));
       if (argv.length === 1 && argv[0] === '-v') return ok('v24.21.0\n');
-      if (path.basename(file) === 'npm' && argv[0] === 'ci') {
+      // The bundled npm fetching the npm that npm/package.json pins into its own --global prefix.
+      if (path.basename(file) === 'npm' && argv[0] === 'install' && argv.includes('--global')) {
+        const bin = path.join(argv[argv.indexOf('--prefix') + 1], 'lib', 'node_modules', 'npm', 'bin');
+        await mkdir(bin, { recursive: true });
+        await writeFile(path.join(bin, 'npm-cli.js'), '// fake\n');
+        return ok();
+      }
+      if (argv[0]?.endsWith('npm-cli.js') && argv[1] === 'ci') {
         const lock = install.lockInfo();
         await mkdir(path.join(opts.cwd, 'node_modules', 'openclaw'), { recursive: true });
         await writeFile(path.join(opts.cwd, 'node_modules', 'openclaw', 'package.json'), JSON.stringify({ name: 'openclaw', version: lock.version }));
@@ -552,6 +559,15 @@ describe('setup in a sandbox', () => {
     const report = JSON.stringify(r1) + host.calls.join('\n');
     for (const s of [BEARER, PROXY, EXA, env.OPENCLAW_GATEWAY_TOKEN, env.OPENCLAW_HOOKS_TOKEN]) assert.ok(!report.includes(s), 'no secret value in the report or any argv');
     assert.equal(host.npmEnv.AWS_BEARER_TOKEN_BEDROCK, undefined, 'npm ci (install scripts) never sees a secret');
+    // npm ci runs on the chosen node with the npm npm/package.json pins (fetched once by the bundled npm), never the bundled one.
+    const pin = install.npmPin();
+    assert.equal(pin, JSON.parse(await readFile(path.join(install.SRC, 'npm', 'package.json'), 'utf8')).packageManager.replace(/^npm@/, ''));
+    const npmCli = path.join(install.npmPrefix(L, pin), 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js');
+    assert.deepEqual(host.calls.filter((c) => / ci /.test(c) || c.endsWith(' ci') || / install --global /.test(c)), [
+      `${path.join(path.dirname(nodePath), 'npm')} install --global --prefix ${install.npmPrefix(L, pin)}.tmp-${process.pid} --no-audit --no-fund --loglevel=error npm@${pin}`,
+      `${nodePath} ${npmCli} ci --no-audit --no-fund --loglevel=error`,
+    ]);
+    assert.ok(existsSync(npmCli), 'the pinned npm stays for the next tree');
     assert.ok(host.cliEnvs.every((e) => e.OPENAI_API_KEY === undefined), 'OpenClaw never sees the daemon\'s provider keys');
     assert.equal(restartCalls().length, 1);
 
@@ -748,6 +764,21 @@ describe('setup in a sandbox', () => {
     assert.equal(by(r5, 'service').action, 'restarted');
     await install.setup({ node: 'rel/v24/node', src });
     assert.equal(existsSync(A), false, 'pruned once nothing runs it');
+    assert.equal(host.calls.filter((c) => / install --global /.test(c)).length, 1, 'tree B reuses the pinned npm tree A fetched');
+
+    // A lockfile that pins another npm fetches that one, and the npm nothing pins any more is pruned.
+    const old = install.npmPrefix(L, install.npmPin(src));
+    const pkg = JSON.parse(await readFile(path.join(src, 'npm', 'package.json'), 'utf8'));
+    await writeFile(path.join(src, 'npm', 'package.json'), JSON.stringify({ ...pkg, packageManager: 'npm@99.0.0' }, null, 2) + '\n');
+    await appendFile(path.join(src, 'npm', 'package-lock.json'), '\n');
+    const r6 = await install.setup({ node: 'rel/v24/node', src });
+    assert.equal(by(r6, 'openclaw').action, 'installed');
+    assert.ok(host.calls.some((c) => c.endsWith(' npm@99.0.0')));
+    assert.ok(existsSync(install.npmPrefix(L, '99.0.0')));
+    assert.equal(existsSync(old), false, 'the npm no lockfile pins is pruned');
+    assert.ok(r6.steps.some((x) => x.step === 'prune' && x.detail === old));
+    await writeFile(path.join(src, 'npm', 'package.json'), JSON.stringify({ ...pkg, packageManager: 'yarn@4.0.0' }, null, 2) + '\n');
+    assert.throws(() => install.npmPin(src), /packageManager yarn@4\.0\.0 is not npm@<exact version>/);
     done();
   });
 

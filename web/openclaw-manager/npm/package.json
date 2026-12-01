@@ -6,5 +6,19 @@
   "license": "UNLICENSED",
   "dependencies": {
     "openclaw": "2026.11.6"
+  },
+  "packageManager": "npm@12.2.3",
+  "devEngines": {
+    "packageManager": {
+      "name": "npm",
+      "version": "^12.2.3",
+      "onFail": "error"
+    }
+  },
+  "allowScripts": {
+    "openclaw": true,
+    "esbuild": true,
+    "protobufjs": false,
+    "@google/genai": false
   }
 }
