@@ -59,9 +59,19 @@ describe('dictation: support and on-device status', () => {
     await assert.rejects(d.installOnDevice(), /no speech recognition/);
   });
 
-  test('the prefixed recognizer counts as support', async () => {
+  test('the prefixed recognizer counts as support, and the unprefixed one wins when both exist', async () => {
     const d = await load(fakeRecognizer(), { as: 'webkitSpeechRecognition' });
     assert.equal(d.supported(), true);
+
+    const Standard = fakeRecognizer({ statics: { available: async () => 'available' } });
+    const Prefixed = fakeRecognizer({ statics: { available: async () => 'available' } });
+    Object.defineProperty(globalThis, 'webkitSpeechRecognition', { value: Prefixed, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'SpeechRecognition', { value: Standard, configurable: true, writable: true });
+    n += 1;
+    const both = await import(`../ui/dictation.js?case=${n}`);
+    await both.start();
+    assert.equal(Standard.instances.length, 1);
+    assert.equal(Prefixed.instances.length, 0);
   });
 
   test('status comes from available() with processLocally, then the older availableOnDevice()', async () => {
@@ -72,6 +82,9 @@ describe('dictation: support and on-device status', () => {
 
     const older = await load(fakeRecognizer({ statics: { availableOnDevice: async (lang) => (lang === 'en-US' ? 'available' : 'unavailable') } }));
     assert.equal(await older.onDeviceStatus(), 'available');
+
+    const both = await load(fakeRecognizer({ statics: { available: async () => 'downloading', availableOnDevice: async () => 'available' } }));
+    assert.equal(await both.onDeviceStatus(), 'downloading');
   });
 
   test('a recognizer that cannot say, or throws, is unknown', async () => {
@@ -100,6 +113,17 @@ describe('dictation: which engine a start would use', () => {
     assert.match(allowed.reason, /sends the audio to Google/);
   });
 
+  test('without consent no status but available ever yields an engine, and with consent each of them is cloud', async () => {
+    for (const status of ['downloadable', 'downloading', 'unavailable', 'unknown', 'something-new']) {
+      const d = await load(withStatus(status));
+      assert.equal((await d.plan()).engine, null, status);
+      assert.equal((await d.plan({ allowCloud: true })).engine, 'cloud', status);
+    }
+    const cannotSay = await load(fakeRecognizer());
+    assert.equal((await cannotSay.plan()).engine, null);
+    assert.equal((await cannotSay.plan({ allowCloud: true })).engine, 'cloud');
+  });
+
   test('each reason dictation is off names what to do', async () => {
     assert.match((await (await load(withStatus('downloading'))).plan()).reason, /still downloading/);
     assert.match((await (await load(withStatus('unavailable'))).plan()).reason, /cloud recognition is off/);
@@ -123,6 +147,9 @@ describe('dictation: installing the language pack', () => {
 
     const older = await load(fakeRecognizer({ statics: { installOnDevice: async () => 0 } }));
     assert.equal(await older.installOnDevice(), false);
+
+    const both = await load(fakeRecognizer({ statics: { install: async () => true, installOnDevice: async () => false } }));
+    assert.equal(await both.installOnDevice(), true);
   });
 
   test('a browser that cannot install packs says which Chrome is needed', async () => {
@@ -142,6 +169,7 @@ describe('dictation: a listening session', () => {
     assert.equal(rec.lang, 'en-GB');
     assert.equal(rec.continuous, true);
     assert.equal(rec.interimResults, true);
+    assert.equal(rec.maxAlternatives, 1);
     assert.equal(rec.started, 1);
   });
 
@@ -157,6 +185,10 @@ describe('dictation: a listening session', () => {
     const session = await (await load(Rec)).start({ allowCloud: true });
     assert.equal(session.engine, 'cloud');
     assert.equal(Rec.instances[0].processLocally, false);
+
+    const Older = fakeRecognizer({ statics: { available: async () => 'unavailable' }, own: { mode: 'cloud-only' } });
+    await (await load(Older)).start({ allowCloud: true });
+    assert.equal(Older.instances[0].mode, 'cloud-only');
   });
 
   test('final phrases are joined with single spaces and interim text is reported apart', async () => {
@@ -176,13 +208,23 @@ describe('dictation: a listening session', () => {
     const Rec = available();
     const states = [];
     let ended = null;
-    await (await load(Rec)).start({ onState: (s) => states.push(s), onEnd: (t) => { ended = t; } });
+    await (await load(Rec)).start({ onState: (s) => states.push(s), onEnd: (t) => { ended = t; states.push('ended'); } });
     const rec = Rec.instances[0];
     rec.onstart();
     rec.onresult(resultEvent([['ship it', true]]));
     rec.onend();
-    assert.deepEqual(states, ['listening', 'idle']);
+    assert.deepEqual(states, ['listening', 'idle', 'ended']);
     assert.equal(ended, 'ship it');
+  });
+
+  test('a session started with no callbacks survives every recognizer event', async () => {
+    const Rec = available();
+    await (await load(Rec)).start();
+    const rec = Rec.instances[0];
+    rec.onstart();
+    rec.onresult(resultEvent([['hello', true], ['wor', false]]));
+    rec.onerror({ error: 'network' });
+    rec.onend();
   });
 
   test('errors are worded for the owner, and a silence or a deliberate abort is not an error', async () => {

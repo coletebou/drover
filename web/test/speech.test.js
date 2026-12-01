@@ -22,18 +22,22 @@ afterEach(() => {
 
 const voice = (voiceURI, lang, { localService = true, isDefault = false } = {}) => ({ voiceURI, name: voiceURI, lang, localService, default: isDefault });
 
-/** A speechSynthesis stand-in. `late` voices appear only after the page listens for voiceschanged. */
-function fakeSynth({ voices = [], late = null, speaking = false, pending = false } = {}) {
+/**
+ * A speechSynthesis stand-in. `late` voices appear only after the page listens for voiceschanged;
+ * with `never` the event does not fire at all. `calls` keeps the order of cancel and speak.
+ */
+function fakeSynth({ voices = [], late = null, never = false, speaking = false, pending = false } = {}) {
   const synth = {
     spoken: [],
     cancelled: 0,
+    calls: [],
     speaking,
     pending,
     list: voices,
     getVoices() { return this.list; },
-    addEventListener(type, fn) { if (type === 'voiceschanged') { if (late) this.list = late; fn(); } },
-    cancel() { this.cancelled += 1; },
-    speak(u) { this.spoken.push(u); },
+    addEventListener(type, fn) { if (type === 'voiceschanged' && !never) { if (late) this.list = late; fn(); } },
+    cancel() { this.cancelled += 1; this.calls.push('cancel'); },
+    speak(u) { this.spoken.push(u); this.calls.push('speak'); },
   };
   return synth;
 }
@@ -66,6 +70,12 @@ describe('speech: support', () => {
     assert.equal(await speech.speak('build finished'), false);
     assert.equal(synth.spoken.length, 0);
   });
+
+  test('the utterance class without speechSynthesis is unsupported', async () => {
+    const speech = await load(undefined);
+    assert.equal(speech.supported(), false);
+    assert.equal(await speech.speak('build finished'), false);
+  });
 });
 
 describe('speech: voices', () => {
@@ -78,6 +88,22 @@ describe('speech: voices', () => {
   test('voices that load after the page are waited for', async () => {
     const speech = await load(fakeSynth({ voices: [], late: [voice('late', 'en-GB')] }));
     assert.deepEqual((await speech.voices()).map((v) => v.voiceURI), ['late']);
+  });
+
+  test('voices that never load are given up on after 1.2 seconds, not at once and not forever', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const speech = await load(fakeSynth({ voices: [], never: true }));
+    // setImmediate is not mocked: one turn of it lets every pending promise step run.
+    const settle = () => new Promise((res) => setImmediate(res));
+    let settled = null;
+    speech.voices().then((list) => { settled = list; });
+    await settle();
+    t.mock.timers.tick(1199);
+    await settle();
+    assert.equal(settled, null);
+    t.mock.timers.tick(1);
+    await settle();
+    assert.deepEqual(settled, []);
   });
 });
 
@@ -116,10 +142,11 @@ describe('speech: speak', () => {
   });
 
   test('local only: a machine with only network voices speaks nothing, and says so', async () => {
-    const synth = fakeSynth({ voices: [voice('cloud', 'en-US', { localService: false })] });
+    const synth = fakeSynth({ voices: [voice('cloud', 'en-US', { localService: false })], speaking: true });
     const speech = await load(synth);
     assert.equal(await speech.speak('private alert text'), false);
     assert.equal(synth.spoken.length, 0);
+    assert.equal(synth.cancelled, 0);
     assert.equal(await speech.speak('private alert text', { localOnly: false }), true);
     assert.equal(synth.spoken[0].voice.voiceURI, 'cloud');
   });
@@ -129,6 +156,8 @@ describe('speech: speak', () => {
     await (await load(speakingNow)).speak('newer');
     assert.equal(speakingNow.cancelled, 1);
     assert.equal(speakingNow.spoken.length, 1);
+    // Cancel first: a cancel after speak would silence the new alert too.
+    assert.deepEqual(speakingNow.calls, ['cancel', 'speak']);
 
     const queued = fakeSynth({ voices: [voice('en', 'en-US')], pending: true });
     await (await load(queued)).speak('newer');
