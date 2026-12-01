@@ -8,6 +8,8 @@ import * as api from './api.js';
 import { h, clear, dot, setHomes } from './dom.js';
 import { Drawer } from './drawer.js';
 import { holdShortcut } from './dictation.js';
+import * as speech from './speech.js';
+import { createReader } from './read-reply.js';
 import { Palette } from './palette.js';
 import { Notifier } from './notifier.js';
 import * as badge from './badge.js';
@@ -205,6 +207,8 @@ const drawer = new Drawer($('drawer'), stage, ctx);
 const palette = new Palette(ctx, VIEWS);
 const notifier = new Notifier(ctx);
 ctx.notifier = notifier;
+// One reply is read aloud at a time, through the same speech path as alerts (Settings, Spoken summaries; off by default).
+ctx.reader = createReader({ speech, settings: () => notifier.settings });
 const managerStore = new ManagerStore({ call: (op, args, opts) => api.call(op, args, opts), storage: localStorage, frontHost: () => state.frontHost });
 ctx.manager = new ManagerUI(ctx, managerStore);
 // A handle for debugging from DevTools (no secrets here: the token stays in localStorage).

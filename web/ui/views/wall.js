@@ -15,6 +15,7 @@ import { h, clear, append, ago, empty, loading, plural, seg, shortPath } from '.
 import { parseAnsi } from '../ansi.js';
 import { paneContent, keepsShape, hangingIndent, lastText } from '../pane-content.js';
 import { renderMarkdown } from '../markdown.js';
+import { readButton } from '../read-button.js';
 import { wallTiles, densityGrid, capturePlan, moveIndex, runStyle, fitLines, tailText, stateWord, repliesDue, replyText, SCOPES, DENSITY_MIN, DENSITY_MAX } from '../wall-model.js';
 
 const DENSITY_KEY = 'drover.wall.density', SCOPE_KEY = 'drover.wall.scope';
@@ -207,7 +208,18 @@ export default {
     const zHead = h('div', { class: 'wall-zoom-head' });
     zoomEl.append(zHead, zScreen);
     function zoom(key) { zoomed = key; select(key); zoomEl.hidden = false; grid.hidden = true; root.classList.add('wall-zoomed'); paintZoomHead(); paintZoom(); refreshSoon(0); }
-    function unzoom() { const k = zoomed; zoomed = null; zoomEl.hidden = true; grid.hidden = false; root.classList.remove('wall-zoomed'); if (k) nodes.get(k)?.el.focus({ preventScroll: false }); refreshSoon(0); }
+    function unzoom() { const k = zoomed; ctx.reader?.stop('wall:'); zoomed = null; zoomEl.hidden = true; grid.hidden = false; root.classList.remove('wall-zoomed'); if (k) nodes.get(k)?.el.focus({ preventScroll: false }); refreshSoon(0); }
+    /** Read last reply for the zoomed tile: off unless Settings turns it on. The reply is asked for when it is pressed (sessions.lastReply), so a tile with a pane reads too. */
+    function readTile(s) {
+      if (!ctx.reader || s.kind === 'window' || !(s.sessionId ?? s.id)) return null;
+      return readButton({
+        ctx, key: () => `wall:${s.key}`,
+        text: async () => {
+          try { const r = await ctx.callQuiet('sessions.lastReply', { id: s.sessionId ?? s.id }, { host: s.host ?? 'local' }); if (r?.text?.trim()) return r.text; } catch { /* the reply already on the tile will do */ }
+          return replies.get(s.key)?.text ?? '';
+        },
+      }).el;
+    }
     function paintZoomHead() {
       const s = tiles.find((x) => x.key === zoomed); if (!s) return;
       const [color, label] = LANE[s.lane] ?? ['', ''];
@@ -215,6 +227,7 @@ export default {
       clear(zHead);
       append(zHead, [h('span', { class: `dot ${color === 'amber' ? 'wait' : color === 'steel' ? 'busy' : 'idle'}`, 'aria-hidden': 'true' }), h('strong', null, s.name), h('span', { class: 'muted small' }, [label, s.host !== 'local' ? s.host : null, s.tmux].filter(Boolean).join('  ')),
         h('span', { class: 'spacer' }),
+        readTile(s),
         h('button', { class: 'btn sm', type: 'button', onclick: () => openKey(s.key) }, 'Open', h('kbd', null, 'enter')),
         h('button', { class: 'btn sm quiet', type: 'button', onclick: () => unzoom() }, 'Back to the wall', h('kbd', null, 'esc'))]);
     }
@@ -304,7 +317,7 @@ export default {
     refreshSoon(0);
 
     return {
-      destroy() { alive = false; clearTimeout(timer); clearTimeout(clickTimer); io.disconnect(); ro.disconnect(); offBoard(); offSel(); document.removeEventListener('visibilitychange', onVis); },
+      destroy() { alive = false; ctx.reader?.stop('wall:'); clearTimeout(timer); clearTimeout(clickTimer); io.disconnect(); ro.disconnect(); offBoard(); offSel(); document.removeEventListener('visibilitychange', onVis); },
       search(v) { q = v; render(); refreshSoon(80); },
       key(e) {
         const k = e.key;
@@ -320,7 +333,7 @@ export default {
           const next = moveIndex(i, k, zoomed ? 1 : cols, tiles.length);
           if (next < 0) return;
           const key = tiles[next].key;
-          if (zoomed) { zoomed = key; select(key); paintZoomHead(); paintZoom(); refreshSoon(0); return; }
+          if (zoomed) { ctx.reader?.stop('wall:'); zoomed = key; select(key); paintZoomHead(); paintZoom(); refreshSoon(0); return; }
           select(key); const el = nodes.get(key)?.el; el?.focus({ preventScroll: true }); el?.scrollIntoView({ block: 'nearest' });
         }
       },
