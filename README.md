@@ -135,6 +135,37 @@ so the pictures below stand for both.
   <img alt="The extension side panel: a session's chat and the dialog it waits on" src="docs/screenshots/chrome-panel-dark.png" width="32%">
 </p>
 
+### Claude Code mod
+
+Drover Deck puts the fleet inside Claude Code itself, so the session you are typing in shows what every other agent
+needs: `/fleet` opens a pane beside the conversation (what needs you, what is working, every host and session), one row
+above the prompt appears while an agent waits on you, and `/tell` and `/peek` message a session or bring its last reply
+into the conversation. A row opens to its dialog keys, its last reply, a reply field and a jump to its tmux window.
+
+```
+▌DROVER  ◆ 1  ● 3  ○ 12                           ▂▃▅▇▅
+3/3 hosts · manager up · 127.0.0.1:7337
+
+1: Needs you 3  2: Working 3  3: Fleet 16
+────────────────────────────────────────────────────────
+WAITING ON YOU 1
+◆ demo-deploy
+  claude · box-a · needs a decision · 3m
+  Allow the deploy to staging?
+STALLED 1
+◇ demo-review
+  claude · devbox · asked you · 2h
+  Say go and I merge it.
+DECISIONS 1
+◈ pick A or B for the cache key
+  demo · decision · 5m
+
+r: refresh  g: manager  q: close
+```
+
+Install it with `/plugin install drover-deck --marketplace coletebou/drover`. More in
+[integrations/claude-code/drover-deck](integrations/claude-code/drover-deck/README.md).
+
 Every picture is of synthetic data: the showcase world (`web/test/devworld.js --showcase`), three pretend hosts and
 every engine on this machine alone, for the web UI, the terminal and the extensions, and each Apple app's own mock
 data. How to make them again: [docs/screenshots/README.md](docs/screenshots/README.md).
@@ -146,7 +177,7 @@ data. How to make them again: [docs/screenshots/README.md](docs/screenshots/READ
 | `web/` | Drover: the per-machine daemon (`drover`), its op table, the browser UI, the terminal UI, the `drover_*` MCP server, the bot gateway, the OpenClaw fleet manager. Tests: `cd web && node --test test/*.test.js` |
 | `native/` | Native clients over the daemon's HTTP API (`native/CONTRACT.md`): macOS app, menu bar app, iOS, watchOS, widgets, Chrome and Safari extensions |
 | `skills/` | Agent skills: `drover` (the tools and how to use them) and `drover-manager` (the manager popup) |
-| `integrations/` | The skill a Grok bot uses through the bot gateway |
+| `integrations/` | The skill a Grok bot uses through the bot gateway, and Drover Deck, the Claude Code mod (`integrations/claude-code/drover-deck`) |
 | `docs/` | The brand marks and the screenshots |
 
 ## Install

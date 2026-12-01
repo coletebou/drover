@@ -1,0 +1,194 @@
+// The state contract of drover-deck: every value the mod keeps in `$.state`.
+// The hooks module imports its value types from here, and `claude plugin
+// validate` holds each `$.state` key the module names to this file.
+
+/** One machine of the fleet, as `native.summary` counts it. */
+export type HostRow = {
+  name: string
+  up: boolean
+  waiting: number
+  working: number
+  idle: number
+  stale?: boolean
+}
+
+/** One choice of a dialog a session shows. */
+export type Choice = { n: number; label: string; selected?: boolean }
+
+/** A Grok bot's approval request, as the daemon hands it to a client. */
+export type Approval = {
+  id: string
+  bot: string
+  kind: string
+  question: string
+  options: Choice[]
+  details?: string
+  /** True when the daemon says the request is shown whole and unaltered. */
+  complete: boolean
+  status?: string
+  expiresAt?: string
+}
+
+/** What a row is, which decides what the pane can do with it. */
+export type NeedSource = 'waiting' | 'stall' | 'feature'
+
+/** Something that waits on the owner: a session, a stall or a feature. */
+export type Need = {
+  /** `<host>|<id>`, unique in the fleet. */
+  key: string
+  id: string
+  name: string
+  host: string
+  engine: string
+  source: NeedSource
+  /** decision, question, owner-ask, unsent-input, unfinished or feature. */
+  kind: string
+  headline: string
+  since?: string
+  tmux?: string
+  /** How it is answered: one key on its dialog, a typed reply, an approval. */
+  answer?: 'keys' | 'reply' | 'approval'
+  question?: string
+  options?: Choice[]
+  keys?: string[]
+  /** The screen hash an answer is meant for (`expect`). */
+  hash?: string
+  reported?: boolean
+  approval?: Approval
+  moreApprovals?: number
+  /** Features only. */
+  repo?: string
+  notes?: string
+  links?: string[]
+}
+
+/** A session that is working now. */
+export type Worker = {
+  key: string
+  id: string
+  name: string
+  host: string
+  engine: string
+  headline: string
+}
+
+/** The fleet as `native.summary` reports it, read at `at`. */
+export type Fleet = {
+  at: number
+  generatedAt: string
+  owner?: string
+  totals: { waiting: number; working: number; idle: number; hosts: number }
+  hosts: HostRow[]
+  manager: { up: boolean; lastNoteAt?: string | null }
+  waiting: Need[]
+  working: Worker[]
+}
+
+/** What only an open pane asks for: stalls and decision features. */
+export type Extras = {
+  at: number
+  stalls: Need[]
+  features: Need[]
+  featureTotal: number
+  error?: string
+}
+
+/** One session of the whole roster (`native.board`), cut to what a row shows. */
+export type Session = {
+  key: string
+  id: string
+  name: string
+  host: string
+  engine: string
+  lane: 'wait' | 'work' | 'idle'
+  status: string
+  since?: string
+  tmux?: string
+  cwd?: string
+  unread?: number
+}
+
+/** Every session on every host, read at `at`. */
+export type Roster = {
+  at: number
+  rows: Session[]
+  managerHost?: string
+  managerStatus?: string
+  error?: string
+}
+
+/** Whether the daemon answers, and why not when it does not. */
+export type Link = {
+  status: 'starting' | 'live' | 'offline' | 'unauthorized' | 'missing'
+  at: number
+  detail?: string
+  where?: string
+}
+
+export type Tab = 'needs' | 'working' | 'fleet'
+
+/** The thing the detail view shows. */
+export type Target = {
+  key: string
+  id: string
+  name: string
+  host: string
+  engine: string
+  source: NeedSource | 'session' | 'manager'
+  tmux?: string
+  cwd?: string
+}
+
+/** Where the pane is: its tab, the row opened, and what is unfolded. */
+export type View = {
+  tab: Tab
+  target: Target | null
+  filter: string
+  isUnfolded: boolean
+  /** Bumped after a send, so the reply field is drawn anew and empty. */
+  draft: number
+}
+
+/** The last thing the opened session said. */
+export type Peek = {
+  key: string
+  status: 'loading' | 'ready' | 'error'
+  at: number
+  text?: string
+  ts?: string
+  error?: string
+  approval?: Approval
+}
+
+/** One line saying what the last action came to. */
+export type Flash = { text: string; tone: 'ok' | 'warn' | 'error'; at: number }
+
+/** Facts about this session, read once at its start. */
+export type Self = { id: string; isInTmux: boolean; cwd: string }
+
+/** What every drawing reads: small, and written at each refresh and press. */
+export type Core = {
+  link: Link
+  fleet: Fleet | null
+  view: View
+  peek: Peek | null
+  flash: Flash | null
+  self: Self
+  /** The working count at each of the last refreshes, oldest first. */
+  pulse: number[]
+  /** The waiting rows the band was hidden for, as their signature. */
+  quiet: string
+  isPaneUp: boolean
+}
+
+/** What only an open pane reads: larger, and written far less often. */
+export type Lists = { extras: Extras | null; roster: Roster | null }
+
+declare module 'claude-code' {
+  interface PluginState {
+    'drover-deck': {
+      core: Shaped<Core>
+      lists: Shaped<Lists>
+    }
+  }
+}
