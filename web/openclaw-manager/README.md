@@ -36,7 +36,8 @@ stops with the gateway still stopped. It never prints a secret, and never delete
 them (`legacy` steps) for removal by hand once the new install is verified.
 
 What it does, in order: picks the newest fnm node inside OpenClaw's own `engines` range; `npm ci`s the
-committed lockfile and applies `npm/patches.json` into `~/.local/share/drover/openclaw/<version>-<lock sha>-p<patch sha>/`
+committed lockfile with the npm `npm/package.json` pins (npm 12, which no Node release bundles yet: the node's own
+npm fetches it once into `~/.local/share/drover/openclaw/npm-<version>/`) and applies `npm/patches.json` into `~/.local/share/drover/openclaw/<version>-<lock sha>-p<patch sha>/`
 (a new tree per lockfile and patch set, so a running gateway's tree is never rewritten; a patch whose anchor
 does not occur exactly once fails the install); creates `~/.openclaw-manager/.env` once from the profile's
 sources, and on later runs refreshes a sourced line whose source now holds another value (a rotation there, or a
@@ -56,7 +57,7 @@ role's missing automations, edits the existing ones in place to the role's defin
 
 | In this directory (or the overlay) | On the host |
 |---|---|
-| `npm/package.json`, `npm/package-lock.json`: the pinned OpenClaw tree (597 packages, every platform's optional binaries); `npm/patches.json`: the edits setup makes to that tree (none today — OpenClaw 2026.11.6's automations take a thinking level natively, so there is nothing left to patch) | `~/.local/share/drover/openclaw/2026.11.6-<lock sha>/` (`npm ci`, then any patches; a patch set adds `-p<patch sha>` to the dir name; the last two trees are kept) |
+| `npm/package.json`, `npm/package-lock.json`: the pinned OpenClaw tree (597 packages, every platform's optional binaries; pinned to npm 12, whose `allowScripts` runs only OpenClaw's and esbuild's install scripts. To change the lockfile by hand you need npm 12 too: `npm install -g npm@12`; an older npm stops with `EBADDEVENGINES`); `npm/patches.json`: the edits setup makes to that tree (none today — OpenClaw 2026.11.6's automations take a thinking level natively, so there is nothing left to patch) | `~/.local/share/drover/openclaw/2026.11.6-<lock sha>/` (`npm ci`, then any patches; a patch set adds `-p<patch sha>` to the dir name; the last two trees are kept) |
 | `openclaw.json`: the gateway config template; `{{NODE}}`, `{{DROVER_BIN}}`, `{{HOME}}`, `{{ACTOR}}` and the profile's `{{PORT}}`, `{{OTEL_ENDPOINT}}`, `{{CLIPROXY_API_KEY}}` are whole-string tokens (OpenClaw itself owns `${NAME}` env refs). It holds no key: each is a token or an env ref | `~/.openclaw-manager/openclaw.json` (0600) |
 | `profiles/<p>.json`: what the gateway talks to: its config template, where each secret comes from (`from` a file, `key` when the line there has another name: `{"from": "~/.env_secrets", "key": "AWS_BEARER_TOKEN_BEDROCK_GOV"}`), extra environment, the template values, the egress allowlist, and `automations` (`{"fleet-digest": {"model": ..., "thinking": ...}}`: a role automation moved to a model this profile's providers have) | `~/.openclaw-manager/.env` (0600, created once; only the profile's names) |
 | `profiles/<p>.json` `plugins`: OpenClaw plugin packages the profile's template needs that OpenClaw does not bundle, by id (`["codex"]` means `@openclaw/codex`). Setup installs any the gateway does not report loaded, at the tree's own OpenClaw version (`openclaw plugins install npm:@openclaw/<id>@<version>`), and reinstalls one at another version. A scheduled job on a subscription (ChatGPT) login runs on the codex runtime and fails without `codex` | `<state>/npm/projects/` (OpenClaw's own plugin store) |

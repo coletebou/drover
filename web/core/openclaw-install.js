@@ -292,6 +292,15 @@ export function lockInfo(src = SRC) {
   return { version: pkg.version, engines: pkg.engines?.node ?? null, lockSha256, patches, patchSha256, dirName: `${pkg.version}-${lockSha256.slice(0, 12)}${patchSha256 ? `-p${patchSha256.slice(0, 8)}` : ''}` };
 }
 
+/** The npm that npm/package.json pins (`"packageManager": "npm@<version>"`), or null when it pins none. */
+export function npmPin(src = SRC) {
+  const pm = JSON.parse(readFileSync(path.join(src, 'npm', 'package.json'), 'utf8')).packageManager;
+  if (pm == null) return null;
+  const m = String(pm).match(/^npm@(\d+\.\d+\.\d+)$/);
+  if (!m) throw new Error(`npm/package.json: packageManager ${pm} is not npm@<exact version>`);
+  return m[1];
+}
+
 /**
  * Apply npm/patches.json to a fresh OpenClaw package: each patch has exactly one site, in exactly one file matching
  * its glob, or the install fails, so a new OpenClaw version never silently loses a patch. A site is the anchor, or
@@ -787,18 +796,46 @@ async function put(file, text, { mode = 0o644, backup = false, dryRun = false, s
   return old == null ? 'created' : 'updated';
 }
 
+/** Where the pinned npm lives: <installs>/npm-<version>/ (an npm --global prefix). */
+export const npmPrefix = (lay, version) => path.join(lay.installs, `npm-${version}`);
+
+/**
+ * The npm that runs `npm ci`, as { file, args }. npm/package.json pins npm 12 (packageManager + devEngines), which no
+ * Node release bundles yet, and the npm that ships with the chosen node refuses to run in that tree (EBADDEVENGINES).
+ * So the bundled npm installs the pinned one once per version into its own prefix (outside the pinned tree), and that
+ * one runs on the chosen node. With no pin, the bundled npm (with the chosen node first on PATH) runs as before.
+ */
+async function pinnedNpm({ lay, node, version }) {
+  const bundled = path.join(path.dirname(node), 'npm');
+  if (!version) return { file: bundled, args: [] };
+  const prefix = npmPrefix(lay, version);
+  const cli = (p) => path.join(p, 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js');
+  if (!existsSync(cli(prefix))) {
+    await mkdir(lay.installs, { recursive: true, mode: 0o700 });
+    for (const n of readdirSync(lay.installs)) if (n.startsWith(`${path.basename(prefix)}.tmp-`)) await rm(path.join(lay.installs, n), { recursive: true, force: true });
+    const tmp = `${prefix}.tmp-${process.pid}`;
+    await mkdir(tmp, { recursive: true, mode: 0o700 });
+    await _deps.run(bundled, ['install', '--global', '--prefix', tmp, '--no-audit', '--no-fund', '--loglevel=error', `npm@${version}`], { cwd: tmp, env: npmEnv(lay, node), timeoutMs: 10 * 60_000 });
+    if (!existsSync(cli(tmp))) throw new Error(`npm install --global npm@${version} left no ${cli(tmp)}`);
+    await rm(prefix, { recursive: true, force: true });
+    await rename(tmp, prefix);
+  }
+  return { file: node, args: [cli(prefix)] };
+}
+
 async function npmCi({ lay, lock, node, src, dir }) {
   const tmp = `${dir}.tmp-${process.pid}`;
   // A run killed mid-install (a timeout on a thrashing box) leaves its half-written tree behind under its own pid.
   for (const n of readdirSync(path.dirname(dir))) if (n.startsWith(`${path.basename(dir)}.tmp-`)) await rm(path.join(path.dirname(dir), n), { recursive: true, force: true });
   await mkdir(tmp, { recursive: true, mode: 0o700 });
   for (const f of ['package.json', 'package-lock.json']) await copyFile(path.join(src, 'npm', f), path.join(tmp, f));
-  // The npm that ships with the chosen node, with that node first on PATH (npm-cli.js is `#!/usr/bin/env node`).
-  await _deps.run(path.join(path.dirname(node), 'npm'), ['ci', '--no-audit', '--no-fund', '--loglevel=error'], { cwd: tmp, env: npmEnv(lay, node), timeoutMs: 30 * 60_000 });
+  const npmVersion = npmPin(src);
+  const npm = await pinnedNpm({ lay, node, version: npmVersion });
+  await _deps.run(npm.file, [...npm.args, 'ci', '--no-audit', '--no-fund', '--loglevel=error'], { cwd: tmp, env: npmEnv(lay, node), timeoutMs: 30 * 60_000 });
   const got = JSON.parse(await readFile(path.join(tmp, 'node_modules', 'openclaw', 'package.json'), 'utf8')).version;
   if (got !== lock.version) throw new Error(`npm ci installed openclaw ${got}, the lockfile pins ${lock.version}`);
   await applyPatches(path.join(tmp, 'node_modules', 'openclaw'), lock.patches ?? [], lock.version);
-  await writeFile(path.join(tmp, MARKER), JSON.stringify({ version: lock.version, lockSha256: lock.lockSha256, patches: (lock.patches ?? []).map((p) => p.name), patchSha256: lock.patchSha256 ?? null, node, installedAt: new Date(_deps.now()).toISOString() }) + '\n');
+  await writeFile(path.join(tmp, MARKER), JSON.stringify({ version: lock.version, lockSha256: lock.lockSha256, patches: (lock.patches ?? []).map((p) => p.name), patchSha256: lock.patchSha256 ?? null, node, npm: npmVersion, installedAt: new Date(_deps.now()).toISOString() }) + '\n');
   await rename(tmp, dir);
 }
 
@@ -1212,6 +1249,13 @@ export async function setup({ role: name = 'manager', profile: profileName, over
     for (const n of names) {
       const p = path.join(lay.installs, n);
       if (keep.has(p) || !existsSync(path.join(p, MARKER))) continue;
+      await rm(p, { recursive: true, force: true }); step('prune', 'removed', p);
+    }
+    // An npm the lockfile no longer pins (nothing runs from it once its tree is installed).
+    const pin = npmPin(src);
+    for (const n of names) {
+      const p = path.join(lay.installs, n);
+      if (!/^npm-\d+\.\d+\.\d+$/.test(n) || (pin && p === npmPrefix(lay, pin))) continue;
       await rm(p, { recursive: true, force: true }); step('prune', 'removed', p);
     }
   }
