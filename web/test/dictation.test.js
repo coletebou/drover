@@ -233,7 +233,30 @@ describe('dictation: a listening session', () => {
     await (await load(Rec)).start({ lang: 'cy-GB', onError: (m) => errors.push(m) });
     const rec = Rec.instances[0];
     for (const error of ['aborted', 'no-speech', 'not-allowed', 'language-not-supported', 'network']) rec.onerror({ error });
-    assert.deepEqual(errors, ['Microphone access was refused', 'No recognizer for cy-GB', 'Speech recognition: network']);
+    assert.deepEqual(errors, [
+      "Microphone access was refused. Allow the microphone for this page in the browser's site settings, then try again.",
+      'No recognizer for cy-GB',
+      'Cloud recognition could not reach its service. Check the network connection and try again.',
+    ]);
+  });
+
+  test('each other recognizer error says what happened and what to do, and an unknown one still names its code', async () => {
+    const d = await load(available());
+    assert.match(d.errorMessage('audio-capture'), /No microphone was found/);
+    assert.match(d.errorMessage('service-not-allowed'), /blocked speech recognition/);
+    assert.equal(d.errorMessage('something-new'), 'Speech recognition: something-new');
+    assert.equal(d.errorMessage('language-not-supported', 'fr-CA'), 'No recognizer for fr-CA');
+  });
+
+  test('a silence is reported to onNoSpeech, never as an error, so the composer can say nothing was heard', async () => {
+    const Rec = available();
+    const errors = []; let quiet = 0;
+    await (await load(Rec)).start({ onError: (m) => errors.push(m), onNoSpeech: () => { quiet += 1; } });
+    const rec = Rec.instances[0];
+    rec.onerror({ error: 'no-speech' });
+    rec.onerror({ error: 'aborted' });
+    assert.equal(quiet, 1, 'only the silence, not the deliberate abort');
+    assert.deepEqual(errors, []);
   });
 
   test('stop and abort reach the recognizer and survive one that already stopped', async () => {
@@ -243,5 +266,60 @@ describe('dictation: a listening session', () => {
     session.abort();
     assert.equal(Rec.instances[0].stopped, 1);
     assert.equal(Rec.instances[0].aborted, 1);
+  });
+});
+
+describe('dictation: what the composer says about it', () => {
+  const available = () => fakeRecognizer({ statics: { available: async () => 'available' } });
+  const plan = (engine, reason = 'why') => ({ engine, status: 'x', reason });
+
+  test('the hold shortcut is named for the keyboard: Option on a Mac, Alt anywhere else', async () => {
+    const d = await load(available());
+    assert.equal(d.holdShortcut({ platform: 'MacIntel' }), 'Option+Space');
+    assert.equal(d.holdShortcut({ userAgentData: { platform: 'macOS' }, platform: '' }), 'Option+Space');
+    assert.equal(d.holdShortcut({ userAgentData: { platform: 'Windows' }, platform: 'Win32' }), 'Alt+Space');
+    assert.equal(d.holdShortcut({ platform: 'Linux x86_64' }), 'Alt+Space');
+    assert.equal(d.holdShortcut({}), 'Alt+Space');
+    assert.equal(d.holdShortcut(undefined), 'Alt+Space', 'no navigator at all (a test or a worker)');
+  });
+
+  test('while listening it names the engine, says where the audio goes, and how to stop', async () => {
+    const d = await load(available());
+    const dev = d.composerState({ listening: true, engine: 'on-device', shortcut: 'Option+Space' });
+    assert.equal(dev.level, 'live');
+    assert.match(dev.text, /^Listening, on-device\./);
+    assert.match(dev.text, /Click Dictate to stop/);
+    const held = d.composerState({ listening: true, engine: 'on-device', hold: true, shortcut: 'Alt+Space' });
+    assert.match(held.text, /Release Alt\+Space to stop/);
+    const cloud = d.composerState({ listening: true, engine: 'cloud' });
+    assert.match(cloud.text, /^Listening, cloud\./);
+    assert.match(cloud.text, /audio is sent to Google/);
+  });
+
+  test('when dictation cannot start it says so with the reason, and points at Settings', async () => {
+    const d = await load(available());
+    const off = d.composerState({ plan: plan(null, 'Install the on-device language pack in Settings, or allow cloud recognition there.') });
+    assert.equal(off.level, 'warn');
+    assert.equal(off.text, 'Dictation is off. Install the on-device language pack in Settings, or allow cloud recognition there.');
+    assert.equal(off.settings, true, 'the composer adds a link to Settings');
+  });
+
+  test('a ready recognizer says nothing; a notice (nothing heard) is shown until the next start', async () => {
+    const d = await load(available());
+    assert.deepEqual(d.composerState({ plan: plan('on-device') }), { text: '', level: '', settings: false });
+    assert.deepEqual(d.composerState({}), { text: '', level: '', settings: false });
+    const n = d.composerState({ plan: plan('on-device'), notice: 'No speech was heard.' });
+    assert.equal(n.text, 'No speech was heard.');
+    assert.equal(n.level, 'info');
+    assert.equal(d.composerState({ plan: plan('on-device'), notice: 'x', listening: true, engine: 'on-device' }).level, 'live', 'listening wins over an old notice');
+  });
+
+  test('the Dictate button title names the shortcut and, when dictation is off, why', async () => {
+    const d = await load(available());
+    assert.equal(d.micTitle({ shortcut: 'Option+Space' }), 'Dictate into the message. Hold Option+Space to talk, release to stop.');
+    assert.match(d.micTitle({ plan: plan('on-device'), shortcut: 'Option+Space' }), /^Dictate into the message\..*Audio stays on this device\./);
+    assert.match(d.micTitle({ plan: plan('cloud'), shortcut: 'Alt+Space' }), /Cloud recognition: the audio is sent to Google\./);
+    const off = d.micTitle({ plan: plan(null, 'Install the pack.'), shortcut: 'Alt+Space' });
+    assert.match(off, /^Dictation is off\. Install the pack\./);
   });
 });
