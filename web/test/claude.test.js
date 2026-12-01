@@ -65,6 +65,40 @@ test('sendToSession writes auth + user frames to the inbox socket', async () => 
     content: '<cross-session-message from-name="drover (test)" from-mode="bypass">\nping from test\n</cross-session-message>' } });
 });
 
+test('sendToSession pads a repeat of the same text so the inbox does not drop it', async () => {
+  const sock = path.join(tmpdir(), `drover-rep-${process.pid}.sock`);
+  const bodies = [];
+  const srv = createServer((c) => { c.setEncoding('utf8'); let buf = ''; c.on('data', (d) => { buf += d; });
+    c.on('end', () => { for (const l of buf.split('\n').filter(Boolean)) { const f = JSON.parse(l); if (f.type === 'user') bodies.push(f.message.content.split('\n').slice(1, -1).join('\n')); } c.end(); }); });
+  await new Promise((r) => srv.listen(sock, r));
+  const session = { pid: process.pid, socket: sock, alive: true, status: 'idle', transcript: path.join(home, 'absent.jsonl') };
+  let t = 1_000_000;
+  const send = (text, name = 'drover (test)') => claude.sendToSession(session, text, { fromName: name, now: () => t });
+  const first = await send('yes');
+  assert.equal(first.repeatPadded, undefined, 'a first send goes out as typed');
+  t += 14_000; assert.equal((await send('yes')).repeatPadded, 1);
+  t += 14_000; assert.equal((await send('yes')).repeatPadded, 2, 'a third repeat differs from both earlier ones');
+  t += 1_000; assert.equal((await send('no')).repeatPadded, undefined, 'other text is untouched');
+  t += 1_000; assert.equal((await send('yes', 'drover (other)')).repeatPadded, undefined, 'another sender name is already different content');
+  // Two identical sends at once must not both go out unpadded.
+  const pair = await Promise.all([send('go'), send('go')]);
+  assert.deepEqual(pair.map((r) => r.repeatPadded ?? 0).sort(), [0, 1]);
+  t += claude.REPEAT_WINDOW_MS; assert.equal((await send('yes')).repeatPadded, undefined, 'past the window the text goes out as typed again');
+  srv.close();
+  assert.deepEqual(bodies.filter((b) => b.trim() === 'yes'), ['yes', 'yes ', 'yes  ', 'yes', 'yes']);
+  assert.deepEqual(bodies.filter((b) => b.trim() === 'go').sort(), ['go', 'go ']);
+});
+
+test('a send that never reached the inbox leaves the next one unpadded', async () => {
+  const session = { pid: process.pid, socket: path.join(tmpdir(), `drover-gone-${process.pid}.sock`), alive: true, status: 'idle', transcript: path.join(home, 'absent.jsonl') };
+  await assert.rejects(claude.sendToSession(session, 'hello'));
+  const srv = createServer((c) => { c.resume(); c.on('end', () => c.end()); });
+  await new Promise((r) => srv.listen(session.socket, r));
+  const r = await claude.sendToSession(session, 'hello');
+  srv.close();
+  assert.equal(r.repeatPadded, undefined);
+});
+
 test('sendToSession refuses dead or socketless sessions and empty text', async () => {
   await assert.rejects(claude.sendToSession({ pid: 1, socket: null, alive: true }, 'x'), /no messaging socket/);
   await assert.rejects(claude.sendToSession({ pid: 1, socket: '/nope', alive: false }, 'x'), /not alive/);
