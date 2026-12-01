@@ -208,7 +208,7 @@ const palette = new Palette(ctx, VIEWS);
 const notifier = new Notifier(ctx);
 ctx.notifier = notifier;
 // One reply is read aloud at a time, through the same speech path as alerts (Settings, Spoken summaries; off by default).
-ctx.reader = createReader({ speech, settings: () => notifier.settings });
+ctx.reader = createReader({ speech, settings: () => notifier.settings, watch: (fn) => notifier.on((kind) => { if (kind === 'settings') fn(); }) });
 const managerStore = new ManagerStore({ call: (op, args, opts) => api.call(op, args, opts), storage: localStorage, frontHost: () => state.frontHost });
 ctx.manager = new ManagerUI(ctx, managerStore);
 // A handle for debugging from DevTools (no secrets here: the token stays in localStorage).

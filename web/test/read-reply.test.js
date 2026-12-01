@@ -37,8 +37,12 @@ async function rig({ voices = [voice('local')], speech = {}, supported = true } 
   n += 1;
   const mod = await import(`../ui/speech.js?reader=${n}`);
   const settings = { speech: { voiceURI: '', rate: 1, pitch: 1, localOnly: true, readReplies: true, ...speech } };
-  const reader = createReader({ speech: mod, settings: () => settings });
-  return { synth, mod, reader, settings };
+  // The notifier's settings event, as app.js hands it over: watch(fn) registers fn and returns what lets go of it.
+  const watchers = new Set();
+  const watch = (fn) => { watchers.add(fn); return () => watchers.delete(fn); };
+  const changed = () => { for (const f of [...watchers]) f(); };
+  const reader = createReader({ speech: mod, settings: () => settings, watch });
+  return { synth, mod, reader, settings, watchers, changed };
 }
 
 describe('read-reply: which reply', () => {
@@ -239,5 +243,54 @@ describe('read-reply: the reader', () => {
     release();
     assert.equal(await pending, 'stopped');
     assert.equal(stops, 2, 'the utterance that began after the stop was cancelled too');
+  });
+
+  test('turning the setting off while a reply is being read stops it', async () => {
+    const { synth, reader, settings, changed } = await rig();
+    let heard = 0; reader.on(() => { heard += 1; });
+    await reader.toggle('drawer:a', 'A reply that goes on.');
+    assert.equal(synth.speaking, true);
+    changed();
+    assert.equal(synth.speaking, true, 'a settings event that leaves the setting on changes nothing');
+    assert.equal(reader.key, 'drawer:a');
+    settings.speech.readReplies = false;
+    changed();
+    assert.equal(synth.speaking, false, 'the voice was told to stop');
+    assert.equal(reader.key, null);
+    assert.ok(heard >= 2, 'the controls were told, so none keeps showing Stop');
+  });
+
+  test('the setting going off does not touch an alert being spoken, and does nothing when nothing is read', async () => {
+    const { synth, mod, reader, settings, changed } = await rig();
+    await mod.speak('An alert.', {});
+    settings.speech.readReplies = false;
+    changed();
+    assert.equal(synth.speaking, true, 'only a reply this reader started is stopped');
+    assert.equal(synth.cancelled, 0);
+    assert.equal(reader.key, null);
+  });
+
+  test('a reply still looking for its voice is stopped too when the setting goes off', async () => {
+    let release; let stops = 0;
+    const speech = { supported: () => true, speak: () => new Promise((res) => { release = () => res(true); }), stop: () => { stops += 1; } };
+    const settings = { speech: { readReplies: true } };
+    let on; const reader = createReader({ speech, settings: () => settings, watch: (fn) => { on = fn; return () => {}; } });
+    const pending = reader.toggle('drawer:a', 'A reply.');
+    settings.speech.readReplies = false;
+    on();
+    assert.equal(reader.key, null);
+    release();
+    assert.equal(await pending, 'stopped');
+    assert.equal(stops, 2);
+  });
+
+  test('a reader built without a watch still works, and dispose lets go of the watch', async () => {
+    const { reader, watchers } = await rig();
+    assert.equal(watchers.size, 1);
+    reader.dispose();
+    assert.equal(watchers.size, 0);
+    const bare = createReader({ speech: { supported: () => true, speak: async () => true, stop() {} }, settings: () => ({ speech: { readReplies: true } }) });
+    assert.equal(await bare.toggle('a', 'Hello there.'), 'started');
+    bare.dispose();
   });
 });

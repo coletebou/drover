@@ -41,16 +41,19 @@ export function readState({ enabled, supported, voice = null, active = false, ha
  * its key is the reader's. One voice speaks at a time, newest wins: reading a reply replaces an alert or another
  * reply being spoken, and an alert (speech.speak, with no reader involved) replaces a reply, which tells the
  * reader through its utterance's end so the control comes back. speech is the ui/speech.js module (injected so
- * a test can hand it a fake browser); settings returns the notifier's settings.
+ * a test can hand it a fake browser); settings returns the notifier's settings. watch(fn), when given, registers
+ * fn to be called whenever the settings change (and returns what lets go of it): a reply being read when
+ * "Show Read last reply buttons" goes off is stopped then, since its Stop control disappears with the setting.
  */
-export function createReader({ speech, settings }) {
+export function createReader({ speech, settings, watch }) {
   let key = null;
   let token = 0;          // which reading is current: an end that is not from it is not ours to act on
   let stopped = 0;        // bumped by stop(): a reading still looking for its voice then must not start
   const subs = new Set();
   const emit = () => { for (const f of [...subs]) { try { f(key); } catch (e) { console.error(e); } } };
   const cfg = () => settings()?.speech ?? {};
-  return {
+  const unwatch = typeof watch === 'function' ? watch(() => { if (key !== null && cfg().readReplies !== true) api.stop(); }) : null;
+  const api = {
     get key() { return key; },
     isReading: (k) => key === k,
     enabled: () => cfg().readReplies === true,
@@ -88,5 +91,8 @@ export function createReader({ speech, settings }) {
       speech.stop();
       emit();
     },
+    /** Let go of the settings watch (a reader that outlives the page never needs this; a test does). */
+    dispose() { if (typeof unwatch === 'function') unwatch(); },
   };
+  return api;
 }
