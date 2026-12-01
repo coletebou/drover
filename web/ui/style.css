@@ -544,6 +544,13 @@ input[type=checkbox] { accent-color: var(--ink-2); width: 16px; height: 16px; }
 .composer.dropping { outline: 2px dashed var(--steel); outline-offset: 4px; border-radius: var(--r); }
 .btn.mic.live { color: var(--brick); border-color: var(--brick); background: var(--brick-bg); }
 .btn.mic.live::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--brick); animation: pulse 1.2s ease-in-out infinite; }
+.btn.mic.unready { opacity: .65; }
+.dict-status { color: var(--ink-3); }
+/* Empty, it takes no room but stays in the accessibility tree (display:none would stop it announcing the next line). */
+.dict-status:empty { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.dict-status.live { color: var(--brick); }
+.dict-status.warn { color: var(--amber); }
+.dict-status a { color: var(--steel); }
 .turn .who .turn-copy { height: 20px; padding: 0 6px; font-size: 12px; opacity: 0; transition: opacity var(--ease); }
 .turn:hover .who .turn-copy, .turn .who .turn-copy:focus-visible { opacity: 1; }
 @media (hover: none) { .turn .who .turn-copy { opacity: 1; } }
@@ -738,6 +745,8 @@ input[type=checkbox] { accent-color: var(--ink-2); width: 16px; height: 16px; }
   /* One row each, scrolling sideways: the chat keeps the height for turns. */
   .chat-tools, .composer .bar { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
   .chat-tools > *, .composer .bar > * { flex: none; }
+  /* The bar scrolls sideways here: Dictate leads it so the mic is on screen, not past the right edge. */
+  .composer .bar .mic { order: -1; }
   .mgr-head .btn kbd, .drawer-head .btn kbd { display: none; }
   .mgr-pop { display: none; }   /* no floating windows on a phone */
 }
