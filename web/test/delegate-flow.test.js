@@ -336,6 +336,14 @@ describe('dialogs in a session\'s pane (permission prompts, questions, plan appr
   const PLAN = `Would you like to proceed?\n\n❯ 1. Yes, and auto-accept edits\n  2. Yes, and manually approve edits\n  3. No, keep planning`;
   // Claude Code 2.x's permission prompt, as drawn on 2026-11-30: option 3 switches the whole session to auto mode.
   const AUTO = `Bash command\n\n python3 -c "print(6*7)" > answer.txt && cat answer.txt\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and always allow access to /tmp/x from\n      this project\n   3. Yes, and switch to auto mode · auto mode handles these prompts for you\n   4. No\n Esc to cancel · Tab to amend`;
+  test('a pane docked beside the dialog is not part of it: its lines neither end a label, nor read as options, nor make a yes destructive', async () => {
+    const { dialogScreen, dialogAlone, PANE_CALM } = await import('./docked-screen.js');
+    for (const k of ['1', '2', '3', 'Enter', 'Escape']) assert.deepEqual(items.dialogRule(dialogScreen(PANE_CALM), k), items.dialogRule(dialogAlone(), k), k);
+    assert.deepEqual(items.dialogRule(dialogScreen(PANE_CALM), '1'), { ok: true, label: 'Yes' });
+    assert.match(items.dialogRule(dialogScreen(PANE_CALM), '2').why, /loosens future prompts/, 'the pane\'s "2. Say go and I merge it" is not this dialog\'s option 2');
+    assert.deepEqual(items.dialogRule(dialogScreen(), '1'), { ok: true, label: 'Yes' }, 'the rm -rf and the forced push are other sessions\', on the pane');
+    assert.equal(items.sig(dialogScreen()), items.sig(dialogAlone()), 'the same dialog, with the pane or without');
+  });
   test('the rules: a plain yes is fine, loosening options and a yes to a destructive command are the owner\'s', () => {
     assert.equal(items.dialogRule(AUTO, '1').ok, true);
     assert.match(items.dialogRule(AUTO, '2').why, /loosens/);
