@@ -428,6 +428,7 @@ export class Drawer {
     if (this.attachments.some((a) => a.status === 'uploading')) { this.ctx.toast('Waiting for uploads to finish', 'info', 2000); await Promise.all(this.attachments.map((a) => a.promise).filter(Boolean)); }
     const ready = this.attachments.filter((a) => a.status === 'ready');
     if (!text.trim() && !ready.length) return;
+    this.#clearDictNotice();
     const full = ready.length ? `${text.trim()}${text.trim() ? '\n\n' : ''}Attached file${ready.length > 1 ? 's' : ''} on ${this.hostLabel()} (read ${ready.length > 1 ? 'them' : 'it'} with the Read tool):\n${ready.map((a) => `- ${a.path}`).join('\n')}` : text;
     const viaInbox = Boolean(sid) && (t.engine === 'claude' || t.engine === 'codex' || t.engine === 'headless' || t.engine === 'grok' || t.engine === 'hermes') && this.mode !== 'pane';
     let echo = null;
@@ -516,6 +517,7 @@ export class Drawer {
     } catch (e) { this.dict = null; this.#refreshDictPlan(); this.#drawMic(); this.ctx.toast(e.message, 'error', 7000); }
   }
   dictateStop() { this.dict?.stop(); }
+  #clearDictNotice() { if (this.dictNotice) { this.dictNotice = ''; this.#drawMic(); } }
   /** Ask what a start would use now (on-device pack, cloud allowed or not) so the composer can say why dictation is off before it is tried. */
   #refreshDictPlan() {
     if (!dictation.supported()) return;
@@ -532,10 +534,15 @@ export class Drawer {
     b.classList.toggle('live', on);
     b.classList.toggle('unready', off);
     b.title = dictation.micTitle({ plan: this.dictPlan, shortcut });
+    // The status box is a live region that is always in the page, empty when there is nothing to say (style.css keeps
+    // it out of the layout without hiding it): a region that appears with its text already in it is often not
+    // announced. It is rewritten only when what it says changes, so a redraw does not read the same line again.
     const box = this.el.querySelector('.dict-status'); if (!box) return;
     const state = dictation.composerState({ plan: this.dictPlan, listening: on, engine: this.dict?.engine, hold: this.dictHold, shortcut, notice: this.dictNotice });
+    const said = JSON.stringify([state.text, state.level, state.settings]);
+    if (box.dataset.said === said) return;
+    box.dataset.said = said;
     clear(box);
-    box.hidden = !state.text;
     box.className = `dict-status small${state.level ? ` ${state.level}` : ''}`;
     if (!state.text) return;
     box.append(state.text);
@@ -610,8 +617,17 @@ export class Drawer {
     box.classList.remove('dialog');
     box.append(...KEYS.map(([k, label]) => btn(label, () => this.keys(k), { cls: 'sm', title: `send ${k} to the pane` })));
   }
+  /** The Dictate button's state follows Settings and the window: a pack installed or cloud allowed elsewhere while this stays open. */
+  #watchDictPlan() {
+    if (this.watchingDict || !dictation.supported() || !this.ctx.notifier?.on) return;
+    this.watchingDict = true;
+    const again = () => { if (this.alive && this.ta && !this.dict) this.#refreshDictPlan(); };
+    this.ctx.notifier.on((kind) => { if (kind === 'settings') again(); });
+    window.addEventListener('focus', again);
+  }
   #renderComposer({ keep } = {}) {
     const foot = this.el.querySelector('.drawer-foot'); if (!foot) return;
+    this.#watchDictPlan();
     const prior = keep ?? this.ta?.value ?? '';
     clear(foot);
     const t = this.target; const sid = this.sessionIdForChat(); const win = this.windowTarget();
@@ -625,6 +641,8 @@ export class Drawer {
     const ta = h('textarea', { placeholder: (this.mode === 'inbox' ? `Message ${t.name ?? 'this session'}. Enter sends, Shift+Enter for a new line, ↑ for history. Paste or drop files to attach.` : `Text to paste into ${win}. Enter sends.`) + talkHint, rows: 2, 'aria-label': 'Message' });
     ta.value = prior;
     this.ta = ta;
+    // "No speech was heard" is about the last try: typing something is the owner moving on from it.
+    ta.addEventListener('input', () => this.#clearDictNotice());
     ta.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); const v = ta.value; ta.value = ''; this.send(v); }
       else if (e.key === 'ArrowUp' && !ta.value) { this.histIdx = Math.min(this.history.length - 1, this.histIdx + 1); ta.value = this.history[this.histIdx] ?? ''; }
@@ -655,7 +673,7 @@ export class Drawer {
     if (this.pendingForce) bar.append(btn('Force', () => this.force(), { cls: 'sm danger', title: 'A dialog was on screen. Send anyway.' }));
     bar.append(btn('Send', () => { const v = ta.value; ta.value = ''; this.send(v); }, { cls: 'sm primary' }));
     composer.append(h('div', { class: 'attachments', hidden: true, 'aria-label': 'Attachments' }), ta, bar);
-    if (dictation.supported()) composer.append(h('div', { class: 'dict-status small', id: 'dict-status', role: 'status', 'aria-live': 'polite', hidden: true }));
+    if (dictation.supported()) composer.append(h('div', { class: 'dict-status small', id: 'dict-status', role: 'status', 'aria-live': 'polite' }));
     composer.append(picker);
     foot.append(composer);
     this.#renderChips(); this.#drawMic(); this.#renderKeys(); this.#refreshDictPlan();
