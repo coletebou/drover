@@ -74,12 +74,20 @@ async function find(io: Io, deck: Deck, who: string): Promise<Found> {
       target: { key: `local|${wanted}`, id: wanted, name: wanted, host: 'local', engine: 'grok', source: 'session' },
     }
   }
-  const roster = await deck.loadRoster(io)
+  const asked = await io.now()
+  let roster = await deck.loadRoster(io)
 
   if (roster === null || (roster.rows.length === 0 && roster.error !== undefined)) {
     return { text: `Drover did not answer: ${roster?.error ?? 'no daemon'}` }
   }
-  const found = resolve(roster.rows, wanted)
+  let found = resolve(roster.rows, wanted)
+
+  // The board is held for half a minute, and an agent started since is not in the copy held: before saying
+  // nobody has that name, read the board once more.
+  if (found.kind === 'none' && roster.at < asked) {
+    roster = (await deck.loadRoster(io, true)) ?? roster
+    found = resolve(roster.rows, wanted)
+  }
 
   if (found.kind === 'one') return { target: targetOfSession(found.row) }
   if (found.kind === 'none') return { text: `No Drover session matches "${wanted}".` }

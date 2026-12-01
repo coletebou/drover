@@ -79,6 +79,10 @@ const linkOf = (failure: Failure, at: number): Link => ({
   detail: failure.message,
 })
 
+/** One object of the daemon's answer, or an empty one where it sent something else. */
+const part = (value: unknown): Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
+
 const hostArg = (host: string): { host?: string } =>
   host === '' || host === 'local' ? {} : { host }
 
@@ -590,11 +594,17 @@ export function createDeck(options: Options) {
     )
 
     if (!started.ok) return `Not launched: ${started.failure.message}`
-    const result = (started.result ?? {}) as { target?: unknown; name?: unknown; host?: unknown }
-    const where = oneLine(result.host, 80) || (isHere ? 'this machine' : host)
+    const result = (started.result ?? {}) as { target?: unknown; name?: unknown; gate?: unknown; placement?: unknown }
+    // The daemon says where the agent went when that is not where it was asked for: its load gate moves a launch
+    // off a busy machine (`gate.movedTo`), and `@auto` is placed by Drover (`placement.host`).
+    const moved = oneLine(part(result.gate).movedTo, 80)
+    const placed = oneLine(part(result.placement).host, 80)
+    const where = moved || placed || (isHere ? 'this machine' : host)
     const window = oneLine(result.target, 80)
 
-    return `Launched ${oneLine(result.name, 80) || 'an agent'} on ${where}${window === '' ? '' : ` (tmux ${window})`}.`
+    return `Launched ${oneLine(result.name, 80) || 'an agent'} on ${where}${window === '' ? '' : ` (tmux ${window})`}.${
+      moved === '' ? '' : ' Drover moved it there: this machine is busy.'
+    }`
   }
 
   return {

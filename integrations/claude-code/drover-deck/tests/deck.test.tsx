@@ -439,6 +439,54 @@ test('/tell reaches the one session a name matches, on its own host', async ($, 
   })
 })
 
+test('an agent started since the board was read is still found by name', async ($, on) => {
+  let board = BOARD
+  const daemon = world(on, { routes: { 'op/native.board': () => ok(board) } })
+
+  await $.session.start(START)
+  // The board is read and held.
+  await $.command.run({ command: 'peek', args: 'demo-build', ...TYPED })
+  board = { ...BOARD, strips: [...BOARD.strips, { id: 's-9', name: 'fresh-agent', host: 'local', engine: 'claude', lane: 'work', status: 'busy' }] }
+  await daemon.clock.advance(5000)
+  const boardsRead = (): number => daemon.ops().filter(op => op === 'op/native.board').length
+  const before = boardsRead()
+  const sent = await $.command.run({ command: 'tell', args: 'fresh-agent hello', ...TYPED })
+
+  expect(sent.text).toBe('Sent to fresh-agent.')
+  expect(boardsRead()).toBe(before + 1)
+  // A name nobody has costs one more read of a board that was held, and is then said plainly.
+  await daemon.clock.advance(1000)
+  expect((await $.command.run({ command: 'tell', args: 'nobody hello', ...TYPED })).text).toBe('No Drover session matches "nobody".')
+  expect(boardsRead()).toBe(before + 2)
+})
+
+test('/fleet launch starts an agent here and says where it went', async ($, on) => {
+  let answer: Record<string, unknown> = { ok: true, mode: 'tmux', target: 'work:9', name: 'claude-fix-the-flake' }
+  const daemon = world(on, { routes: { 'op/launch.start': () => ok(answer) } })
+  const launched = (): Record<string, unknown> | undefined => daemon.calls.findLast(call => call.path === 'op/launch.start')?.body
+
+  await $.session.start(START)
+  const here = await $.command.run({ command: 'fleet', args: 'launch fix the flake', ...TYPED })
+
+  expect(here.text).toBe('Launched claude-fix-the-flake on this machine (tmux work:9).')
+  expect(launched()).toEqual({ engine: 'claude', mode: 'tmux', prompt: 'fix the flake', actor: 'owner', cwd: '/work' })
+
+  // The daemon's load gate may start it on another machine: the mod says which.
+  answer = { ...answer, gate: { decision: 'wait', reason: 'memory is tight', movedTo: 'box-b' } }
+  const moved = await $.command.run({ command: 'fleet', args: 'launch fix the flake', ...TYPED })
+
+  expect(moved.text).toBe('Launched claude-fix-the-flake on box-b (tmux work:9). Drover moved it there: this machine is busy.')
+
+  // @auto is placed by Drover, @host goes where it is told, and neither takes this machine's folder along.
+  answer = { ok: true, mode: 'tmux', target: 'work:2', name: 'claude-fix-the-flake', placement: { host: 'box-c', class: 'claude-session' } }
+  const placed = await $.command.run({ command: 'fleet', args: 'launch @auto fix the flake', ...TYPED })
+
+  expect(placed.text).toBe('Launched claude-fix-the-flake on box-c (tmux work:2).')
+  expect(launched()).toEqual({ engine: 'claude', mode: 'tmux', prompt: 'fix the flake', actor: 'owner', host: 'auto' })
+  expect((await $.command.run({ command: 'fleet', args: 'launch @bad/host x', ...TYPED })).text).toMatch(/^Usage: \/fleet launch/)
+  expect((await $.command.run({ command: 'fleet', args: 'launch', ...TYPED })).text).toMatch(/^Usage: \/fleet launch/)
+})
+
 test('/peek brings the last reply into the conversation', async ($, on) => {
   world(on)
 
