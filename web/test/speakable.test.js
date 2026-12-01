@@ -94,6 +94,15 @@ describe('speakable: nothing in the text is for the speech engine', () => {
     assert.equal(say('a [[volm 0.0]]b'), 'a b.');
   });
 
+  test('no angle bracket or double square bracket is left for an engine to read as markup', () => {
+    assert.equal(say('If a < b then go -> there, a => b.'), 'If a less than b then go to there, a to b.');
+    assert.equal(say('A stray > here and a < there.'), 'A stray greater than here and a less than there.');
+    assert.equal(say('A tag <speak rate="fast"> inside.'), 'A tag inside.');
+    assert.equal(say('A [[slnc 5000 never closed.'), 'A slnc 5000 never closed.');
+    assert.equal(say('A stray ]] too.'), 'A stray too.');
+    for (const bad of ['<speak', 'a <break time=1s', '[[volm 0', '</voice']) assert.doesNotMatch(say(bad), /[<>]|\[\[|\]\]/);
+  });
+
   test('control, bidirectional and zero-width characters are removed', () => {
     assert.equal(say('a\u0000b\u0007c\u001bd\u200be\u202ef\u2066g\ufeffh'), 'abcdefgh.');
   });

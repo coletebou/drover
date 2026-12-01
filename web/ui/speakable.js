@@ -25,7 +25,7 @@ const INLINE_CODE_MAX = 30;
 
 // Control characters except tab and newline, C1 controls, zero-width and bidirectional marks, the byte order mark.
 // eslint-disable-next-line no-control-regex
-const INVISIBLE = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F​-‏‪-‮⁠-⁤⁦-⁩﻿]/g;
+const INVISIBLE = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/g;
 const FENCE = /^ {0,3}(`{3,}|~{3,})/;
 const TABLE_SEP = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
 const RULE = /^ {0,3}([-*_])(\s*\1){2,}\s*$/;
@@ -51,8 +51,10 @@ function inline(text, omitted) {
   t = t.replace(/!\[([^\]\n]*)\]\([^)\n]*\)/g, (_m, alt) => alt.trim() || 'image');
   t = t.replace(/\[([^\]\n]+)\]\([^)\n]*\)/g, '$1');
   t = t.replace(/\[([^\]\n]+)\]\[[^\]\n]*\]/g, '$1');
-  t = t.replace(/\[\[[^\]\n]*\]\]/g, ' ');                                            // embedded speech commands
+  t = t.replace(/\[\[[^\]\n]*\]\]/g, ' ').replace(/\[\[|\]\]/g, ' ');                      // embedded speech commands, closed or not
   t = t.replace(/<\/?[A-Za-z][^<>\n]{0,200}>/g, ' ');                                  // HTML, SSML
+  // No angle bracket reaches the voice, so nothing left can read as a tag: arrows and comparisons become words.
+  t = t.replace(/=>|->/g, ' to ').replace(/</g, ' less than ').replace(/>/g, ' greater than ');
   t = t.replace(/(^|[\s(])(?:https?:\/\/|www\.)[^\s)<>\]]+/gi, (_m, pre) => { omitted.links += 1; return `${pre}link`; });
   t = t.replace(/(`{1,3})([^`\n]+?)\1/g, (_m, _f, code) => (code.length > INLINE_CODE_MAX ? 'code' : code.trim()));
   t = t.replace(/\*{1,3}|~~|(?<![A-Za-z0-9])_{1,3}|_{1,3}(?![A-Za-z0-9])/g, '');      // emphasis marks, not snake_case

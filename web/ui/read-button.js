@@ -26,7 +26,7 @@ async function voiceAvailable(localOnly, { fresh = false } = {}) {
 export function readButton({ ctx, key, text, hasText = () => true }) {
   const reader = ctx.reader;
   const b = h('button', { class: 'btn sm quiet read-reply', type: 'button', hidden: true }, 'Read last reply');
-  let busy = false; let voice = null; let voiceFor = null;
+  let busy = false; let voice = null; let voiceFor = null; let attached = false;
   const settings = () => ctx.notifier?.settings?.speech ?? {};
   const localOnly = () => settings().localOnly !== false;
   const look = () => ({ enabled: reader.enabled(), supported: speech.supported(), voice: voiceFor === localOnly() ? voice : null, active: reader.isReading(key()), hasText: hasText(), localOnly: localOnly() });
@@ -36,6 +36,7 @@ export function readButton({ ctx, key, text, hasText = () => true }) {
       voiceFor = lo;
       voiceAvailable(lo).then((ok) => { if (voiceFor === lo) { voice = ok; sync(); } });
     }
+    if (b.isConnected) attached = true;
     const st = readState(look());
     b.hidden = !st.show;
     // aria-disabled, not disabled: a disabled button shows no tooltip and cannot be focused, and this one has a reason to give.
@@ -59,7 +60,7 @@ export function readButton({ ctx, key, text, hasText = () => true }) {
     finally { busy = false; sync(); }
   });
   // Follow the reader and the settings while this button is on the page; let go of both once it has left it.
-  let attached = false; const offs = [];
+  const offs = [];
   const live = () => { if (b.isConnected) { attached = true; return true; } if (attached) while (offs.length) offs.pop()(); return false; };
   offs.push(reader.on(() => { if (live()) sync(); }));
   const off = ctx.notifier?.on((kind) => { if (kind === 'settings' && live()) { voiceFor = null; sync(); } });
