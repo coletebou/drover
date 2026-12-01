@@ -21,6 +21,8 @@ import { copyButton, copyText, saveText, canShare, share, fileToBase64 } from '.
 import { openMenu } from './menu.js';
 import { botRoutines, setBotRoutine, testBotRoutine } from './api.js';
 import * as dictation from './dictation.js';
+import { readButton } from './read-button.js';
+import { lastReplyText } from './read-reply.js';
 import { ChatView, atBottom } from './chat.js';
 import { chatItems, mergeTurns, rebase, withReceipts, lastUnreadReply } from './chat-model.js';
 import { answerCard } from './answer.js';
@@ -78,7 +80,7 @@ export class Drawer {
     const same = this.target && this.target.kind === target.kind && this.target.id === target.id && (this.target.host ?? 'local') === (target.host ?? 'local');
     this.#stopTimers();
     if (this.following && !same) { this.ctx.follow(this.following, false).catch(() => {}); this.following = null; }
-    if (!same) { this.dict?.abort(); this.dict = null; this.attachments = []; this.mode = undefined; this.pendingForce = null; this.pushed = false; this.pressedHash = null; this.term = null; }
+    if (!same) { this.ctx.reader?.stop('drawer:'); this.dict?.abort(); this.dict = null; this.attachments = []; this.mode = undefined; this.pendingForce = null; this.pushed = false; this.pressedHash = null; this.term = null; }
     this.target = { host: this.ctx.host(), ...target };
     this.alive = true;
     if (!same) {
@@ -96,7 +98,7 @@ export class Drawer {
     if (!this.target) return;
     if (this.ctx.solo) { window.close(); return; }
     if (this.following) this.ctx.follow(this.following, false).catch(() => {});
-    this.dict?.abort(); this.dict = null;
+    this.ctx.reader?.stop('drawer:'); this.readBtn?.dispose(); this.readBtn = null; this.dict?.abort(); this.dict = null;
     this.#stopTimers(); this.alive = false; this.target = null; this.following = null; this.pushed = false; this.chat = null; this.card.set(null);
     this.stage.classList.remove('drawer-open'); clear(this.el); this.#placeResizer();
     document.dispatchEvent(new CustomEvent('drover:drawer', { detail: null }));
@@ -212,9 +214,13 @@ export class Drawer {
     }
     clear(body);
     const sid = this.sessionIdForChat();
+    // Off unless Settings turns it on; speaks only when pressed (ui/read-reply.js).
+    this.readBtn?.dispose();
+    this.readBtn = this.ctx.reader ? readButton({ ctx: this.ctx, key: () => `drawer:${this.sessionIdForChat()}`, text: () => lastReplyText(this.turns), hasText: () => Boolean(lastReplyText(this.turns)) }) : null;
     const bar = h('div', { class: 'toolbar chat-tools' },
       h('span', { class: 'muted small chat-count' }), h('span', { class: 'spacer' }),
       h('label', { class: 'check small', title: 'Show the turns Claude Code adds for itself: hook output, reminders, queue operations' }, h('input', { type: 'checkbox', checked: this.showMeta ? true : null, onchange: (e) => { this.showMeta = e.target.checked; localStorage.setItem(META_KEY, this.showMeta ? '1' : '0'); this.#updateChat(); } }), 'system turns'),
+      this.readBtn?.el ?? null,
       copyButton(() => transcriptMarkdown(this.target, this.turns, { last: 1 }), 'Copy last reply', { title: 'Copy the last assistant reply' }),
       copyButton(() => transcriptMarkdown(this.target, this.turns), 'Copy all', { title: 'Copy the transcript as Markdown' }),
       btn('Save', (e) => openMenu(e.currentTarget, [
@@ -241,6 +247,7 @@ export class Drawer {
     const items = chatItems(this.turns.slice(-400), { showMeta: this.showMeta });
     const built = this.chat.update(items, { working: this.isWorking(), workingText: 'working', empty: empty('No turns yet') });
     const c = body.querySelector('.chat-count'); if (c) c.textContent = `${plural(items.length, 'item')}, ${plural(this.turns.length, 'turn')}`;
+    this.readBtn?.sync();
     if (keep) body.scrollTop = body.scrollHeight;
     this.ctx.perf?.('drawer.render', performance.now() - t0, built);
   }

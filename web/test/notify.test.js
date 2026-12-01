@@ -37,6 +37,19 @@ describe('policy: settings validation', () => {
     assert.throws(() => validatePatch({ mutes: [{ scope: 'planet', target: 'x' }] }), /mute.scope/);
     assert.throws(() => validatePatch([]), /must be an object/);
   });
+  test('reading a reply aloud is off by default, a boolean beside the other speech settings, and survives a fold', () => {
+    assert.equal(DEFAULT_SETTINGS.speech.readReplies, false);
+    assert.equal(DEFAULT_SETTINGS.speech.localOnly, true, 'local voices only stays the default it reads under');
+    assert.deepEqual(validatePatch({ speech: { readReplies: true } }), { speech: { readReplies: true } });
+    assert.throws(() => validatePatch({ speech: { readReplies: 'yes' } }), /speech.readReplies: expected true or false/);
+    const on = foldSettings([{ speech: { readReplies: true, rate: 1.2 } }]);
+    assert.equal(on.speech.readReplies, true);
+    assert.equal(on.speech.rate, 1.2);
+    assert.equal(on.speech.localOnly, true, 'the rest of the speech settings are untouched');
+    // Settings written before the key existed read as off.
+    assert.equal(foldSettings([{ speech: { rate: 1.5 } }]).speech.readReplies, false);
+    assert.equal(foldSettings([{ speech: { readReplies: true } }, { speech: { readReplies: false } }]).speech.readReplies, false);
+  });
   test('peer entries never carry a token to the daemon', () => {
     assert.throws(() => validatePeer({ name: 'box-b', url: 'http://127.0.0.1:17337', token: 'x' }), /tokens stay in the browser/);
     assert.deepEqual(validatePeer({ name: 'box-b', url: 'http://127.0.0.1:17337/api' }), { name: 'box-b', url: 'http://127.0.0.1:17337/' });

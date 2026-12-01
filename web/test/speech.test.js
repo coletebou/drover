@@ -177,3 +177,101 @@ describe('speech: speak', () => {
     assert.equal(synth.spoken.length, 1);
   });
 });
+
+/**
+ * A speechSynthesis that behaves like the browser's for what the reply reader needs: it remembers the utterance
+ * being spoken, cancel() ends it with an error event (as Chrome does), and finish() ends it normally.
+ */
+function liveSynth({ voices = [] } = {}) {
+  const synth = {
+    list: voices, spoken: [], cancelled: 0, current: null,
+    get speaking() { return this.current !== null; },
+    pending: false,
+    getVoices() { return this.list; },
+    addEventListener() {},
+    cancel() { this.cancelled += 1; const u = this.current; this.current = null; u?.onerror?.({ error: 'interrupted' }); },
+    speak(u) { this.spoken.push(u); this.current = u; },
+    finish() { const u = this.current; this.current = null; u?.onend?.({}); },
+  };
+  return synth;
+}
+
+describe('speech: replies (a longer text, with a way to stop and to know it ended)', () => {
+  test('a caller can ask for more than an alert gets; the default stays 300', async () => {
+    const synth = liveSynth({ voices: [voice('en', 'en-US')] });
+    const speech = await load(synth);
+    await speech.speak('x'.repeat(2000), { maxChars: 1700 });
+    assert.equal(synth.spoken[0].text.length, 1700);
+    synth.finish();
+    await speech.speak('y'.repeat(2000));
+    assert.equal(synth.spoken[1].text.length, 300);
+    await speech.speak('z'.repeat(2000), { maxChars: 'many' });
+    assert.equal(synth.spoken[2].text.length, 300, 'a bad cap falls back to the alert cap');
+  });
+
+  test('onEnd hears a normal end, and a cancel as the error the browser reports', async () => {
+    const synth = liveSynth({ voices: [voice('en', 'en-US')] });
+    const speech = await load(synth);
+    const ends = [];
+    await speech.speak('one', { onEnd: (why) => ends.push(why) });
+    synth.finish();
+    await speech.speak('two', { onEnd: (why) => ends.push(why) });
+    speech.stop();
+    assert.deepEqual(ends, ['end', 'interrupted']);
+  });
+
+  test('the utterance being spoken is held until it ends or fails, so the browser cannot drop its end event', async () => {
+    const synth = liveSynth({ voices: [voice('en', 'en-US')] });
+    const speech = await load(synth);
+    assert.equal(speech.inFlight(), null);
+    await speech.speak('one', { onEnd() {} });
+    assert.equal(speech.inFlight(), synth.spoken[0]);
+    synth.finish();
+    assert.equal(speech.inFlight(), null, 'released at the normal end');
+    await speech.speak('two');                                                       // an alert: no onEnd, still held
+    assert.equal(speech.inFlight(), synth.spoken[1]);
+    synth.cancel();
+    assert.equal(speech.inFlight(), null, 'released at an error');
+    await speech.speak('three');
+    await speech.speak('four');
+    assert.equal(speech.inFlight(), synth.spoken[3], 'a newer line is the one held; the older one ending late does not release it');
+    synth.spoken[2].onend?.({});
+    assert.equal(speech.inFlight(), synth.spoken[3]);
+  });
+
+  test('stop cancels what is speaking, and is harmless when nothing is or the browser cannot speak', async () => {
+    const synth = liveSynth({ voices: [voice('en', 'en-US')] });
+    const speech = await load(synth);
+    await speech.speak('hello');
+    speech.stop();
+    assert.equal(synth.speaking, false);
+    speech.stop();
+    const none = await load(undefined, { utterance: null });
+    assert.doesNotThrow(() => none.stop());
+  });
+
+  test('a reply replaces an alert being spoken, and an alert replaces a reply: one voice, the newest wins', async () => {
+    const synth = liveSynth({ voices: [voice('en', 'en-US')] });
+    const speech = await load(synth);
+    const ends = [];
+    await speech.speak('build agent finished');                                       // an alert
+    await speech.speak('the reply', { maxChars: 1700, onEnd: (why) => ends.push(['reply', why]) });
+    assert.equal(synth.spoken.length, 2);
+    assert.equal(synth.cancelled, 1, 'the alert was cancelled for the reply');
+    assert.equal(synth.current.text, 'the reply');
+    await speech.speak('tests failed');                                                // a newer alert
+    assert.equal(synth.cancelled, 2, 'the reply was cancelled for the alert');
+    assert.deepEqual(ends, [['reply', 'interrupted']], 'the reply is told it was cut');
+    assert.equal(synth.current.text, 'tests failed');
+  });
+
+  test('available says whether an allowed voice exists, by the same local-only rule as speaking', async () => {
+    const speech = await load(liveSynth({ voices: [voice('cloud', 'en-US', { localService: false })] }));
+    assert.equal(await speech.available(), false);
+    assert.equal(await speech.available({ localOnly: false }), true);
+    const local = await load(liveSynth({ voices: [voice('en', 'en-US')] }));
+    assert.equal(await local.available(), true);
+    const none = await load(undefined, { utterance: null });
+    assert.equal(await none.available(), false);
+  });
+});
