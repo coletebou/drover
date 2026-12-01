@@ -97,3 +97,25 @@ test('fitLines and tailText', () => {
   assert.equal(tailText({ tail: ['new task? /clear to save 12k tokens', '─'.repeat(30), '❯'], status: 'idle' }), 'idle', 'a tail that is the pane\'s furniture says nothing');
   assert.equal(tailText({ tail: ['Done.', '─'.repeat(30), '❯'] }), 'Done.');
 });
+
+test('keyedSlot: the zoomed header\'s controls are built once per tile, not on every board update', async () => {
+  const { keyedSlot } = await import('../ui/wall-model.js');
+  const made = []; const disposed = [];
+  const slot = keyedSlot({ make: (s) => { const v = { for: s.key }; made.push(v); return v; }, dispose: (v) => disposed.push(v), sig: (s) => `${s.key}|${s.sessionId}|${s.host}` });
+  const a = { key: 'a', sessionId: 's1', host: 'local', lane: 'work' };
+  const first = slot.get(a);
+  for (let i = 0; i < 50; i++) assert.equal(slot.get({ ...a, lane: i % 2 ? 'wait' : 'work', since: i }), first, 'a board update that changes only what the head shows keeps the same controls');
+  assert.equal(made.length, 1);
+  assert.equal(disposed.length, 0);
+  const b = slot.get({ ...a, key: 'b' });
+  assert.notEqual(b, first);
+  assert.deepEqual(disposed, [first], 'the controls of the tile left are released');
+  slot.get({ ...a, key: 'b', sessionId: 's2' });
+  assert.equal(made.length, 3, 'a session or host change under the same tile builds new ones');
+  slot.drop();
+  assert.equal(disposed.length, 3);
+  slot.drop();
+  assert.equal(disposed.length, 3, 'dropping twice releases once');
+  assert.equal(slot.current(), null);
+  assert.equal(slot.get(a) === first, false, 'after a drop the next get builds again');
+});

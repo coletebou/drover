@@ -588,8 +588,36 @@ drover op files.wait '{"host":"box-a","path":"~/runs/status","glob":"WS-*.md","s
   Title, favicon and app badge show the waiting count.
 - Composer: paste, drop or attach files (`uploads.put` writes them to
   `~/.cache/drover/uploads/<session>/` on the session's host, 20 MB cap, and the
-  message names the paths); hold Option+Space to dictate (on-device recognition;
-  the cloud recognizer only when allowed in Settings).
+  message names the paths); dictate with the Dictate button or by holding
+  Option+Space (Alt+Space off a Mac; the composer's placeholder says which).
+  Recognition is on-device when Chrome's language pack is installed; the cloud
+  recognizer (which sends the audio to Google) is used only when the pack is
+  missing and Settings, Dictation allows it. The line under the composer says
+  what dictation will do: it names the engine while listening, and when
+  dictation is off it says why and links to Settings. Errors say what to change
+  (microphone refused, no microphone, cloud service unreachable), and a silence
+  reports that nothing was heard. On a phone-width screen the Dictate button
+  leads the composer's row.
+- Read last reply (Settings, Spoken summaries, "Show Read last reply buttons";
+  `speech.readReplies`, off by default): a button in a session's chat and on a
+  zoomed Wall tile reads the session's last reply aloud, only when pressed,
+  and becomes Stop while it speaks. It uses the alerts' own voice, rate, pitch
+  and Local voices only setting (`ui/speech.js`), so a reply, which can hold
+  private text, never reaches a network voice unless network voices were
+  already allowed for alerts; with no allowed voice the button is disabled and
+  says why, and without speech synthesis it is hidden. What is read is
+  `ui/speakable.js`'s plain-words version of the Markdown: code blocks and
+  tables become "Code block omitted." and "Table omitted.", links read as
+  their text or "link", long paths as their file name, hashes as "an
+  identifier", and HTML, SSML and embedded speech commands are removed (text
+  from a Grok bot or an untrusted page is only ever words). A reply is cut at
+  1,500 characters (about 250 words, a minute and a half), at a sentence end
+  when one is near, and the voice says the rest is on screen; alerts stay at
+  300. One voice speaks at a time and the newest wins: pressing the button
+  replaces an alert being spoken, and an alert replaces a reply (its button
+  comes back). Closing the drawer, opening another session or leaving the zoom
+  stops a reply. The daemon must run this build to accept the new setting
+  (`drover status` says when it needs a restart).
 - Views: Settings, Files (editor over `files.*`, allowlisted to ~/.dotfiles,
   ~/.claude, ~/.codex, ~/code/*/CLAUDE.md and AGENTS.md, secrets refused),
   Manager (OpenClaw console: `openclaw.status/check/sweep/feed`). `w` opens the

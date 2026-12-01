@@ -59,7 +59,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   quietHours: { enabled: false, start: '22:00', end: '07:00', allow: [] },   // allow: categories that still sound
   away: { onlyWhenAway: false, idleSeconds: 60, useIdleDetection: true },
   coalesce: { windowMs: 2500, maxPerMinute: 8 },
-  speech: { voiceURI: '', rate: 1, pitch: 1, localOnly: true },
+  speech: { voiceURI: '', rate: 1, pitch: 1, localOnly: true, readReplies: false },   // readReplies: show the Read last reply buttons (off: never)
   badge: { title: true, favicon: true, app: true },
   mr: { scope: 'mine', authors: [] }, // scope mine|all; authors: Repos author ids that are "mine"
   dictation: { allowCloud: false, lang: 'en-US', autoSend: false },

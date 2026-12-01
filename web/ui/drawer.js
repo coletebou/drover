@@ -21,6 +21,8 @@ import { copyButton, copyText, saveText, canShare, share, fileToBase64 } from '.
 import { openMenu } from './menu.js';
 import { botRoutines, setBotRoutine, testBotRoutine } from './api.js';
 import * as dictation from './dictation.js';
+import { readButton } from './read-button.js';
+import { lastReplyText } from './read-reply.js';
 import { ChatView, atBottom } from './chat.js';
 import { chatItems, mergeTurns, rebase, withReceipts, lastUnreadReply } from './chat-model.js';
 import { answerCard } from './answer.js';
@@ -78,7 +80,7 @@ export class Drawer {
     const same = this.target && this.target.kind === target.kind && this.target.id === target.id && (this.target.host ?? 'local') === (target.host ?? 'local');
     this.#stopTimers();
     if (this.following && !same) { this.ctx.follow(this.following, false).catch(() => {}); this.following = null; }
-    if (!same) { this.dict?.abort(); this.dict = null; this.attachments = []; this.mode = undefined; this.pendingForce = null; this.pushed = false; this.pressedHash = null; this.term = null; }
+    if (!same) { this.ctx.reader?.stop('drawer:'); this.dict?.abort(); this.dict = null; this.attachments = []; this.mode = undefined; this.pendingForce = null; this.pushed = false; this.pressedHash = null; this.term = null; }
     this.target = { host: this.ctx.host(), ...target };
     this.alive = true;
     if (!same) {
@@ -96,7 +98,7 @@ export class Drawer {
     if (!this.target) return;
     if (this.ctx.solo) { window.close(); return; }
     if (this.following) this.ctx.follow(this.following, false).catch(() => {});
-    this.dict?.abort(); this.dict = null;
+    this.ctx.reader?.stop('drawer:'); this.readBtn?.dispose(); this.readBtn = null; this.dict?.abort(); this.dict = null;
     this.#stopTimers(); this.alive = false; this.target = null; this.following = null; this.pushed = false; this.chat = null; this.card.set(null);
     this.stage.classList.remove('drawer-open'); clear(this.el); this.#placeResizer();
     document.dispatchEvent(new CustomEvent('drover:drawer', { detail: null }));
@@ -212,9 +214,13 @@ export class Drawer {
     }
     clear(body);
     const sid = this.sessionIdForChat();
+    // Off unless Settings turns it on; speaks only when pressed (ui/read-reply.js).
+    this.readBtn?.dispose();
+    this.readBtn = this.ctx.reader ? readButton({ ctx: this.ctx, key: () => `drawer:${this.sessionIdForChat()}`, text: () => lastReplyText(this.turns), hasText: () => Boolean(lastReplyText(this.turns)) }) : null;
     const bar = h('div', { class: 'toolbar chat-tools' },
       h('span', { class: 'muted small chat-count' }), h('span', { class: 'spacer' }),
       h('label', { class: 'check small', title: 'Show the turns Claude Code adds for itself: hook output, reminders, queue operations' }, h('input', { type: 'checkbox', checked: this.showMeta ? true : null, onchange: (e) => { this.showMeta = e.target.checked; localStorage.setItem(META_KEY, this.showMeta ? '1' : '0'); this.#updateChat(); } }), 'system turns'),
+      this.readBtn?.el ?? null,
       copyButton(() => transcriptMarkdown(this.target, this.turns, { last: 1 }), 'Copy last reply', { title: 'Copy the last assistant reply' }),
       copyButton(() => transcriptMarkdown(this.target, this.turns), 'Copy all', { title: 'Copy the transcript as Markdown' }),
       btn('Save', (e) => openMenu(e.currentTarget, [
@@ -241,6 +247,7 @@ export class Drawer {
     const items = chatItems(this.turns.slice(-400), { showMeta: this.showMeta });
     const built = this.chat.update(items, { working: this.isWorking(), workingText: 'working', empty: empty('No turns yet') });
     const c = body.querySelector('.chat-count'); if (c) c.textContent = `${plural(items.length, 'item')}, ${plural(this.turns.length, 'turn')}`;
+    this.readBtn?.sync();
     if (keep) body.scrollTop = body.scrollHeight;
     this.ctx.perf?.('drawer.render', performance.now() - t0, built);
   }
@@ -421,6 +428,7 @@ export class Drawer {
     if (this.attachments.some((a) => a.status === 'uploading')) { this.ctx.toast('Waiting for uploads to finish', 'info', 2000); await Promise.all(this.attachments.map((a) => a.promise).filter(Boolean)); }
     const ready = this.attachments.filter((a) => a.status === 'ready');
     if (!text.trim() && !ready.length) return;
+    this.#clearDictNotice();
     const full = ready.length ? `${text.trim()}${text.trim() ? '\n\n' : ''}Attached file${ready.length > 1 ? 's' : ''} on ${this.hostLabel()} (read ${ready.length > 1 ? 'them' : 'it'} with the Read tool):\n${ready.map((a) => `- ${a.path}`).join('\n')}` : text;
     const viaInbox = Boolean(sid) && (t.engine === 'claude' || t.engine === 'codex' || t.engine === 'headless' || t.engine === 'grok' || t.engine === 'hermes') && this.mode !== 'pane';
     let echo = null;
@@ -491,7 +499,7 @@ export class Drawer {
     if (!this.ta) return;
     const st = this.ctx.notifier?.settings?.dictation ?? {};
     const ta = this.ta; const base = ta.value; const sep = base && !/\s$/.test(base) ? ' ' : '';
-    this.dictHold = hold;
+    this.dictHold = hold; this.dictNotice = '';
     try {
       this.dict = await dictation.start({
         lang: st.lang || 'en-US', allowCloud: Boolean(st.allowCloud),
@@ -502,18 +510,43 @@ export class Drawer {
           if (fin && st.autoSend && this.dictHold) { const v = ta.value; ta.value = ''; this.send(v); }
         },
         onError: (m) => this.ctx.toast(m, 'error', 6000),
+        onNoSpeech: () => { const k = dictation.holdShortcut(); this.dictNotice = `No speech was heard. Click Dictate, or hold ${k}, and try again.`; },
         onState: () => this.#drawMic(),
       });
       this.#drawMic();
-    } catch (e) { this.dict = null; this.#drawMic(); this.ctx.toast(e.message, 'error', 7000); }
+    } catch (e) { this.dict = null; this.#refreshDictPlan(); this.#drawMic(); this.ctx.toast(e.message, 'error', 7000); }
   }
   dictateStop() { this.dict?.stop(); }
+  #clearDictNotice() { if (this.dictNotice) { this.dictNotice = ''; this.#drawMic(); } }
+  /** Ask what a start would use now (on-device pack, cloud allowed or not) so the composer can say why dictation is off before it is tried. */
+  #refreshDictPlan() {
+    if (!dictation.supported()) return;
+    const st = this.ctx.notifier?.settings?.dictation ?? {};
+    dictation.plan({ lang: st.lang || 'en-US', allowCloud: Boolean(st.allowCloud) }).then((p) => { this.dictPlan = p; this.#drawMic(); }).catch(() => {});
+  }
   #drawMic() {
     const b = this.el.querySelector('.mic'); if (!b) return;
     const on = Boolean(this.dict);
+    const shortcut = dictation.holdShortcut();
+    const off = !on && Boolean(this.dictPlan) && !this.dictPlan.engine;
     b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    b.setAttribute('aria-disabled', off ? 'true' : 'false');   // still clickable: a click says why
     b.classList.toggle('live', on);
-    b.firstChild.textContent = on ? `Listening${this.dict?.engine === 'cloud' ? ' (cloud)' : ''}` : 'Dictate';
+    b.classList.toggle('unready', off);
+    b.title = dictation.micTitle({ plan: this.dictPlan, shortcut });
+    // The status box is a live region that is always in the page, empty when there is nothing to say (style.css keeps
+    // it out of the layout without hiding it): a region that appears with its text already in it is often not
+    // announced. It is rewritten only when what it says changes, so a redraw does not read the same line again.
+    const box = this.el.querySelector('.dict-status'); if (!box) return;
+    const state = dictation.composerState({ plan: this.dictPlan, listening: on, engine: this.dict?.engine, hold: this.dictHold, shortcut, notice: this.dictNotice });
+    const said = JSON.stringify([state.text, state.level, state.settings]);
+    if (box.dataset.said === said) return;
+    box.dataset.said = said;
+    clear(box);
+    box.className = `dict-status small${state.level ? ` ${state.level}` : ''}`;
+    if (!state.text) return;
+    box.append(state.text);
+    if (state.settings) box.append(' ', h('a', { href: '#/settings', onclick: () => this.close() }, 'Open Settings'));
   }
 
   // ------------------------------------------------------------ mute / pop-out
@@ -584,8 +617,17 @@ export class Drawer {
     box.classList.remove('dialog');
     box.append(...KEYS.map(([k, label]) => btn(label, () => this.keys(k), { cls: 'sm', title: `send ${k} to the pane` })));
   }
+  /** The Dictate button's state follows Settings and the window: a pack installed or cloud allowed elsewhere while this stays open. */
+  #watchDictPlan() {
+    if (this.watchingDict || !dictation.supported() || !this.ctx.notifier?.on) return;
+    this.watchingDict = true;
+    const again = () => { if (this.alive && this.ta && !this.dict) this.#refreshDictPlan(); };
+    this.ctx.notifier.on((kind) => { if (kind === 'settings') again(); });
+    window.addEventListener('focus', again);
+  }
   #renderComposer({ keep } = {}) {
     const foot = this.el.querySelector('.drawer-foot'); if (!foot) return;
+    this.#watchDictPlan();
     const prior = keep ?? this.ta?.value ?? '';
     clear(foot);
     const t = this.target; const sid = this.sessionIdForChat(); const win = this.windowTarget();
@@ -593,9 +635,14 @@ export class Drawer {
     if (!canInbox && !win) { this.ta = null; foot.append(h('div', { class: 'muted small' }, 'Nothing to send to.')); return; }
     if (this.mode === undefined) this.mode = canInbox ? 'inbox' : 'pane';
     if (!canInbox) this.mode = 'pane';
-    const ta = h('textarea', { placeholder: this.mode === 'inbox' ? `Message ${t.name ?? 'this session'}. Enter sends, Shift+Enter for a new line, ↑ for history. Paste or drop files to attach.` : `Text to paste into ${win}. Enter sends.`, rows: 2, 'aria-label': 'Message' });
+    // A keyboard shortcut means nothing on a touch screen or a phone-width window, where the placeholder
+    // has no room for more words: there the Dictate button is the way in.
+    const talkHint = dictation.supported() && !globalThis.matchMedia?.('(pointer: coarse), (max-width: 760px)').matches ? ` Hold ${dictation.holdShortcut()} to dictate.` : '';
+    const ta = h('textarea', { placeholder: (this.mode === 'inbox' ? `Message ${t.name ?? 'this session'}. Enter sends, Shift+Enter for a new line, ↑ for history. Paste or drop files to attach.` : `Text to paste into ${win}. Enter sends.`) + talkHint, rows: 2, 'aria-label': 'Message' });
     ta.value = prior;
     this.ta = ta;
+    // "No speech was heard" is about the last try: typing something is the owner moving on from it.
+    ta.addEventListener('input', () => this.#clearDictNotice());
     ta.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); const v = ta.value; ta.value = ''; this.send(v); }
       else if (e.key === 'ArrowUp' && !ta.value) { this.histIdx = Math.min(this.history.length - 1, this.histIdx + 1); ta.value = this.history[this.histIdx] ?? ''; }
@@ -617,15 +664,19 @@ export class Drawer {
     for (const n of NUDGES) bar.append(btn(n, () => this.send(n), { cls: 'sm quiet', title: `send "${n}"` }));
     bar.append(btn('Attach', () => picker.click(), { cls: 'sm quiet', title: 'Attach files (or paste / drop them into the box)' }));
     if (dictation.supported()) {
-      const mic = btn('Dictate', () => { if (this.dict) this.dictateStop(); else this.dictateStart(); }, { cls: 'sm quiet mic', title: 'Dictate into the message (hold Option+Space to talk)' });
+      const mic = btn('Dictate', () => { if (this.dict) this.dictateStop(); else this.dictateStart(); }, { cls: 'sm quiet mic', title: dictation.micTitle({ plan: this.dictPlan, shortcut: dictation.holdShortcut() }) });
       mic.setAttribute('aria-pressed', 'false');
+      mic.setAttribute('aria-keyshortcuts', 'Alt+Space');
+      mic.setAttribute('aria-describedby', 'dict-status');
       bar.append(mic);
     }
     if (this.pendingForce) bar.append(btn('Force', () => this.force(), { cls: 'sm danger', title: 'A dialog was on screen. Send anyway.' }));
     bar.append(btn('Send', () => { const v = ta.value; ta.value = ''; this.send(v); }, { cls: 'sm primary' }));
-    composer.append(h('div', { class: 'attachments', hidden: true, 'aria-label': 'Attachments' }), ta, bar, picker);
+    composer.append(h('div', { class: 'attachments', hidden: true, 'aria-label': 'Attachments' }), ta, bar);
+    if (dictation.supported()) composer.append(h('div', { class: 'dict-status small', id: 'dict-status', role: 'status', 'aria-live': 'polite' }));
+    composer.append(picker);
     foot.append(composer);
-    this.#renderChips(); this.#drawMic(); this.#renderKeys();
+    this.#renderChips(); this.#drawMic(); this.#renderKeys(); this.#refreshDictPlan();
   }
   async #openTerminal() {
     const win = this.windowTarget(); if (!win) return;

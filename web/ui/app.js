@@ -7,6 +7,9 @@ import './legacy-storage.js';
 import * as api from './api.js';
 import { h, clear, dot, setHomes } from './dom.js';
 import { Drawer } from './drawer.js';
+import { holdShortcut } from './dictation.js';
+import * as speech from './speech.js';
+import { createReader } from './read-reply.js';
 import { Palette } from './palette.js';
 import { Notifier } from './notifier.js';
 import * as badge from './badge.js';
@@ -204,6 +207,8 @@ const drawer = new Drawer($('drawer'), stage, ctx);
 const palette = new Palette(ctx, VIEWS);
 const notifier = new Notifier(ctx);
 ctx.notifier = notifier;
+// One reply is read aloud at a time, through the same speech path as alerts (Settings, Spoken summaries; off by default).
+ctx.reader = createReader({ speech, settings: () => notifier.settings, watch: (fn) => notifier.on((kind) => { if (kind === 'settings') fn(); }) });
 const managerStore = new ManagerStore({ call: (op, args, opts) => api.call(op, args, opts), storage: localStorage, frontHost: () => state.frontHost });
 ctx.manager = new ManagerUI(ctx, managerStore);
 // A handle for debugging from DevTools (no secrets here: the token stays in localStorage).
@@ -555,7 +560,7 @@ const SHORTCUTS = [
   ['Agents', [['j / k', 'next / previous agent (Lanes, List, Windows)'], ['Enter', 'open the drawer for the selected agent']]],
   ['Wall', [['← → ↑ ↓  or  h j k l', 'move the selection'], ['click', 'select; a second click zooms'], ['z', 'zoom the selected tile (Esc to unzoom)'], ['Enter, double-click', 'open the drawer'], ['+ / -', 'denser / larger tiles']]],
   ['Prompts', [['click', 'the whole prompt, verbatim, beside the list'], ['scroll', 'older prompts load at the end']]],
-  ['Drawer', [['r', 'reply (focus the composer)'], ['p', 'pop the drawer out into its own window'], ['Option+Space (hold)', 'dictate while held; release to stop'], ['Enter / Shift+Enter', 'send / new line'], ['↑ / ↓', 'message history'], ['paste, drop', 'attach files (sent to the session as paths)']]],
+  ['Drawer', [['r', 'reply (focus the composer)'], ['p', 'pop the drawer out into its own window'], [`${holdShortcut()} (hold)`, 'dictate while held; release to stop'], ['Enter / Shift+Enter', 'send / new line'], ['↑ / ↓', 'message history'], ['paste, drop', 'attach files (sent to the session as paths)']]],
   ['Files', [['⌘S', 'save'], ['Tab', 'indent']]],
 ];
 let sheet = null;
@@ -571,7 +576,7 @@ function showShortcuts() {
 // ---------------------------------------------------------------- keyboard
 let holdTalk = false;
 document.addEventListener('keydown', (e) => {
-  // Hold Option+Space to dictate into the open drawer's composer (works while typing in it).
+  // Hold Option+Space (Alt+Space off a Mac) to dictate into the open drawer's composer (works while typing in it).
   if (e.altKey && e.code === 'Space' && drawer.isOpen) { e.preventDefault(); if (!e.repeat && !holdTalk) { holdTalk = true; drawer.dictateStart({ hold: true }); } return; }
   const tag = e.target?.tagName;
   const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable;

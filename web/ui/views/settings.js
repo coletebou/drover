@@ -139,27 +139,49 @@ export default {
       const sel = h('select', { 'aria-label': 'Voice', onchange: (e) => set({ speech: { voiceURI: e.target.value } }) }, h('option', { value: '' }, 'default voice'));
       speech.voices({ localOnly: sp.localOnly }).then((vs) => { voices = vs; for (const v of vs) sel.append(h('option', { value: v.voiceURI, selected: v.voiceURI === sp.voiceURI ? true : null }, `${v.name} (${v.lang})${v.localService ? '' : ', network'}`)); if (!vs.length) sel.append(h('option', { disabled: true }, 'no local voices')); });
       const rate = h('input', { type: 'range', min: 0.5, max: 2, step: 0.1, value: sp.rate, 'aria-label': 'Speech rate', onchange: (e) => set({ speech: { rate: Number(e.target.value) } }) });
+      const noVoices = h('p', { class: 'muted small', hidden: true, role: 'status' });
+      speech.voices({ localOnly: sp.localOnly }).then((vs) => {
+        if (vs.length) return;
+        noVoices.hidden = false;
+        noVoices.textContent = sp.localOnly
+          ? 'No on-device voice is installed here, so spoken summaries stay silent. Install a system voice, or turn off Local voices only to let this browser use a network voice (the summary text then leaves this device).'
+          : 'This browser lists no voices at all, so spoken summaries stay silent.';
+      });
       return section('Spoken summaries', 'Categories with Speak on read a one-line summary aloud. Local voices only keeps the text on this machine.',
-        speech.supported() ? h('div', { class: 'toolbar' }, field('voice', sel), field('rate', rate), toggle('Local voices only', sp.localOnly, (v) => set({ speech: { localOnly: v } })),
-          btn('Say something', () => speech.speak('build agent finished: all tests pass.', N.settings.speech).then((ok) => { if (!ok) ctx.toast('No allowed voice on this machine', 'error'); }), { cls: 'sm' })) : h('p', { class: 'muted small' }, 'This browser has no speech synthesis.'));
+        speech.supported() ? h('div', null, h('div', { class: 'toolbar' }, field('voice', sel), field('rate', rate), toggle('Local voices only', sp.localOnly, (v) => set({ speech: { localOnly: v } })),
+          btn('Say something', () => speech.speak('build agent finished: all tests pass.', N.settings.speech).then((ok) => { if (!ok) ctx.toast('No allowed voice on this machine', 'error'); }), { cls: 'sm' })), noVoices,
+        h('div', { class: 'toolbar' }, toggle('Show Read last reply buttons', Boolean(sp.readReplies), (v) => set({ speech: { readReplies: v } }), { hint: 'Off by default. Adds a button to a session\'s chat and to a zoomed Wall tile that reads its last reply aloud when you press it. It never speaks by itself. A spoken alert still replaces a reply being read.' })),
+        h('p', { class: 'muted small' }, 'Read last reply uses the voice, rate and Local voices only setting above, the same as alerts. A reply can hold private text: with Local voices only on, it is read by a voice on this machine and is never sent to a network voice. Code blocks, tables, links and long paths are skipped, and a long reply is read up to about 1,500 characters; press the button again to stop.')) : h('p', { class: 'muted small' }, 'This browser has no speech synthesis.'));
     }
 
     function dictationCard(S) {
       const d = S.dictation ?? DEFAULT_SETTINGS.dictation;
-      const status = h('div', { class: 'notice', hidden: true });
+      const shortcut = dictation.holdShortcut();
+      const status = h('div', { class: 'notice', hidden: true, role: 'status' });
       const lang = h('input', { value: d.lang, size: 8, 'aria-label': 'Language', onchange: (e) => set({ dictation: { lang: e.target.value.trim() || 'en-US' } }) });
       const actions = h('span', { class: 'toolbar', style: { margin: 0 } });
       if (dictation.supported()) {
         dictation.plan({ lang: d.lang, allowCloud: d.allowCloud }).then((p) => {
           status.hidden = false; status.className = `notice ${p.engine === 'on-device' ? 'ok' : p.engine === 'cloud' ? '' : 'error'}`;
-          clear(status); status.append(h('b', null, p.engine === 'on-device' ? 'On-device. ' : p.engine === 'cloud' ? 'Cloud. ' : 'Off. '), p.reason, ` (on-device status: ${p.status})`);
-          if (p.status === 'downloadable') actions.append(btn(`Install the ${d.lang} on-device pack`, async () => { try { const ok = await dictation.installOnDevice(d.lang); ctx.toast(ok ? 'Language pack installed' : 'Chrome did not install the pack', ok ? 'ok' : 'error'); } catch (e) { ctx.toast(e.message, 'error'); } render(); }, { cls: 'sm primary' }));
+          clear(status); status.append(h('b', null, p.engine === 'on-device' ? 'On-device. ' : p.engine === 'cloud' ? 'Cloud. ' : 'Off. '), p.reason, p.engine === 'cloud' ? ` (${dictation.statusWords(p.status)})` : '');
+          if (p.status === 'downloadable') {
+            const install = btn(`Install the ${d.lang} on-device pack`, async () => {
+              install.disabled = true; install.textContent = 'Installing, this can take a minute…';
+              try { const ok = await dictation.installOnDevice(d.lang); ctx.toast(ok ? 'Language pack installed' : 'Chrome did not install the pack', ok ? 'ok' : 'error'); } catch (e) { ctx.toast(e.message, 'error'); }
+              render();
+            }, { cls: 'sm primary', title: 'Chrome downloads the speech pack for this language once; recognition then runs on this device' });
+            actions.append(install);
+          }
+          if (p.status === 'downloading') actions.append(btn('Check again', () => render(), { cls: 'sm', title: 'Ask the browser whether the pack has finished downloading' }));
         });
-      } else { status.hidden = false; status.className = 'notice error'; status.textContent = 'This browser has no Web Speech recognition.'; }
-      return section('Dictation', 'The composer\'s Dictate button, or hold Option+Space while a drawer is open. On-device recognition keeps audio on this Mac; the cloud recognizer sends it to Google and is off unless you allow it.',
+      } else {
+        status.hidden = false; status.className = 'notice error';
+        status.textContent = 'This browser has no Web Speech recognition, so the composer shows no Dictate button here. Chrome 139 or later can recognize speech on this device.';
+      }
+      return section('Dictation', `The composer's Dictate button, or hold ${shortcut} while a drawer is open. With the on-device language pack installed, your voice is recognized on this device and the audio goes nowhere else. Without the pack, Chrome can send the audio to Google's cloud recognizer; that stays off unless you turn it on below, and it is only used when the on-device pack is not available.`,
         status,
-        h('div', { class: 'toolbar' }, field('language', lang), toggle('Allow cloud recognition (sends audio to Google)', d.allowCloud, (v) => set({ dictation: { allowCloud: v } })),
-          toggle('Send when I let go of Option+Space', d.autoSend, (v) => set({ dictation: { autoSend: v } })), actions));
+        h('div', { class: 'toolbar' }, field('language', lang), toggle('Allow cloud recognition (sends audio to Google)', d.allowCloud, (v) => set({ dictation: { allowCloud: v } }), { hint: 'Off by default. Only used when the on-device pack is missing; Chrome then sends what you say to Google to be transcribed.' }),
+          toggle(`Send when I let go of ${shortcut}`, d.autoSend, (v) => set({ dictation: { autoSend: v } }), { hint: 'Only for the held shortcut: letting go sends the message. The Dictate button never sends by itself.' }), actions));
     }
 
     function mrCard(S) {
