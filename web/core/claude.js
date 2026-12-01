@@ -201,6 +201,29 @@ export function peerEnvelope(body, { fromName = 'drover', fromMode } = {}) {
   const safe = String(body).replace(new RegExp(`<(?!\\\\)(?=/${PEER_TAG}(?:[^A-Za-z0-9_-]|$))`, 'giu'), '<\\');
   return `<${PEER_TAG}${attrs.length ? ' ' + attrs.join(' ') : ''}>\n${safe}\n</${PEER_TAG}>`;
 }
+
+/**
+ * Claude Code's inbox drops a message whose content equals one the same sending process delivered a moment ago,
+ * and still closes the socket cleanly, so the send looks delivered. Measured on 2.1.333 with one process sending
+ * the same text: the repeats 14 s and 28 s after the first never reached the session and the one at 42 s did,
+ * while four separate processes sending it 14 s apart all got through. An extra field on the frame (uuid, id)
+ * changes nothing. The daemon is one process for every caller, so a second "yes" or "continue" inside that
+ * window was lost. Trailing spaces make the content differ and read the same, so a repeat gets as many as it
+ * takes to be new for this socket. The window is four times the measured one: a needless space costs nothing.
+ */
+export const REPEAT_WINDOW_MS = 120_000;
+const sentLately = new Map(); // socket path -> Map(envelope content -> sent at)
+function reserveDistinct(socket, body, envelope, now) {
+  let sent = sentLately.get(socket);
+  if (!sent) sentLately.set(socket, sent = new Map());
+  for (const [content, at] of sent) if (now - at >= REPEAT_WINDOW_MS) sent.delete(content);
+  let pad = 0;
+  let content = envelope(body);
+  while (sent.has(content)) content = envelope(body + ' '.repeat(++pad));
+  // Reserved before the write, so two identical sends racing each other do not both go out unpadded.
+  sent.set(content, now);
+  return { content, pad, release: () => { sent.delete(content); if (!sent.size) sentLately.delete(socket); } };
+}
 /** Claude's class rule: bypassPermissions, or plan mode with bypass available. */
 export function modeClass(permissionMode, { bypassAvailable = false } = {}) {
   if (!permissionMode) return undefined;
@@ -243,14 +266,15 @@ export async function sessionModeClass(session) {
  * Deliver a user message into a live interactive session through its inbox.
  * Resolves after the frames are flushed and the socket closes cleanly.
  */
-export async function sendToSession(session, text, { timeoutMs = 5000, fromName = 'drover' } = {}) {
+export async function sendToSession(session, text, { timeoutMs = 5000, fromName = 'drover', now = Date.now } = {}) {
   if (!session?.socket) throw new Error('session has no messaging socket (headless or old version)');
   if (!session.alive) throw new Error('session process is not alive');
   if (typeof text !== 'string' || !text.trim()) throw new Error('empty message');
   const token = await readPeerToken(session.pid, session.socket);
   const { mode: targetMode, cls } = await sessionModeClass(session);
   // Only declare "bypass"; a prompting target accepts an undeclared sender.
-  const content = peerEnvelope(text, { fromName, fromMode: cls === 'bypass' ? 'bypass' : undefined });
+  const { content, pad, release } = reserveDistinct(session.socket, text,
+    (body) => peerEnvelope(body, { fromName, fromMode: cls === 'bypass' ? 'bypass' : undefined }), now());
   const frames = [];
   if (token) frames.push(JSON.stringify({ type: 'auth', token }));
   frames.push(JSON.stringify({ type: 'user', message: { role: 'user', content } }));
@@ -263,8 +287,9 @@ export async function sendToSession(session, text, { timeoutMs = 5000, fromName 
     sock.on('data', (d) => { replied += d; });
     sock.on('error', (e) => { clearTimeout(timer); reject(e); });
     sock.on('close', () => { clearTimeout(timer); resolve(replied); });
-  });
-  return { ok: true, authed: Boolean(token), targetMode, declaredMode: cls === 'bypass' ? 'bypass' : null, queuedBehindTurn: session.status === 'busy' };
+  }).catch((e) => { release(); throw e; });   // nothing reached the inbox: the next send of this text needs no padding
+  return { ok: true, authed: Boolean(token), targetMode, declaredMode: cls === 'bypass' ? 'bypass' : null, queuedBehindTurn: session.status === 'busy',
+    ...(pad ? { repeatPadded: pad } : {}) };
 }
 
 /**
