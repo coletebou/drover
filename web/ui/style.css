@@ -546,6 +546,8 @@ input[type=checkbox] { accent-color: var(--ink-2); width: 16px; height: 16px; }
 .btn.mic.live::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--brick); animation: pulse 1.2s ease-in-out infinite; }
 .btn.mic.unready { opacity: .65; }
 .dict-status { color: var(--ink-3); }
+/* Empty, it takes no room but stays in the accessibility tree (display:none would stop it announcing the next line). */
+.dict-status:empty { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .dict-status.live { color: var(--brick); }
 .dict-status.warn { color: var(--amber); }
 .dict-status a { color: var(--steel); }
