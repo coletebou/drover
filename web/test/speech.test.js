@@ -220,6 +220,25 @@ describe('speech: replies (a longer text, with a way to stop and to know it ende
     assert.deepEqual(ends, ['end', 'interrupted']);
   });
 
+  test('the utterance being spoken is held until it ends or fails, so the browser cannot drop its end event', async () => {
+    const synth = liveSynth({ voices: [voice('en', 'en-US')] });
+    const speech = await load(synth);
+    assert.equal(speech.inFlight(), null);
+    await speech.speak('one', { onEnd() {} });
+    assert.equal(speech.inFlight(), synth.spoken[0]);
+    synth.finish();
+    assert.equal(speech.inFlight(), null, 'released at the normal end');
+    await speech.speak('two');                                                       // an alert: no onEnd, still held
+    assert.equal(speech.inFlight(), synth.spoken[1]);
+    synth.cancel();
+    assert.equal(speech.inFlight(), null, 'released at an error');
+    await speech.speak('three');
+    await speech.speak('four');
+    assert.equal(speech.inFlight(), synth.spoken[3], 'a newer line is the one held; the older one ending late does not release it');
+    synth.spoken[2].onend?.({});
+    assert.equal(speech.inFlight(), synth.spoken[3]);
+  });
+
   test('stop cancels what is speaking, and is harmless when nothing is or the browser cannot speak', async () => {
     const synth = liveSynth({ voices: [voice('en', 'en-US')] });
     const speech = await load(synth);

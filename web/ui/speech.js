@@ -3,6 +3,12 @@
 // text is sent to a cloud voice.
 const synth = globalThis.speechSynthesis ?? null;
 
+// The utterance being spoken. Chrome can drop the end and error events of an utterance that nothing refers to, which
+// would leave a "Stop reading" control showing for a reply that has finished, so it is held until it ends or fails.
+let held = null;
+/** The utterance being spoken now, or null (exported so a test can see that it is held). */
+export function inFlight() { return held; }
+
 export function supported() { return Boolean(synth && globalThis.SpeechSynthesisUtterance); }
 
 /** Voices, waiting briefly for Chrome to load them. */
@@ -41,7 +47,9 @@ export async function speak(text, { voiceURI = '', rate = 1, pitch = 1, localOnl
   const cap = Number.isFinite(maxChars) && maxChars > 0 ? Math.floor(maxChars) : 300;
   const u = new SpeechSynthesisUtterance(String(text).slice(0, cap));
   u.voice = v; u.lang = v.lang; u.rate = rate; u.pitch = pitch;
-  if (typeof onEnd === 'function') { u.onend = () => onEnd('end'); u.onerror = (e) => onEnd(e?.error ?? 'error'); }
+  const done = (why) => { if (held === u) held = null; if (typeof onEnd === 'function') onEnd(why); };
+  u.onend = () => done('end'); u.onerror = (e) => done(e?.error ?? 'error');
+  held = u;
   synth.speak(u);
   return true;
 }
