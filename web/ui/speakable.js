@@ -43,6 +43,15 @@ function pathBase(tok) {
 /** Does this line start a Markdown table (a header row with pipes followed by a separator row)? */
 const startsTable = (line, next) => line.includes('|') && next !== undefined && next.includes('-') && TABLE_SEP.test(next) && next.includes('|');
 
+/**
+ * The last step of every block, after everything that rewrites text, so nothing earlier can rebuild what it
+ * removes: an embedded speech command ("[[slnc 5000]]", also whole when emphasis marks or a code span had split
+ * its brackets), then any double bracket left, then any angle bracket.
+ */
+function lastStep(t) {
+  return t.replace(/\[\[[^\]\n]*\]\]/g, ' ').replace(/\[\[|\]\]/g, ' ').replace(/[<>]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
 /** Turn one block of inline Markdown into plain words, counting what was replaced. */
 function inline(text, omitted) {
   let t = text;
@@ -69,7 +78,7 @@ function inline(text, omitted) {
     return `${m[1]}${base}${m[3]}`;
   }).join('');
   t = t.replace(LONG_ID, 'an identifier');
-  return t.replace(/\s+/g, ' ').trim();
+  return lastStep(t);
 }
 
 /** The cut: at a sentence end when one is in reach, else at a word. */
@@ -125,7 +134,7 @@ export function speakable(markdown, { cap = REPLY_CAP } = {}) {
     if (!words) continue;
     parts.push(/[.!?:;,]["')\]]?$/.test(words) ? words : `${words}.`);
   }
-  const all = parts.join(' ');
+  const all = lastStep(parts.join(' '));
   if (all.length <= cap) return { text: all, truncated: false, omitted };
   return { text: `${cut(all, cap)} ${TRUNCATION_NOTE}`, truncated: true, omitted };
 }

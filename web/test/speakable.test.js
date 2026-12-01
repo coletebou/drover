@@ -170,3 +170,39 @@ describe('speakable: the length cap', () => {
     assert.equal(r.truncated, true);
   });
 });
+
+describe('speakable: an earlier step cannot rebuild an embedded speech command', () => {
+  // Emphasis marks, code spans and the snake_case rule run after the speech command strip; each used to be able to
+  // glue two brackets back together. The strip is now the last step, so none of them can.
+  const NOT_A_COMMAND = /\[\[|\]\]|[<>]/;
+
+  test('brackets joined by an emphasis, underscore, strike or code mark are not left as a command', () => {
+    for (const bad of ['[*[slnc 5000]*]', '[_[slnc 5000]_]', '[~~[~~slnc 5000]]', '`[``[slnc 5000]]`', '[**[volm 0.0]**]', '[[*[rate 900]*]]', '[`[`slnc 5]]', '[***[slnc 9]***]']) {
+      assert.doesNotMatch(say(bad), NOT_A_COMMAND, `${JSON.stringify(bad)} became ${JSON.stringify(say(bad))}`);
+    }
+    assert.doesNotMatch(say('a [*[slnc 5000]*] b'), /slnc/, 'the rebuilt command is dropped with its arguments, not read out');
+  });
+
+  test('a link or an HTML tag that comes apart into brackets or angle marks leaves none', () => {
+    for (const bad of ['[[a](x)[slnc 5000]]', '<<b>speak>', '<sp<b></b>eak>', '[[[slnc 5000]]]', ']][[', '[ [slnc 1] ]']) {
+      assert.doesNotMatch(say(bad), NOT_A_COMMAND, `${JSON.stringify(bad)} became ${JSON.stringify(say(bad))}`);
+    }
+  });
+
+  test('whatever text is given, no double square bracket or angle bracket comes out (random strings of the marks that matter)', () => {
+    const alphabet = ['[', ']', '*', '_', '~', '`', '<', '>', '(', ')', ' ', 'a', 's', '\n', '#', '!', '-', '|'];
+    let seed = 20261201;                                                             // a fixed seed: a failure reproduces
+    const next = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 2 ** 32; };
+    for (let i = 0; i < 4000; i++) {
+      const len = 1 + Math.floor(next() * 40);
+      let s = '';
+      for (let j = 0; j < len; j++) s += alphabet[Math.floor(next() * alphabet.length)];
+      const out = say(s);
+      assert.doesNotMatch(out, NOT_A_COMMAND, `${JSON.stringify(s)} became ${JSON.stringify(out)}`);
+    }
+  });
+
+  test('every spelling of a command found in ordinary text is still removed as before', () => {
+    assert.equal(say('Before [[slnc 5000]] after [[rate 900]]done.'), 'Before after done.');
+  });
+});
