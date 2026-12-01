@@ -16,7 +16,7 @@ import { parseAnsi } from '../ansi.js';
 import { paneContent, keepsShape, hangingIndent, lastText } from '../pane-content.js';
 import { renderMarkdown } from '../markdown.js';
 import { readButton } from '../read-button.js';
-import { wallTiles, densityGrid, capturePlan, moveIndex, runStyle, fitLines, tailText, stateWord, repliesDue, replyText, SCOPES, DENSITY_MIN, DENSITY_MAX } from '../wall-model.js';
+import { wallTiles, densityGrid, capturePlan, moveIndex, runStyle, fitLines, tailText, stateWord, repliesDue, replyText, keyedSlot, SCOPES, DENSITY_MIN, DENSITY_MAX } from '../wall-model.js';
 
 const DENSITY_KEY = 'drover.wall.density', SCOPE_KEY = 'drover.wall.scope';
 const REFRESH_MS = 2000, ZOOM_MS = 1000, LINES = 60, ZOOM_LINES = 200, OLD_DAEMON_PANES = 8;
@@ -208,7 +208,7 @@ export default {
     const zHead = h('div', { class: 'wall-zoom-head' });
     zoomEl.append(zHead, zScreen);
     function zoom(key) { zoomed = key; select(key); zoomEl.hidden = false; grid.hidden = true; root.classList.add('wall-zoomed'); paintZoomHead(); paintZoom(); refreshSoon(0); }
-    function unzoom() { const k = zoomed; ctx.reader?.stop('wall:'); zoomed = null; zoomEl.hidden = true; grid.hidden = false; root.classList.remove('wall-zoomed'); if (k) nodes.get(k)?.el.focus({ preventScroll: false }); refreshSoon(0); }
+    function unzoom() { const k = zoomed; ctx.reader?.stop('wall:'); zoomBar.drop(); zoomed = null; zoomEl.hidden = true; grid.hidden = false; root.classList.remove('wall-zoomed'); if (k) nodes.get(k)?.el.focus({ preventScroll: false }); refreshSoon(0); }
     /** Read last reply for the zoomed tile: off unless Settings turns it on. The reply is asked for when it is pressed (sessions.lastReply), so a tile with a pane reads too. */
     function readTile(s) {
       if (!ctx.reader || s.kind === 'window' || !(s.sessionId ?? s.id)) return null;
@@ -218,18 +218,35 @@ export default {
           try { const r = await ctx.callQuiet('sessions.lastReply', { id: s.sessionId ?? s.id }, { host: s.host ?? 'local' }); if (r?.text?.trim()) return r.text; } catch { /* the reply already on the tile will do */ }
           return replies.get(s.key)?.text ?? '';
         },
-      }).el;
+      });
     }
+    // The zoomed header's controls, built once per zoomed tile (and session, host): the board updates every few
+    // seconds and a rebuilt button loses keyboard focus, and a rebuilt Read last reply button would leave its
+    // subscriptions behind. Only the descriptive part of the header (lane, name, host, tmux) is repainted.
+    const zoomBar = keyedSlot({
+      sig: (s) => JSON.stringify([s.key, s.sessionId ?? s.id, s.host, s.kind]),
+      make: (s) => {
+        const read = readTile(s);
+        const open = h('button', { class: 'btn sm', type: 'button', onclick: () => openKey(s.key) }, 'Open', h('kbd', null, 'enter'));
+        const back = h('button', { class: 'btn sm quiet', type: 'button', onclick: () => unzoom() }, 'Back to the wall', h('kbd', null, 'esc'));
+        return { read, nodes: [read?.el, open, back].filter(Boolean) };
+      },
+      dispose: (bar) => bar.read?.dispose(),
+    });
+    let zoomInfoSig = null;
     function paintZoomHead() {
       const s = tiles.find((x) => x.key === zoomed); if (!s) return;
       const [color, label] = LANE[s.lane] ?? ['', ''];
       zoomEl.className = `wall-zoom lane-${s.lane ?? 'idle'}`;
-      clear(zHead);
-      append(zHead, [h('span', { class: `dot ${color === 'amber' ? 'wait' : color === 'steel' ? 'busy' : 'idle'}`, 'aria-hidden': 'true' }), h('strong', null, s.name), h('span', { class: 'muted small' }, [label, s.host !== 'local' ? s.host : null, s.tmux].filter(Boolean).join('  ')),
-        h('span', { class: 'spacer' }),
-        readTile(s),
-        h('button', { class: 'btn sm', type: 'button', onclick: () => openKey(s.key) }, 'Open', h('kbd', null, 'enter')),
-        h('button', { class: 'btn sm quiet', type: 'button', onclick: () => unzoom() }, 'Back to the wall', h('kbd', null, 'esc'))]);
+      const bar = zoomBar.get(s);
+      const sig = JSON.stringify([s.key, s.lane, s.name, s.host, s.tmux]);
+      if (sig !== zoomInfoSig || bar.nodes.some((n) => n.parentNode !== zHead)) {
+        zoomInfoSig = sig;
+        for (const c of [...zHead.childNodes]) if (!bar.nodes.includes(c)) c.remove();
+        zHead.prepend(...[h('span', { class: `dot ${color === 'amber' ? 'wait' : color === 'steel' ? 'busy' : 'idle'}`, 'aria-hidden': 'true' }), h('strong', null, s.name), h('span', { class: 'muted small' }, [label, s.host !== 'local' ? s.host : null, s.tmux].filter(Boolean).join('  ')),
+          h('span', { class: 'spacer' })]);
+        for (const n of bar.nodes) if (n.parentNode !== zHead) zHead.append(n);
+      }
     }
     function paintZoom() {
       const s = tiles.find((x) => x.key === zoomed); if (!s) return;
@@ -317,7 +334,7 @@ export default {
     refreshSoon(0);
 
     return {
-      destroy() { alive = false; ctx.reader?.stop('wall:'); clearTimeout(timer); clearTimeout(clickTimer); io.disconnect(); ro.disconnect(); offBoard(); offSel(); document.removeEventListener('visibilitychange', onVis); },
+      destroy() { alive = false; ctx.reader?.stop('wall:'); zoomBar.drop(); clearTimeout(timer); clearTimeout(clickTimer); io.disconnect(); ro.disconnect(); offBoard(); offSel(); document.removeEventListener('visibilitychange', onVis); },
       search(v) { q = v; render(); refreshSoon(80); },
       key(e) {
         const k = e.key;

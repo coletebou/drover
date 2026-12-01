@@ -98,7 +98,7 @@ export class Drawer {
     if (!this.target) return;
     if (this.ctx.solo) { window.close(); return; }
     if (this.following) this.ctx.follow(this.following, false).catch(() => {});
-    this.ctx.reader?.stop('drawer:'); this.dict?.abort(); this.dict = null;
+    this.ctx.reader?.stop('drawer:'); this.readBtn?.dispose(); this.readBtn = null; this.dict?.abort(); this.dict = null;
     this.#stopTimers(); this.alive = false; this.target = null; this.following = null; this.pushed = false; this.chat = null; this.card.set(null);
     this.stage.classList.remove('drawer-open'); clear(this.el); this.#placeResizer();
     document.dispatchEvent(new CustomEvent('drover:drawer', { detail: null }));
@@ -215,6 +215,7 @@ export class Drawer {
     clear(body);
     const sid = this.sessionIdForChat();
     // Off unless Settings turns it on; speaks only when pressed (ui/read-reply.js).
+    this.readBtn?.dispose();
     this.readBtn = this.ctx.reader ? readButton({ ctx: this.ctx, key: () => `drawer:${this.sessionIdForChat()}`, text: () => lastReplyText(this.turns), hasText: () => Boolean(lastReplyText(this.turns)) }) : null;
     const bar = h('div', { class: 'toolbar chat-tools' },
       h('span', { class: 'muted small chat-count' }), h('span', { class: 'spacer' }),

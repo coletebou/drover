@@ -21,16 +21,23 @@ async function voiceAvailable(localOnly, { fresh = false } = {}) {
  * A button that reads a reply aloud. ctx: the app context (reader, notifier, toast). key(): which reply this
  * button stands for ('drawer:<session>'), so it shows Stop only while its own reply is read. text(): the Markdown to
  * read, possibly async (it is asked for when the button is pressed). hasText(): whether there is anything to read.
- * Returns { el, sync }; el is hidden unless Settings turns Read last reply on and this browser can speak.
+ * Returns { el, sync, dispose }; el is hidden unless Settings turns Read last reply on and this browser can speak.
+ * A caller that drops the button calls dispose(), which lets go of its reader and settings subscriptions whether or
+ * not it was ever on the page; one seen leaving the page lets go by itself as a backstop.
  */
 export function readButton({ ctx, key, text, hasText = () => true }) {
   const reader = ctx.reader;
   const b = h('button', { class: 'btn sm quiet read-reply', type: 'button', hidden: true }, 'Read last reply');
-  let busy = false; let voice = null; let voiceFor = null; let attached = false;
+  let busy = false; let voice = null; let voiceFor = null; let attached = false; let disposed = false; let lastKey = null;
   const settings = () => ctx.notifier?.settings?.speech ?? {};
   const localOnly = () => settings().localOnly !== false;
   const look = () => ({ enabled: reader.enabled(), supported: speech.supported(), voice: voiceFor === localOnly() ? voice : null, active: reader.isReading(key()), hasText: hasText(), localOnly: localOnly() });
   function sync() {
+    if (disposed) return;
+    // The key follows the session behind the chat: when it changes, the reply this button was reading is no longer its own.
+    const k = key();
+    const was = lastKey; lastKey = k;
+    if (was !== null && was !== k && reader.isReading(was)) reader.stop();
     const lo = localOnly();
     if (reader.enabled() && speech.supported() && voiceFor !== lo) {
       voiceFor = lo;
@@ -61,10 +68,11 @@ export function readButton({ ctx, key, text, hasText = () => true }) {
   });
   // Follow the reader and the settings while this button is on the page; let go of both once it has left it.
   const offs = [];
-  const live = () => { if (b.isConnected) { attached = true; return true; } if (attached) while (offs.length) offs.pop()(); return false; };
+  function dispose() { disposed = true; while (offs.length) offs.pop()(); }
+  const live = () => { if (disposed) return false; if (b.isConnected) { attached = true; return true; } if (attached) dispose(); return false; };
   offs.push(reader.on(() => { if (live()) sync(); }));
   const off = ctx.notifier?.on((kind) => { if (kind === 'settings' && live()) { voiceFor = null; sync(); } });
   if (off) offs.push(off);
   sync();
-  return { el: b, sync };
+  return { el: b, sync, dispose };
 }

@@ -128,3 +128,25 @@ export function fitLines(height, lineHeight) { return Math.max(1, Math.floor((Nu
  * furniture (pane-content.js tailContent: an older daemon's tail is the bottom of the pane), else its question or status.
  */
 export function tailText(s) { const t = tailContent(s?.tail); return t.length ? t.join('\n') : s?.question ?? s?.status ?? ''; }
+
+/**
+ * One value kept per signature: get(item) builds it when the item's signature (sig(item)) is not the one it was
+ * built for, releasing the old one with dispose first, and otherwise returns the same value. The zoomed header uses
+ * it so its buttons are made once per zoomed tile and not on every board update (a rebuilt button loses focus and
+ * a rebuilt Read last reply button leaves its subscriptions behind). drop() releases the value, current() reads it.
+ */
+export function keyedSlot({ make, dispose = () => {}, sig = (item) => item?.key }) {
+  let have = false; let value = null; let was = null;
+  const release = () => { if (have) { const v = value; have = false; value = null; was = null; dispose(v); } };
+  return {
+    get(item) {
+      const next = sig(item);
+      if (have && next === was) return value;
+      release();
+      value = make(item); was = next; have = true;
+      return value;
+    },
+    current: () => (have ? value : null),
+    drop: release,
+  };
+}
