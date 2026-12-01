@@ -13,6 +13,56 @@ const YN = /\(y\/n\)|\[Y\/n\]|\[y\/N\]/i;
 // A multi-select question draws a box per option (core/native.js answerFields): Space ticks the highlighted one.
 const MULTI_SELECT = /^\s*(?:\[[ xX✓✔]?\]|[☐☑☒◯◉●○])/;
 
+// core/tmux.js withoutSidePane, the same text (test/ui-answer-model.test.js compares the two): a screen without the
+// pane Claude Code's fullscreen layout docks on its right, whose lines would otherwise end an option's label, read
+// as options themselves, and move the hash each time the pane redraws.
+const SIDE_RULE = '│';
+const SIDE_MIN_ROWS = 12;    // a docked pane stands on most of the screen; a table's border on a few rows is not one
+const SIDE_MIN_WIDTH = 16;   // columns the pane holds, right of its rule
+const SIDE_DRIFT = 8;        // a wide or zero-width character on a row moves the rule a column or two in the text
+
+/**
+ * A screen without the pane docked on its right: each row the pane stands on is cut at the pane's rule. A screen with
+ * no such pane comes back as it is. Only rows that hold the rule are cut, so a misread (a tall table whose border
+ * stands in one column) costs those rows the cells right of that border and nothing else. Linear in the text.
+ */
+export function withoutSidePane(text) {
+  const s = String(text ?? '');
+  if (!s.includes(SIDE_RULE)) return s;
+  const lines = s.split('\n');
+  if (lines.length < SIDE_MIN_ROWS) return s;
+  let width = 0;
+  for (const l of lines) if (l.length > width) width = l.length;
+  // The pane takes the right of the screen (45% of it at most), and holds some columns of its own.
+  const from = Math.ceil(width / 2), to = width - 1 - SIDE_MIN_WIDTH;
+  if (to < from) return s;
+  // The column the rule stands in on the most rows, and how long those rows are.
+  const rows = new Map();
+  for (const l of lines) for (let i = l.indexOf(SIDE_RULE, from); i >= 0 && i <= to; i = l.indexOf(SIDE_RULE, i + 1)) rows.set(i, (rows.get(i) ?? 0) + 1);
+  let col = -1, most = 0;
+  for (const [i, n] of rows) if (n > most) { col = i; most = n; }
+  if (most < SIDE_MIN_ROWS / 2) return s;
+  const lengths = new Map();
+  for (const l of lines) if (l[col] === SIDE_RULE) lengths.set(l.length, (lengths.get(l.length) ?? 0) + 1);
+  let full = 0, fullRows = 0;
+  for (const [len, n] of lengths) if (n > fullRows) { full = len; fullRows = n; }
+  // Where the rule is on each row: at that column; as far from the row's end as on the other rows (wide characters
+  // left of it, a full-width row from capture-pane -J); or the nearest one within a few columns. -1: not on this row.
+  const at = lines.map((l) => {
+    if (l[col] === SIDE_RULE) return col;
+    const fromEnd = l.length - (full - col);
+    if (fromEnd >= 0 && l[fromEnd] === SIDE_RULE) return fromEnd;
+    let best = -1;
+    for (let i = l.indexOf(SIDE_RULE, Math.max(0, col - SIDE_DRIFT)); i >= 0 && i <= col + SIDE_DRIFT; i = l.indexOf(SIDE_RULE, i + 1)) if (best < 0 || Math.abs(i - col) < Math.abs(best - col)) best = i;
+    return best;
+  });
+  // A pane stands on a run of rows; a rule in that column on a row here and there is something else.
+  let longest = 0;
+  for (let i = 0, run = 0; i < at.length; i++) { run = at[i] >= 0 ? run + 1 : 0; if (run > longest) longest = run; }
+  if (longest < SIDE_MIN_ROWS) return s;
+  return lines.map((l, i) => (at[i] >= 0 ? l.slice(0, at[i]) : l)).join('\n');
+}
+
 /**
  * The keys a dialog takes, in display order: its option digits, y/n only when the screen offers them, Space when its
  * options are boxes to tick, Enter, Esc.
@@ -20,7 +70,7 @@ const MULTI_SELECT = /^\s*(?:\[[ xX✓✔]?\]|[☐☑☒◯◉●○])/;
 export function deriveKeys({ options = [], held = false, screenText = '' } = {}) {
   if (held) return ['Enter', 'Escape'];
   const keys = options.map((o) => String(o.n)).filter((k) => /^[1-9]$/.test(k));
-  const tail = String(screenText).split('\n').slice(-40).join('\n');
+  const tail = withoutSidePane(screenText).split('\n').slice(-40).join('\n');
   if (YN.test(tail) || /\(y\)/i.test(tail)) keys.push('y');
   if (YN.test(tail) || /\(n\)/i.test(tail)) keys.push('n');
   if (options.some((o) => MULTI_SELECT.test(String(o?.label ?? '')))) keys.push('Space');
@@ -184,7 +234,7 @@ export function promptAtBottom(lines) {
  * null. Stricter than core/tmux.js in one way: an idle prompt at the bottom means no dialog (see promptAtBottom).
  */
 export function readScreen(text) {
-  const s = String(text ?? '');
+  const s = withoutSidePane(text);
   if (promptAtBottom(s)) return null;
   const tail = s.split('\n').slice(-40).join('\n');
   const heldOn = /Held message from another session|Another Claude session sent a message/i.test(tail);
@@ -209,7 +259,7 @@ export function readScreen(text) {
 
 /** core/tmux.js screenHash: sha1 of the last 20 non-empty lines, 16 hex chars. */
 export async function screenHash(text) {
-  const lines = String(text ?? '').trimEnd().split('\n').map((l) => l.trimEnd()).filter((l) => l.trim()).slice(-20);
+  const lines = withoutSidePane(text).trimEnd().split('\n').map((l) => l.trimEnd()).filter((l) => l.trim()).slice(-20);
   const buf = await globalThis.crypto.subtle.digest('SHA-1', new TextEncoder().encode(lines.join('\n')));
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('').slice(0, 16);
 }

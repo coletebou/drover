@@ -497,7 +497,7 @@ export const local = {
           // Text in the input box: read again with escapes, only then, to tell typed text from a faint suggestion.
           else if (tmux.inputBox(text)?.text) { const typed = tmux.typedInput(await tmux.capture(w.target, { lines: 40, escapes: true })); if (typed) w.input = typed; }
           // Last meaningful lines of the pane (skip Claude's footer/prompt box), for the board strips.
-          const lines = text.split('\n').map((l) => l.trimEnd()).filter((l) => l.trim()
+          const lines = tmux.withoutSidePane(text).split('\n').map((l) => l.trimEnd()).filter((l) => l.trim()
             && !/^[╭╰│╮╯─\s>›]+$/.test(l)
             && !/\? for shortcuts|bypass permissions on|accept edits on|plan mode on/i.test(l)
             && (l.match(/\|/g) ?? []).length < 3   /* tmux / claude status lines are pipe-separated */

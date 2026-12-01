@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { classifyScreen, dialogSummary, heldMessage, assertTarget, assertName, keyFitsDialog, tmuxArg, listWindows, listPanes, listSessions, SEP, screenHash, capture, captureMany, stripAnsi, CAPTURE_MANY_MAX } from '../core/tmux.js';
 import { hasTmux, startPrivateTmux } from './private-tmux.js';
+import { withoutSidePane, inputBox as boxOf, answer as answerDialog } from '../core/tmux.js';
+import { WIDTH, PANE, PANE_LATER, DIALOG, dialogScreen, dialogAlone, idleScreen } from './docked-screen.js';
 
 test('assertTarget accepts tmux target forms and rejects shell-ish input', () => {
   for (const ok of ['agents:30', 'agents:@68.%73', 'films:1', '=main:2', '%5', 'fleet-channel-merge:1']) assert.equal(assertTarget(ok), ok);
@@ -236,5 +238,103 @@ describe('real tmux: captureMany captures several panes in one call, a bad targe
     assert.deepEqual(await captureMany([]), []);
     const many = await captureMany(Array.from({ length: CAPTURE_MANY_MAX }, (_, i) => `${SESSION}:${i % 2}`), { lines: 5 });
     assert.equal(many.length, 64); assert.ok(many.every((r) => r.ok));
+  });
+});
+
+describe('a pane docked beside the transcript (Claude Code fullscreen): every reader reads the screen without it', () => {
+  const OPTIONS = [{ n: 1, label: 'Yes', selected: true }, { n: 2, label: "Yes, and don't ask again for npm test commands in this project", selected: false }, { n: 3, label: 'No, and tell Claude what to do differently (esc)', selected: false }];
+
+  test('a dialog beside the pane reads as the dialog alone: its question, its options, the keys it takes', () => {
+    const s = dialogScreen();
+    assert.equal(withoutSidePane(s).split('\n').map((l) => l.trimEnd()).join('\n'), dialogAlone());
+    assert.equal(classifyScreen(s).state, 'dialog');
+    assert.deepEqual(dialogSummary(s), { question: 'Do you want to proceed?', options: OPTIONS });
+    assert.deepEqual(dialogSummary(s), dialogSummary(dialogAlone()));
+    assert.equal(keyFitsDialog(s, 'y').ok, false, 'the (y/n) is another session\'s, on the pane');
+    assert.equal(keyFitsDialog(s, '1').ok, true);
+    assert.equal(heldMessage(s), null);
+  });
+
+  test('the hash is the dialog\'s: the pane redrawing does not move it, another dialog does', () => {
+    assert.equal(screenHash(dialogScreen()), screenHash(dialogAlone()));
+    assert.equal(screenHash(dialogScreen(PANE_LATER)), screenHash(dialogScreen()));
+    assert.notEqual(screenHash(dialogScreen(PANE, DIALOG.map((l) => l.replace('npm test', 'npm run lint')))), screenHash(dialogScreen()));
+  });
+
+  test('the idle screen stays idle whatever the pane says, and what is typed in its input box is read', () => {
+    assert.equal(classifyScreen(idleScreen()).state, 'idle');
+    assert.equal(boxOf(idleScreen())?.text, '');
+    assert.equal(boxOf(idleScreen('ship it'))?.text, 'ship it');
+    assert.equal(heldMessage(idleScreen()), null);
+  });
+
+  test('a screen with no pane docked comes back as it is', () => {
+    const boxed = ['╭──────────────────────────────────────╮', '│ Do you want to proceed?              │', '│ ❯ 1. Yes                             │', '│   2. No                              │', '╰──────────────────────────────────────╯', ' Esc to cancel'].join('\n');
+    const table = Array.from({ length: 6 }, (_, i) => `│ row ${i} ${' '.repeat(60)}│ a value ${' '.repeat(30)}│`).join('\n');
+    for (const s of ['', 'plain text\nno rule at all', dialogAlone(), boxed, table, `${table}\n${dialogAlone()}`, '│'.repeat(40), `${'│\n'.repeat(30)}${dialogAlone()}`]) assert.equal(withoutSidePane(s), s, JSON.stringify(s.slice(0, 30)));
+    assert.equal(withoutSidePane(null), '');
+    assert.equal(withoutSidePane(undefined), '');
+  });
+
+  test('a tall table is not a docked pane: only its own rows lose the cells right of its border, and a dialog under it is read whole', () => {
+    const table = Array.from({ length: 14 }, (_, i) => `│ row ${String(i).padEnd(2)} ${' '.repeat(60)}│ a value ${' '.repeat(30)}│`);
+    const s = [...table, ...DIALOG].join('\n');
+    assert.equal(classifyScreen(s).state, 'dialog');
+    assert.deepEqual(dialogSummary(s), dialogSummary(DIALOG.join('\n')));
+    assert.deepEqual(withoutSidePane(s).split('\n').slice(14), DIALOG, 'rows without the rule are not touched');
+  });
+
+  test('wide characters left of the rule, and rows whose trailing blanks were trimmed', () => {
+    const wide = DIALOG.map((l) => l.replace('   Run the unit tests', '   単体テストを実行する').replace('1. Yes', '1. はい'));
+    const s = dialogScreen(PANE, wide);
+    assert.ok(new Set(s.split('\n').map((l) => l.indexOf('│'))).size > 1, 'the rule is not in one column of the text');
+    assert.deepEqual(dialogSummary(s), dialogSummary(dialogAlone(wide)));
+    assert.equal(dialogSummary(s).options[0].label, 'はい');
+    assert.equal(screenHash(s), screenHash(dialogAlone(wide)));
+    const trimmed = dialogScreen().split('\n').map((l) => l.trimEnd()).join('\n');
+    assert.deepEqual(dialogSummary(trimmed), dialogSummary(dialogAlone()));
+    assert.equal(screenHash(trimmed), screenHash(dialogAlone()));
+  });
+
+  test('reading stays linear: a long line of rules, thousands of rows', () => {
+    const t0 = Date.now();
+    assert.deepEqual(dialogSummary(`${'│'.repeat(200_000)}\n${dialogAlone()}`).options.map((o) => o.n), [1, 2, 3]);
+    const tall = Array.from({ length: 300 }, () => dialogScreen()).join('\n');
+    assert.equal(classifyScreen(tall).state, 'dialog');
+    assert.equal(screenHash(tall), screenHash(Array.from({ length: 300 }, () => dialogAlone()).join('\n')), 'as the same rows with no pane');
+    assert.ok(Date.now() - t0 < 1500, `took ${Date.now() - t0} ms`);
+  });
+});
+
+describe('real tmux: a dialog beside a docked pane is read and answered as that dialog, though the pane redrew', { skip: hasTmux ? false : 'tmux is not installed here' }, () => {
+  const SESSION = 'drover-side';
+  let server;
+  const draws = (text) => ['sh', '-c', `printf '%s' '${text.replace(/'/g, "'\\''")}'; exec sleep 3600`];
+  const shows = async (target, text) => { for (let i = 0; i < 100; i++) { if ((await capture(target, { lines: 60 }).catch(() => '')).includes(text)) return true; await new Promise((r) => setTimeout(r, 50)); } return false; };
+  before(async () => {
+    // Window 0 draws the screen as it was read, window 1 the same dialog a minute on: the pane beside it has redrawn.
+    server = await startPrivateTmux({ prefix: 'drover-side-', session: SESSION, sessionArgs: ['-x', String(WIDTH), '-y', String(PANE.length + 2)], cmd: draws(dialogScreen()), restoreEnv: true });
+    const r = server.tmux(['new-window', '-d', '-t', SESSION, ...draws(dialogScreen(PANE_LATER))]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(await shows(`${SESSION}:0`, 'Tell the reviewer first') && await shows(`${SESSION}:1`, 'Tell nobody'), 'both panes drew');
+  });
+  after(async () => { await server?.stop(); });
+
+  test('the capture is cut at the rule: the dialog\'s own question and options, one hash for both drawings, and the key lands', async () => {
+    const read = await capture(`${SESSION}:0`, { lines: 60 }), later = await capture(`${SESSION}:1`, { lines: 60 });
+    assert.notEqual(read, later, 'the two screens differ, on the pane');
+    assert.equal(classifyScreen(read).state, 'dialog');
+    assert.deepEqual(dialogSummary(read), dialogSummary(dialogAlone()));
+    assert.equal(screenHash(read), screenHash(dialogAlone()));
+    assert.equal(screenHash(later), screenHash(read));
+    const [tile] = await captureMany([`${SESSION}:1`], { lines: 60 });
+    assert.equal(tile.hash, screenHash(read));
+    assert.ok(tile.text.includes('BOARD'), 'the Wall still shows the whole screen, pane and all');
+    const pressed = await answerDialog(`${SESSION}:1`, '1', { expect: screenHash(read) });
+    assert.equal(pressed.ok, true, JSON.stringify(pressed).slice(0, 300));
+    assert.deepEqual(pressed.dialog, dialogSummary(dialogAlone()));
+    const refused = await answerDialog(`${SESSION}:1`, '1', { expect: 'another-screen' });
+    assert.equal(refused.refused, true);
+    assert.ok(!refused.preview.includes('BOARD'), 'the screen a refusal carries is the transcript\'s side');
   });
 });

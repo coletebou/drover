@@ -122,7 +122,10 @@ Details as built by core (these refine the bullets above; DroverKit models and `
 - `tmux.captureMany {host?, targets[<=64], lines? (60), escapes? (true)}` -> `{captures[{target, ok, text?, hash?, screen?,
   error?}]}`, in the order given; one bad or gone target is an `ok:false` row, never a failed call. With escapes, `text`
   keeps SGR colour escapes: parse them (the web UI's `ui/ansi.js`), never write them to a terminal or the DOM raw.
-  `hash` is what `sessions.answer`/`tmux.answer` take as `expect`. Ask each host once per refresh.
+  `hash` is what `sessions.answer`/`tmux.answer` take as `expect`. Ask each host once per refresh. `text` is the whole
+  screen; `hash`, `screen` and every `dialog` the daemon sends are read without a pane docked on the screen's right
+  (Claude Code's fullscreen layout: `core/tmux.js` `withoutSidePane`), so a client that reads `text` itself cuts it
+  the same way before it looks for a dialog or hashes it.
 
 ## Grok bot read receipts (added 2026-10-27)
 - A Grok bot's `sessions.transcript` (`id` `grok:<name>`) turns carry `id` (their event) and `receipt`: a user turn (a

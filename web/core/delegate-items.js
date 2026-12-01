@@ -15,7 +15,7 @@ import path from 'node:path';
 import * as delegates from './delegates.js';
 import * as hosts from './hosts.js';
 import { isOwner, isOwnerClient } from './owner.js';
-import { dialogSummary } from './tmux.js';
+import { dialogSummary, withoutSidePane } from './tmux.js';
 
 export const _deps = {
   now: () => Date.now(),
@@ -67,7 +67,8 @@ export function reportedScreen(it) {
 export function dialogOptions(screen) {
   const opts = new Map();
   let selected = null;
-  for (const l of String(screen ?? '').split('\n').slice(-30)) {
+  // Without a pane docked beside the dialog: its lines would end an option's label, or read as options themselves.
+  for (const l of withoutSidePane(screen).split('\n').slice(-30)) {
     const m = /^\s*[│|]?\s*(❯|›|>|▶)?\s*(\d)[.)]\s+(.+?)\s*[│|]?\s*$/.exec(l);
     if (m) { opts.set(m[2], m[3]); if (m[1]) selected = m[2]; }
   }
@@ -90,7 +91,7 @@ export function dialogRule(screen, key, policy = {}) {
   if (label === null) return { ok: false, why: `cannot tell which option ${k} picks on this screen` };
   if (LOOSENS.test(label) && policy.loosen !== 'delegate') return { ok: false, why: `"${label}" loosens future prompts: only the owner grants that`, label };
   const no = /^\s*(no\b|cancel|reject|deny|decline|keep planning|stop|esc)/i.test(label);
-  const region = String(screen ?? '').split('\n').slice(-25).join('\n');
+  const region = withoutSidePane(screen).split('\n').slice(-25).join('\n');
   if (!no && policy.destructive !== 'delegate' && DESTRUCTIVE.test(region)) return { ok: false, why: `a yes to a destructive or shipping command (${(region.match(DESTRUCTIVE) ?? [''])[0]}) is the owner's`, label };
   return { ok: true, label };
 }

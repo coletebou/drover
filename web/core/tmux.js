@@ -114,6 +114,60 @@ export async function captureMany(targets, { lines = 60, escapes = true } = {}) 
   return out;
 }
 
+// ---- a pane docked beside the transcript
+// Claude Code's fullscreen layout can dock a pane on the right of the transcript (a mod's panel). Every row it stands
+// on is then "<transcript> │ <pane>", the │ in one column from the top of the screen down to the prompt, or to the last
+// row while a dialog is up. Read whole, such a row puts the pane's words behind the transcript's: a dialog's question
+// gains them, an option line grows past what an option may hold and is lost, a pane line that starts with a digit
+// reads as an option, and the hash moves whenever the pane redraws (seen 2026-12-01: "Do you want to proceed?  ◈ renew
+// the token …" with no options). So every reader of a screen reads it without the pane.
+const SIDE_RULE = '│';
+const SIDE_MIN_ROWS = 12;    // a docked pane stands on most of the screen; a table's border on a few rows is not one
+const SIDE_MIN_WIDTH = 16;   // columns the pane holds, right of its rule
+const SIDE_DRIFT = 8;        // a wide or zero-width character on a row moves the rule a column or two in the text
+
+/**
+ * A screen without the pane docked on its right: each row the pane stands on is cut at the pane's rule. A screen with
+ * no such pane comes back as it is. Only rows that hold the rule are cut, so a misread (a tall table whose border
+ * stands in one column) costs those rows the cells right of that border and nothing else. Linear in the text.
+ */
+export function withoutSidePane(text) {
+  const s = String(text ?? '');
+  if (!s.includes(SIDE_RULE)) return s;
+  const lines = s.split('\n');
+  if (lines.length < SIDE_MIN_ROWS) return s;
+  let width = 0;
+  for (const l of lines) if (l.length > width) width = l.length;
+  // The pane takes the right of the screen (45% of it at most), and holds some columns of its own.
+  const from = Math.ceil(width / 2), to = width - 1 - SIDE_MIN_WIDTH;
+  if (to < from) return s;
+  // The column the rule stands in on the most rows, and how long those rows are.
+  const rows = new Map();
+  for (const l of lines) for (let i = l.indexOf(SIDE_RULE, from); i >= 0 && i <= to; i = l.indexOf(SIDE_RULE, i + 1)) rows.set(i, (rows.get(i) ?? 0) + 1);
+  let col = -1, most = 0;
+  for (const [i, n] of rows) if (n > most) { col = i; most = n; }
+  if (most < SIDE_MIN_ROWS / 2) return s;
+  const lengths = new Map();
+  for (const l of lines) if (l[col] === SIDE_RULE) lengths.set(l.length, (lengths.get(l.length) ?? 0) + 1);
+  let full = 0, fullRows = 0;
+  for (const [len, n] of lengths) if (n > fullRows) { full = len; fullRows = n; }
+  // Where the rule is on each row: at that column; as far from the row's end as on the other rows (wide characters
+  // left of it, a full-width row from capture-pane -J); or the nearest one within a few columns. -1: not on this row.
+  const at = lines.map((l) => {
+    if (l[col] === SIDE_RULE) return col;
+    const fromEnd = l.length - (full - col);
+    if (fromEnd >= 0 && l[fromEnd] === SIDE_RULE) return fromEnd;
+    let best = -1;
+    for (let i = l.indexOf(SIDE_RULE, Math.max(0, col - SIDE_DRIFT)); i >= 0 && i <= col + SIDE_DRIFT; i = l.indexOf(SIDE_RULE, i + 1)) if (best < 0 || Math.abs(i - col) < Math.abs(best - col)) best = i;
+    return best;
+  });
+  // A pane stands on a run of rows; a rule in that column on a row here and there is something else.
+  let longest = 0;
+  for (let i = 0, run = 0; i < at.length; i++) { run = at[i] >= 0 ? run + 1 : 0; if (run > longest) longest = run; }
+  if (longest < SIDE_MIN_ROWS) return s;
+  return lines.map((l, i) => (at[i] >= 0 ? l.slice(0, at[i]) : l)).join('\n');
+}
+
 /**
  * Dialog/selector/permission-prompt detection (ported from pw status).
  * A dialog needs a structural marker (a numbered/arrowed option list or a y/n
@@ -147,7 +201,7 @@ const LIVE_PROMPT = (l) => CLAUDE_IDLE.test(l) || /esc to interrupt/i.test(l) ||
 const DIALOG_LINE = (l) => DIALOG_PATTERNS.some((re) => re.test(l)) || /^\s*(?:[❯>›]\s*)?\d\.\s+\S/.test(l) || /Esc to cancel|Enter to (select|confirm)/i.test(l);
 
 export function classifyScreen(text) {
-  const all = text.split('\n').slice(-40);
+  const all = withoutSidePane(text).split('\n').slice(-40);
   // The screen is what is lowest: a prompt or spinner below the last dialog line means the dialog was answered and
   // is only scrollback above the live screen (an agent that clears and redraws leaves it there), so judge what is under it.
   let lastDialog = -1, lastLive = -1;
@@ -171,7 +225,7 @@ export function classifyScreen(text) {
  * { from } when the dialog is on screen, else null.
  */
 export function heldMessage(text) {
-  const all = String(text ?? '').split('\n').slice(-40);
+  const all = withoutSidePane(text).split('\n').slice(-40);
   // As classifyScreen: a live prompt below the last held-message line means it was delivered or dropped already.
   let lastHeld = -1, lastLive = -1;
   all.forEach((l, i) => { if (/Held message from another session|Another Claude session sent a message/i.test(l)) lastHeld = i; if (LIVE_PROMPT(l)) lastLive = i; });
@@ -186,7 +240,7 @@ export function heldMessage(text) {
  * PiP board: the last line that reads like a question, then the numbered options.
  */
 export function dialogSummary(text) {
-  const lines = String(text ?? '').split('\n').map((l) => l.replace(/[│╭╮╰╯]/g, '').trimEnd()).filter((l) => l.trim());
+  const lines = withoutSidePane(text).split('\n').map((l) => l.replace(/[│╭╮╰╯]/g, '').trimEnd()).filter((l) => l.trim());
   const tail = lines.slice(-30);
   let qi = -1;
   for (let i = tail.length - 1; i >= 0; i--) if (DIALOG_PATTERNS.some((re) => re.test(tail[i])) || /\?\s*$/.test(tail[i])) { qi = i; break; }
@@ -217,7 +271,7 @@ const FOOTER_MAX = 6;   // lines under the box: Claude Code's status line (one t
  * of text, the first one holding the prompt glyph), text '' when the box is empty; null when there is no box.
  */
 export function inputBox(text) {
-  const all = String(text ?? '').split('\n').slice(-40);
+  const all = withoutSidePane(text).split('\n').slice(-40);
   const rules = [];
   all.forEach((l, i) => { if (RULE_LINE(l)) rules.push(i); });
   if (rules.length >= 2) {
@@ -297,7 +351,7 @@ export function typedInput(raw) {
 
 /** A short fingerprint of the bottom of a screen, so an answer is only sent to the dialog the human saw. */
 export function screenHash(text) {
-  const lines = String(text ?? '').split('\n').map((l) => l.trimEnd()).filter((l) => l.trim()).slice(-20);
+  const lines = withoutSidePane(text).split('\n').map((l) => l.trimEnd()).filter((l) => l.trim()).slice(-20);
   return createHash('sha1').update(lines.join('\n')).digest('hex').slice(0, 16);
 }
 
@@ -314,7 +368,7 @@ const KEY_SHORTCUT = { y: /\(y\)/i, n: /\(n\)/i };   // "1. Yes, proceed (y)"
  */
 export function keyFitsDialog(text, key) {
   if (key !== 'y' && key !== 'n') return { ok: true };
-  const tail = String(text ?? '').split('\n').slice(-40).join('\n');
+  const tail = withoutSidePane(text).split('\n').slice(-40).join('\n');
   if (YN_PROMPT.test(tail) || KEY_SHORTCUT[key].test(tail)) return { ok: true };
   return { ok: false, reason: `this dialog does not take "${key}": Claude Code dialogs answer to Enter (highlighted option), Escape (deny) or a digit since 2.1.280` };
 }
@@ -334,7 +388,7 @@ export async function answer(target, key, { expect } = {}) {
   const hash = screenHash(text);
   if (cls.state !== 'dialog' && !held) return { ok: false, refused: true, reason: 'no dialog is on screen any more', screen: cls, hash };
   // The dialog now on screen goes with the refusal, so a client can show it at once instead of reading the pane again.
-  if (expect && expect !== hash) return { ok: false, refused: true, reason: 'the screen changed since you read it; read it again', screen: cls, hash, dialog: dialogSummary(text), preview: text.split('\n').slice(-15).join('\n') };
+  if (expect && expect !== hash) return { ok: false, refused: true, reason: 'the screen changed since you read it; read it again', screen: cls, hash, dialog: dialogSummary(text), preview: withoutSidePane(text).split('\n').slice(-15).join('\n') };
   const fit = keyFitsDialog(text, key);
   if (!fit.ok) return { ok: false, refused: true, reason: fit.reason, screen: cls, hash, dialog: dialogSummary(text) };
   await run('tmux', ['send-keys', '-t', target, key]);
@@ -354,7 +408,7 @@ export async function send(target, text, { enter = true, force = false, bufferNa
   const before = await capture(target, { lines: 60 });
   const cls = classifyScreen(before);
   if (cls.state === 'dialog' && !force) {
-    return { ok: false, refused: true, screen: cls, preview: before.split('\n').slice(-15).join('\n') };
+    return { ok: false, refused: true, screen: cls, preview: withoutSidePane(before).split('\n').slice(-15).join('\n') };
   }
   if (text.length > 0) {
     await run('tmux', ['load-buffer', '-b', bufferName, '-'], { input: text });

@@ -167,6 +167,25 @@ describe('reading a screen', () => {
       assert.ok(Date.now() - t0 < 1500, `${name}: took ${Date.now() - t0} ms`);
     }
   });
+  test('a pane docked beside the transcript is cut off before the screen is read, as core/tmux.js does', async () => {
+    const tmux = await import('../core/tmux.js');
+    const { withoutSidePane } = await import('../ui/answer-model.js');
+    const { dialogScreen, dialogAlone, idleScreen, PANE_LATER } = await import('./docked-screen.js');
+    assert.equal(withoutSidePane.toString(), tmux.withoutSidePane.toString(), 'the two copies are the same text');
+    for (const s of [dialogScreen(), dialogScreen(PANE_LATER), dialogAlone(), idleScreen(), idleScreen('ship it')]) {
+      assert.equal(withoutSidePane(s), tmux.withoutSidePane(s));
+      assert.equal(await screenHash(s), tmux.screenHash(s));
+      const mine = readScreen(s), theirs = tmux.dialogSummary(s);
+      assert.equal(Boolean(mine), tmux.classifyScreen(s).state === 'dialog');
+      if (mine) assert.deepEqual([mine.question, mine.options], [theirs.question, theirs.options]);
+    }
+    const card = readScreen(dialogScreen());
+    assert.equal(card.question, 'Do you want to proceed?');
+    assert.deepEqual(card.options.map((o) => o.label), ['Yes', "Yes, and don't ask again for npm test commands in this project", 'No, and tell Claude what to do differently (esc)']);
+    assert.deepEqual(card.keys, ['1', '2', '3', 'Enter', 'Escape'], 'no y or n: the (y/n) is another session\'s, on the pane');
+    assert.equal(await screenHash(dialogScreen(PANE_LATER)), await screenHash(dialogScreen()), 'the pane redrawing does not move the hash');
+    assert.equal(readScreen(idleScreen()), null);
+  });
   test('the hash is the daemon\'s: sha1 of the last 20 non-empty lines, 16 hex chars', async () => {
     const lines = Array.from({ length: 30 }, (_, i) => (i % 4 === 0 ? '   ' : `line ${i}   `)).join('\n') + '\n\n';
     const want = createHash('sha1').update(lines.replace(/\s+$/, '').split('\n').map((l) => l.replace(/\s+$/, '')).filter((l) => l.trim()).slice(-20).join('\n')).digest('hex').slice(0, 16);
