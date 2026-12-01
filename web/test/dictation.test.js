@@ -322,4 +322,14 @@ describe('dictation: what the composer says about it', () => {
     const off = d.micTitle({ plan: plan(null, 'Install the pack.'), shortcut: 'Alt+Space' });
     assert.match(off, /^Dictation is off\. Install the pack\./);
   });
+
+  test('each on-device status has plain words for Settings, and an unknown one is not made up', async () => {
+    const d = await load(available());
+    assert.equal(d.statusWords('available'), 'the on-device language pack is installed');
+    assert.equal(d.statusWords('downloadable'), 'the on-device language pack is not installed yet');
+    assert.equal(d.statusWords('downloading'), 'the on-device language pack is downloading');
+    assert.equal(d.statusWords('unavailable'), 'this browser has no on-device recognizer for this language');
+    assert.equal(d.statusWords('unknown'), 'this browser cannot say whether the on-device language pack is installed');
+    assert.equal(d.statusWords('something-new'), 'this browser cannot say whether the on-device language pack is installed');
+  });
 });

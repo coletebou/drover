@@ -588,8 +588,16 @@ drover op files.wait '{"host":"box-a","path":"~/runs/status","glob":"WS-*.md","s
   Title, favicon and app badge show the waiting count.
 - Composer: paste, drop or attach files (`uploads.put` writes them to
   `~/.cache/drover/uploads/<session>/` on the session's host, 20 MB cap, and the
-  message names the paths); hold Option+Space to dictate (on-device recognition;
-  the cloud recognizer only when allowed in Settings).
+  message names the paths); dictate with the Dictate button or by holding
+  Option+Space (Alt+Space off a Mac; the composer's placeholder says which).
+  Recognition is on-device when Chrome's language pack is installed; the cloud
+  recognizer (which sends the audio to Google) is used only when the pack is
+  missing and Settings, Dictation allows it. The line under the composer says
+  what dictation will do: it names the engine while listening, and when
+  dictation is off it says why and links to Settings. Errors say what to change
+  (microphone refused, no microphone, cloud service unreachable), and a silence
+  reports that nothing was heard. On a phone-width screen the Dictate button
+  leads the composer's row.
 - Views: Settings, Files (editor over `files.*`, allowlisted to ~/.dotfiles,
   ~/.claude, ~/.codex, ~/code/*/CLAUDE.md and AGENTS.md, secrets refused),
   Manager (OpenClaw console: `openclaw.status/check/sweep/feed`). `w` opens the

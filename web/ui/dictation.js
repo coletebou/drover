@@ -116,3 +116,14 @@ export function micTitle({ plan = null, shortcut = 'Option+Space' } = {}) {
   const where = plan?.engine === 'on-device' ? ' Audio stays on this device.' : plan?.engine === 'cloud' ? ' Cloud recognition: the audio is sent to Google.' : '';
   return `Dictate into the message. ${how}${where}`;
 }
+
+/** The on-device status in plain words, for the sentence Settings shows beside what dictation will use. */
+export function statusWords(status) {
+  switch (status) {
+    case 'available': return 'the on-device language pack is installed';
+    case 'downloadable': return 'the on-device language pack is not installed yet';
+    case 'downloading': return 'the on-device language pack is downloading';
+    case 'unavailable': return 'this browser has no on-device recognizer for this language';
+    default: return 'this browser cannot say whether the on-device language pack is installed';
+  }
+}
