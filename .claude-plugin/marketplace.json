@@ -1,0 +1,14 @@
+{
+  "name": "drover",
+  "description": "Drover for Claude Code: mods that put the fleet inside the session you are typing in.",
+  "owner": {
+    "name": "coletebou"
+  },
+  "plugins": [
+    {
+      "name": "drover-deck",
+      "source": "./integrations/claude-code/drover-deck",
+      "description": "Your Drover fleet inside Claude Code: a live pane of what needs you, a quiet band above the prompt, and /fleet, /tell and /peek."
+    }
+  ]
+}

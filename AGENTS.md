@@ -46,6 +46,7 @@ this file is what an agent needs on top of it. `CLAUDE.md` only imports this fil
 | `web/openclaw-manager/` | the fleet-manager agent's config, roles, profiles | `drover manager setup`, the manager popup |
 | `native/` | macOS/iOS/watchOS apps, menu bar, widgets, Chrome/Safari extensions — all speak `native/CONTRACT.md`'s API | native clients only; server-side contract changes break all of them at once |
 | `skills/`, `integrations/` | agent-facing skills (`drover`, `drover-manager`) and the Grok-bot skill | how agents are told to use Drover |
+| `integrations/claude-code/drover-deck/` | Drover Deck, a Claude Code mod: a client of `native/CONTRACT.md` drawn inside Claude Code (pane, band, `/fleet`, `/tell`, `/peek`) | the mod only; a server-side change to an op it calls breaks it too (its README lists them) |
 
 ## Checks: run what your diff can break, and let CI run the rest
 
@@ -56,6 +57,8 @@ cd native/Extensions/chrome && node --test test/*.test.js   # Chrome extension
 cd native/Extensions/safari && node --test test/*.test.mjs  # Safari extension
 cd native/Packages/DroverKit && swift test --skip ClientTests --skip GlueTests   # portable native logic (needs Swift 6.4)
 native/script/typecheck.sh <macos|ios|watchos> <paths>      # native typecheck without an Xcode license
+claude plugin validate integrations/claude-code/drover-deck   # the Claude Code mod: what loads, and its type errors
+claude plugin test integrations/claude-code/drover-deck       # its suite (needs the claude CLI; not in CI)
 ```
 
 - **The full gate is `.github/workflows/build.yml`**, on every push and pull request: the web/daemon suite,

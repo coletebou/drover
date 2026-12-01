@@ -1,0 +1,86 @@
+{
+  "name": "drover-deck",
+  "version": "0.1.0",
+  "engines": {
+    "claude-code": ">=2.1.333"
+  },
+  "description": "Your Drover fleet inside Claude Code: a live pane of what needs you, a quiet band above the prompt, and /fleet, /tell and /peek.",
+  "author": {
+    "name": "Drover"
+  },
+  "homepage": "https://github.com/coletebou/drover",
+  "license": "Apache-2.0",
+  "keywords": [
+    "drover",
+    "fleet",
+    "agents",
+    "pane"
+  ],
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "url": {
+      "type": "string",
+      "title": "Daemon URL",
+      "description": "Drover daemon URL. Empty reads it from the daemon's own state file (daemon.json). Only loopback and tailnet addresses are accepted.",
+      "default": ""
+    },
+    "tokenFile": {
+      "type": "string",
+      "title": "Token file",
+      "description": "Path of the daemon's token file. Empty uses <state dir>/token.",
+      "default": ""
+    },
+    "pollSeconds": {
+      "type": "number",
+      "title": "Refresh every (seconds)",
+      "description": "How often an active session asks the daemon for the fleet summary. Idle and unfocused sessions do not ask.",
+      "default": 20
+    },
+    "band": {
+      "type": "string",
+      "title": "Band above the prompt",
+      "description": "waiting: show one row only while something needs you. always: also show the counts when nothing does. off: never.",
+      "options": [
+        "waiting",
+        "always",
+        "off"
+      ],
+      "default": "waiting"
+    },
+    "meter": {
+      "type": "boolean",
+      "title": "Fleet meter beside the prompt",
+      "description": "A small count of waiting and working agents to the right of the prompt (fullscreen terminal and desktop).",
+      "default": true
+    },
+    "toasts": {
+      "type": "string",
+      "title": "Toasts",
+      "description": "needs-you: toast when an agent starts waiting on you or fails. all: every Drover alert. off: none.",
+      "options": [
+        "needs-you",
+        "all",
+        "off"
+      ],
+      "default": "needs-you"
+    },
+    "autoOpen": {
+      "type": "boolean",
+      "title": "Open the pane at session start",
+      "description": "Open the fleet pane as a sidebar when a session starts and the terminal is wide enough.",
+      "default": false
+    },
+    "featurePrefix": {
+      "type": "string",
+      "title": "Decision feature prefix",
+      "description": "In-progress features whose title starts with this are listed under Needs you. Empty turns the list off.",
+      "default": "needs-owner:"
+    }
+  },
+  "network": {
+    "hosts": [
+      "127.0.0.1",
+      "localhost"
+    ]
+  }
+}

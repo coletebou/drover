@@ -1,0 +1,644 @@
+// What the mod promises, checked against the engine itself with a pretend
+// daemon beneath it. Every session, host and token here is invented.
+
+import { expect, mock, test } from 'claude-code/testing'
+import type { On } from 'claude-code'
+
+import { isLocal } from '../hooks/lib/daemon'
+import {
+  ago,
+  clean,
+  featuresOf,
+  fleetOf,
+  jumpArgv,
+  resolve,
+  rosterOf,
+  signature,
+  spark,
+  stallsOf,
+} from '../hooks/lib/model'
+
+// Invented, and spelled so that no secret scanner takes it for a real one.
+const TOKEN = 'invented-for-this-test'
+const NOW = Date.parse('2026-01-01T00:10:00.000Z')
+const STATE = '/home/u/.local/state/drover'
+
+const WAITING = {
+  id: 's-1',
+  name: 'deploy-api',
+  host: 'box-a',
+  engine: 'claude',
+  since: '2026-01-01T00:07:00.000Z',
+  kind: 'decision',
+  headline: 'Allow the deploy to staging?',
+  answer: 'keys',
+  dialog: {
+    question: 'Allow the deploy to staging?',
+    options: [
+      { n: 1, label: 'Yes', selected: true },
+      { n: 2, label: 'No' },
+    ],
+  },
+  hash: 'h1',
+  keys: ['1', '2', 'Escape'],
+}
+
+const SUMMARY = {
+  generatedAt: '2026-01-01T00:10:00.000Z',
+  owner: 'owner',
+  totals: { waiting: 1, working: 1, idle: 2, hosts: 2 },
+  hosts: [
+    { name: 'local', up: true, waiting: 0, working: 1, idle: 1 },
+    { name: 'box-a', up: true, waiting: 1, working: 0, idle: 1 },
+  ],
+  manager: { up: true, lastNoteAt: null },
+  waiting: [WAITING],
+  working: [{ id: 's-2', name: 'demo-build', host: 'local', engine: 'codex', headline: 'running the suite' }],
+}
+
+const BOARD = {
+  manager: { up: true, host: 'box-m', status: 'ready' },
+  strips: [
+    { id: 's-1', name: 'deploy-api', host: 'box-a', engine: 'claude', lane: 'wait', status: 'waiting', tmux: 'work:3' },
+    { id: 's-2', name: 'demo-build', host: 'local', engine: 'codex', lane: 'work', status: 'busy', tmux: 'work:1' },
+    { id: 's-3', name: 'web-a', host: 'local', engine: 'claude', lane: 'idle', status: 'idle' },
+    { id: 's-4', name: 'web-b', host: 'box-a', engine: 'claude', lane: 'idle', status: 'idle' },
+  ],
+}
+
+const STALLS = {
+  hosts: [
+    {
+      host: 'local',
+      stalls: [
+        { kind: 'owner-ask', host: 'local', id: 's-3', name: 'web-a', engine: 'claude', since: '2026-01-01T00:01:00.000Z', text: 'Say go and I merge it.' },
+        // The same session that already waits: listed once, as waiting.
+        { kind: 'owner-ask', host: 'box-a', id: 's-1', name: 'deploy-api', engine: 'claude', text: 'dup' },
+      ],
+    },
+  ],
+}
+
+const FEATURES = {
+  features: [
+    { fid: 'feat-1', state: 'in-progress', title: 'needs-owner: pick A or B for the cache key', repo: 'demo', notes: 'A is simpler.', links: ['https://example.com/pr/1', 'box-a tmux work:3'], updated: '2026-01-01T00:05:00.000Z' },
+    { fid: 'feat-2', state: 'in-progress', title: 'ordinary work', repo: 'demo', notes: '', links: [] },
+    { fid: 'feat-3', state: 'shipped', title: 'needs-owner: old', repo: 'demo', notes: '', links: [] },
+  ],
+}
+
+type Call = { path: string; method: string; body: Record<string, unknown>; auth: string }
+type Routes = Record<string, (body: Record<string, unknown>) => unknown>
+
+const ok = (result: unknown) => ({ ok: true, result })
+
+/** The engine's bottom for everything the mod calls, with a daemon behind it. */
+function world(on: On, given: { routes?: Routes; isPaneUp?: boolean; isDown?: boolean | (() => boolean) } = {}) {
+  const calls: Call[] = []
+  const toasts: string[] = []
+  const ran: (readonly string[])[] = []
+  const filled: string[] = []
+  const routes: Routes = {
+    'op/native.summary': () => ok(SUMMARY),
+    'op/native.notifications': () => ok({ cursor: 'c1', items: [] }),
+    'op/native.board': () => ok(BOARD),
+    'op/fleet.summary': () => ok(STALLS),
+    'op/events.state': () => ok(FEATURES),
+    'op/sessions.lastReply': () => ok({ text: 'All green. **Ready** to ship.', ts: '2026-01-01T00:08:00.000Z' }),
+    'op/sessions.answer': () => ok({ ok: true }),
+    'op/sessions.message': () => ok({ delivered: true }),
+    ...given.routes,
+  }
+  const clock = mock.clock(on, { now: NOW })
+
+  mock.env(on, { HOME: '/home/u', TMUX: '/tmp/tmux-1/default,1,0' })
+  on('fs.read', (_, e) => {
+    if (e.path === `${STATE}/daemon.json`) return { value: JSON.stringify({ url: 'http://127.0.0.1:7337/', pid: 1 }) }
+    if (e.path === `${STATE}/token`) return { value: `${TOKEN}\n` }
+    throw new Error(`the mod read ${e.path}`)
+  })
+  on('http.fetch', (_, e) => {
+    if (typeof given.isDown === 'function' ? given.isDown() : given.isDown === true) {
+      throw new Error('connect ECONNREFUSED')
+    }
+    const url = new URL(e.url)
+    const path = url.pathname.replace(/^\/api\//, '')
+    const body = typeof e.init?.body === 'string' ? (JSON.parse(e.init.body) as Record<string, unknown>) : {}
+    const route = routes[path]
+
+    calls.push({ path: `${path}${url.search}`, method: e.init?.method ?? 'GET', body, auth: e.init?.headers?.authorization ?? '' })
+
+    return {
+      value:
+        route === undefined
+          ? { status: 404, ok: false, headers: {}, text: JSON.stringify({ ok: false, error: `unknown op ${path}` }) }
+          : { status: 200, ok: true, headers: {}, text: JSON.stringify(route(body)) },
+    }
+  })
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.id', () => ({ value: 'self-session' }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.close', () => ({ value: undefined }))
+  on('ui.panes', () => ({
+    value:
+      given.isPaneUp === false
+        ? []
+        : [{ id: 'drover-deck', title: 'Drover', isShown: true, isFocused: true, isPlaced: true }],
+  }))
+  on('ui.toast', (_, e) => {
+    toasts.push(e.text)
+
+    return { value: undefined }
+  })
+  on('process.run', (_, e) => {
+    ran.push(e.argv)
+
+    return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('prompt.fill', (_, e) => {
+    filled.push(e.text)
+
+    return { isFilled: true, text: e.text, cursor: e.text.length }
+  })
+
+  return { calls, toasts, ran, filled, clock, ops: () => calls.map(call => call.path) }
+}
+
+const PANE = {
+  plugin: 'drover-deck',
+  component: 'Pane',
+  requestId: 'drover-deck',
+  props: {
+    title: 'Drover',
+    isFocused: true,
+    bodyColumns: 56,
+    placement: 'dock',
+    scroll: { offset: 0, bodyRows: 40 },
+    view: {},
+  },
+} as const
+
+const BAND = {
+  plugin: 'drover-deck',
+  component: 'AbovePrompt',
+  props: {
+    hasSurvey: false,
+    isCollapsed: false,
+    isWorking: false,
+    maxRows: 6,
+    bodyColumns: 100,
+    scroll: { offset: 0, bodyRows: 6 },
+    view: {},
+  },
+} as const
+
+const METER = {
+  plugin: 'drover-deck',
+  component: 'BesidePrompt',
+  props: { maxColumns: 12, floatRows: 0, floatColumns: 0, isWorking: false, view: {} },
+} as const
+
+const START = { cwd: '/work', surface: 'terminal', isInteractive: true } as const
+// A command as the person typed it at the prompt of a wide terminal.
+const TYPED = { origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } } as const
+
+test('the pane lists what needs you, on every surface', async ($, on) => {
+  const daemon = world(on)
+
+  await $.session.start(START)
+  const said = await $.command.run({ command: 'fleet', args: '', ...TYPED })
+
+  expect(said.text).toBe('Drover: 1 needs you · 1 working · 2 idle · 2 hosts')
+  expect(said.isTextDisplayOnly).toBe(true)
+
+  for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+
+    expect(await ui.find({ type: 'Text', text: /DROVER/ })).toBeDefined()
+    // A waiting session, a stall and a decision feature, each under its own heading.
+    expect(await ui.find({ type: 'Text', text: /^deploy-api$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^web-a$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /pick A or B for the cache key/ })).toBeDefined()
+    // The session that waits is listed once, though the stalls name it too.
+    expect(await ui.findAll({ type: 'Text', text: /^deploy-api$/ })).toHaveLength(1)
+    expect(await ui.find({ type: 'Text', text: /ordinary work/ })).toBeUndefined()
+    expect(JSON.stringify(await ui.drawn())).not.toContain(TOKEN)
+    await ui.unmount()
+  }
+  // Every request carried the token, and only to the daemon's own address.
+  expect(daemon.calls.every(call => call.auth === `Bearer ${TOKEN}`)).toBe(true)
+})
+
+test('a dialog is answered with one key, for the screen it showed', async ($, on) => {
+  const daemon = world(on)
+
+  await $.session.start(START)
+  await $.command.run({ command: 'fleet', args: 'needs', ...TYPED })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  await ui.press({ key: 'row-box-a_s-1' })
+  expect(await ui.find({ type: 'Text', text: /Allow the deploy to staging\?/ })).toBeDefined()
+  expect((await ui.find({ key: 'key-1' }))?.props.label).toBe('Yes')
+  // Its last reply is read from the host that runs it.
+  expect(daemon.calls.find(call => call.path === 'op/sessions.lastReply')?.body).toEqual({ id: 's-1', host: 'box-a' })
+
+  await ui.press({ key: 'key-1' })
+  expect(daemon.calls.find(call => call.path === 'op/sessions.answer')?.body).toEqual({
+    id: 's-1',
+    key: '1',
+    actor: 'owner',
+    host: 'box-a',
+    expect: 'h1',
+  })
+  expect(await ui.find({ type: 'Text', text: /Answered deploy-api with 1\./ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a refused answer says why and changes nothing', async ($, on) => {
+  world(on, {
+    routes: { 'op/sessions.answer': () => ok({ ok: false, refused: true, reason: 'the screen changed' }) },
+  })
+
+  await $.session.start(START)
+  await $.command.run({ command: 'fleet', args: '', ...TYPED })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  await ui.press({ key: 'row-box-a_s-1' })
+  await ui.press({ key: 'key-2' })
+  expect(await ui.find({ type: 'Text', text: /was not answered: the screen changed/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a reply typed in the pane is delivered as the owner, and jump shows the window', async ($, on) => {
+  const daemon = world(on)
+
+  await $.session.start(START)
+  await $.command.run({ command: 'fleet', args: 'working', ...TYPED })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  await ui.press({ key: 'row-local_s-2' })
+  await ui.input({ key: 'reply-0', text: 'rebase on the default branch' })
+  expect(daemon.calls.find(call => call.path === 'op/sessions.message')?.body).toEqual({
+    id: 's-2',
+    text: 'rebase on the default branch',
+    actor: 'owner',
+  })
+  // The field is drawn anew, and so empty, once the message is out.
+  expect(await ui.find({ key: 'reply-1' })).toBeDefined()
+
+  await ui.press({ key: 'jump' })
+  expect(daemon.ran).toEqual([['tmux', 'switch-client', '-t', 'work:1']])
+  await ui.press({ key: 'mention' })
+  expect(daemon.filled).toEqual(['Drover session "demo-build" (codex, id s-2, on this machine): '])
+  await ui.unmount()
+})
+
+test('a Grok bot approval is read whole before it can be answered, then answered by its id', async ($, on) => {
+  const REQUEST = {
+    id: 'ap_1',
+    bot: 'grok:alpha',
+    botName: 'Alpha',
+    kind: 'purchase',
+    question: 'Buy the domain for $12?',
+    options: [
+      { n: 1, label: 'Buy it' },
+      { n: 2, label: 'Do not buy' },
+    ],
+    details: 'Registrar: Example Names. It renews at $12 a year.',
+    status: 'pending',
+  }
+  let isGone = false
+  const daemon = world(on, {
+    routes: {
+      'op/native.summary': () =>
+        ok({
+          ...SUMMARY,
+          waiting: [
+            {
+              id: 'grok:alpha',
+              name: 'Alpha',
+              host: 'local',
+              engine: 'grok',
+              kind: 'decision',
+              headline: 'Buy the domain for $12?',
+              answer: 'approval',
+              // As a widget-sized payload carries it: cut short, and so not complete.
+              approval: { ...REQUEST, details: 'Registrar: Exa…', complete: false },
+            },
+          ],
+        }),
+      approvals: () => ok({ keepsBots: true, items: isGone ? [] : [REQUEST] }),
+      'approvals/answer': body => ok({ id: body.id, status: 'decided', decision: { n: body.choice, label: 'Buy it' }, delivery: { ok: true } }),
+    },
+  })
+
+  await $.session.start(START)
+  await $.command.run({ command: 'fleet', args: '', ...TYPED })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  await ui.press({ key: 'row-local_grok_alpha' })
+  expect(daemon.ops()).toContain('approvals?id=ap_1')
+  // Who asks, the question and the details whole, as plain text.
+  expect(await ui.find({ type: 'Text', text: /^Alpha, a Grok bot, asks \(purchase\)$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /It renews at \$12 a year\./ })).toBeDefined()
+  expect(await ui.find({ type: 'Markdown' })).toBeUndefined()
+  // An approval is never one keystroke: its options carry no hotkey.
+  expect((await ui.find({ key: 'approve-1' }))?.props.hotkey).toBeUndefined()
+  // No message field: a request is answered by its id, never by typing.
+  expect(await ui.find({ type: 'Input' })).toBeUndefined()
+
+  await ui.press({ key: 'approve-1' })
+  expect(daemon.calls.find(call => call.path === 'approvals/answer')).toMatchObject({
+    method: 'POST',
+    body: { id: 'ap_1', choice: 1, via: 'claude-code' },
+  })
+  expect(await ui.find({ type: 'Text', text: /^Answered Alpha: Buy it\.$/ })).toBeDefined()
+
+  // A request that is gone (answered on another screen) offers nothing to press.
+  isGone = true
+  await ui.press({ key: 'row-local_grok_alpha' })
+  expect(await ui.find({ key: 'approve-1' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /answered, withdrawn or expired/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('the band shows while something waits, hides, and returns when who waits changes', async ($, on) => {
+  let summary: unknown = SUMMARY
+  const daemon = world(on, { isPaneUp: false, routes: { 'op/native.summary': () => ok(summary) } })
+
+  await $.session.start(START)
+  await daemon.clock.advance(20_000)
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+
+  expect((await band.find({ type: 'Text', text: /needs you/ }))?.text).toBe('◆ needs you')
+  expect(await band.find({ type: 'Text', text: /deploy-api: Allow the deploy/ })).toBeDefined()
+  await band.press({ key: 'hide' })
+  expect(await band.find({ key: 'open' })).toBeUndefined()
+
+  summary = { ...SUMMARY, waiting: [WAITING, { ...WAITING, id: 's-9', name: 'review-ui', hash: 'h9' }] }
+  await daemon.clock.advance(20_000)
+  expect((await band.find({ type: 'Text', text: /need you/ }))?.text).toBe('◆ 2 need you')
+  await band.unmount()
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const meter = await $.ui.mount({ ...METER, surface })
+
+    expect((await meter.find({ type: 'Text', text: /◆/ }))?.text).toBe('◆2')
+    expect((await meter.find({ type: 'Text', text: /●/ }))?.text).toBe('●1')
+    await meter.unmount()
+  }
+})
+
+test('a session that is this one never nags itself', async ($, on) => {
+  const daemon = world(on, {
+    isPaneUp: false,
+    routes: { 'op/native.summary': () => ok({ ...SUMMARY, waiting: [{ ...WAITING, id: 'self-session' }] }) },
+  })
+
+  await $.session.start(START)
+  await daemon.clock.advance(20_000)
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+
+  expect(await band.find({ key: 'open' })).toBeUndefined()
+  await band.unmount()
+})
+
+test('/tell reaches the one session a name matches, on its own host', async ($, on) => {
+  const daemon = world(on)
+
+  await $.session.start(START)
+  const sent = await $.command.run({ command: 'tell', args: 'deploy ship it  now', ...TYPED })
+
+  expect(sent.text).toBe('Sent to deploy-api on box-a.')
+  expect(daemon.calls.find(call => call.path === 'op/sessions.message')?.body).toEqual({
+    id: 's-1',
+    text: 'ship it  now',
+    actor: 'owner',
+    host: 'box-a',
+  })
+
+  const unsure = await $.command.run({ command: 'tell', args: 'web hello', ...TYPED })
+
+  expect(unsure.text).toMatch(/matches several sessions/)
+  expect(unsure.text).toMatch(/web-a@local/)
+  expect(daemon.calls.filter(call => call.path === 'op/sessions.message')).toHaveLength(1)
+
+  // name@host says which.
+  await $.command.run({ command: 'fleet', args: 'tell web-b@box-a hello', ...TYPED })
+  expect(daemon.calls.filter(call => call.path === 'op/sessions.message')[1]?.body).toMatchObject({ id: 's-4', host: 'box-a' })
+
+  // The manager is messaged on the host that runs it, and answers later.
+  await $.command.run({ command: 'tell', args: 'manager what is stuck?', ...TYPED })
+  expect(daemon.calls.filter(call => call.path === 'op/sessions.message')[2]?.body).toEqual({
+    id: 'manager',
+    text: 'what is stuck?',
+    actor: 'owner',
+    host: 'box-m',
+    wait: false,
+  })
+})
+
+test('an agent started since the board was read is still found by name', async ($, on) => {
+  let board = BOARD
+  const daemon = world(on, { routes: { 'op/native.board': () => ok(board) } })
+
+  await $.session.start(START)
+  // The board is read and held.
+  await $.command.run({ command: 'peek', args: 'demo-build', ...TYPED })
+  board = { ...BOARD, strips: [...BOARD.strips, { id: 's-9', name: 'fresh-agent', host: 'local', engine: 'claude', lane: 'work', status: 'busy' }] }
+  await daemon.clock.advance(5000)
+  const boardsRead = (): number => daemon.ops().filter(op => op === 'op/native.board').length
+  const before = boardsRead()
+  const sent = await $.command.run({ command: 'tell', args: 'fresh-agent hello', ...TYPED })
+
+  expect(sent.text).toBe('Sent to fresh-agent.')
+  expect(boardsRead()).toBe(before + 1)
+  // A name nobody has costs one more read of a board that was held, and is then said plainly.
+  await daemon.clock.advance(1000)
+  expect((await $.command.run({ command: 'tell', args: 'nobody hello', ...TYPED })).text).toBe('No Drover session matches "nobody".')
+  expect(boardsRead()).toBe(before + 2)
+})
+
+test('/fleet launch starts an agent here and says where it went', async ($, on) => {
+  let answer: Record<string, unknown> = { ok: true, mode: 'tmux', target: 'work:9', name: 'claude-fix-the-flake' }
+  const daemon = world(on, { routes: { 'op/launch.start': () => ok(answer) } })
+  const launched = (): Record<string, unknown> | undefined => daemon.calls.findLast(call => call.path === 'op/launch.start')?.body
+
+  await $.session.start(START)
+  const here = await $.command.run({ command: 'fleet', args: 'launch fix the flake', ...TYPED })
+
+  expect(here.text).toBe('Launched claude-fix-the-flake on this machine (tmux work:9).')
+  expect(launched()).toEqual({ engine: 'claude', mode: 'tmux', prompt: 'fix the flake', actor: 'owner', cwd: '/work' })
+
+  // The daemon's load gate may start it on another machine: the mod says which.
+  answer = { ...answer, gate: { decision: 'wait', reason: 'memory is tight', movedTo: 'box-b' } }
+  const moved = await $.command.run({ command: 'fleet', args: 'launch fix the flake', ...TYPED })
+
+  expect(moved.text).toBe('Launched claude-fix-the-flake on box-b (tmux work:9). Drover moved it there: this machine is busy.')
+
+  // @auto is placed by Drover, @host goes where it is told, and neither takes this machine's folder along.
+  answer = { ok: true, mode: 'tmux', target: 'work:2', name: 'claude-fix-the-flake', placement: { host: 'box-c', class: 'claude-session' } }
+  const placed = await $.command.run({ command: 'fleet', args: 'launch @auto fix the flake', ...TYPED })
+
+  expect(placed.text).toBe('Launched claude-fix-the-flake on box-c (tmux work:2).')
+  expect(launched()).toEqual({ engine: 'claude', mode: 'tmux', prompt: 'fix the flake', actor: 'owner', host: 'auto' })
+  expect((await $.command.run({ command: 'fleet', args: 'launch @bad/host x', ...TYPED })).text).toMatch(/^Usage: \/fleet launch/)
+  expect((await $.command.run({ command: 'fleet', args: 'launch', ...TYPED })).text).toMatch(/^Usage: \/fleet launch/)
+})
+
+test('/peek brings the last reply into the conversation', async ($, on) => {
+  world(on)
+
+  await $.session.start(START)
+  const row = await $.command.run({ command: 'peek', args: 'demo-build', ...TYPED })
+
+  expect(row.text).toBe(
+    'Drover session demo-build · codex · this machine · last spoke 2m ago\n\nAll green. **Ready** to ship.',
+  )
+  // The model reads it: that is what the person asked for.
+  expect(row.isTextDisplayOnly).toBeUndefined()
+  expect((await $.command.run({ command: 'peek', args: 'nobody', ...TYPED })).text).toBe('No Drover session matches "nobody".')
+})
+
+test('new alerts are toasted once, and the ones from before the session never', async ($, on) => {
+  // As the daemon answers: with no cursor, what it already holds; with one,
+  // only what came after it.
+  let fresh: unknown[] = []
+  const daemon = world(on, {
+    isPaneUp: false,
+    routes: {
+      'op/native.notifications': body =>
+        body.since === undefined
+          ? ok({ cursor: 'c1', items: [{ id: 'n0', category: 'needs-you', title: 'old news' }] })
+          : ok({ cursor: 'c2', items: fresh }),
+    },
+  })
+
+  await $.session.start(START)
+  await daemon.clock.advance(20_000)
+  expect(daemon.toasts).toEqual([])
+
+  fresh = [
+    { id: 'n1', category: 'needs-you', title: 'deploy-api needs you', body: 'Allow the deploy?' },
+    { id: 'n2', category: 'finished', title: 'demo-build finished' },
+    { id: 'n3', category: 'needs-you', title: 'this session', sessionId: 'self-session' },
+  ]
+  await daemon.clock.advance(20_000)
+  expect(daemon.toasts).toEqual(['deploy-api needs you: Allow the deploy?'])
+  // Each read starts where the one before it ended.
+  expect(daemon.calls.filter(call => call.path === 'op/native.notifications').map(call => call.body.since)).toEqual([
+    undefined,
+    'c1',
+    'c2',
+  ])
+})
+
+test('with the daemon down the pane says so and the rest stays quiet', async ($, on) => {
+  const daemon = world(on, { isDown: true })
+
+  await $.session.start(START)
+  const said = await $.command.run({ command: 'fleet', args: '', ...TYPED })
+
+  expect(said.text).toBe('Drover: The Drover daemon at 127.0.0.1:7337 is not answering.')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  expect(await ui.find({ type: 'Text', text: /The Drover daemon is not answering/ })).toBeDefined()
+  expect(await ui.find({ key: 'retry' })).toBeDefined()
+  await ui.unmount()
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+
+  expect(await band.find({ type: 'Text', text: /need/ })).toBeUndefined()
+  await band.unmount()
+  expect(daemon.toasts).toEqual([])
+})
+
+test('one missed read is not an outage, two are, and it recovers by itself', async ($, on) => {
+  let isDown = false
+  const daemon = world(on, { isDown: () => isDown })
+
+  await $.session.start(START)
+  await daemon.clock.advance(20_000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const status = async () => (await ui.find({ type: 'Text', text: /hosts · manager/ }))?.text
+
+  expect(await status()).toBe('2/2 hosts · manager up · 127.0.0.1:7337')
+  isDown = true
+  await daemon.clock.advance(20_000)
+  expect(await status()).toBe('2/2 hosts · manager up · 127.0.0.1:7337')
+  await daemon.clock.advance(20_000)
+  // The fleet as last read stays on screen, marked as old.
+  expect(await status()).toMatch(/^2\/2 hosts · manager up · offline, last read /)
+  expect(await ui.find({ type: 'Text', text: /^deploy-api$/ })).toBeDefined()
+  isDown = false
+  await daemon.clock.advance(60_000)
+  expect(await status()).toBe('2/2 hosts · manager up · 127.0.0.1:7337')
+  await ui.unmount()
+})
+
+test('the token never leaves for an address that is not local', { options: { url: 'https://drover.example.com' } }, async ($, on) => {
+  const daemon = world(on)
+
+  await $.session.start(START)
+  const said = await $.command.run({ command: 'fleet', args: '', ...TYPED })
+
+  expect(said.text).toMatch(/neither loopback nor a tailnet address/)
+  expect(daemon.calls).toEqual([])
+})
+
+test('a headless run keeps the commands and never asks the daemon by itself', async ($, on) => {
+  const daemon = world(on)
+
+  await $.session.start({ cwd: '/work', surface: null, isInteractive: false })
+  await daemon.clock.advance(120_000)
+  expect(daemon.calls).toEqual([])
+  expect((await $.command.run({ command: 'peek', args: 'demo-build', ...TYPED })).text).toMatch(/All green/)
+})
+
+test('what an earlier version stored is declined, not drawn', async ($, on) => {
+  world(on, { isDown: true })
+  on('state.get', () => ({ value: { value: { fleet: 'from an older version' }, version: 1 } }))
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+
+  expect(await ui.find({ type: 'Text', text: /Connecting to Drover/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('the daemon’s words are made safe and names are matched carefully', () => {
+  // Escape sequences and control characters never reach a drawing.
+  expect(clean('\u001b[31mred\u001b[0m\u0007 alert')).toBe('red  alert')
+  expect(ago('2026-01-01T00:07:00.000Z', NOW)).toBe('3m')
+  expect(ago('2025-12-30T00:10:00.000Z', NOW)).toBe('2d')
+  expect(ago(undefined, NOW)).toBe('')
+  expect(spark([1, 1, 4, 8])).toBe('▁▁▄█')
+  expect(spark([3])).toBe('')
+
+  const fleet = fleetOf(SUMMARY, NOW)
+  const { rows } = rosterOf(BOARD, NOW)
+
+  expect(fleet.waiting[0]).toMatchObject({ key: 'box-a|s-1', answer: 'keys', keys: ['1', '2', 'Escape'], hash: 'h1' })
+  expect(signature(fleet.waiting)).toBe('box-a|s-1#h1')
+  expect(stallsOf(STALLS, fleet.waiting).map(stall => stall.key)).toEqual(['local|s-3'])
+  expect(featuresOf(FEATURES, 'needs-owner:').features.map(feature => feature.name)).toEqual([
+    'pick A or B for the cache key',
+  ])
+  expect(featuresOf(FEATURES, '').total).toBe(0)
+
+  expect(resolve(rows, 'demo-build')).toMatchObject({ kind: 'one', row: { id: 's-2' } })
+  expect(resolve(rows, 'web')).toMatchObject({ kind: 'many' })
+  expect(resolve(rows, 'web@box-a')).toMatchObject({ kind: 'one', row: { id: 's-4' } })
+  expect(resolve(rows, 'zzz')).toEqual({ kind: 'none' })
+
+  const there = { key: 'box-a|s-1', id: 's-1', name: 'deploy-api', host: 'box-a', engine: 'claude', source: 'session', tmux: 'work:3' } as const
+
+  expect(jumpArgv(there)).toEqual(['tmux', 'new-window', '-n', 'deploy-api@box-a', 'ssh', '-t', 'box-a', 'tmux', 'attach', '-t', 'work:3'])
+  // A name that could mean something to a shell is never handed to one.
+  expect(jumpArgv({ ...there, tmux: 'work:3; rm -rf ~' })).toBeUndefined()
+  expect(jumpArgv({ ...there, host: 'box-a -oProxyCommand=x' })).toBeUndefined()
+
+  expect(isLocal('http://127.0.0.1:7337/')).toBe(true)
+  expect(isLocal('http://100.101.102.103:7337/')).toBe(true)
+  expect(isLocal('http://100.example.com:7337/')).toBe(false)
+  expect(isLocal('https://drover.example.com/')).toBe(false)
+})

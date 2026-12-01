@@ -1,0 +1,534 @@
+// Pure functions: the daemon's JSON in, the mod's own shapes out, and the
+// small formatters the views share. Nothing here calls the engine.
+
+import type {
+  Approval,
+  Choice,
+  Fleet,
+  HostRow,
+  Need,
+  Roster,
+  Session,
+  Target,
+  Worker,
+} from '../../types'
+
+type Json = Record<string, unknown>
+
+const rec = (value: unknown): Json =>
+  value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Json)
+    : {}
+
+const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : [])
+
+const num = (value: unknown): number =>
+  typeof value === 'number' && Number.isFinite(value) ? value : 0
+
+// Escape sequences and control characters never reach a drawing: a headline
+// is another agent's output, and a terminal would obey what it holds.
+const ESCAPES = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b[@-Z\\-_]/g
+const CONTROLS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g
+
+/** Text safe to draw: escapes and control characters out, cut at `max`. */
+export function clean(value: unknown, max = 4000): string {
+  const text =
+    typeof value === 'string'
+      ? value
+      : typeof value === 'number'
+        ? String(value)
+        : ''
+
+  return clip(text.replace(ESCAPES, '').replace(CONTROLS, ' '), max)
+}
+
+/** `clean`, on one line. */
+export function oneLine(value: unknown, max = 240): string {
+  return clip(clean(value, max * 4).replace(/\s+/g, ' ').trim(), max)
+}
+
+/** Cuts `text` to `max` characters, the last an ellipsis when it was cut. */
+export function clip(text: string, max: number): string {
+  if (max <= 0) return ''
+
+  return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`
+}
+
+const text = (value: unknown, max = 240): string | undefined => {
+  const line = oneLine(value, max)
+
+  return line === '' ? undefined : line
+}
+
+export const keyOf = (host: string, id: string): string => `${host}|${id}`
+
+/** The keys `sessions.answer` takes, in the daemon's own spelling. */
+export const ANSWER_KEYS: readonly string[] = [
+  'Enter',
+  'Escape',
+  'Up',
+  'Down',
+  'Tab',
+  'Space',
+  'y',
+  'n',
+  '1',
+  '2',
+  '3',
+  '4',
+  '5',
+  '6',
+  '7',
+  '8',
+  '9',
+]
+
+function choices(value: unknown): Choice[] {
+  return list(value)
+    .map(rec)
+    .filter(option => num(option.n) > 0)
+    .map(option => ({
+      n: num(option.n),
+      label: oneLine(option.label, 400),
+      ...(option.selected === true ? { selected: true } : {}),
+    }))
+}
+
+function approvalOf(value: unknown): Approval | undefined {
+  const request = rec(value)
+  const id = oneLine(request.id, 80)
+
+  if (id === '') return undefined
+  const details = clean(request.details, 20000).trim()
+
+  return {
+    id,
+    bot: oneLine(request.botName ?? request.bot, 80),
+    kind: oneLine(request.kind, 40) || 'other',
+    question: clean(request.question, 4000).trim(),
+    options: choices(request.options),
+    complete: request.complete === true,
+    ...(details === '' ? {} : { details }),
+    ...(text(request.status, 40) === undefined
+      ? {}
+      : { status: oneLine(request.status, 40) }),
+    ...(text(request.expiresAt, 40) === undefined
+      ? {}
+      : { expiresAt: oneLine(request.expiresAt, 40) }),
+  }
+}
+
+function answerOf(value: unknown): Need['answer'] {
+  return value === 'keys' || value === 'reply' || value === 'approval'
+    ? value
+    : undefined
+}
+
+/** A waiting item of `native.summary`, or a waiting strip of `native.board`. */
+function needOf(value: unknown): Need | undefined {
+  const item = rec(value)
+  const id = oneLine(item.id, 200)
+
+  if (id === '') return undefined
+  const host = oneLine(item.host, 120) || 'local'
+  const dialog = rec(item.dialog)
+  const ask = rec(item.ask)
+  const options = choices(dialog.options)
+  const keys = list(item.keys)
+    .map(key => String(key))
+    .filter(key => ANSWER_KEYS.includes(key))
+  const approval = approvalOf(item.approval)
+  const answer = answerOf(item.answer)
+  const question = text(dialog.question, 2000)
+  const since = text(item.since, 40)
+  const tmux = text(item.tmux, 120)
+  const hash = text(item.hash, 200)
+  const more = num(item.moreApprovals)
+
+  return {
+    key: keyOf(host, id),
+    id,
+    name: oneLine(item.name, 120) || id,
+    host,
+    engine: oneLine(item.engine, 40) || 'claude',
+    source: 'waiting',
+    kind: oneLine(item.kind === 'session' ? ask.kind : item.kind, 40) || 'decision',
+    headline: oneLine(item.headline ?? ask.text, 600),
+    ...(since === undefined ? {} : { since }),
+    ...(tmux === undefined ? {} : { tmux }),
+    ...(answer === undefined ? {} : { answer }),
+    ...(question === undefined ? {} : { question }),
+    ...(options.length === 0 ? {} : { options }),
+    ...(keys.length === 0 ? {} : { keys }),
+    ...(hash === undefined ? {} : { hash }),
+    ...(item.reported === true ? { reported: true } : {}),
+    ...(approval === undefined ? {} : { approval }),
+    ...(more > 0 ? { moreApprovals: more } : {}),
+  }
+}
+
+function workerOf(value: unknown): Worker | undefined {
+  const item = rec(value)
+  const id = oneLine(item.id, 200)
+
+  if (id === '') return undefined
+  const host = oneLine(item.host, 120) || 'local'
+
+  return {
+    key: keyOf(host, id),
+    id,
+    name: oneLine(item.name, 120) || id,
+    host,
+    engine: oneLine(item.engine, 40) || 'claude',
+    headline: oneLine(item.headline, 300),
+  }
+}
+
+function hostOf(value: unknown): HostRow | undefined {
+  const item = rec(value)
+  const name = oneLine(item.name ?? item.host, 120)
+
+  if (name === '') return undefined
+
+  return {
+    name,
+    up: item.up !== false,
+    waiting: num(item.waiting),
+    working: num(item.working),
+    idle: num(item.idle),
+    ...(item.stale === true ? { stale: true } : {}),
+  }
+}
+
+const defined = <T>(value: T | undefined): value is T => value !== undefined
+
+/** `native.summary`'s result as the mod keeps it. */
+export function fleetOf(result: unknown, at: number): Fleet {
+  const summary = rec(result)
+  const totals = rec(summary.totals)
+  const manager = rec(summary.manager)
+  const hosts = list(summary.hosts).map(hostOf).filter(defined)
+  const owner = text(summary.owner, 80)
+
+  return {
+    at,
+    generatedAt: oneLine(summary.generatedAt, 40),
+    ...(owner === undefined ? {} : { owner }),
+    totals: {
+      waiting: num(totals.waiting),
+      working: num(totals.working),
+      idle: num(totals.idle),
+      hosts: num(totals.hosts) || hosts.length,
+    },
+    hosts,
+    manager: {
+      up: manager.up === true,
+      lastNoteAt: text(manager.lastNoteAt, 40) ?? null,
+    },
+    waiting: list(summary.waiting).map(needOf).filter(defined).slice(0, 40),
+    working: list(summary.working).map(workerOf).filter(defined).slice(0, 60),
+  }
+}
+
+const LANES: readonly string[] = ['wait', 'work', 'idle']
+
+/** `native.board`'s result: every session, cut to what a row shows. */
+export function rosterOf(result: unknown, at: number): Roster {
+  const board = rec(result)
+  const manager = rec(board.manager)
+  const rows: Session[] = []
+
+  for (const value of list(board.strips)) {
+    const strip = rec(value)
+    const id = oneLine(strip.id, 200)
+
+    if (id === '') continue
+    const host = oneLine(strip.host, 120) || 'local'
+    const lane = LANES.includes(String(strip.lane)) ? String(strip.lane) : 'idle'
+    const since = text(strip.since, 40)
+    const tmux = text(strip.tmux, 120)
+    const cwd = text(strip.cwd, 200)
+    const unread = num(strip.unread)
+
+    rows.push({
+      key: keyOf(host, id),
+      id,
+      name: oneLine(strip.name, 120) || id,
+      host,
+      engine: oneLine(strip.engine, 40) || 'claude',
+      lane: lane as Session['lane'],
+      status: oneLine(strip.status, 40) || 'unknown',
+      ...(since === undefined ? {} : { since }),
+      ...(tmux === undefined ? {} : { tmux }),
+      ...(cwd === undefined ? {} : { cwd }),
+      ...(unread > 0 ? { unread } : {}),
+    })
+  }
+  const managerHost = text(manager.host, 120)
+  const managerStatus = text(manager.status, 40)
+
+  return {
+    at,
+    rows: rows.slice(0, 400),
+    ...(managerHost === undefined ? {} : { managerHost }),
+    ...(managerStatus === undefined ? {} : { managerStatus }),
+  }
+}
+
+const newestFirst = (a: Need, b: Need): number =>
+  (b.since ?? '').localeCompare(a.since ?? '')
+
+/** The stalls of `fleet.summary`: work that waits without showing as waiting. */
+export function stallsOf(result: unknown, known: readonly Need[]): Need[] {
+  const seen = new Set(known.map(need => need.key))
+  const stalls: Need[] = []
+
+  for (const value of list(rec(result).hosts)) {
+    const row = rec(value)
+    const rowHost = oneLine(row.host ?? row.name, 120) || 'local'
+
+    for (const entry of list(row.stalls)) {
+      const stall = rec(entry)
+      const id = oneLine(stall.sessionId ?? stall.id, 200)
+      const host = oneLine(stall.host, 120) || rowHost
+      const key = keyOf(host, id)
+
+      if (id === '' || seen.has(key)) continue
+      seen.add(key)
+      const since = text(stall.since, 40)
+      const tmux = text(stall.tmux, 120)
+
+      stalls.push({
+        key,
+        id,
+        name: oneLine(stall.name, 120) || id,
+        host,
+        engine: oneLine(stall.engine, 40) || 'claude',
+        source: 'stall',
+        kind: oneLine(stall.kind, 40) || 'stalled',
+        headline: oneLine(stall.text, 600),
+        answer: 'reply',
+        ...(since === undefined ? {} : { since }),
+        ...(tmux === undefined ? {} : { tmux }),
+      })
+    }
+  }
+
+  return stalls.sort(newestFirst).slice(0, 40)
+}
+
+/** In-progress features whose title starts with `prefix`, newest first. */
+export function featuresOf(
+  result: unknown,
+  prefix: string,
+): { features: Need[]; total: number } {
+  const wanted = prefix.trim().toLowerCase()
+
+  if (wanted === '') return { features: [], total: 0 }
+  const features: Need[] = []
+
+  for (const value of list(rec(result).features)) {
+    const feature = rec(value)
+    const title = oneLine(feature.title, 400)
+    const fid = oneLine(feature.fid, 120)
+
+    if (fid === '' || feature.state !== 'in-progress') continue
+    if (!title.toLowerCase().startsWith(wanted)) continue
+    const notes = clean(feature.notes, 600).trim()
+    const repo = text(feature.repo, 120)
+    const since = text(feature.updated ?? feature.created, 40)
+    const links = list(feature.links)
+      .map(link => oneLine(link, 300))
+      .filter(link => link !== '')
+      .slice(0, 5)
+
+    features.push({
+      key: keyOf('feature', fid),
+      id: fid,
+      name: title.slice(wanted.length).trim() || title,
+      host: '',
+      engine: 'feature',
+      source: 'feature',
+      kind: 'feature',
+      headline: oneLine(notes, 300),
+      ...(since === undefined ? {} : { since }),
+      ...(repo === undefined ? {} : { repo }),
+      ...(notes === '' ? {} : { notes }),
+      ...(links.length === 0 ? {} : { links }),
+    })
+  }
+  features.sort(newestFirst)
+
+  // The pane redraws from this value: it holds the newest, and counts the rest.
+  return { features: features.slice(0, 30), total: features.length }
+}
+
+/** One approval request read whole (`GET /api/approvals?id=`). */
+export function approvalIn(body: unknown): Approval | undefined {
+  const outer = rec(body)
+  const [first] = list(rec(outer.result).items ?? outer.items)
+
+  return first === undefined ? undefined : approvalOf({ ...rec(first), complete: true })
+}
+
+/** How long ago `iso` was at `now`, in one or two characters and a unit. */
+export function ago(iso: string | undefined | null, now: number): string {
+  if (iso === undefined || iso === null || iso === '') return ''
+  const then = Date.parse(iso)
+
+  if (Number.isNaN(then)) return ''
+  const seconds = Math.max(0, Math.round((now - then) / 1000))
+
+  if (seconds < 45) return 'now'
+  if (seconds < 3600) return `${Math.max(1, Math.round(seconds / 60))}m`
+  if (seconds < 86400) return `${Math.round(seconds / 3600)}h`
+
+  return `${Math.round(seconds / 86400)}d`
+}
+
+const BARS = '▁▂▃▄▅▆▇█'
+
+/** A sparkline of `values`, one bar each, scaled to their own range. */
+export function spark(values: readonly number[]): string {
+  if (values.length < 2) return ''
+  const low = Math.min(...values)
+  const high = Math.max(...values)
+  const span = high - low
+
+  return values
+    .map(value => {
+      const step = span === 0 ? 0 : Math.round(((value - low) / span) * 7)
+
+      return BARS[Math.min(7, Math.max(0, step))] ?? '▁'
+    })
+    .join('')
+}
+
+/** The waiting rows as one string: it changes when who is waiting changes. */
+export function signature(needs: readonly Need[]): string {
+  return needs
+    .map(need => `${need.key}#${need.hash ?? need.approval?.id ?? need.since ?? ''}`)
+    .sort()
+    .join(',')
+}
+
+const plural = (count: number, one: string, many: string): string =>
+  `${count} ${count === 1 ? one : many}`
+
+/** The fleet in one line, for a command's answer and the widget. */
+export function headline(fleet: Fleet): string {
+  const { waiting, working, idle, hosts } = fleet.totals
+  const needs =
+    waiting === 0 ? 'nothing needs you' : plural(waiting, 'needs you', 'need you')
+
+  return `${needs} · ${working} working · ${idle} idle · ${plural(hosts, 'host', 'hosts')}`
+}
+
+export const targetOfNeed = (need: Need): Target => ({
+  key: need.key,
+  id: need.id,
+  name: need.name,
+  host: need.host,
+  engine: need.engine,
+  source: need.source,
+  ...(need.tmux === undefined ? {} : { tmux: need.tmux }),
+})
+
+export const targetOfSession = (row: Session | Worker): Target => ({
+  key: row.key,
+  id: row.id,
+  name: row.name,
+  host: row.host,
+  engine: row.engine,
+  source: 'session',
+  ...('tmux' in row && row.tmux !== undefined ? { tmux: row.tmux } : {}),
+  ...('cwd' in row && row.cwd !== undefined ? { cwd: row.cwd } : {}),
+})
+
+export type Resolved =
+  | { kind: 'one'; row: Session }
+  | { kind: 'many'; rows: Session[] }
+  | { kind: 'none' }
+
+/**
+ * The session a person named: an exact id or name first, then an id prefix,
+ * then a name that starts with or holds the words. `name@host` narrows it.
+ */
+export function resolve(rows: readonly Session[], query: string): Resolved {
+  const [wanted = '', host] = query.trim().toLowerCase().split('@')
+
+  if (wanted === '') return { kind: 'none' }
+  const pool = rows.filter(
+    row => host === undefined || host === '' || row.host.toLowerCase() === host,
+  )
+  const tiers: ((row: Session) => boolean)[] = [
+    row => row.id.toLowerCase() === wanted || row.name.toLowerCase() === wanted,
+    row => wanted.length >= 6 && row.id.toLowerCase().startsWith(wanted),
+    row => row.name.toLowerCase().startsWith(wanted),
+    row => row.name.toLowerCase().includes(wanted),
+  ]
+
+  for (const tier of tiers) {
+    const found = pool.filter(tier)
+
+    if (found.length === 1 && found[0] !== undefined) {
+      return { kind: 'one', row: found[0] }
+    }
+    if (found.length > 1) return { kind: 'many', rows: found.slice(0, 8) }
+  }
+
+  return { kind: 'none' }
+}
+
+const HOST = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/
+const TMUX = /^[A-Za-z0-9_.@%+:-]{1,80}$/
+
+/**
+ * The command that shows a session's tmux window, by argv: a window on this
+ * machine is switched to, one on another host is attached in a new window.
+ * Undefined where the names are not plain enough to hand to a remote shell.
+ */
+export function jumpArgv(target: Target): string[] | undefined {
+  if (target.tmux === undefined || !TMUX.test(target.tmux)) return undefined
+  if (target.host === 'local') return ['tmux', 'switch-client', '-t', target.tmux]
+  if (!HOST.test(target.host)) return undefined
+
+  return [
+    'tmux',
+    'new-window',
+    '-n',
+    clip(`${target.name}@${target.host}`.replace(/[^A-Za-z0-9_.@-]/g, '-'), 40),
+    'ssh',
+    '-t',
+    target.host,
+    'tmux',
+    'attach',
+    '-t',
+    target.tmux,
+  ]
+}
+
+/** The same thing as a line to paste into a shell. */
+export function attachLine(target: Target): string | undefined {
+  if (target.tmux === undefined || !TMUX.test(target.tmux)) return undefined
+  if (target.host === 'local') return `tmux switch-client -t '${target.tmux}'`
+  if (!HOST.test(target.host)) return undefined
+
+  return `ssh -t ${target.host} tmux attach -t '${target.tmux}'`
+}
+
+/** Words that name a target to the model, for the prompt box. */
+export function mention(target: Target): string {
+  if (target.source === 'feature') return `Drover feature ${target.id} ("${target.name}"): `
+  if (target.source === 'manager') return 'Ask the Drover fleet manager (session id "manager"): '
+  const where = target.host === 'local' ? 'this machine' : `host ${target.host}`
+
+  return `Drover session "${target.name}" (${target.engine}, id ${target.id}, on ${where}): `
+}
+
+/** A whole number of seconds from a config value, held to a sane range. */
+export function seconds(value: unknown, fallback: number, low: number, high: number): number {
+  const parsed = typeof value === 'number' ? value : Number(value)
+
+  return Number.isFinite(parsed) ? Math.min(high, Math.max(low, Math.round(parsed))) : fallback
+}
