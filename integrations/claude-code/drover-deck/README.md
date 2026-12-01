@@ -58,6 +58,8 @@ claude --plugin-dir integrations/claude-code/drover-deck
 
 There is nothing to configure: the mod reads the daemon's address from `daemon.json` and its token from `token`, both in the daemon's state directory (`$DROVER_STATE`, else `~/.local/state/drover`), as the `drover` CLI does.
 
+Keep the daemon current as well. In the fullscreen terminal the pane docks beside the transcript, on the same rows, and a Drover from before [#83](https://github.com/coletebou/drover/pull/83) reads the pane's text as part of that session's screen: while the pane is open, a permission dialog in that session reaches Drover's other clients with the pane's words on its question and without its options.
+
 ## Settings
 
 Each is a row in `/config` once the mod is installed.
