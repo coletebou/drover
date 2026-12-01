@@ -206,3 +206,37 @@ describe('speakable: an earlier step cannot rebuild an embedded speech command',
     assert.equal(say('Before [[slnc 5000]] after [[rate 900]]done.'), 'Before after done.');
   });
 });
+
+describe('speakable: hostile input takes bounded time', () => {
+  const ms = (input) => { const t0 = performance.now(); speakable(input); return performance.now() - t0; };
+  const cases = {
+    'unclosed [': () => '['.repeat(50000),
+    'unclosed ![': () => '!['.repeat(25000),
+    'unclosed [ on lines': () => '[a\n'.repeat(16000),
+    'unclosed [a](': () => '[a]('.repeat(10000),
+    'unclosed [a][': () => '[a]['.repeat(10000),
+    'unclosed [[': () => '[['.repeat(25000),
+    'unclosed < ': () => '<a '.repeat(16000),
+    'only = signs': () => '='.repeat(50000),
+    'long token ending in punctuation': () => `x${'.'.repeat(49000)}y`,
+    'unmatched backticks': () => '`a '.repeat(16000),
+    'brackets then a late closer': () => `${'['.repeat(49990)}](x)`,
+  };
+  for (const [name, make] of Object.entries(cases)) {
+    test(`${name}: under 200 ms`, () => {
+      const input = make();
+      ms(input);                                                                      // one warm-up: the first run compiles the patterns
+      const took = ms(input);
+      assert.ok(took < 200, `${name} took ${took.toFixed(0)} ms`);
+    });
+  }
+
+  test('ordinary links, images and references still read as before', () => {
+    assert.equal(say('See [the docs](https://x.example/docs) now.'), 'See the docs now.');
+    assert.equal(say('![a diagram](pic.png) and [ref][1].'), 'a diagram and ref.');
+    assert.equal(say('A [link with a long label that runs well past forty characters in all](https://x.example/y) ok.'), 'A link with a long label that runs well past forty characters in all ok.');
+    assert.equal(say(`A [${'word '.repeat(30).trim()}](https://x.example/y) ok.`), `A ${'word '.repeat(30).trim()} ok.`);
+    assert.equal(say('A [link](https://x.example/a_b?q=1) tail.'), 'A link tail.');
+    assert.equal(say('Use [the list[0] item](https://x.example/y) here.'), 'Use the list[0] item here.', 'a short bracket inside a label is part of it');
+  });
+});

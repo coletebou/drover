@@ -43,13 +43,24 @@ function pathBase(tok) {
 /** Does this line start a Markdown table (a header row with pipes followed by a separator row)? */
 const startsTable = (line, next) => line.includes('|') && next !== undefined && next.includes('-') && TABLE_SEP.test(next) && next.includes('|');
 
+// Every pattern that looks for a closing bracket is bounded, and none lets a label run through another opening
+// bracket except as one short "[..]" inside it (a label like "arr[0]"), so text made of nothing but opening brackets
+// costs a fixed amount per bracket, not a scan to the end of the line from each. A label is at most 200 characters,
+// a link target 500 (past that a bracket is just a bracket).
+const LABEL = String.raw`(?:[^\[\]\n]|\[[^\[\]\n]{0,50}\]){1,200}`;
+const IMAGE = new RegExp(String.raw`!\[(${LABEL.replace('{1,200}', '{0,200}')})\]\([^)\n]{0,500}\)`, 'g');
+const LINK = new RegExp(String.raw`\[(${LABEL})\]\([^)\n]{0,500}\)`, 'g');
+const REFERENCE = new RegExp(String.raw`\[(${LABEL})\]\[[^\[\]\n]{0,100}\]`, 'g');
+/** A whitespace-delimited token longer than this is never a path to shorten (and is not looked at for one). */
+const TOKEN_MAX = 300;
+
 /**
  * The last step of every block, after everything that rewrites text, so nothing earlier can rebuild what it
  * removes: an embedded speech command ("[[slnc 5000]]", also whole when emphasis marks or a code span had split
  * its brackets), then any double bracket left, then any angle bracket.
  */
 function lastStep(t) {
-  return t.replace(/\[\[[^\]\n]*\]\]/g, ' ').replace(/\[\[|\]\]/g, ' ').replace(/[<>]/g, ' ').replace(/\s+/g, ' ').trim();
+  return t.replace(/\[\[[^\[\]\n]{0,200}\]\]/g, ' ').replace(/\[\[|\]\]/g, ' ').replace(/[<>]/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
 /** Turn one block of inline Markdown into plain words, counting what was replaced. */
@@ -57,10 +68,10 @@ function inline(text, omitted) {
   let t = text;
   t = t.replace(/<!--[\s\S]*?-->/g, ' ');
   t = t.replace(/<(https?:\/\/[^>\s]+|www\.[^>\s]+)>/gi, () => { omitted.links += 1; return 'link'; });
-  t = t.replace(/!\[([^\]\n]*)\]\([^)\n]*\)/g, (_m, alt) => alt.trim() || 'image');
-  t = t.replace(/\[([^\]\n]+)\]\([^)\n]*\)/g, '$1');
-  t = t.replace(/\[([^\]\n]+)\]\[[^\]\n]*\]/g, '$1');
-  t = t.replace(/\[\[[^\]\n]*\]\]/g, ' ').replace(/\[\[|\]\]/g, ' ');                      // embedded speech commands, closed or not
+  t = t.replace(IMAGE, (_m, alt) => alt.trim() || 'image');
+  t = t.replace(LINK, '$1');
+  t = t.replace(REFERENCE, '$1');
+  t = t.replace(/\[\[[^\[\]\n]{0,200}\]\]/g, ' ').replace(/\[\[|\]\]/g, ' ');               // embedded speech commands, closed or not (lastStep repeats this)
   t = t.replace(/<\/?[A-Za-z][^<>\n]{0,200}>/g, ' ');                                  // HTML, SSML
   // No angle bracket reaches the voice, so nothing left can read as a tag: arrows and comparisons become words.
   t = t.replace(/=>|->/g, ' to ').replace(/</g, ' less than ').replace(/>/g, ' greater than ');
@@ -70,6 +81,7 @@ function inline(text, omitted) {
   t = t.replace(/(?<=[A-Za-z0-9])_(?=[A-Za-z0-9])/g, ' ');
   // Paths by their file name, token by token (a token is the run between spaces, less the punctuation around it).
   t = t.split(/(\s+)/).map((part) => {
+    if (part.length > TOKEN_MAX) return part;
     const m = part.match(/^([("'[{]*)(.*?)([)"'\]},.;:!?]*)$/s);
     if (!m) return part;
     const base = pathBase(m[2]);
