@@ -221,6 +221,9 @@ describe('speakable: hostile input takes bounded time', () => {
     'long token ending in punctuation': () => `x${'.'.repeat(49000)}y`,
     'unmatched backticks': () => '`a '.repeat(16000),
     'brackets then a late closer': () => `${'['.repeat(49990)}](x)`,
+    'unclosed <!--': () => '<!--'.repeat(12500),
+    'unclosed <http://': () => '<http://'.repeat(6250),
+    'unclosed <www.': () => '<www.'.repeat(10000),
   };
   for (const [name, make] of Object.entries(cases)) {
     test(`${name}: under 200 ms`, () => {

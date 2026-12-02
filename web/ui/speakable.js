@@ -66,8 +66,10 @@ function lastStep(t) {
 /** Turn one block of inline Markdown into plain words, counting what was replaced. */
 function inline(text, omitted) {
   let t = text;
-  t = t.replace(/<!--[\s\S]*?-->/g, ' ');
-  t = t.replace(/<(https?:\/\/[^>\s]+|www\.[^>\s]+)>/gi, () => { omitted.links += 1; return 'link'; });
+  // Both bounded: with no closer, an unbounded scan from every opener is quadratic (a hostile reply froze the tab for a second).
+  // A comment or an angle-bracket link longer than the bound is read by the later rules instead.
+  t = t.replace(/<!--[\s\S]{0,2000}?-->/g, ' ');
+  t = t.replace(/<(https?:\/\/[^>\s]{1,500}|www\.[^>\s]{1,500})>/gi, () => { omitted.links += 1; return 'link'; });
   t = t.replace(IMAGE, (_m, alt) => alt.trim() || 'image');
   t = t.replace(LINK, '$1');
   t = t.replace(REFERENCE, '$1');
