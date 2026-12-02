@@ -611,6 +611,8 @@ window.addEventListener('blur', () => { if (holdTalk) { holdTalk = false; drawer
 qInput.addEventListener('input', () => current?.ctrl?.search?.(qInput.value));
 qInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); palette.open(qInput.value); } });
 $('cmd').addEventListener('click', (e) => { if (e.target !== qInput) qInput.focus(); });
+// It is a button to the keyboard too: Enter or Space on it goes to the search field, as a click does.
+$('cmd').addEventListener('keydown', (e) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); qInput.focus(); } });
 window.addEventListener('hashchange', route);
 window.addEventListener('error', (e) => console.error('uncaught', e.error ?? e.message));
 
