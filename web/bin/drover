@@ -523,9 +523,9 @@ async function promptsCli() {
 async function startBots() {
   const botAuth = await import(path.join(ROOT, 'core', 'bots', 'oauth.js'));
   const { isTenantBot } = await import(path.join(ROOT, 'core', 'bots', 'access.js'));
-  let base = null;
-  try { base = botAuth.publicBase(); } catch (e) { console.error(`bot gateway off: ${e.message}`); return; }
-  if (!base) return;
+  let listeners = [];
+  try { listeners = botAuth.gatewayListeners(); } catch (e) { console.error(`bot gateway off: ${e.message}`); return; }
+  if (!listeners.length) return;
   const { startBotGateway } = await import(path.join(ROOT, 'server', 'botgate.js'));
   const { dispatchCached, notifier, OPS } = await import(path.join(ROOT, 'core', 'api.js'));
   const { broadcast } = await import(path.join(ROOT, 'server', 'http.js'));
@@ -540,10 +540,14 @@ async function startBots() {
     broadcast('botauth', { routineSetup: r.code });
     if (r.alert) notifier.emit([{ category: 'needs-you', kind: 'routine-setup', source: 'bots', name: 'Drover bots', title: `Set ${r.bot}'s Drover routine?`, body: `Approve only if the setup page shows ${botAuth.formatCode(r.code)}: drover bots routine approve ${r.code}`, key: `routine-setup|${r.code}` }]).catch(() => {});
   };
-  try {
-    const gw = await startBotGateway({ base, port: botAuth.gatewayPort(), dispatch: (op, args) => dispatchCached(op, args).then((r) => r.result), hasOp: (op) => OPS.includes(op), log: (...p) => console.error('[bots]', ...p), onPending, onRoutineSetup });
-    console.log(`Bot gateway on ${gw.url} (public ${base}/mcp)`);
-  } catch (e) { console.error(`bot gateway failed to start: ${e.message}`); }
+  // One listener per public origin, all in this process: pending sign-ins and grants are shared, and each origin is its
+  // own issuer (core/bots/oauth.js publicBases).
+  for (const { base, port } of listeners) {
+    try {
+      const gw = await startBotGateway({ base, port, dispatch: (op, args) => dispatchCached(op, args).then((r) => r.result), hasOp: (op) => OPS.includes(op), log: (...p) => console.error('[bots]', ...p), onPending, onRoutineSetup });
+      console.log(`Bot gateway on ${gw.url} (public ${base}/mcp)`);
+    } catch (e) { console.error(`bot gateway for ${base} failed to start: ${e.message}`); }
+  }
 }
 
 /**
@@ -677,6 +681,7 @@ async function botsCli() {
     case 'status': {
       const s = await call('op/bots.status', {});
       console.log(s.gateway ? `gateway: ${s.gateway.mcp}  (loopback port ${s.gateway.port})` : `gateway: off${s.configError ? ` (${s.configError})` : ' (set DROVER_BOTS_URL in ~/.local/state/drover/env and restart the daemon)'}`);
+      for (const g of s.gateway?.also ?? []) console.log(`  also:  ${g.mcp}  (loopback port ${g.port})`);
       if (s.pendingApprovals) console.log(`pending approvals: ${s.pendingApprovals} (drover bots pending)`);
       console.log(`connections: ${s.grants.length ? '' : 'none'}`);
       for (const g of s.grants) console.log(`  ${g.grantId}  ${g.client}  as ${asBot(g.bot)}  [${g.scopes.join(' ')}]  last used ${lastUsed(g)}${showDelegation(g)}`);

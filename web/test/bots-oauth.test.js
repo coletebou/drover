@@ -57,6 +57,18 @@ describe('core/bots/oauth', () => {
     assert.throws(() => oauth.publicBase({ DROVER_BOTS_URL: 'https://box.ts.net/drover' }), /no path/);
   });
 
+  test('publicBases: several origins, primary first, each on its own loopback port', () => {
+    const env = { DROVER_BOTS_URL: ' https://box.ts.net:10000, https://box.ts.net/  https://box.ts.net:10000 ' };
+    assert.deepEqual(oauth.publicBases(env), ['https://box.ts.net:10000', 'https://box.ts.net'], 'split on commas and spaces, duplicates dropped');
+    assert.equal(oauth.publicBase(env), 'https://box.ts.net:10000', 'the primary is the first');
+    assert.deepEqual(oauth.gatewayListeners(env), [{ base: 'https://box.ts.net:10000', port: 7338 }, { base: 'https://box.ts.net', port: 7339 }]);
+    assert.deepEqual(oauth.gatewayListeners({ ...env, DROVER_BOTS_PORT: '9100' }).map((l) => l.port), [9100, 9101]);
+    assert.deepEqual(oauth.gatewayListeners({ ...env, DROVER_BOTS_PORT: '0' }).map((l) => l.port), [0, 0], 'any free port stays any free port');
+    assert.deepEqual(oauth.publicBases({}), []);
+    assert.deepEqual(oauth.gatewayListeners({}), []);
+    assert.throws(() => oauth.publicBases({ DROVER_BOTS_URL: 'https://box.ts.net:10000 http://box.ts.net' }), /must be https/, 'every origin is checked, not only the first');
+  });
+
   test('registration: app schemes, https and loopback http redirects; never javascript, data, file or plain http', async () => {
     const c = await client();
     assert.match(c.client_id, /^drv_client_/);

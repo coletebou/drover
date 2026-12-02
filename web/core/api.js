@@ -764,12 +764,14 @@ export const local = {
     return { id: grok.idFor(grok.botName(id)), marked: afterSeen(await grok.markSeen(id, { by: actor, upTo, via: 'seen' })) };
   },
   async 'bots.status'() {
-    let base = null, configError = null;
-    try { base = botAuth.publicBase(); } catch (e) { configError = e.message; }
+    let listeners = [], configError = null;
+    try { listeners = botAuth.gatewayListeners(); } catch (e) { configError = e.message; }
     const host = hosts.localShortName(), keepsBots = grok.configured();
     const [grants, routines, bots] = await Promise.all([botAuth.grantsList(), grok.routines(), keepsBots ? grok.listSessions({ host }) : []]);
+    const [primary, ...more] = listeners.map(({ base, port }) => ({ publicUrl: base, mcp: `${base}/mcp`, port }));
     return {
-      host, keepsBots, gateway: base ? { publicUrl: base, mcp: `${base}/mcp`, port: botAuth.gatewayPort() } : null, ...(configError ? { configError } : {}),
+      // gateway: the primary origin; also: further origins (DROVER_BOTS_URL lists several), each its own issuer and port.
+      host, keepsBots, gateway: primary ? { ...primary, ...(more.length ? { also: more } : {}) } : null, ...(configError ? { configError } : {}),
       // pendingApprovals: bot connections waiting for the owner's OK (core/bots/oauth.js); a bot's approval requests are approvals.
       pendingApprovals: botAuth.pendingList().length, grants, routines,
       bots: bots.map((b) => ({ id: b.id, name: b.name, state: b.state, summary: b.summary, task: b.task, status: b.status, lastSeenAt: b.lastSeenAt, routine: b.routine, live: b.live, ...(b.stale ? { stale: b.stale } : {}), ...(b.approvals?.length ? { approvals: b.approvals.length } : {}) })),

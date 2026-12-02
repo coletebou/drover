@@ -343,7 +343,7 @@ export async function startBotGateway({ base, port = DEFAULT_PORT, bind = '127.0
       }
       if (route === '/oauth/authorize' && req.method === 'GET') {
         try {
-          const a = await oauth.createAuthorization(Object.fromEntries(url.searchParams), { from: fromOf(req), source: sourceKey(clientAddress(req)), bot });
+          const a = await oauth.createAuthorization(Object.fromEntries(url.searchParams), { from: fromOf(req), source: sourceKey(clientAddress(req)), bot, base });
           log('bot authorization pending', a.clientName, a.scopes.join(' '));
           // Alerts are deduplicated and throttled (oauth.js mayAlert); a quiet request still shows in the browser banner and pending list.
           if (a.alert) announce(a);
