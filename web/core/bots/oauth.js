@@ -21,22 +21,41 @@ export const DEFAULT_PORT = 7338;
 const LOOPBACK = ['127.0.0.1', 'localhost', '[::1]'];
 
 /**
- * The gateway's public origin (the OAuth issuer) from DROVER_BOTS_URL, or null when the gateway is off. Throws on a
- * value it cannot serve: https only (plain http to loopback, for tests), and an origin with no path, because the
+ * Every public origin the gateway answers on, from DROVER_BOTS_URL: one origin, or several separated by spaces or
+ * commas, the primary first; [] when the gateway is off. Each origin is an issuer of its own with its own loopback
+ * listener (gatewayPorts), because a client only follows metadata on the origin it was given: a client that can only
+ * dial port 443 (claude.ai connectors) needs an issuer on 443 while the bots already signed in keep theirs. Throws on
+ * a value it cannot serve: https only (plain http to loopback, for tests), and an origin with no path, because the
  * metadata documents live at fixed /.well-known paths of that origin.
  */
-export function publicBase(env = process.env) {
+export function publicBases(env = process.env) {
   const raw = String(envvar('BOTS_URL', env) ?? '').trim();
-  if (!raw) return null;
-  let u; try { u = new URL(raw); } catch { throw new Error(`DROVER_BOTS_URL is not a URL: ${raw.slice(0, 200)}`); }
-  const loopback = LOOPBACK.includes(u.hostname);
-  if (u.protocol !== 'https:' && !(u.protocol === 'http:' && loopback)) throw new Error('DROVER_BOTS_URL must be https (plain http only to loopback, for tests)');
-  if (u.pathname !== '/' || u.search || u.hash) throw new Error('DROVER_BOTS_URL must be an origin with no path, e.g. https://box.tailnet.ts.net:10000');
-  return u.origin;
+  if (!raw) return [];
+  const out = [];
+  for (const one of raw.split(/[\s,]+/).filter(Boolean)) {
+    let u; try { u = new URL(one); } catch { throw new Error(`DROVER_BOTS_URL is not a URL: ${one.slice(0, 200)}`); }
+    const loopback = LOOPBACK.includes(u.hostname);
+    if (u.protocol !== 'https:' && !(u.protocol === 'http:' && loopback)) throw new Error('DROVER_BOTS_URL must be https (plain http only to loopback, for tests)');
+    if (u.pathname !== '/' || u.search || u.hash) throw new Error('DROVER_BOTS_URL must be an origin with no path, e.g. https://box.tailnet.ts.net:10000');
+    if (!out.includes(u.origin)) out.push(u.origin);
+  }
+  return out;
 }
+
+/** The gateway's primary public origin (publicBases' first), or null when the gateway is off. */
+export const publicBase = (env = process.env) => publicBases(env)[0] ?? null;
 
 /** The gateway's loopback port: DROVER_BOTS_PORT, else 7338. */
 export const gatewayPort = (env = process.env) => Number(envvar('BOTS_PORT', env) ?? DEFAULT_PORT);
+
+/**
+ * Each public origin with its loopback port: the primary on gatewayPort, every further origin on the next port up
+ * (port 0, any free port, stays 0 for all).
+ */
+export function gatewayListeners(env = process.env) {
+  const first = gatewayPort(env);
+  return publicBases(env).map((base, i) => ({ base, port: first === 0 ? 0 : first + i }));
+}
 
 export const SCOPES = ['drover.read', 'drover.write', 'drover.notify'];
 export const DEFAULT_SCOPES = [...SCOPES];
@@ -257,7 +276,7 @@ export function parseScopes(scope) {
  * from the same address (a reload, a retry) replaces its earlier request rather than taking a second slot. Returns
  * { rid, code, expiresAt, ..., alert }, alert saying whether to raise one (mayAlert; never for a replacement).
  */
-export async function createAuthorization(q = {}, { from = '', source, bot = null } = {}) {
+export async function createAuthorization(q = {}, { from = '', source, bot = null, base = null } = {}) {
   const now = _deps.now();
   const d = await load();
   const client = entry(d.clients, q.client_id);
@@ -284,6 +303,7 @@ export async function createAuthorization(q = {}, { from = '', source, bot = nul
     challenge: q.code_challenge, scopes: parseScopes(q.scope), stateParam: q.state ?? null, resource: typeof q.resource === 'string' ? q.resource.slice(0, 500) : null,
     from: label(from, 'from', 160), source: source || null, createdAt: now, expiresAt: now + PENDING_TTL_MS, state: 'pending', redirect: null,
     bot: bot || null,   // came through that bot's own server (/bots/<bot>): it can only be approved as that bot
+    base: base || null, // the public origin it came through (publicBases): its iss, whatever origin the approver names
   };
   pending.set(p.rid, p);
   return { rid: p.rid, code, expiresAt: iso(p.expiresAt), clientName: p.clientName, scopes: p.scopes, redirectHost: hostOf(redirectUri), from: p.from, bot: p.bot, alert: !again.length && mayAlert(now, source) };
@@ -368,6 +388,8 @@ function grantShape({ bot, shared = false, scopes }, fallbackScopes) {
  */
 export async function approve(code, { bot, shared = false, scopes, issuer, resourceAccess } = {}) {
   const p = findPending(code);
+  // The approver names the primary origin; a request that came through another one gets that origin's issuer.
+  if (p.base) issuer = p.base;
   // A request that came through a bot's own server is that bot's: no name is needed, and no other name is accepted.
   if (p.bot) {
     const asked = String(bot ?? '').trim().toLowerCase();

@@ -1344,6 +1344,13 @@ gives the owner's bots Drover anyway, in both directions.
    http://127.0.0.1:7338` (tailnet only) is enough. A Cloudflare Tunnel works too.
 2. `echo 'DROVER_BOTS_URL=https://<that origin>' >> ~/.local/state/drover/env`, then restart the daemon
    (`launchctl kickstart -k gui/$(id -u)/dev.drover.daemon`). `drover bots` shows the gateway's MCP URL.
+   `DROVER_BOTS_URL` may list several origins, separated by spaces or commas, the primary first: each further one
+   gets its own listener on the next loopback port (7339, 7340, ...) and is an OAuth issuer of its own, while every
+   origin shares the same sign-ins and grants. Use it when a client can only dial port 443 (claude.ai custom
+   connectors, so Claude Duet) and the bots already signed in use another port: `tailscale funnel --bg --https=443
+   http://127.0.0.1:7339` and `DROVER_BOTS_URL=https://<machine>.<tailnet>.ts.net:10000,https://<machine>.<tailnet>.ts.net`
+   (a comma needs no quotes in the env file, which the daemon sources as shell).
+   The primary stays the origin for routine setup links and the ask hub's webhooks.
 3. Connect each bot on its own, at its own URL. Tell the bot (say it is called Ada): "Add a custom MCP server called
    Drover Ada at `<origin>/bots/ada/mcp`" (its own name, lowercase in the URL), and keep that connector on that bot only. Each
    bot's URL is a separate server with its own sign-in: Grok Bot keeps one sign-in per server, so connectors that

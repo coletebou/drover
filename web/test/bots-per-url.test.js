@@ -114,3 +114,47 @@ describe('a server per bot', () => {
     assert.equal((await mcp('/bots/charlie/mcp', other.access_token, 'ping')).status, 200, 'and so does charlie\'s own server');
   });
 });
+
+// A second public origin (DROVER_BOTS_URL lists several): a client that only dials port 443 (claude.ai connectors)
+// signs in on an origin of its own while the bots already signed in keep the primary. Both listeners run in one
+// process, so they share the pending sign-ins and the grants; each one is its own issuer.
+describe('a second public origin', () => {
+  const ALT = 'https://gw-alt.test';
+  let alt, altUrl;
+  const altReq = (p, init = {}) => fetch(new URL(p, altUrl), { redirect: 'manual', ...init });
+  before(async () => {
+    gw = await startBotGateway({ base: BASE, port: 0, dispatch: async () => ({}), log: () => {} }); url = gw.url;
+    alt = await startBotGateway({ base: ALT, port: 0, dispatch: async () => ({}), log: () => {} }); altUrl = alt.url;
+  });
+  after(() => Promise.all([gw, alt].map((g) => new Promise((r) => g.server.close(r)))));
+
+  test('its metadata names its own origin, and the primary\'s is unchanged', async () => {
+    const pr = await (await altReq('/.well-known/oauth-protected-resource/bots/delta/mcp')).json();
+    assert.equal(pr.resource, `${ALT}/bots/delta/mcp`);
+    assert.deepEqual(pr.authorization_servers, [`${ALT}/bots/delta`]);
+    const as = await (await altReq('/.well-known/oauth-authorization-server/bots/delta')).json();
+    assert.equal(as.issuer, `${ALT}/bots/delta`);
+    assert.equal(as.token_endpoint, `${ALT}/bots/delta/oauth/token`);
+    assert.equal((await (await req('/.well-known/oauth-authorization-server/bots/delta')).json()).issuer, `${BASE}/bots/delta`);
+  });
+
+  test('a sign-in through it gets its iss, though the approver names the primary origin', async () => {
+    const reg = await (await altReq('/bots/delta/oauth/register', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ client_name: 'Claude', redirect_uris: ['https://claude.ai/api/mcp/auth_callback'] }) })).json();
+    const q = new URLSearchParams({ response_type: 'code', client_id: reg.client_id, redirect_uri: 'https://claude.ai/api/mcp/auth_callback', code_challenge: challenge, code_challenge_method: 'S256', state: 's', resource: `${ALT}/bots/delta/mcp` });
+    const html = await (await altReq(`/bots/delta/oauth/authorize?${q}`)).text();
+    assert.ok(html.includes(`${ALT}/bots/delta/oauth/authorize/wait?rid=`), 'the page polls on the origin it was opened on');
+    const rid = html.match(/wait\?rid=([0-9a-f]{32})/)[1];
+    await oauth.approve(oauth.pendingList().at(-1).code, { issuer: BASE });   // what /api/bots/approve passes: the primary
+    const loc = new URL((await altReq(`/bots/delta/oauth/authorize/wait?rid=${rid}`)).headers.get('location'));
+    assert.equal(loc.searchParams.get('iss'), `${ALT}/bots/delta`, 'RFC 9207: the issuer the client talked to');
+    const tok = await (await altReq('/bots/delta/oauth/token', form({ grant_type: 'authorization_code', code: loc.searchParams.get('code'), client_id: reg.client_id, redirect_uri: 'https://claude.ai/api/mcp/auth_callback', code_verifier: verifier }))).json();
+    const call = (r, p) => r(p, { method: 'POST', headers: { authorization: `Bearer ${tok.access_token}`, 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping', params: {} }) });
+    assert.equal((await call(altReq, '/bots/delta/mcp')).status, 200);
+    assert.equal((await call(req, '/bots/delta/mcp')).status, 200, 'one grant store: the primary takes it too');
+  });
+
+  test('each listener answers a browser only from its own origin', async () => {
+    const r = await altReq('/bots/delta/mcp', { method: 'POST', headers: { origin: BASE, 'content-type': 'application/json' }, body: '{}' });
+    assert.equal(r.status, 403);
+  });
+});
