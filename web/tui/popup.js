@@ -7,6 +7,10 @@
 //        runs the TUI straight in the popup (nothing persists). Run from inside a manager session (the binding
 //        pressed in the popup) it detaches instead: the same key opens and hides it. The window it came from is
 //        recorded on the session (@drover-from) on every open, so /look captures that window.
+//        A manager session reads its keys from its own, empty key table (KEY_TABLE), not root: the popup holds a
+//        second client of the owner's server, and a root binding such as Alt+s = switch-client -n moved that client
+//        off the manager onto another session, drawn inside the manager's frame. Unbound keys go to the TUI; the
+//        prefix still works, so prefix + g still hides it.
 // keys   The tmux.conf snippet: prefix + g toggles the shared manager, prefix + G opens this window's own (M and N
 //        are often taken already: prefix + M is a common mouse toggle).
 //        --install writes it to ~/.config/drover/manager.tmux.conf and source-files it into the running server.
@@ -24,6 +28,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const SHARED = 'drover-manager';
+/** The key table of every manager session: empty, so the owner's root bindings never act on the popup's client. */
+export const KEY_TABLE = 'drover-manager';
 const THREAD = /^[A-Za-z0-9_.:@%-]{1,64}$/;
 const SIZE = /^\d{1,3}%?$/;
 const KEY = /^[A-Za-z0-9]$|^[CM]-[A-Za-z0-9]$/;
@@ -124,6 +130,7 @@ export function popupPlan(o, f) {
     before.push(['set-option', '-t', `=${session}:`, '@drover-thread', thread]);
   }
   before.push(['set-option', '-t', `=${session}:`, 'status', 'off']);
+  before.push(['set-option', '-t', `=${session}:`, 'key-table', KEY_TABLE]);
   before.push(['set-option', '-t', `=${session}:`, '@drover-from', f.origin.paneId]);
   // Inside the popup: a nested client of the same server (TMUX unset allows it), attaching, or creating the
   // session if it went away in between.

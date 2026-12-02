@@ -18,6 +18,7 @@ import { WallView } from './views/wall.js';
 import { SpaceView } from './views/space.js';
 import { PromptsView } from './views/prompts.js';
 import { Help, Palette, Prompt } from './views/overlays.js';
+import { KEY_TABLE } from './popup.js';
 import { block, setHomes, hintKey, hitAt } from './ui.js';
 import { strWidth, truncate, oneLine } from './width.js';
 import { osc52 } from './term.js';
@@ -88,10 +89,12 @@ export class App {
     this.loadBoard();
     this.loadHosts();
     this.front().show?.();
-    // The session that hosts a popup manager: no status line, and the thread it holds, so a popup for another thread
-    // never attaches to it (popup.js checks @drover-thread before reuse), however the session was started.
+    // The session that hosts a popup manager: no status line, its own empty key table (the owner's root bindings,
+    // such as Alt+s = switch-client, must not move the popup's client), and the thread it holds, so a popup for
+    // another thread never attaches to it (popup.js checks @drover-thread before reuse), however it was started.
     if (this.popup && this.popupSession) {
       this.#tmux(['set-option', '-t', `=${this.popupSession}:`, 'status', 'off']).catch(() => {});
+      this.#tmux(['set-option', '-t', `=${this.popupSession}:`, 'key-table', KEY_TABLE]).catch(() => {});
       this.#tmux(['set-option', '-t', `=${this.popupSession}:`, '@drover-thread', this.opts.thread ?? 'main']).catch(() => {});
     }
     this.boardTimer = setInterval(() => this.loadBoard(), 30_000);   // the stream carries changes; this is the safety net
