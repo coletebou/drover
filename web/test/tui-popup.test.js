@@ -47,11 +47,12 @@ test('the shared manager: created detached at the popup size, options set, then 
     ['new-session', '-d', '-s', 'drover-manager', '-x', '168', '-y', '38', ...env, ...tui],
     ['set-option', '-t', '=drover-manager:', '@drover-thread', 'main'],
     ['set-option', '-t', '=drover-manager:', 'status', 'off'],
+    ['set-option', '-t', '=drover-manager:', 'key-table', 'drover-manager'],
     ['set-option', '-t', '=drover-manager:', '@drover-from', '%40'],
   ]);
   assert.deepEqual(p.popup, ['display-popup', '-c', '/dev/ttys001', '-E', '-w', '85%', '-h', '80%', '-T', ' drover manager · shared ', 'env', '-u', 'TMUX', 'tmux', '-S', '/tmp/tmux-1/default', 'new-session', '-A', '-s', 'drover-manager', ...env, ...tui]);
   const again = popupPlan(parsePopupArgs([]), facts({ sessionExists: true, sessionThread: 'main' }));
-  assert.deepEqual(again.before.map((s) => s[0]), ['set-option', 'set-option'], 'an existing manager is only told where it was opened from');
+  assert.deepEqual(again.before.map((s) => s.slice(0, 4).join(' ')), ['set-option -t =drover-manager: status', 'set-option -t =drover-manager: key-table', 'set-option -t =drover-manager: @drover-from'], 'an existing manager is set up again (an older one had root keys) and told where it was opened from');
   assert.equal(popupPlan(parsePopupArgs([]), facts({ sessionExists: true, sessionThread: null })).action, 'popup', 'a shared session from before the mark ran main');
 });
 
@@ -71,7 +72,7 @@ test('a manager session is reused only for the thread it holds', () => {
   assert.throws(() => popupPlan(parsePopupArgs(['--thread', 'ops']), facts({ sessionExists: true, sessionThread: null })), /holds a manager from an older drover, not ops/);
   assert.throws(() => popupPlan(parsePopupArgs([]), facts({ sessionExists: true, sessionThread: 'win-@3' })), /holds thread win-@3, not main/);
   const ok = popupPlan(parsePopupArgs(['--thread', 'ops.a']), facts({ sessionExists: true, sessionThread: 'ops.a' }));
-  assert.deepEqual([ok.session, ok.before.map((x) => x[0])], [s, ['set-option', 'set-option']]);
+  assert.deepEqual([ok.session, ok.before.map((x) => x[0])], [s, ['set-option', 'set-option', 'set-option']]);
   const made = popupPlan(parsePopupArgs(['--thread', 'ops.a']), facts());
   assert.deepEqual(made.before[1], ['set-option', '-t', `=${s}:`, '@drover-thread', 'ops.a'], 'a new session is marked with its thread');
 });
@@ -260,5 +261,31 @@ describe('real tmux: the bindings open, hide and reopen the manager; /look captu
     outer.keys('o', 'C-b'); outer.keys('o', 'g');
     await until((z) => !z.includes('drover manager · shared'), 'hidden');
     inner.run(['set-option', '-g', 'mouse', 'off']);
+  });
+
+  // The popup holds a second client of the owner's server, so the owner's root-table keys reached it: Alt+s bound to
+  // switch-client -n (a phone-friendly session cycle) moved the popup's own client off the manager and onto another
+  // session, which then showed inside the manager's frame. Esc then s within escape-time is the same key.
+  test('keys the owner bound in the root table (Alt+s switch-client) do not move the popup off the manager', async () => {
+    inner.run(['bind-key', '-n', 'M-s', 'switch-client', '-n']);
+    inner.run(['bind-key', '-n', 'M-h', 'previous-window']);
+    const sessionsOfClients = () => inner.run(['list-clients', '-F', '#{session_name}']).stdout.split('\n').filter(Boolean).sort();
+    try {
+      outer.keys('o', 'C-b'); outer.keys('o', 'g');
+      await until((x) => x.includes('drover manager · shared') && x.includes('thread main'), 'the popup');
+      assert.deepEqual(sessionsOfClients(), ['drover-manager', 'work'], 'the popup client is on the manager');
+      outer.keys('o', 'M-s'); outer.keys('o', 'M-s'); outer.keys('o', 'M-h');
+      await new Promise((r) => setTimeout(r, 400));
+      assert.deepEqual(sessionsOfClients(), ['drover-manager', 'work'], 'Alt+s and Alt+h left the popup client where it was');
+      assert.ok(screen().includes('thread main'), `the manager still shows\n--- screen ---\n${screen()}`);
+      outer.keys('o', 'C-b'); outer.keys('o', 'g');
+      await until((x) => !x.includes('drover manager · shared'), 'prefix g still hides it');
+      assert.deepEqual(sessionsOfClients(), ['work'], 'the popup client is gone');
+      outer.keys('o', 'M-s');
+      await waitFor(() => inner.run(['list-clients', '-F', '#{session_name}']).stdout.includes('drover-manager') || null, { what: 'outside the popup, Alt+s still switches sessions' });
+      inner.run(['switch-client', '-t', '=work']);
+    } finally {
+      inner.run(['unbind-key', '-n', 'M-s']); inner.run(['unbind-key', '-n', 'M-h']);
+    }
   });
 });

@@ -202,7 +202,10 @@ nested tmux client inside attached to a
 persistent session (`env -u TMUX tmux -S <socket> new-session -A -s drover-manager ...`), so the same manager, with
 its scrollback and draft, shows over every window. The session is created first, detached, at the popup's size,
 with `status off`, `DROVER_TUI_POPUP` and `DROVER_TUI_SESSION` in its environment (so `q` hides instead of
-quitting), and `@drover-from` set to the window it was opened from at every open (what `/look` captures).
+quitting), and `@drover-from` set to the window it was opened from at every open (what `/look` captures). Its
+`key-table` is `drover-manager`, an empty table, not `root`: the nested client is a client of the owner's server, so
+a root binding such as `bind -n M-s switch-client -n` would otherwise move it off the manager onto another session,
+drawn inside the manager's frame. Keys no table binds go to the TUI, and the prefix still works, so prefix + g hides it.
 `--independent` uses thread `win-<window id>` and session `drover-manager-win-<n>-<hash>`; `--fresh` runs the TUI
 straight in the popup. Invoked from inside a manager session it detaches instead, so one binding toggles. A thread
 name tmux takes as it is keeps its session name; one that had to change carries a hash of the exact name, so two

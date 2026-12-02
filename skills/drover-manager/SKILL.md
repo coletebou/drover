@@ -82,6 +82,11 @@ the user adds `source-file -q ~/.config/drover/manager.tmux.conf` to their tmux.
 ## Troubleshooting
 
 - "not inside tmux": run it from a tmux pane, or pass `--client` (a name from `tmux list-clients`).
+- The popup's frame shows another tmux session (an agent, a shell) instead of the manager: its nested client was
+  switched by a root-table key (Alt+s = `switch-client -n`, or Esc then s). Managers started by a current drover
+  have their own key table, so this no longer happens; for one started earlier, `tmux switch-client -c <client> -t
+  =drover-manager` puts it back (`tmux list-clients` names the popup's client: the one on another session with a
+  small size), and `tmux set-option -t =drover-manager: key-table drover-manager` (or reopening it) stops it.
 - The popup opens and closes at once: the TUI exited. `drover tui` in a terminal shows why (the daemon is down:
   `drover status`; the token: `~/.local/state/drover/token`).
 - The tab bar names the daemon when it is not the local `127.0.0.1:7337`: check `--url` and `DROVER_STATE`.
