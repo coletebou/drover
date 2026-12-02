@@ -63,12 +63,30 @@ function lastStep(t) {
   return t.replace(/\[\[[^\[\]\n]{0,200}\]\]/g, ' ').replace(/\[\[|\]\]/g, ' ').replace(/[<>]/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
+/**
+ * Remove every closed HTML comment in one pass from left to right. A pattern scanning to the end from each `<!--` with no closer
+ * is quadratic on hostile text; this never looks at a character twice. An unclosed comment is left for the later rules, as before.
+ */
+function withoutComments(t) {
+  let out = '';
+  let from = 0;
+  for (;;) {
+    const open = t.indexOf('<!--', from);
+    if (open < 0) break;
+    const close = t.indexOf('-->', open + 4);
+    if (close < 0) break;
+    out += `${t.slice(from, open)} `;
+    from = close + 3;
+  }
+  return out + t.slice(from);
+}
+
 /** Turn one block of inline Markdown into plain words, counting what was replaced. */
 function inline(text, omitted) {
   let t = text;
-  // Both bounded: with no closer, an unbounded scan from every opener is quadratic (a hostile reply froze the tab for a second).
-  // A comment or an angle-bracket link longer than the bound is read by the later rules instead.
-  t = t.replace(/<!--[\s\S]{0,2000}?-->/g, ' ');
+  t = withoutComments(t);
+  // Bounded: with no closer, an unbounded scan from every opener is quadratic (a hostile reply froze the tab for a second). A
+  // bracketed link longer than the bound is read by the later rules instead.
   t = t.replace(/<(https?:\/\/[^>\s]{1,500}|www\.[^>\s]{1,500})>/gi, () => { omitted.links += 1; return 'link'; });
   t = t.replace(IMAGE, (_m, alt) => alt.trim() || 'image');
   t = t.replace(LINK, '$1');
