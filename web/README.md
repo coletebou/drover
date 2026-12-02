@@ -739,6 +739,9 @@ status` names what is missing, `--probe` asks each provider):
   must be signed into an Apple ID that is not yours (a text to yourself raises no alert; the hub checks this at start
   and keeps the channel off); the daemon needs the Automation permission for Messages, and nothing else may run
   `imsg rpc` as that user. Only the one-to-one chat with your handle is read; no other chat is passed on or recorded.
+  An ask with one question and options also goes out as a native Messages poll right after its text, when imsg can
+  send one (`imsg launch`, the injected bridge); your vote answers it like a button. Without that, or with
+  `DROVER_ASK_IMESSAGE_POLLS=off`, asks are text only, and a text reply always works either way.
 
 Policy: channels in `DROVER_ASK_CHANNELS` order (default `telegram,imessage,sms`), quiet hours `DROVER_ASK_QUIET`
 (default `22:00-08:00`, `off` for none) in `DROVER_ASK_TZ` (default `America/New_York`), at most `DROVER_ASK_RATE`

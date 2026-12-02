@@ -239,7 +239,7 @@ export class Router {
     // Every text goes through the channel's form (SMS: the GSM alphabet when the text fits it), acknowledgements and notices included.
     const body = text !== null ? forChannel(text, channel) : (kind === 'reminder' || kind === 'escalation' ? askText(asks[0], { channel, reminder: kind === 'reminder', escalation: kind === 'escalation' }) : asks.length > 1 ? batchText(asks, { channel }) : askText(asks[0], { channel }));
     try {
-      const r = await adapter.send({ text: body, asks: kind === 'ack' || kind === 'notice' || kind === 'page' ? [] : asks }, { env: _deps.env });
+      const r = await adapter.send({ text: body, asks: kind === 'ack' || kind === 'notice' || kind === 'page' ? [] : asks, kind }, { env: _deps.env });
       await _deps.append({ type: 'ask', phase: 'sent', askIds: asks.map((a) => a.askId), ...(asks.length === 1 ? { askId: asks[0].askId } : {}), ...(extra ?? {}), channel, kind, ok: true, providerId: r.providerId ?? null, messageIds: r.messageIds ?? [], text: clip(body, 1500) });
       this.tickSends.push({ ts: new Date(_deps.now()).toISOString(), kind, ok: true });
       return { ok: true, providerId: r.providerId };

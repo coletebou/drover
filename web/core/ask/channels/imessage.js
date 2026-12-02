@@ -2,6 +2,17 @@
 //
 //   DROVER_ASK_IMESSAGE_TO   the owner's handle (+17045550123 or an email): the only sender whose replies count
 //   DROVER_ASK_IMSG          the imsg binary (default /opt/homebrew/bin/imsg)
+//   DROVER_ASK_IMESSAGE_POLLS  off (or 0/no/false) to never send native polls; default on, used when imsg can
+//
+// Native polls: an ask with exactly one question that has options also goes out as a Messages poll, right after its
+// text, when this imsg's rpc `status` lists poll.send (that needs imsg's injected bridge, `imsg launch`, and its
+// pollPayloadMessage selector; the AppleScript transport cannot send a poll). The text always goes first and is the
+// ask either way: a poll that cannot be sent (no bridge, an older imsg, a failed or slow send) is logged and the ask
+// stays a plain text, answered by a reply as before. The owner's vote comes back through the same watch as a message
+// with a `poll` object (kind vote, original_guid the poll's guid); it is read only under the same rules as a text
+// reply (the owner's handle, the one-to-one chat, not this account), and only for a poll this channel sent (its guid,
+// option ids and ask code kept in state/ask/imsg-polls.json), as a button press: ask:<code>:<q>:<o>, replyTo the
+// poll's guid. A vote on any other poll carries no words and is ignored.
 //
 // One `imsg rpc --json` child does both directions: watch.subscribe for new messages (JSON-RPC notifications
 // {method: "message", params: {message}}), and send, pinned to the AppleScript transport (imsg's IMCore bridge, when
@@ -27,7 +38,7 @@ export const _deps = { spawn: nodeSpawn, execFile: nodeExecFile, env: process.en
 /** A handle as compared: E.164 for a phone number, lower case for an email. */
 export const handleOf = (s) => { const t = String(s ?? '').trim(); return t.includes('@') ? t.toLowerCase() : e164(t); };
 
-const cfg = (env = _deps.env) => ({ to: handleOf(envvar('ASK_IMESSAGE_TO', env)), bin: envvar('ASK_IMSG', env) ?? '/opt/homebrew/bin/imsg' });
+const cfg = (env = _deps.env) => ({ to: handleOf(envvar('ASK_IMESSAGE_TO', env)), bin: envvar('ASK_IMSG', env) ?? '/opt/homebrew/bin/imsg', polls: !/^(off|0|no|false)$/i.test(String(envvar('ASK_IMESSAGE_POLLS', env) ?? '').trim()) });
 
 export function missing(env = _deps.env) {
   const c = cfg(env);
@@ -41,6 +52,60 @@ export function dmHandle(chatGuid) {
   return m ? handleOf(m[1]) : null;
 }
 
+// ---------------------------------------------------------------- native polls
+// The polls this channel sent: poll guid -> { code, q, options: [{id, text}], ts }. Loaded at start(), written on
+// every poll sent; a vote is read against it synchronously (readMessage). Kept for POLL_KEEP_MS, at most POLL_MAX.
+const POLL_KEEP_MS = 14 * 24 * 3600_000, POLL_MAX = 500;
+const polls = new Map();
+const pollsFile = () => path.join(_deps.stateDir(), 'ask', 'imsg-polls.json');
+async function loadPolls() {
+  try {
+    const o = JSON.parse(await readFile(pollsFile(), 'utf8'));
+    for (const [g, p] of Object.entries(o ?? {})) if (p && typeof p.code === 'string' && Array.isArray(p.options)) polls.set(g, p);
+  } catch { /* none yet */ }
+}
+async function savePolls() {
+  const now = Date.now();
+  for (const [g, p] of polls) if (!(now - Number(p.ts) < POLL_KEEP_MS)) polls.delete(g);
+  while (polls.size > POLL_MAX) polls.delete(polls.keys().next().value);
+  await mkdir(path.dirname(pollsFile()), { recursive: true, mode: 0o700 });
+  const tmp = `${pollsFile()}.tmp`;
+  await writeFile(tmp, JSON.stringify(Object.fromEntries(polls)) + '\n', { mode: 0o600 });
+  await rename(tmp, pollsFile());
+}
+/** Test hook: forget (or seed) the polls this channel knows. */
+export const _polls = polls;
+
+/** The one question of these asks a poll can carry: one ask, one question, with options. Else null. */
+export function pollFor(asks) {
+  if (!Array.isArray(asks) || asks.length !== 1) return null;
+  const a = asks[0];
+  if (!a?.code || !Array.isArray(a.questions) || a.questions.length !== 1) return null;
+  const opts = a.questions[0].options ?? [];
+  return opts.length >= 2 ? { code: a.code, q: 0, question: a.questions[0].question, options: opts } : null;
+}
+
+/**
+ * The owner's selection in a vote row, as { code, q, o, text }, for a poll this channel sent; else null. A vote row
+ * carries the full snapshot of selections (`votes`); a removed one does not count. The row itself is already the
+ * owner's (readMessage checks it first), and this account never votes, so in the one-to-one chat every selection is
+ * the owner's: entries naming the owner are preferred, entries naming no one or a form of the handle imsg did not
+ * normalize are read too. The latest selection is the one read.
+ */
+export function pollVote(poll, owner) {
+  if (!poll || poll.kind !== 'vote') return null;
+  const sent = polls.get(String(poll.original_guid ?? poll.poll_guid ?? ''));
+  if (!sent) return null;
+  const all = (Array.isArray(poll.votes) ? poll.votes : poll.vote ? [poll.vote] : []).filter((v) => v && String(v.event_type ?? 'selected') !== 'removed');
+  const named = all.filter((v) => v.participant && handleOf(v.participant) === owner);
+  for (const v of (named.length ? named : all).reverse()) {
+    let o = sent.options.findIndex((x) => x.id && x.id === v.option_id);
+    if (o < 0 && v.option_text) o = sent.options.findIndex((x) => x.text === v.option_text);
+    if (o >= 0) return { code: sent.code, q: sent.q, o, text: sent.options[o].text, pollGuid: String(poll.original_guid ?? poll.poll_guid) };
+  }
+  return null;
+}
+
 /** A watched message as the router reads it. */
 export function readMessage(m, { env = _deps.env } = {}) {
   const owner = cfg(env).to;
@@ -48,14 +113,21 @@ export function readMessage(m, { env = _deps.env } = {}) {
   const dm = dmHandle(m?.chat_guid);
   const fromMe = m?.is_from_me === true || m?.is_from_me === 1;
   const why = fromMe ? 'sent by this account' : !owner || sender !== owner ? 'not the owner\'s handle' : dm !== owner ? 'not the one-to-one chat with the owner' : null;
-  return { channel: NAME, verified: !why, reason: why, sender: `imsg:${sender || '?'}`, text: typeof m?.text === 'string' ? m.text : '', providerMessageId: `imsg:${m?.guid ?? m?.id ?? ''}`, replyTo: m?.reply_to_guid ? `imsg:${m.reply_to_guid}` : null, button: null, rowid: Number(m?.id) || null, fromMe };
+  const base = { channel: NAME, verified: !why, reason: why, sender: `imsg:${sender || '?'}`, text: typeof m?.text === 'string' ? m.text : '', providerMessageId: `imsg:${m?.guid ?? m?.id ?? ''}`, replyTo: m?.reply_to_guid ? `imsg:${m.reply_to_guid}` : null, button: null, rowid: Number(m?.id) || null, fromMe };
+  // A vote on one of our polls reads as a press of that option's button. Anything else poll-shaped (a poll someone
+  // else made, a vote we cannot place, a vote taken back) has no words, so the router records it and reads nothing.
+  if (m?.poll) {
+    const v = why ? null : pollVote(m.poll, owner);
+    return v ? { ...base, text: v.text, replyTo: `imsg:${v.pollGuid}`, button: { id: null, data: `ask:${v.code}:${v.q}:${v.o}` } } : { ...base, text: '' };
+  }
+  return base;
 }
 
 // ---------------------------------------------------------------- the rpc child
 class Rpc {
   constructor({ bin, log, onMessage, sinceRowid }) {
     Object.assign(this, { bin, log, onMessage, sinceRowid });
-    this.next = 1; this.waiting = new Map(); this.child = null; this.buf = ''; this.stopped = false; this.backoff = 1000; this.ready = null; this.subscribed = false;
+    this.next = 1; this.waiting = new Map(); this.child = null; this.buf = ''; this.stopped = false; this.backoff = 1000; this.ready = null; this.subscribed = false; this.canPoll = null;
   }
   start() {
     if (this.stopped) return;
@@ -67,7 +139,7 @@ class Rpc {
     child.on('error', (e) => this.log('imsg spawn', e.message));
     child.on('exit', (code) => {
       for (const w of this.waiting.values()) w.reject(new Error(`imsg rpc exited (${code})`));
-      this.waiting.clear(); this.child = null; this.ready = null; this.subscribed = false;
+      this.waiting.clear(); this.child = null; this.ready = null; this.subscribed = false; this.canPoll = null;
       if (this.stopped) return;
       this.log('imsg rpc exited', code, `restarting in ${this.backoff / 1000} s`);
       setTimeout(() => this.start(), this.backoff).unref?.();
@@ -112,6 +184,7 @@ export async function start(onInbound, { log = () => {}, env = _deps.env } = {})
   if (rpc) return () => {};
   let since = null;
   try { since = Number((await readFile(cursorFile(), 'utf8')).trim()) || null; } catch { /* first run */ }
+  await loadPolls();
   // The highest rowid ever queued, kept only in memory: it drops a duplicate or stale replay notification (imsg's
   // own internal reconnect can redeliver one) without waiting on the chain below. It is not what gets persisted.
   let highest = since ?? 0;
@@ -146,15 +219,56 @@ export async function start(onInbound, { log = () => {}, env = _deps.env } = {})
   return () => { rpc?.stop(); rpc = null; };
 }
 
-/** Send one iMessage to the owner. Returns { providerId }. */
-export async function send({ text }, { env = _deps.env } = {}) {
+const POLL_RECHECK_MS = 10 * 60_000;
+/**
+ * Whether this imsg child can send a native poll now: its rpc `status` lists poll.send. A yes holds for the child's
+ * life; a no is asked again after POLL_RECHECK_MS (the bridge may be launched later), and logged once per child.
+ */
+async function canPoll(r) {
+  const now = Date.now();
+  if (r.canPoll === null || (r.canPoll.ok === false && now - r.canPoll.at >= POLL_RECHECK_MS)) {
+    const at = now;
+    const ok = await r.request('status', {}, { timeoutMs: 10_000 }).then((s) => Array.isArray(s?.methods) && s.methods.includes('poll.send'), (e) => { r.log('imsg status', e.message); return false; });
+    if (!ok && !r.pollNoted) { r.pollNoted = true; r.log('imsg: no native polls (poll.send is not available: it needs imsg launch and an imsg with polls); asks go as text only'); }
+    r.canPoll = { ok, at };
+  }
+  return r.canPoll.ok;
+}
+
+/**
+ * The ask's question as a native poll, after its text. Never throws: the text already went, and it is the ask. A
+ * reminder repeats a text, never a poll (the first poll still stands).
+ */
+async function sendPoll(r, c, asks, kind) {
+  const p = c.polls && (kind === 'ask' || kind === 'escalation' || kind === undefined) ? pollFor(asks) : null;
+  if (!p || !(await canPoll(r))) return null;
+  try {
+    const res = await r.request('poll.send', { chat_identifier: c.to, question: `${p.code}: ${p.question}`.slice(0, 300), options: p.options, suppress_comment: true }, { timeoutMs: 30_000 });
+    const guid = res?.guid ?? res?.message_id;
+    if (!guid) { r.log('imsg poll.send returned no guid; the ask stays text only'); return null; }
+    const sentOpts = Array.isArray(res?.poll?.options) ? res.poll.options : [];
+    const options = p.options.map((text, i) => ({ id: typeof sentOpts[i]?.id === 'string' ? sentOpts[i].id : null, text }));
+    polls.set(String(guid), { code: p.code, q: p.q, options, ts: Date.now() });
+    await savePolls().catch((e) => r.log('imsg polls file', e.message));
+    return String(guid);
+  } catch (e) {
+    r.log('imsg poll.send failed; the ask stays text only', e.message);
+    return null;
+  }
+}
+
+/** Send one iMessage to the owner (and, for one ask with options, a native poll after it). Returns { providerId }. */
+export async function send({ text, asks = [], kind }, { env = _deps.env } = {}) {
   const c = cfg(env);
   if (!rpc) throw new Error('imsg is not running on this host (only the hub sends iMessages)');
   await rpc.ready;
   if (!rpc.subscribed) throw new Error('imsg is not watching for replies (watch.subscribe failed), so no question goes out on iMessage');
   const r = await rpc.request('send', { to: c.to, text, service: 'imessage', transport: 'applescript' }, { timeoutMs: 60_000 });
   const id = r?.guid ?? r?.rowid ?? r?.id ?? r?.message_id ?? '';
-  return { providerId: `imsg:${id}`, messageIds: id ? [`imsg:${id}`] : [] };
+  const ids = id ? [`imsg:${id}`] : [];
+  const pollGuid = await sendPoll(rpc, c, asks, kind);
+  if (pollGuid) ids.push(`imsg:${pollGuid}`);
+  return { providerId: `imsg:${id}`, messageIds: ids, ...(pollGuid ? { poll: `imsg:${pollGuid}` } : {}) };
 }
 
 const run = (bin, args, timeoutMs) => new Promise((resolve, reject) => {

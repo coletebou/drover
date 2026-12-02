@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // A stand-in for the imsg CLI (test/ask-imessage.test.js): `imsg account` prints FAKE_IMSG_ACCOUNT; `imsg rpc --json`
 // speaks imsg's JSON-RPC on stdio (watch.subscribe, send), logs every request to FAKE_IMSG_LOG, and turns each new
-// line of FAKE_IMSG_INBOX into a {method: "message", params: {message}} notification. Synthetic data only.
+// line of FAKE_IMSG_INBOX into a {method: "message", params: {message}} notification. `status` lists poll.send, and
+// poll.send creates a poll (guid FAKE-POLL-…, option ids opt-<i>), only while the file FAKE_IMSG_POLLS names exists;
+// poll.send fails while FAKE_IMSG_POLL_FAIL's file exists. Synthetic data only.
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 
 const [cmd] = process.argv.slice(2);
@@ -13,6 +15,7 @@ const out = (o) => process.stdout.write(JSON.stringify(o) + '\n');
 let rowid = 1000, seen = 0, subscribed = false;
 // FAKE_IMSG_SUBSCRIBE_FAIL names a file: while it exists, watch.subscribe fails.
 const require0 = () => existsSync(process.env.FAKE_IMSG_SUBSCRIBE_FAIL);
+const polls = () => Boolean(process.env.FAKE_IMSG_POLLS) && existsSync(process.env.FAKE_IMSG_POLLS);
 let buf = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (d) => {
@@ -26,6 +29,10 @@ process.stdin.on('data', (d) => {
     if (req.method === 'watch.subscribe' && process.env.FAKE_IMSG_SUBSCRIBE_FAIL && require0()) out({ jsonrpc: '2.0', id: req.id, error: { code: -32000, message: 'database not readable (Full Disk Access)' } });
     else if (req.method === 'watch.subscribe') { subscribed = true; out({ id: req.id, result: { subscription: 1 }, jsonrpc: '2.0' }); }
     // A message GUID is unique, as Messages' are, across restarts of this child too (each restart counts rowids from 1000).
+    else if (req.method === 'status') out({ jsonrpc: '2.0', id: req.id, result: { version: '0.0.0-fake', bridge: { ready: polls() }, methods: ['initialize', 'status', 'send', ...(polls() ? ['poll.send', 'poll.vote'] : [])] } });
+    else if (req.method === 'poll.send' && !polls()) out({ jsonrpc: '2.0', id: req.id, error: { code: -32001, message: 'The bridge is not started.' } });
+    else if (req.method === 'poll.send' && process.env.FAKE_IMSG_POLL_FAIL && existsSync(process.env.FAKE_IMSG_POLL_FAIL)) out({ jsonrpc: '2.0', id: req.id, error: { code: -32603, message: 'pollPayloadMessage selector unavailable' } });
+    else if (req.method === 'poll.send') { rowid++; const guid = `FAKE-POLL-${process.pid}-${rowid}`; out({ jsonrpc: '2.0', id: req.id, result: { ok: true, event: 'imessage.poll.created', guid, message_id: guid, comment: { requested: false, sent: false }, poll: { kind: 'created', event: 'imessage.poll.created', question: req.params.question, options: req.params.options.map((text, i) => ({ id: `opt-${i}`, text })) } } }); }
     else if (req.method === 'send') { rowid++; out({ jsonrpc: '2.0', id: req.id, result: { ok: true, rowid, guid: `FAKE-GUID-${process.pid}-${rowid}` } }); }
     else out({ jsonrpc: '2.0', id: req.id, error: { code: -32601, message: 'Method not found', data: req.method } });
   }

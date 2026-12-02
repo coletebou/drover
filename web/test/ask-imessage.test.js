@@ -20,8 +20,8 @@ for (const k of Object.keys(process.env)) if (k.startsWith('DROVER_ASK_')) delet
 Object.assign(process.env, {
   HOME: tmp, DROVER_STATE: path.join(tmp, 'state'), DROVER_DOTFILES: path.join(tmp, 'dotfiles'), DROVER_EVENTS: path.join(tmp, 'events.jsonl'),
   DROVER_PLUGINS: '', CLAUDE_CONFIG_DIR: path.join(tmp, 'claude'), CODEX_HOME: path.join(tmp, 'codex'),
-  DROVER_HOST: 'mini', DROVER_ASK_HUB: 'mini', DROVER_ASK_QUIET: 'off', DROVER_ASK_CHANNELS: 'imessage', DROVER_WORK_CONTEXT: 'none', DROVER_OWNER: 'owner', DROVER_OWNER_NAME: 'Owner',
-  DROVER_ASK_IMSG: FAKE, DROVER_ASK_IMESSAGE_TO: '+1 (500) 555-0123', FAKE_IMSG_LOG: path.join(tmp, 'imsg.log'), FAKE_IMSG_INBOX: path.join(tmp, 'imsg.inbox'),
+  DROVER_HOST: 'mini', DROVER_ASK_HUB: 'mini', DROVER_ASK_QUIET: 'off', DROVER_ASK_CHANNELS: 'imessage', DROVER_ASK_RATE: '120', DROVER_WORK_CONTEXT: 'none', DROVER_OWNER: 'owner', DROVER_OWNER_NAME: 'Owner',
+  DROVER_ASK_IMSG: FAKE, DROVER_ASK_IMESSAGE_TO: '+1 (500) 555-0123', FAKE_IMSG_LOG: path.join(tmp, 'imsg.log'), FAKE_IMSG_INBOX: path.join(tmp, 'imsg.inbox'), FAKE_IMSG_POLL_FAIL: path.join(tmp, 'poll-fails'),
   DROVER_FLEET_CATALOG: path.join(tmp, 'no-catalog.json'),
 });
 for (const k of ['DROVER_ASK_TELEGRAM_TOKEN', 'DROVER_ASK_TWILIO_AUTH_TOKEN', 'DF_IDENTITY']) delete process.env[k];
@@ -209,5 +209,107 @@ describe('iMessage', () => {
       assert.ok(await until(async () => started), 'imsg started though the default order is SMS only');
       assert.ok(r.usable(r.config()).includes('imessage'), 'and usable for an ask whose channels name it');
     } finally { r.stop(); rd.channels = real; process.env.DROVER_ASK_CHANNELS = realOrder; }
+  });
+
+  // Native polls: on only while the fake's poll flag file exists (its `status` then lists poll.send).
+  const pollFlag = path.join(tmp, 'polls-on');
+  const restart = async () => {
+    stop?.(); stop = null;
+    await writeFile(process.env.FAKE_IMSG_LOG, '');
+    stop = await imessage.start((m) => router.inbound(m), { log: () => {} });
+    assert.ok(await until(async () => (await lines(process.env.FAKE_IMSG_LOG)).some((l) => l.method === 'watch.subscribe')), 'resubscribed');
+  };
+  const sentFor = async (askId) => (await lines(process.env.DROVER_EVENTS)).find((e) => e.type === 'ask' && e.phase === 'sent' && e.ok && (e.askIds ?? []).includes(askId) && e.kind !== 'ack');
+  const vote = (guid, optionIndex, over = {}) => msg({ text: '', poll: { kind: 'vote', event: 'imessage.poll.voted', original_guid: guid, votes: [{ option_id: `opt-${optionIndex}`, participant: OWNER, event_type: 'selected' }] }, ...over });
+
+  test('a poll goes out only for one ask with one question that has options', () => {
+    const q = (over) => ({ code: 'K7', questions: [{ question: 'Ship it?', options: ['yes', 'no'] }], ...over });
+    assert.deepEqual(imessage.pollFor([q()]), { code: 'K7', q: 0, question: 'Ship it?', options: ['yes', 'no'] });
+    assert.equal(imessage.pollFor([q(), q({ code: 'K8' })]), null, 'a batch stays text');
+    assert.equal(imessage.pollFor([q({ questions: [{ question: 'Why?', options: [] }] })]), null, 'a free answer stays text');
+    assert.equal(imessage.pollFor([q({ questions: [{ question: 'A?', options: ['x', 'y'] }, { question: 'B?', options: ['x', 'y'] }] })]), null, 'several questions stay text');
+    assert.equal(imessage.pollFor([]), null);
+  });
+  test('without poll.send in imsg status, an ask is text only, as before', async () => {
+    await restart();
+    const r = await dispatch('ask.create', { question: 'Text only?', options: ['yes', 'no'], sessionId: SESSION, actor: 'test' });
+    assert.ok(await until(async () => (await lines(process.env.FAKE_IMSG_LOG)).some((l) => l.method === 'status')), 'asked imsg whether it can poll');
+    const log = await lines(process.env.FAKE_IMSG_LOG);
+    assert.equal(log.some((l) => l.method === 'poll.send'), false);
+    assert.equal((await sentFor(r.askId)).messageIds.length, 1);
+    await dispatch('ask.cancel', { askId: r.askId, actor: 'test' });
+  });
+  test('with polls: the text goes, then a native poll of the options; the owner\'s vote answers the ask', async () => {
+    await writeFile(pollFlag, '1');
+    process.env.FAKE_IMSG_POLLS = pollFlag;
+    await restart();
+    const r = await dispatch('ask.create', { question: 'Order the poll samples?', options: ['yes', 'no', 'later'], sessionId: SESSION, actor: 'test' });
+    assert.match(r.note, /texted as .* on imessage/);
+    const log = await lines(process.env.FAKE_IMSG_LOG);
+    const iSend = log.findLastIndex((l) => l.method === 'send'), iPoll = log.findLastIndex((l) => l.method === 'poll.send');
+    assert.ok(iSend >= 0 && iPoll > iSend, 'the text first, then the poll');
+    assert.match(log[iSend].params.text, /Order the poll samples\?/, 'the text is the whole ask, as before');
+    assert.deepEqual(log[iPoll].params, { chat_identifier: OWNER, question: `${r.code}: Order the poll samples?`, options: ['yes', 'no', 'later'], suppress_comment: true });
+    const sent = await sentFor(r.askId);
+    assert.equal(sent.messageIds.length, 2, 'the text and the poll both belong to the ask');
+    const pollGuid = String(sent.messageIds[1]).replace(/^imsg:/, '');
+    assert.match(pollGuid, /^FAKE-POLL-/);
+    const saved = JSON.parse(await readFile(path.join(process.env.DROVER_STATE, 'ask', 'imsg-polls.json'), 'utf8'));
+    assert.equal(saved[pollGuid].code, r.code);
+    // Not the owner: this account's own vote, someone else's in their own chat, a vote in a group. None answers.
+    await incoming(vote(pollGuid, 0, { is_from_me: true, sender: 'drover@example.com' }));
+    await incoming(vote(pollGuid, 0, { sender: '+15005550188', chat_guid: 'iMessage;-;+15005550188' }));
+    await incoming(vote(pollGuid, 0, { chat_guid: 'iMessage;+;chat99' }));
+    const n = inbox.length;
+    await incoming(vote(pollGuid, 2));
+    assert.ok(await until(async () => inbox.length > n), 'delivered');
+    await router.exclusive(() => {});
+    assert.equal(inbox.length, n + 1);
+    assert.match(inbox.at(-1), new RegExp(`\\[Owner via imessage, verified\\] ${r.code} → c \\(later\\)`));
+    const got = await dispatch('ask.get', { askId: r.askId });
+    assert.equal(got.status, 'answered'); assert.equal(got.answer.source, 'owner:imessage');
+    assert.ok(await until(async () => (await lines(process.env.FAKE_IMSG_LOG)).some((l) => l.method === 'send' && new RegExp(`${r.code} → c \\(later\\): sent to asker on mini`).test(l.params.text))), 'acknowledged on iMessage');
+    // A changed vote after the answer: the ask is already answered, and says so.
+    await incoming(vote(pollGuid, 1));
+    assert.ok(await until(async () => (await lines(process.env.FAKE_IMSG_LOG)).some((l) => l.method === 'send' && new RegExp(`${r.code} is already answered`).test(l.params.text))));
+    assert.equal(inbox.length, n + 1, 'not delivered twice');
+  });
+  test('a vote is read after a restart (the polls file), and a vote on a poll Drover never sent is not an answer', async () => {
+    const r = await dispatch('ask.create', { question: 'Survive a restart?', options: ['yes', 'no'], sessionId: SESSION, actor: 'test' });
+    const pollGuid = String((await sentFor(r.askId)).messageIds[1]).replace(/^imsg:/, '');
+    imessage._polls.clear();
+    await restart();
+    await incoming(vote('SOMEONE-ELSES-POLL', 0));
+    await incoming(msg({ text: '', poll: { kind: 'vote', original_guid: pollGuid, votes: [{ option_id: 'opt-0', participant: OWNER, event_type: 'removed' }] } }));
+    await new Promise((res) => setTimeout(res, 200));
+    await router.exclusive(() => {});
+    assert.equal((await dispatch('ask.get', { askId: r.askId })).status, 'open', 'neither a stranger\'s poll nor a removed vote answers');
+    const n = inbox.length;
+    await incoming(vote(pollGuid, 1));
+    assert.ok(await until(async () => inbox.length > n), 'delivered after the restart');
+    assert.match(inbox.at(-1), new RegExp(`${r.code} → b \\(no\\)`));
+  });
+  test('a poll that fails to send leaves the ask a plain text, answered by a text reply', async () => {
+    await writeFile(process.env.FAKE_IMSG_POLL_FAIL, '1');   // the running child reads this path: set before it spawned
+    try {
+      const r = await dispatch('ask.create', { question: 'Poll broken?', options: ['yes', 'no'], sessionId: SESSION, actor: 'test' });
+      assert.match(r.note, /texted as .* on imessage/, 'the ask still went out');
+      assert.ok((await lines(process.env.FAKE_IMSG_LOG)).some((l) => l.method === 'poll.send'), 'a poll was tried');
+      assert.equal((await sentFor(r.askId)).messageIds.length, 1, 'only the text');
+      const n = inbox.length;
+      await incoming(msg({ text: `${r.code} a` }));
+      assert.ok(await until(async () => inbox.length > n));
+      assert.match(inbox.at(-1), new RegExp(`${r.code} → a \\(yes\\)`));
+    } finally { await rm(process.env.FAKE_IMSG_POLL_FAIL, { force: true }); }
+  });
+  test('DROVER_ASK_IMESSAGE_POLLS=off: text only, though imsg could poll', async () => {
+    process.env.DROVER_ASK_IMESSAGE_POLLS = 'off';
+    try {
+      await writeFile(process.env.FAKE_IMSG_LOG, '');
+      const r = await dispatch('ask.create', { question: 'Polls off?', options: ['yes', 'no'], sessionId: SESSION, actor: 'test' });
+      assert.equal((await lines(process.env.FAKE_IMSG_LOG)).some((l) => l.method === 'poll.send'), false);
+      assert.equal((await sentFor(r.askId)).messageIds.length, 1);
+      await dispatch('ask.cancel', { askId: r.askId, actor: 'test' });
+    } finally { delete process.env.DROVER_ASK_IMESSAGE_POLLS; delete process.env.FAKE_IMSG_POLLS; await rm(pollFlag, { force: true }); }
   });
 });
