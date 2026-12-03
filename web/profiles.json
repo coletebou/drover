@@ -7,7 +7,7 @@
       { "id": "haiku", "label": "Haiku" }
     ],
     "profiles": [
-      { "id": "claude-budget", "label": "budget: subscriptions first, rotated by each one's remaining limits (Claude, Codex or Cursor, as agent-budget picks; the launch can switch engine), Bedrock only as the last resort; a work repo is Bedrock only; agent-budget failing launches claude-default, and it finding no route refuses the launch", "argv": [], "env": {}, "budget": "important", "fallbackProfile": "claude-default", "default": true },
+      { "id": "claude-budget", "label": "budget: subscriptions first, rotated by each one's remaining limits (Claude, Codex, Cursor or Antigravity, as agent-budget picks; the launch can switch engine), Bedrock only as the last resort; a work repo is Bedrock only; agent-budget failing launches claude-default, and it finding no route refuses the launch", "argv": [], "env": {}, "budget": "important", "fallbackProfile": "claude-default", "default": true },
       { "id": "claude-default", "label": "default permissions (the agent asks before it acts; Drover shows the dialog)", "argv": [], "env": {} },
       { "id": "claude-plan", "label": "plan mode (reads and plans, asks before it changes anything)", "argv": ["--permission-mode", "plan"], "env": {} },
       { "id": "claude-yolo", "label": "skip permission prompts (only where you trust the agent with the machine)", "argv": ["--dangerously-skip-permissions"], "env": {} }
@@ -35,6 +35,14 @@
     "profiles": [
       { "id": "cursor-default", "label": "cursor-agent (the host's own Cursor login and default model; asks before it runs commands; tmux only)", "argv": [], "env": {}, "default": true },
       { "id": "cursor-yolo", "label": "cursor-agent --force (runs commands without asking; for unattended work on the host's included Cursor usage)", "argv": ["--force"], "env": {} }
+    ]
+  },
+  "antigravity": {
+    "models": [],
+    "profiles": [
+      { "id": "antigravity-default", "label": "agy (the host's own Google login and default model; auto mode: edits and safe commands run without asking; tmux only)", "argv": [], "env": {}, "default": true },
+      { "id": "antigravity-plan", "label": "agy plan mode (reads and plans, asks before it changes anything)", "argv": ["--mode=plan"], "env": {} },
+      { "id": "antigravity-yolo", "label": "agy --dangerously-skip-permissions (runs every tool without asking; for unattended work on the host's Google AI plan)", "argv": ["--dangerously-skip-permissions"], "env": {} }
     ]
   },
   "tmuxSession": "agents",

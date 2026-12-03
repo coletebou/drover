@@ -26,6 +26,8 @@ const BIN = path.join(dir, 'bin');
 await mkdir(BIN);
 await writeFile(path.join(BIN, 'cursor-agent'), '#!/bin/sh\nexit 0\n');
 await chmod(path.join(BIN, 'cursor-agent'), 0o755);
+await writeFile(path.join(BIN, 'agy'), '#!/bin/sh\nexit 0\n');
+await chmod(path.join(BIN, 'agy'), 0o755);
 
 // The fake agent-budget: appends its argv to ARGV_FILE, then replies as ANSWER_FILE says ({ exit, stdout, stderr, sleep }).
 const ANSWER = path.join(dir, 'answer.json');
@@ -55,6 +57,7 @@ const PROFILES = {
   },
   codex: { models: [], profiles: [{ id: 'codex-bedrock', label: 'cb', argv: ['-p', 'bedrock'], env: {}, default: true }, { id: 'codex-default', label: 'cd', argv: [], env: {} }] },
   cursor: { models: [], profiles: [{ id: 'cursor-default', label: 'c', argv: [], env: {}, default: true }, { id: 'cursor-yolo', label: 'cy', argv: ['--force'], env: {} }] },
+  antigravity: { models: [], profiles: [{ id: 'antigravity-default', label: 'a', argv: [], env: {}, default: true }, { id: 'antigravity-yolo', label: 'ay', argv: ['--dangerously-skip-permissions'], env: {} }] },
   credentials: { pool: [{ id: 'main', label: 'Bedrock', route: 'commercial', env: { AWS_BEARER_TOKEN_BEDROCK: '$DROVER_TEST_BEARER' }, weight: 1, maxConcurrent: 50 }], default: 'auto', appliesTo: ['claude'] },
 };
 const writeProfiles = (p) => writeFile(process.env.DROVER_PROFILES, JSON.stringify(p));
@@ -114,7 +117,7 @@ describe('a Claude pick', () => {
     assert.ok(!('AWS_BEARER_TOKEN_BEDROCK' in windows[0].env));
     assert.deepEqual(r.budget, { class: 'important', route: 'claude-sub', engine: 'claude', profile: 'claude-sub', reason: pickClaudeSub.reason, credential: 'none' });
     assert.ok(windows[0].argv.includes('opus') && windows[0].argv.includes('high'), 'model and effort stay on a Claude pick');
-    assert.deepEqual(await asked(), [['pick', '--class', 'important', '--engines', 'claude,codex,cursor', '--repo', dir, '--json']]);
+    assert.deepEqual(await asked(), [['pick', '--class', 'important', '--engines', 'claude,codex,cursor,antigravity', '--repo', dir, '--json']]);
     const ev = await lastEvent();
     assert.equal(ev.profile, 'claude-sub'); assert.deepEqual(ev.budget, r.budget);
     assert.equal(ev.credential, null);
@@ -138,7 +141,7 @@ describe('a Claude pick', () => {
     assert.equal((await asked()).length, 1);
   });
 
-  test('headless: the check leaves out Cursor, and a resume or a done text keeps it on Claude', async () => {
+  test('headless: the check leaves out Cursor and Antigravity, and a resume or a done text keeps it on Claude', async () => {
     await answer({ stdout: pickClaudeSub });
     await launchMod.launch({ ...launchArgs, mode: 'headless', prompt: undefined, resume: undefined }, { actor: 't' }).then((r) => launchMod.headlessStop(r.headlessId));
     await launchMod.launch({ ...launchArgs, done: 'DONE' }, { actor: 't' });
@@ -178,6 +181,16 @@ describe('a Codex or Cursor pick switches engine', () => {
     assert.equal(windows[0].argv.at(-1), 'do it');
     assert.deepEqual(r.budget.dropped, ['effort']);
     assert.equal((await lastEvent()).engine, 'cursor');
+  });
+
+  test('Antigravity: agy in cwd with the pick\'s profile, prompt kept, effort dropped', async () => {
+    await answer({ stdout: { route: 'gemini-sub', engine: 'antigravity', profile: 'antigravity-yolo', reason: 'Google AI has room' } });
+    const r = await launchMod.launch({ ...launchArgs, effort: 'high' }, { actor: 't' });
+    assert.deepEqual(windows[0].argv, ['agy', '--dangerously-skip-permissions', '--prompt-interactive=do it']);
+    assert.deepEqual(r.budget.dropped, ['effort']);
+    assert.deepEqual(r.budget.engineSwitched, { from: 'claude', to: 'antigravity' });
+    assert.equal(r.credential, null, 'a subscription launch gets no pool key');
+    assert.equal((await lastEvent()).engine, 'antigravity');
   });
 
   test('a launch with no Claude-only fields drops nothing and says nothing about it', async () => {

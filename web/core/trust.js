@@ -33,6 +33,10 @@
 // from the subscription to API billing. The key and its suffix are never logged, returned, or put in an event or error.
 // Codex 0.163.0 asks only inside a git repository ("Trusting will apply to the repository root") and writes
 // [projects."<root>"] trust_level = "trusted" to $CODEX_HOME/config.toml, <root> the main checkout, canonicalized.
+// The Antigravity CLI (agy 1.5.22, checked by accepting its dialog in scratch folders) appends its cwd to the
+// trustedWorkspaces array in ~/.gemini/antigravity-cli/settings.json (two-space JSON, final newline, mode 0600) and
+// matches the cwd exactly: a trusted parent, or a trusted git root, does not cover a folder below it, and a symlinked
+// cwd is asked about again. A folder written into that array ahead of time starts at the prompt.
 import { readFile, writeFile, rename, stat, lstat, chmod, mkdir, rmdir, realpath, unlink } from 'node:fs/promises';
 import { readFileSync, statSync, realpathSync, existsSync } from 'node:fs';
 import { execFile, spawnSync } from 'node:child_process';
@@ -105,6 +109,16 @@ export function claudeConfigFile(env = process.env, home = _deps.home()) {
 
 export function codexConfigFile(env = process.env, home = _deps.home()) {
   return path.join(path.isAbsolute(env.CODEX_HOME ?? '') ? env.CODEX_HOME : path.join(home, '.codex'), 'config.toml');
+}
+
+/** The file the Antigravity CLI (agy) keeps its settings, folder trust included, in. */
+export function antigravitySettingsFile(home = _deps.home()) {
+  return path.join(home, '.gemini', 'antigravity-cli', 'settings.json');
+}
+
+/** The paths agy compares its cwd with: the folder as given and, when a link leads there, its physical path. */
+export function antigravityKeys(dir) {
+  return [...new Set([path.resolve(dir), realpathSync(dir)])];
 }
 
 /** Take one mkdir lock: one older than proper-lockfile's 10 s is abandoned and taken, one held past lockWaitMs is busy. */
@@ -293,6 +307,37 @@ export async function trustCodex(dir, { env = process.env } = {}) {
 }
 
 /**
+ * Record dir as trusted for the Antigravity CLI: its paths (antigravityKeys) appended to trustedWorkspaces in its
+ * settings.json, in agy's own layout, and nothing else changed. A missing or empty file starts from {} (its folder is
+ * made, 0700); a file that does not parse, is not an object, or holds trustedWorkspaces as anything but an array of
+ * strings is left as it is. Drover's writers queue on <target>.drover-lock. agy keeps no lock, so an agy that writes
+ * the same file in the same few milliseconds can drop this entry: the cost is the old dialog, never the file.
+ */
+export async function trustAntigravity(dir) {
+  const engine = 'antigravity', home = _deps.home();
+  const keys = antigravityKeys(dir);
+  const file = antigravitySettingsFile(home);
+  await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+  const real = await configTarget(file);
+  const out = { engine, key: tilde(keys[0], home), ...(keys.length > 1 ? { also: keys.slice(1).map((k) => tilde(k, home)) } : {}), file: tilde(file, home) };
+  return withLocks([`${real}.drover-lock`], async () => {
+    const { text, mode } = await readConfig(real);
+    let cfg = {};
+    if (text.trim()) {
+      try { cfg = JSON.parse(text); } catch (e) { _deps.log(`${file} does not parse (${e.message}): left as it is, ${keys[0]} not trusted`); return { ...out, skipped: `${out.file} does not parse; left as it is` }; }
+    }
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return { ...out, skipped: `${out.file} is not a JSON object; left as it is` };
+    const list = cfg.trustedWorkspaces ?? [];
+    if (!Array.isArray(list) || list.some((p) => typeof p !== 'string')) return { ...out, skipped: `${out.file} has trustedWorkspaces in a shape this does not edit; left as it is` };
+    const todo = keys.filter((k) => !list.includes(k));
+    if (!todo.length) return { ...out, changed: false };
+    cfg.trustedWorkspaces = [...list, ...todo];
+    await replaceFile(real, `${JSON.stringify(cfg, null, 2)}\n`, mode);
+    return { ...out, changed: true };
+  });
+}
+
+/**
  * The launch's trust step: never throws, because a launch must not fail over a dialog it would otherwise just show.
  * dir must be absolute and exist (tmux would not start the agent there otherwise). Returns what was done, for the
  * launch result and event: { engine, key, file, changed } or { engine, skipped }.
@@ -304,6 +349,7 @@ export async function trustFolder(engine, dir, opts = {}) {
     if (engine === 'hermes') return { engine, skipped: 'Hermes does not ask to trust a folder' };
     // Cursor keeps workspace trust where Drover does not write; the launch passes --trust on its command line instead.
     if (engine === 'cursor') return { engine, skipped: 'Cursor is trusted with --trust on its command line' };
+    if (engine === 'antigravity') return await trustAntigravity(dir);
     return await (engine === 'codex' ? trustCodex : trustClaude)(dir, opts);
   } catch (e) {
     _deps.log(`${engine} ${dir}: ${e.message}`);

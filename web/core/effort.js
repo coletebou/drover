@@ -19,6 +19,8 @@ export const EFFORT_LEVELS = Object.freeze({
   hermes: Object.freeze(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']),
   // Cursor CLI: no reasoning-effort flag; a model's own bracket overrides go in the model name (--model 'x[effort=high]').
   cursor: Object.freeze([]),
+  // Antigravity CLI 1.5.22: `agy --help` lists --effort low|medium|high|xhigh|max for the current CLI session.
+  antigravity: Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']),
 });
 
 /** Every level any engine accepts (for a schema enum); the per-engine check is checkEffort(). */
