@@ -534,6 +534,44 @@ launchMod._deps.newWindow = async (opts) => {
 launchMod._deps.agentPath = async () => process.env.PATH;
 const lastEvent = async () => JSON.parse((await readFile(process.env.DROVER_EVENTS, 'utf8')).trim().split('\n').at(-1));
 
+describe('Antigravity CLI: ~/.gemini/antigravity-cli/settings.json trustedWorkspaces', () => {
+  const AGY = path.join(HOME, '.gemini', 'antigravity-cli', 'settings.json');
+
+  test('the folder is appended in agy\'s own layout; every other key and the mode stay; the second time nothing changes', async () => {
+    const dir = await freshDir('agy');
+    await mkdir(path.dirname(AGY), { recursive: true });
+    await writeFile(AGY, `${JSON.stringify({ theme: 'terminal', trustedWorkspaces: ['/somewhere'] }, null, 2)}\n`, { mode: 0o600 });
+    const r = await trust.trustFolder('antigravity', dir);
+    assert.deepEqual(r, { engine: 'antigravity', key: dir, file: '~/.gemini/antigravity-cli/settings.json', changed: true });
+    assert.equal(await readFile(AGY, 'utf8'), `${JSON.stringify({ theme: 'terminal', trustedWorkspaces: ['/somewhere', dir] }, null, 2)}\n`);
+    assert.equal(await modeOf(AGY), 0o600);
+    assert.equal((await trust.trustAntigravity(dir)).changed, false);
+  });
+
+  test('a symlinked folder records both paths: agy matches its cwd exactly, and asks again for a link to a trusted folder', async () => {
+    await rm(AGY, { force: true });
+    const dir = await freshDir('agy-real');
+    const link = path.join(T, `agy-link-${Date.now()}`);
+    await symlink(dir, link);
+    const r = await trust.trustAntigravity(link);
+    assert.deepEqual([r.key, r.also], [link, [dir]]);
+    assert.deepEqual(JSON.parse(await readFile(AGY, 'utf8')).trustedWorkspaces, [link, dir]);
+  });
+
+  test('a missing settings file (and folder) is created 0600; a file in a shape this does not edit is left as it is', async () => {
+    await rm(path.join(HOME, '.gemini'), { recursive: true, force: true });
+    const dir = await freshDir('agy');
+    assert.equal((await trust.trustAntigravity(dir)).changed, true);
+    assert.equal(await modeOf(AGY), 0o600);
+    for (const [body, why] of [['{ not json', /does not parse/], ['[]', /is not a JSON object/], ['{"trustedWorkspaces": "x"}', /shape this does not edit/], ['{"trustedWorkspaces": [1]}', /shape this does not edit/]]) {
+      await writeFile(AGY, body);
+      assert.match((await trust.trustFolder('antigravity', dir)).skipped, why);
+      assert.equal(await readFile(AGY, 'utf8'), body, 'left as it is');
+    }
+    await rm(AGY);
+  });
+});
+
 describe('launch.start in tmux', () => {
   before(() => {
     launchMod._deps.trustFolder = (engine, dir, opts) => trust.trustFolder(engine, dir, { ...opts, env: NO_ENV });

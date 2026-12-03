@@ -26,6 +26,7 @@ drover op sessions.message '{"host":"devbox","id":"manager","text":"who is waiti
 drover op launch.start '{"engine":"claude","mode":"tmux","profile":"claude-default","cwd":"~/code/webapp","prompt":"hi","name":"demo"}'
 drover op launch.start '{"engine":"codex","mode":"tmux","profile":"codex-workspace","effort":"xhigh","cwd":"~/code/webapp","prompt":"hi"}'   # one session at that reasoning effort
 drover op launch.start '{"engine":"cursor","mode":"tmux","profile":"cursor-default","cwd":"~/code/webapp","prompt":"hi","name":"demo"}'   # Cursor CLI, tmux only, billed to that host's Cursor login
+drover op launch.start '{"engine":"antigravity","mode":"tmux","profile":"antigravity-default","cwd":"~/code/webapp","prompt":"hi","name":"demo"}'   # Antigravity CLI (agy), tmux only, billed to that host's Google AI plan
 drover op launch.efforts       # effort levels launch.start accepts, per engine
 drover import-survey ~/survey/state-survey
 drover mcp                     # MCP server on stdio (Claude Code: mcp.base.json, Codex: config.toml, both wired by install.sh)
@@ -200,6 +201,20 @@ Drover was called apx-web (CLI `apxw`) until 2026-10-15. The compatibility shim 
   `trust: false` omits `--trust` and reports no `trust`. A Cursor window is
   not a `sessions.list` engine and `sessions.message` does not find it. Read and type with `tmux.capture` and
   `tmux.send`.
+- Antigravity CLI (`core/antigravity.js`, `agy`): Google's CLI for personal Google AI plans (Free, Pro, Ultra), which
+  replaced the Gemini CLI for them. A tmux launch only, like Cursor: headless is refused before anything starts
+  (`antigravity launches run in a tmux window only`). The binary is `agy` on the host's PATH, or `DROVER_AGY_BIN` (an
+  absolute path must exist); a host without it is refused with nothing started, and that error names the install
+  (`curl -fsSL https://antigravity.google/cli/install.sh | bash`, or `brew install --cask antigravity-cli`). agy
+  parses Go-style flags, so every value goes as `--flag=value`: the window's argv is the binary, the profile's argv,
+  `--model=` and `--effort=` when the launch names them, then `--conversation=<id>` (which replaces the prompt) or
+  `--prompt-interactive=<prompt>`, which keeps a prompt that starts with a dash a prompt. agy runs in the window's
+  cwd. Shipped profiles are `antigravity-default` (its auto mode: edits and safe commands run without asking),
+  `antigravity-plan` (`--mode=plan`) and `antigravity-yolo` (`--dangerously-skip-permissions`). It bills the Google
+  login on that host, which agy keeps in the OS keyring; sign in once interactively with `agy`. `agy usage` there shows
+  the plan's quota. Drover passes no API key and no credential-pool entry. A tmux launch first adds `cwd` to agy's
+  `trustedWorkspaces` (see the folder trust table). An Antigravity window is not a `sessions.list` engine; read and
+  type with `tmux.capture` and `tmux.send`.
 - While a call is in flight, `drover rpc` writes a blank line every 30 s (`DROVER_RPC_BEAT_MS`); callers skip blank
   lines. It keeps an hour-long `files.wait` from looking idle, and when the write fails (the caller's ssh session is
   gone) the waits it left end at once instead of polling for nobody. Everything else in flight still runs to its end.
@@ -292,6 +307,7 @@ default in `~/.claude/settings.json`; a launch flag does not).
 | claude | `--effort <level>` (tmux and headless) | low, medium, high, xhigh, max |
 | codex | `-c model_reasoning_effort="<level>"`; a headless thread gets the same key in thread/start `config` | low, medium, high, xhigh, max, ultra |
 | cursor | refused. The CLI has no effort flag; a bracket belongs in `--model` (for example `x[effort=high]`) | none |
+| antigravity | `--effort=<level>` (tmux) | low, medium, high, xhigh, max (agy 1.5.22 `--help`) |
 
 - The lists live in `core/effort.js` and were checked against Claude Code 2.1.301
   (`claude --help`) and Codex 0.162.1 (`codex debug models`). Anything else is refused
@@ -348,6 +364,7 @@ key or any part of it.
 | claude | `projects[<key>].hasTrustDialogAccepted = true` in `~/.claude.json` (`$CLAUDE_CONFIG_DIR/.claude.json`, or the legacy `.config.json` while in use) | the folder's real path (Claude Code keys its physical cwd: a symlinked cwd counts as its target), NFC; inside git the checkout root, and for a linked worktree its main checkout, plus the worktree's own root |
 | codex | `[projects."<root>"]` with `trust_level = "trusted"` in `$CODEX_HOME/config.toml` (`~/.codex`) | the repository root, a worktree's main checkout, real path; outside git Codex does not ask, so nothing is written |
 | cursor | nothing. `--trust` is added to the tmux argv unless `trust: false` or the profile argv already has it | Cursor keeps workspace trust where Drover does not write |
+| antigravity | appended to `trustedWorkspaces` in `~/.gemini/antigravity-cli/settings.json` (two-space JSON, mode 0600; the file and its folder are made when missing) | the folder as given and, for a symlinked one, its real path too: agy 1.5.22 matches its cwd exactly, so a trusted parent or git root does not cover a folder below it |
 
 - Checked against Claude Code 2.1.308 (its bundle, then accepting the dialog in scratch folders: in a worktree it
   wrote the main checkout's key, and through a symlink the real path) and Codex 0.163.0 ("Trusting will apply to the
@@ -409,7 +426,7 @@ a wrapper that starts Claude Code itself, for example a launcher that points it 
 own `--settings`. Claude's argv follows it unchanged (profile `argv`, `--model`, `--effort`, `--resume=`,
 `--name=`, then `--` and the prompt), in tmux windows and headless sessions alike, and the launch event, the
 result and the launch view's preview show the real command. A leading `~` is the user's home. It must be a
-non-empty array of non-empty strings; anything else, or a `command` on a Codex, Hermes, or Cursor profile, is refused
+non-empty array of non-empty strings; anything else, or a `command` on a Codex, Hermes, Cursor or Antigravity profile, is refused
 before anything starts. A wrapper that reads options of its own should take `--` as "the rest is Claude's", and
 the profile then ends its command with `--`, so Claude's own `--` before the prompt survives:
 
@@ -423,7 +440,7 @@ is set in its environment (Credential routes).
 
 One profiles file usually serves every host, but hosts want different defaults (a work box whose Claude goes
 through a wrapper, a personal box that runs plain `claude`). `DROVER_CLAUDE_PROFILE` (likewise
-`DROVER_CODEX_PROFILE`, `DROVER_HERMES_PROFILE`, `DROVER_CURSOR_PROFILE`), read from the daemon environment on every call, names this
+`DROVER_CODEX_PROFILE`, `DROVER_HERMES_PROFILE`, `DROVER_CURSOR_PROFILE`, `DROVER_ANTIGRAVITY_PROFILE`), read from the daemon environment on every call, names this
 host's default: that profile becomes the only one marked `default` in `launch.profiles`, the launch view and a
 launch that names no profile. Set it in a host-local file under `~/.config/drover/` (for example `50-host.env`, next to a shared settings file): every drover process reads those, the daemon, `drover rpc` peers that remote launches go through, and MCP servers. An env file that only the daemon's service sources never reaches an rpc peer, so a launch dispatched from another host would keep the file default. A name the file does not
 have is reported as `hostDefaultMissing` on that engine's section, and a launch that names no profile is refused
@@ -432,22 +449,22 @@ rather than silently falling back; a launch that names a profile is unaffected. 
 ## Budget launch profile (subscriptions first)
 
 The shipped default Claude profile, `claude-budget`, carries `"budget": "important"`: it is not launched as written. A
-launch on it first runs `agent-budget pick --class important --engines claude,codex,cursor --repo <cwd> --json` on the
+launch on it first runs `agent-budget pick --class important --engines claude,codex,cursor,antigravity --repo <cwd> --json` on the
 host that starts the agent (`DROVER_AGENT_BUDGET_BIN`, default `~/.dotfiles/scripts/agent-budget`; 60 s at most) and
-launches the route it picks: the owner's consumer subscriptions first (Claude, Codex, Cursor), rotated by each one's
+launches the route it picks: the owner's consumer subscriptions first (Claude, Codex, Cursor, Google AI through Antigravity), rotated by each one's
 remaining limits, and Bedrock Mantle only as the last resort. A work repo (the launch's `cwd`) is Bedrock only; that
 rule lives in `agent-budget`, not here. Hosts that name their own default with `DROVER_CLAUDE_PROFILE` never reach it.
 
 | The check says | The launch |
 |---|---|
 | a Claude route (`claude-sub`, `claude-yub`, `claude-openrouter`) | Claude with that route's profile; `credential: auto` reaches the pool only for the Bedrock route, every other pick launches with `none`, so no Bedrock key is handed to a subscription launch |
-| a Codex or Cursor route | that engine and the pick's profile, with the same prompt, cwd, name, mode and tmux session; `model`, `effort` and `apiKey` are Claude-only and are dropped, and the result says so (`budget.dropped`) |
+| a Codex, Cursor or Antigravity route | that engine and the pick's profile, with the same prompt, cwd, name, mode and tmux session; `model`, `effort` and `apiKey` are Claude-only and are dropped, and the result says so (`budget.dropped`) |
 | nothing fits (exit 3) | refused, nothing started, with the reason; it is never moved to Bedrock quietly |
 | it failed (no script, error, timeout, unreadable or unusable answer) | the profile's `fallbackProfile` (a Claude profile without a budget), and `budget.reason` says why |
 
 A request that names a profile other than the budget one (`profile: "claude-yub"` still launches Mantle), or a credential
 id or `none`, is launched as asked and skips the check; naming `credential: auto` or nothing defers to it. A resumed
-session, or one with a `done` text, stays on Claude, and a headless launch is never sent to Cursor (tmux only). The result
+session, or one with a `done` text, stays on Claude, and a headless launch is never sent to Cursor or Antigravity (tmux only). The result
 and the `launch` event carry `budget`: `{ class, route, engine, profile, reason, credential, engineSwitched?, dropped? }`, or
 `{ class, check: "failed", reason, profile }`, or `{ class, skipped, profile }` when the request bypassed it. To use this in
 your own profiles file, copy the `claude-budget` profile and name an existing profile as its `fallbackProfile`.

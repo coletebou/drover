@@ -13,7 +13,10 @@ import { parseAnsi } from '../ui/ansi.js';
 import { THEME } from '../tui/style.js';
 
 const HOUR = 3600_000;
-const strip = (host, id, lane = 'work', extra = {}) => ({ key: `${host}|${id}`, id, sessionId: id, name: `agent-${id}`, host, engine: 'claude', lane, kind: 'session', tmux: `w:${id}`, cwd: '~/code/demo', since: new Date(Date.now() - HOUR).toISOString(), ...extra });
+// One start time for every strip: the board orders a lane newest first, so a clock tick between two strips made
+// here would flip their order (a CI run saw w:b before w:a, 2026-12-03). A test that needs an order passes since.
+const SINCE = new Date(Date.now() - HOUR).toISOString();
+const strip = (host, id, lane = 'work', extra = {}) => ({ key: `${host}|${id}`, id, sessionId: id, name: `agent-${id}`, host, engine: 'claude', lane, kind: 'session', tmux: `w:${id}`, cwd: '~/code/demo', since: SINCE, ...extra });
 const click = (x, y) => ({ name: 'mouse', id: 'mouse', kind: 'down', button: 0, x, y });
 const settle = (ms = 20) => new Promise((r) => setTimeout(r, ms));
 

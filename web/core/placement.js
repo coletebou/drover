@@ -123,6 +123,7 @@ export const DEFAULT_CLASSES = Object.freeze({
   // measured 2026-10-25); the model runs remotely. Room for tool runs on top.
   'hermes-session': { needMemGB: 1.5, needCores: 0.5 },
   'cursor-session': { needMemGB: 1.5, needCores: 0.5 },
+  'antigravity-session': { needMemGB: 1.5, needCores: 0.5 },
   'heavy-build': { needMemGB: 6, needCores: 4, minFreeDiskGB: 20, maxGuardLevel: 'calm' },
   'macos-only': { needMemGB: 2, needCores: 1, os: 'darwin', maxPressure: 'warn' },
 });

@@ -10,7 +10,9 @@ import path from 'node:path';
 import { envvar } from './envvars.js';
 
 /** The engines Drover can launch that agent-budget may route to, in the order it is asked. */
-export const BUDGET_ENGINES = ['claude', 'codex', 'cursor'];
+export const BUDGET_ENGINES = ['claude', 'codex', 'cursor', 'antigravity'];
+/** The budget engines that run in a tmux window only: a headless launch never asks for them. */
+export const TMUX_ONLY_ENGINES = ['cursor', 'antigravity'];
 /** How long the check may run before the launch falls back (agent-budget reads usage over the network). */
 export const BUDGET_TIMEOUT_MS = 60_000;
 const CLASS_RE = /^[a-z][a-z-]{0,20}$/;

@@ -14,6 +14,7 @@ import * as claude from './claude.js';
 import * as codex from './codex.js';
 import * as hermes from './hermes.js';
 import * as cursor from './cursor.js';
+import * as antigravity from './antigravity.js';
 import { append } from './events.js';
 import { checkEffort, checkModelEffort } from './effort.js';
 import { loginShellPath } from './proc.js';
@@ -21,7 +22,7 @@ import { trustFolder, onboardClaude, answerClaudeApiKey } from './trust.js';
 // Cycle: credpool.js imports loadProfiles from here. Neither module uses the
 // other at module load, so the cycle is safe.
 import * as credentials from './credpool.js';
-import { runBudget, checkClass, BUDGET_ENGINES } from './budget.js';
+import { runBudget, checkClass, BUDGET_ENGINES, TMUX_ONLY_ENGINES } from './budget.js';
 
 function expandHome(s) { return typeof s === 'string' ? s.replace(/^~(?=$|\/)/, process.env.HOME) : s; }
 
@@ -30,7 +31,7 @@ const SHIPPED_PROFILES = path.join(dirname(fileURLToPath(import.meta.url)), '..'
 /** The launch profiles: DROVER_PROFILES (a leading ~ is this user's home), else the shipped profiles.json. */
 export const PROFILES_FILE = expandHome(envvar('PROFILES')) || SHIPPED_PROFILES;
 /** The engines a profiles file has a section for. */
-const ENGINE_SECTIONS = ['claude', 'codex', 'hermes', 'cursor'];
+const ENGINE_SECTIONS = ['claude', 'codex', 'hermes', 'cursor', 'antigravity'];
 
 /**
  * The profiles file. A custom one (DROVER_PROFILES) written before an engine existed, as a fleet's own file usually is
@@ -107,7 +108,7 @@ const SAFE_NAME = (s) => String(s ?? '').replace(/[^A-Za-z0-9_.-]+/g, '-').repla
 export const _deps = { newWindow: (opts) => tmux.newWindow(opts), HeadlessClaude: claude.HeadlessClaude, HeadlessHermes: hermes.HeadlessHermes, startCodexThread: (opts) => codex.startThread(opts), codexModelEfforts: () => codex.modelEfforts(), agentPath: () => loginShellPath(), trustFolder: (engine, dir, opts) => trustFolder(engine, dir, opts), onboardClaude: (opts) => onboardClaude(opts), answerClaudeApiKey: (opts) => answerClaudeApiKey(opts), rememberHermesPane: (title, window) => hermes.rememberPane(title, window, { home: hermes.rootHome() }) };
 
 /** The engines a launch starts; anything else is a Claude launch, as it always was. */
-const ENGINES = new Set(['claude', 'codex', 'hermes', 'cursor']);
+const ENGINES = new Set(['claude', 'codex', 'hermes', 'cursor', 'antigravity']);
 
 /**
  * A tmux window cannot be watched for exit from here, so a tmux launch counts
@@ -270,7 +271,7 @@ async function planBudget(req) {
   const onFallback = (budget) => ({ req: { ...req, profile: fallback.id }, budget: { class: cls, ...budget, profile: fallback.id } });
   if (credential !== 'auto') return onFallback({ skipped: `credential ${credential} named in the request` });
   const cwd = expandHome(req.cwd) || process.env.HOME;
-  const engines = req.resume || req.done ? ['claude'] : req.mode === 'headless' ? BUDGET_ENGINES.filter((e) => e !== 'cursor') : BUDGET_ENGINES;
+  const engines = req.resume || req.done ? ['claude'] : req.mode === 'headless' ? BUDGET_ENGINES.filter((e) => !TMUX_ONLY_ENGINES.includes(e)) : BUDGET_ENGINES;
   const res = await runBudget({ cls, engines, repo: cwd });
   if (res.status === 'none') throw new Error(`the budget check found no route with room: ${res.reason}; nothing was started`);
   let why = res.status === 'failed' ? res.reason : null;
@@ -366,6 +367,9 @@ export async function launch(asked, { actor = 'drover' } = {}) {
   // Cursor login; a launch to a host without cursor-agent would open a window that only says "command not found".
   if (engine === 'cursor' && mode !== 'tmux') throw new Error('cursor launches run in a tmux window only (mode tmux); nothing was started');
   if (engine === 'cursor' && !cursor.findBin(profile.env.PATH ?? agentPath)) throw new Error(`cursor-agent is not on this host's PATH (${cursor.cursorBin()}): install the Cursor CLI there (curl https://cursor.com/install -fsS | bash), or set DROVER_CURSOR_BIN to it; nothing was started`);
+  // The Antigravity CLI is the same shape: a tmux window only, on the host's own Google login.
+  if (engine === 'antigravity' && mode !== 'tmux') throw new Error('antigravity launches run in a tmux window only (mode tmux); nothing was started');
+  if (engine === 'antigravity' && !antigravity.findBin(profile.env.PATH ?? agentPath)) throw new Error(`agy is not on this host's PATH (${antigravity.agyBin()}): install the Antigravity CLI there (curl -fsSL https://antigravity.google/cli/install.sh | bash, or brew install --cask antigravity-cli), sign in once with agy, or set DROVER_AGY_BIN to it; nothing was started`);
   const base = { type: 'launch', engine, mode, profile: profile.id, model: model ?? null, ...withEffort, cwd, prompt: req.prompt ? String(req.prompt).slice(0, 2000) : null, credential: cred?.id ?? null, ...withDone, ...withBudget };
 
   if (mode === 'tmux') {
@@ -383,6 +387,8 @@ export async function launch(asked, { actor = 'drover' } = {}) {
       ? claude.interactiveArgv(profile, { model, effort, resume: req.resume, prompt: req.prompt, ...(req.name ? { name } : {}), ...(sessionId ? { extra: ['--session-id', sessionId] } : {}) })
       : engine === 'cursor'
         ? cursor.interactiveArgv(profile, { model, cwd, prompt: req.prompt, resume: req.resume, trust: !(req.trust === false || req.trust === 'false') })
+      : engine === 'antigravity'
+        ? antigravity.interactiveArgv(profile, { model, effort, prompt: req.prompt, resume: req.resume })
       : engine === 'hermes'
         ? hermes.interactiveArgv(profile, { model, effort, cwd, prompt: req.prompt, resume: req.resume, title })
         : codex.interactiveArgv(profile, { model, effort, prompt: req.prompt, resume: req.resume });
