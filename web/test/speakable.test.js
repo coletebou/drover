@@ -86,6 +86,7 @@ describe('speakable: code, tables, links and paths', () => {
 describe('speakable: nothing in the text is for the speech engine', () => {
   test('SSML and HTML tags are removed, whatever they say', () => {
     assert.equal(say('Hello <speak><break time="9s"/>world</speak> <b>bold</b> <!-- hidden --> end.'), 'Hello world bold end.');
+    assert.equal(say(`intro <!-- ${'x'.repeat(3000)} --> outro <!-- a --> <!-- b --> end`), 'intro outro end.');
     assert.equal(say('<voice name="x">hi</voice>'), 'hi.');
   });
 
@@ -221,6 +222,9 @@ describe('speakable: hostile input takes bounded time', () => {
     'long token ending in punctuation': () => `x${'.'.repeat(49000)}y`,
     'unmatched backticks': () => '`a '.repeat(16000),
     'brackets then a late closer': () => `${'['.repeat(49990)}](x)`,
+    'unclosed <!--': () => '<!--'.repeat(12500),
+    'unclosed <http://': () => '<http://'.repeat(6250),
+    'unclosed <www.': () => '<www.'.repeat(10000),
   };
   for (const [name, make] of Object.entries(cases)) {
     test(`${name}: under 200 ms`, () => {
