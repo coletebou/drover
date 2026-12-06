@@ -14,10 +14,12 @@ export default {
     // Effort levels per engine from launch.efforts on the selected host; null while loading or when that
     // host's apx predates efforts (it would ignore the field, so the select stays disabled there).
     let efforts = null; let effortsError = null;
-    const v = { engine: ['codex', 'hermes'].includes(saved.engine) ? saved.engine : 'claude', mode: saved.mode === 'headless' ? 'headless' : 'tmux', credential: typeof saved.credential === 'string' && saved.credential ? saved.credential : 'auto' };
+    const v = { engine: ['codex', 'hermes', 'cursor', 'antigravity'].includes(saved.engine) ? saved.engine : 'claude', mode: saved.mode === 'headless' ? 'headless' : 'tmux', credential: typeof saved.credential === 'string' && saved.credential ? saved.credential : 'auto' };
 
     const f = {};
-    f.engine = seg([['claude', 'Claude Code'], ['codex', 'Codex'], ['hermes', 'Hermes']], v.engine, (x) => { v.engine = x; fillProfiles(); toggleCredential(); preview(); });
+    // Cursor and Antigravity run in a tmux window only (core/cursor.js, core/antigravity.js): the mode is forced there.
+    const TMUX_ONLY = new Set(['cursor', 'antigravity']);
+    f.engine = seg([['claude', 'Claude Code'], ['codex', 'Codex'], ['hermes', 'Hermes'], ['cursor', 'Cursor'], ['antigravity', 'Antigravity']], v.engine, (x) => { v.engine = x; toggleEngine(); fillProfiles(); toggleCredential(); preview(); });
     f.mode = seg([['tmux', 'tmux window'], ['headless', 'headless']], v.mode, (x) => { v.mode = x; toggleMode(); preview(); });
     const modeHint = h('span', { class: 'muted small' });
     f.credential = h('select', { 'aria-label': 'Credential', onchange: () => { v.credential = f.credential.value; preview(); } },
@@ -59,13 +61,14 @@ export default {
     const segField = (label, control) => h('div', { class: 'field', style: { display: 'grid', gap: '4px', fontSize: 'var(--fs-1)', color: 'var(--ink-2)' } }, h('span', { class: 'em' }, label), control);
     const tmuxOnly = [field('tmux session', f.tmuxSession), field('Window name', f.name)];
     const credField = field('Credential', h('div', null, f.credential, h('div', null, credHint)));
+    const modeField = segField('Mode', h('div', null, f.mode, h('div', null, modeHint)));
     f.host.style.width = '100%';
     f.credential.style.width = '100%';
     f.effort.style.width = '100%';
     const form = h('form', { class: 'form', onsubmit: submit },
       segField('Engine', f.engine),
       credField,
-      segField('Mode', h('div', null, f.mode, h('div', null, modeHint))),
+      modeField,
       field('Profile', h('div', null, f.profile, h('div', null, profileHint))),
       field('Model', f.model),
       field('Effort', h('div', null, f.effort, h('div', null, effortHint))),
@@ -76,7 +79,7 @@ export default {
       field('Prompt', f.prompt, { wide: true }),
       h('div', { class: 'wide' }, h('div', { class: 'em small' }, 'Will run'), previewEl),
       h('div', { class: 'toolbar wide' }, f.submit, h('span', { class: 'muted small' }, 'The launch is recorded as a launch event in the truth file.')));
-    root.append(h('div', { class: 'view-head' }, h('h1', null, 'Launch'), h('span', { class: 'muted small' }, 'start a Claude Code, Codex or Hermes agent on any host')), form, result);
+    root.append(h('div', { class: 'view-head' }, h('h1', null, 'Launch'), h('span', { class: 'muted small' }, 'start a Claude Code, Codex, Hermes, Cursor or Antigravity agent on any host')), form, result);
 
     function currentProfiles() { return profiles?.[v.engine]?.profiles ?? []; }
     // Where a launch that names no session opens its window: the same rule as core/launch.js defaultTmuxSession.
@@ -113,6 +116,12 @@ export default {
       const tmux = v.mode === 'tmux';
       for (const n of tmuxOnly) n.hidden = !tmux;
       modeHint.textContent = tmux ? 'interactive, in a new tmux window on the host' : 'held by the daemon; chat with it from Sessions or the drawer';
+    }
+    /** Cursor and Antigravity run in a tmux window only: pick tmux for them and hide the mode row. */
+    function toggleEngine() {
+      if (TMUX_ONLY.has(v.engine)) v.mode = 'tmux';
+      modeField.hidden = TMUX_ONLY.has(v.engine);
+      toggleMode();
     }
     // The credential pool applies to Claude launches (profiles.json credentials.appliesTo); the row is hidden for other engines.
     function toggleCredential() {
@@ -185,6 +194,8 @@ export default {
       const effort = chosenEffort();
       const prompt = f.prompt.value.trim();
       if (eng === 'hermes') { previewEl.textContent = hermesPreview(p, { model, effort, prompt }); return; }
+      if (eng === 'antigravity') { previewEl.textContent = agyPreview(p, { model, effort, prompt }); return; }
+      if (eng === 'cursor') { previewEl.textContent = cursorPreview(p, { model, prompt }); return; }
       if (v.mode === 'headless') {
         if (eng === 'claude') argv.push('-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--session-id', '<uuid7>');
         else { previewEl.textContent = `codex app-server thread/start {cwd: ${f.cwd.value || '$HOME'}${model ? `, model: ${model}` : ''}${effort ? `, config: {model_reasoning_effort: "${effort}"}` : ''}}${prompt ? ' + turn/start with the prompt' : ''}`; return; }
@@ -204,6 +215,25 @@ export default {
       const title = `${f.name.value || 'hermes'}-xxxxxx`;
       const query = prompt ? ` --query="${prompt.slice(0, 60).replace(/\n/g, ' ')}${prompt.length > 60 ? '...' : ''}"` : '';
       return `tmux new-window -t ${f.tmuxSession.value || defaultSession()}${f.name.value ? ` -n ${f.name.value}` : ''} -c ${cwd} hermes chat ${[...(p?.argv ?? []), ...opts].join(' ')} --continue=${title} --create-if-missing${query}`;
+    }
+    /** The tmux window wrapper every preview shares: `tmux new-window -t =<session>: [-n name] -c <cwd> <argv>`. */
+    function tmuxPreview(argv) {
+      return `tmux new-window -t =${f.tmuxSession.value || defaultSession()}:${f.name.value ? ` -n ${f.name.value}` : ''} -c ${f.cwd.value || '$HOME'} ${argv.join(' ')}`;
+    }
+    const quoted = (s) => { const t = s.slice(0, 60).replace(/\n/g, ' '); return `"${t}${s.length > 60 ? '...' : ''}"`; };
+    /** The command core/antigravity.js builds (display only): agy with every value as --flag=value. */
+    function agyPreview(p, { model, effort, prompt }) {
+      const argv = ['agy', ...(p?.argv ?? []), ...(model ? [`--model=${model}`] : []), ...(effort ? [`--effort=${effort}`] : [])];
+      if (prompt) argv.push(`--prompt-interactive=${quoted(prompt)}`);
+      return tmuxPreview(argv);
+    }
+    /** The command core/cursor.js builds (display only): cursor-agent with --workspace and --trust. */
+    function cursorPreview(p, { model, prompt }) {
+      const argv = ['cursor-agent', ...(p?.argv ?? []), ...(model ? ['--model', model] : [])];
+      if (!(p?.argv ?? []).includes('--trust')) argv.push('--trust');
+      argv.push('--workspace', f.cwd.value || '$HOME');
+      if (prompt) argv.push('--', quoted(prompt));
+      return tmuxPreview(argv);
     }
     async function loadHostBits() {
       const host = f.host.value;
@@ -235,7 +265,7 @@ export default {
         fillProfiles();
         if (!f.tmuxSession.value) f.tmuxSession.value = defaultSession();
         clear(f.cwdList); for (const c of profiles.cwdSuggestions ?? []) f.cwdList.append(h('option', { value: c }));
-        fillTmuxList(); toggleMode(); toggleCredential(); preview();
+        fillTmuxList(); toggleEngine(); toggleCredential(); preview();
       } catch { previewEl.textContent = 'profiles.json could not be loaded'; }
       loadEfforts();
       loadHostBits();

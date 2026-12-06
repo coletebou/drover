@@ -339,7 +339,7 @@ export class SessionView {
     const s = this.session ?? {}; const w = this.window ?? {}; const t = this.t;
     const sid = s.sessionId ?? s.threadId ?? this.sid() ?? '';
     const cwd = s.cwd ?? w.cwd;
-    const resume = this.engine() === 'codex' && (s.threadId ?? sid) ? `codex resume ${s.threadId ?? sid}` : this.engine() === 'hermes' && sid ? `hermes --tui --resume ${sid}` : sid && (this.engine() === 'claude' || !this.engine()) ? `claude --resume ${sid}` : null;
+    const resume = this.engine() === 'codex' && (s.threadId ?? sid) ? `codex resume ${s.threadId ?? sid}` : this.engine() === 'hermes' && sid ? `hermes --tui --resume ${sid}` : this.engine() === 'antigravity' && sid ? `agy --conversation=${sid}` : sid && (this.engine() === 'claude' || !this.engine()) ? `claude --resume ${sid}` : null;
     const rows = kvRows([
       ['engine', this.engine()], ['name', t.name ?? s.name], ['status', s.status ?? w.agent?.status], ['host', t.host === 'local' ? `${this.app.frontHost ?? 'local'} (this machine)` : t.host],
       ['session id', sid], ['tmux', this.win()], ['pid', s.pid ?? w.panePid], ['cwd', cwd ? tilde(cwd) : null], ['started', s.startedAt ? new Date(s.startedAt < 1e11 ? s.startedAt * 1000 : s.startedAt).toLocaleString() : null],

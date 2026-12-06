@@ -234,7 +234,7 @@ export class Drawer {
     if (n && Date.now() - Date.parse(n.ts) < 20 * 60_000) body.append(h('div', { class: 'notice' }, h('span', { class: 'em' }, `asked ${fmtTime(n.ts)}: `), n.message));
     if (summary?.firstPrompt) body.append(h('p', { class: 'muted small first-prompt' }, h('span', { class: 'em' }, 'First prompt: '), summary.firstPrompt.slice(0, 400)));
     // A Grok bot's replies carry its name, which its receipts use too ("queued in Dominus's inbox").
-    this.chat = new ChatView({ assistantLabel: ['codex', 'hermes'].includes(this.target.engine) ? this.target.engine : this.target.engine === 'grok' ? (this.target.name ?? 'bot') : 'assistant', onRetry: (t) => this.send(t.text) });
+    this.chat = new ChatView({ assistantLabel: ['codex', 'hermes', 'antigravity'].includes(this.target.engine) ? this.target.engine : this.target.engine === 'grok' ? (this.target.name ?? 'bot') : 'assistant', onRetry: (t) => this.send(t.text) });
     body.append(this.chat.el);
     this.#updateChat({ stick: true });
   }
@@ -354,6 +354,7 @@ export class Drawer {
     let cmd = null;
     if (t.engine === 'codex' && (s.threadId ?? sid)) cmd = `codex resume ${s.threadId ?? sid}`;
     else if (t.engine === 'hermes' && sid) cmd = `hermes --tui --resume ${sid}`;
+    else if (t.engine === 'antigravity' && sid) cmd = `agy --conversation=${sid}`;
     else if (sid && (t.engine === 'claude' || !t.engine)) cmd = `claude --resume ${sid}`;
     if (!cmd) return null;
     if (cwd) cmd = `cd ${shq(cwd)} && ${cmd}`;
@@ -737,7 +738,7 @@ export function transcriptMarkdown(target, turns, { last, host } = {}) {
   return head + chatItems(turns).map((it) => {
     if (it.kind === 'tools') return `*${it.line}*${it.errors ? ` (${it.errors} failed)` : ''}\n\n${it.calls.map((c) => `- ${c.name}${c.summary ? `: \`${c.summary.replace(/`/g, "'")}\`` : ''}${c.result?.isError ? ' (error)' : ''}`).join('\n')}\n`;
     if (it.kind === 'user') return `### ${it.label}${when(it.turn)}\n\n${it.text}\n`;
-    if (it.kind === 'assistant') return `### ${['codex', 'hermes'].includes(target?.engine) ? target.engine : 'assistant'}${when(it.turn)}\n\n${it.text}\n`;
+    if (it.kind === 'assistant') return `### ${['codex', 'hermes', 'antigravity'].includes(target?.engine) ? target.engine : 'assistant'}${when(it.turn)}\n\n${it.text}\n`;
     return `> ${String(it.text).split('\n').join('\n> ')}\n`;
   }).join('\n');
 }

@@ -197,6 +197,9 @@ const CLAUDE_IDLE = /\? for shortcuts|bypass permissions on|accept edits on|plan
 // What a working or waiting-for-input agent shows at the bottom: Claude's footer, its spinner, an empty prompt.
 // Claude Code 2.1.3xx draws its input as a bare ❯ between two rules; older ones as a │ > │ box.
 const LIVE_PROMPT = (l) => CLAUDE_IDLE.test(l) || /esc to interrupt/i.test(l) || /^[›>❯]\s*$/.test(l.trim()) || /^│\s*[>❯]\s/.test(l.trim());
+// Antigravity CLI (agy 1.5.22) lists a command it is still running under the prompt as "● [HH:MM:SS] <what> running"
+// (a spinner glyph while it thinks); its idle prompt is a bare ">", which LIVE_PROMPT already reads as idle.
+const AGY_TASK_LINE = /^\s*[●•⏺◐◓◑◒]\s*\[\d{1,2}:\d{2}:\d{2}\]/;
 // An option line as OPTION_LIST reads it, blanks after the marker only with a marker: a long blank line took 6.5 s.
 const DIALOG_LINE = (l) => DIALOG_PATTERNS.some((re) => re.test(l)) || /^\s*(?:[❯>›]\s*)?\d\.\s+\S/.test(l) || /Esc to cancel|Enter to (select|confirm)/i.test(l);
 
@@ -212,6 +215,8 @@ export function classifyScreen(text) {
   const options = OPTION_LIST.test(tail) && /❯|Esc to cancel|Enter to (select|confirm)/i.test(tail);
   if (yn || (question && options) || (options && /Esc to cancel/i.test(tail))) return { state: 'dialog', reason: 'a selector or permission prompt is on screen' };
   if (/esc to interrupt/i.test(tail)) return { state: 'busy', reason: 'agent is working (esc to interrupt visible)' };
+  // An Antigravity background command still running sits under its prompt even when the turn itself is idle.
+  if (tail.split('\n').some((l) => AGY_TASK_LINE.test(l) && /\brunning\b/i.test(l))) return { state: 'busy', reason: 'an Antigravity background task is still running' };
   if (CLAUDE_IDLE.test(tail)) return { state: 'idle', reason: 'claude prompt footer visible' };
   // The empty input line: › or > (Codex, shells), or Claude Code 2.1.3xx's ❯ between rules with a status line under it.
   // Its leading blanks stay on their line, as OPTION_LIST's do: across a run of \r or U+2028 it was quadratic.
