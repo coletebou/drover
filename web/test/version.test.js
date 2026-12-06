@@ -80,6 +80,15 @@ describe('host.version on this machine', () => {
     assert.deepEqual({ state: dead.state, loaded: dead.loaded, running: dead.daemon.running }, { state: 'stopped', loaded: null, running: false });
     assert.equal(version.statusLine(dead), null);
   });
+  test('drover version text: the checkout this command runs, then the daemon, including when it must restart', async () => {
+    here();
+    assert.equal(version.versionText(await version.hostVersion()), `drover ${second.slice(0, 7)} (master) at ${repo}\ndaemon: not running`);
+    await writeDaemon({ pid: 4242, startedAt: '2026-10-27T01:00:00.000Z', commit: first, branch: 'master' });
+    assert.equal(version.versionText(await version.hostVersion()),
+      `drover ${second.slice(0, 7)} (master) at ${repo}\ndaemon: code ${first.slice(0, 7)} (master); the checkout is now at ${second.slice(0, 7)}: restart the daemon to load it`);
+    version._deps.checkoutDir = () => tmp;   // not a git checkout
+    assert.match(version.versionText(await version.hostVersion()), /^drover: .* is not a git checkout, so its commit is unknown\n/);
+  });
   test('daemon.json that is not an object, or carries a commit that is not hex, is not believed', async () => {
     here();
     await writeFile(daemonFile, '[1,2]\n');
@@ -233,6 +242,15 @@ describe('drover serve and drover status', () => {
       assert.match(lines[0], new RegExp(`^running pid ${child.pid} since `));
       if (head) assert.match(lines[1], new RegExp(`^code ${head.slice(0, 7)}`));
       assert.equal(lines.at(-1), d.url);
+      // drover version, --version and -V: this command's commit, then the daemon's; --json is host.version.
+      for (const arg of ['version', '--version', '-V']) {
+        const v = execFileSync(process.execPath, [bin, arg], { env, encoding: 'utf8' }).trim().split('\n');
+        assert.equal(v.length, 2, arg);
+        if (head) assert.deepEqual([v[0].startsWith(`drover ${head.slice(0, 7)} `), v[1].startsWith(`daemon: code ${head.slice(0, 7)}`)], [true, true], `${arg}: ${v}`);
+      }
+      const vj = JSON.parse(execFileSync(process.execPath, [bin, 'version', '--json'], { env, encoding: 'utf8' }));
+      assert.equal(vj.daemon.pid, child.pid);
+      if (head) assert.equal(vj.state, 'live');
       // A `drover rpc` beside it, as a front's ssh peer: it answers for itself and names the daemon's code.
       const rpc = spawnSync(process.execPath, [bin, 'rpc'], { env, encoding: 'utf8', input: JSON.stringify({ id: 1, op: 'host.version', args: head ? { commit: head } : {} }) + '\n', timeout: 30_000 });
       const line = rpc.stdout.trim().split('\n').filter(Boolean).at(-1);

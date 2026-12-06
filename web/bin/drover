@@ -27,6 +27,7 @@ const help = `drover: browser control plane for the agent fleet
   drover open                                                 print (and open) the URL with the token
   drover widget-token [--rotate]                              read-only token for native apps and widgets (printed on a terminal only)
   drover status                                               is the daemon up? which URL?
+  drover version [--json]                                     the commit this command runs and the daemon's, and whether the daemon must restart (alias: --version, -V)
   drover rpc                                                  newline-JSON op server on stdio (used over ssh)
   drover mcp                                                  MCP server on stdio (register in Claude Code / Codex)
   drover op <op> ['{"json":"args"}']                           run one op locally and print JSON
@@ -153,6 +154,12 @@ async function main() {
   migrateLegacyDirs();
   switch (cmd) {
     case 'help': case '--help': case '-h': process.stdout.write(help); return;
+    case 'version': case '--version': case '-V': {
+      const { hostVersion, versionText } = await import(path.join(ROOT, 'core', 'version.js'));
+      const v = await hostVersion();
+      console.log(has('json') ? JSON.stringify(v, null, 2) : versionText(v));
+      return;
+    }
     case 'tui': { const { main: tui } = await import(path.join(ROOT, 'tui', 'main.js')); process.exit(await tui(argv.slice(1))); }
     case 'clients': {
       const f = path.join(STATE_DIR, 'daemon.json');

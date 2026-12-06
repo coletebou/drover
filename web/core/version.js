@@ -118,3 +118,13 @@ export function statusLine(v) {
   if (v.state === 'restart') return `${here}; the checkout is now at ${short(v.checkout.commit)}: restart the daemon to load it`;
   return here;
 }
+
+/**
+ * `drover version`: the commit this command runs (the checkout's HEAD as it started, which is the code it loaded), then
+ * what the daemon here runs (statusLine), so "is Drover current on this box?" is one command.
+ */
+export function versionText(v) {
+  const c = v.checkout;
+  const cli = c ? `drover ${c.commit.slice(0, 7)}${c.branch ? ` (${c.branch})` : ''} at ${c.path}` : `drover: ${CHECKOUT} is not a git checkout, so its commit is unknown`;
+  return `${cli}\ndaemon: ${statusLine(v) ?? 'not running'}`;
+}

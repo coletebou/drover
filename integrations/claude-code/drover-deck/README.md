@@ -50,7 +50,9 @@ It needs Claude Code 2.1.333 or newer (the build it was written and tested on) a
 /plugin install drover-deck --marketplace coletebou/drover
 ```
 
-Answer `y` to add the marketplace, then pick a scope. To run it from a checkout instead:
+Answer `y` to add the marketplace, then pick a scope. Every Claude Code session already open in that scope then stops on "Turn on the plugin drover-deck@drover?" (and Drover lists each one as waiting on you): **Turn it on** loads the mod there now, as `/reload-plugins` does; **Not now** leaves the session as it was until its next start. Install it when few sessions are open, or expect one answer per session.
+
+To run it from a checkout instead:
 
 ```sh
 claude --plugin-dir integrations/claude-code/drover-deck
