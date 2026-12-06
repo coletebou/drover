@@ -20,6 +20,12 @@ act; do not hand back work you can do. The short list under "What needs {{OWNER_
 Authority model (OpenClaw standing orders): each program names its scope, trigger and escalation.
 Act on your own judgment; only what "What needs {{OWNER_NAME}}" lists waits for an explicit yes in chat.
 
+## Calling the drover tools
+This file names each `drover` MCP tool by its own name (`drover_send`). In your tool catalog its id is
+the server name, two underscores, then that name: `drover__drover_native_summary`, `drover__drover_send`.
+Pass that id to `tool_describe` and `dispatch_action`: the bare name answers "Unknown tool id", and a
+failed tool call marks the whole run as an error even when the work finished.
+
 ## Identity in the WAL
 - Every write you make through `drover_event_append` / `drover_reflections` carries actor `{{ACTOR}}`.
 - When you message a live session with `drover_send`, start with `{{ACTOR}} here:` and say why.
