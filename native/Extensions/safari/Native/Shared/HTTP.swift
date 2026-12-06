@@ -9,8 +9,8 @@ struct URLSessionHTTP: HTTPPerforming {
 
     init() {
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 20
-        configuration.timeoutIntervalForResource = 20
+        configuration.timeoutIntervalForRequest = OpRequestBuilder.maxTimeout
+        configuration.timeoutIntervalForResource = OpRequestBuilder.maxTimeout
         configuration.waitsForConnectivity = false
         self.session = URLSession(configuration: configuration)
     }
@@ -23,6 +23,11 @@ struct URLSessionHTTP: HTTPPerforming {
 }
 
 enum OpRequestBuilder {
+    static let maxTimeout: TimeInterval = 60
+
+    // These are owner-facing HTTP routes, outside the daemon's op table.
+    static let routes = ["/api/approvals": "GET", "/api/approvals/answer": "POST"]
+
     static func isValidOp(_ op: String) -> Bool {
         guard (1...64).contains(op.utf8.count) else { return false }
         var first = true
@@ -40,8 +45,13 @@ enum OpRequestBuilder {
     }
 
     static func make(base: URL, token: String, op: String, method: String,
-                     args: [String: JSONValue]) throws(NativeError) -> URLRequest {
-        guard isValidOp(op) else { throw .badRequest }
+                     args: [String: JSONValue], timeoutMs: Double? = nil,
+                     route: String? = nil) throws(NativeError) -> URLRequest {
+        if let route {
+            guard routes[route] == method else { throw .badRequest }
+        } else {
+            guard isValidOp(op) else { throw .badRequest }
+        }
         guard method == "GET" || method == "POST" else { throw .badRequest }
         guard !token.isEmpty, !token.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
             throw .badRequest
@@ -49,7 +59,7 @@ enum OpRequestBuilder {
         guard var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else { throw .badRequest }
         var path = components.percentEncodedPath
         while path.hasSuffix("/") { path.removeLast() }
-        components.percentEncodedPath = path + "/api/op/" + op
+        components.percentEncodedPath = path + (route ?? "/api/op/" + op)
         components.percentEncodedQuery = nil
         components.fragment = nil
 
@@ -64,7 +74,7 @@ enum OpRequestBuilder {
 
         var request = URLRequest(url: url)
         request.httpMethod = method
-        request.timeoutInterval = 20
+        request.timeoutInterval = min(maxTimeout, max(0.001, (timeoutMs ?? 20_000) / 1000))
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if method == "POST" {

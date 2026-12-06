@@ -67,7 +67,7 @@ function isLoopback(origin) {
   try { const h = new URL(origin).hostname; return h === 'localhost' || h === '127.0.0.1'; } catch { return false; }
 }
 
-export async function startFakeDaemon({ token = FAKE_TOKEN, port = 0, host = '127.0.0.1', allowOrigins = [], pairTtlMs = 120_000, pairPollMs = 1500, onPair = () => {}, summaryFixture = 'native-summary.json', streamMs = 20 } = {}) {
+export async function startFakeDaemon({ token = FAKE_TOKEN, port = 0, host = '127.0.0.1', allowOrigins = [], pairTtlMs = 120_000, pairPollMs = 1500, onPair = () => {}, summaryFixture = 'native-summary.json', streamMs = 20, overrideOp = () => undefined, approval = null } = {}) {
   const messages = [];
   const answers = [];
   const promptQueries = [];  // prompts.list args, in order
@@ -75,6 +75,7 @@ export async function startFakeDaemon({ token = FAKE_TOKEN, port = 0, host = '12
   const marks = new Map();   // id -> { mine, actor }, from prompts.mark
   const markCalls = [];      // prompts.mark args, in order
   const clients = new Set();
+  const approvalAnswers = [];
   let seq = 0;
   const pairs = new Map();   // requestId -> { requestId, code, client, device, expiresAt, state }
   const pairCalls = [];      // { method, path, authorization } for every /api/pair/request and /api/pair/status
@@ -141,6 +142,20 @@ export async function startFakeDaemon({ token = FAKE_TOKEN, port = 0, host = '12
       return json(res, 200, { ok: true, result: approve ? { approved: true } : { denied: true } }, cors);
     }
 
+    if (approval && url.pathname === '/api/approvals' && req.method === 'GET') {
+      const items = url.searchParams.get('id') === approval.id ? [approval] : [];
+      return json(res, 200, { ok: true, result: { keepsBots: true, items } }, cors);
+    }
+    if (approval && url.pathname === '/api/approvals/answer' && req.method === 'POST') {
+      const answer = await readBody(req);
+      if (answer.id !== approval.id || !approval.options.some((option) => option.n === answer.choice)) {
+        return json(res, 400, { ok: false, error: 'invalid choice' }, cors);
+      }
+      if (approvalAnswers.length) return json(res, 409, { ok: false, error: 'Already answered' }, cors);
+      approvalAnswers.push(answer);
+      return json(res, 200, { ok: true, result: { id: answer.id, status: 'decided', delivery: { ok: true } } }, cors);
+    }
+
     if (url.pathname === '/api/stream') {
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive', ...cors });
       // ?topics=a,b: only those events (plus hello), as server/http.js does; hello echoes the topics.
@@ -158,7 +173,8 @@ export async function startFakeDaemon({ token = FAKE_TOKEN, port = 0, host = '12
     const op = m[1];
     try {
       const args = await readBody(req);
-      let result;
+      let result = await overrideOp(op, args);
+      if (result !== undefined) return json(res, 200, { ok: true, result }, cors);
       if (op === 'native.summary') result = await fixture(summaryFixture);
       else if (op === 'native.board') result = await fixture('native-board.json');
       else if (op === 'sessions.answer') {
@@ -218,6 +234,7 @@ export async function startFakeDaemon({ token = FAKE_TOKEN, port = 0, host = '12
     port: actual,
     messages,
     answers,
+    approvalAnswers,
     promptQueries,
     syncs,
     markCalls,

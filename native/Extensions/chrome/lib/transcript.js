@@ -5,6 +5,7 @@ const ROLE = { user: 'user', assistant: 'assistant', tool_result: 'tool', result
 const CAP = { user: 20000, assistant: 20000, tool: 400 };
 const RESULT_CAP = 2000;
 export const MAX_TURNS = 300;
+const INCREMENTAL_ENGINES = new Set(['claude', 'hermes', 'antigravity']);
 
 const cap = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 const str = (v) => (typeof v === 'string' && v ? v : null);
@@ -38,7 +39,8 @@ export function normalizeTurns(rawTurns) {
     if (!text.trim() && !calls.length && !results.length && !(role === 'assistant' && t.pending === true)) continue;
     const turn = { role, ts: typeof t.ts === 'string' && t.ts ? t.ts : null, text: CAP[role] ? cap(text, CAP[role]) : text, tools: calls.map((c) => c.name), calls };
     if (results.length) turn.results = results;
-    for (const k of ['uuid', 'id', 'via', 'actor', 'from', 'inReplyTo', 'thread', 'user']) if (str(t[k])) turn[k] = t[k];
+    for (const k of ['uuid', 'via', 'actor', 'from', 'inReplyTo', 'thread', 'user']) if (str(t[k])) turn[k] = t[k];
+    if (str(t.id) || Number.isSafeInteger(t.id)) turn.id = String(t.id);
     if (t.meta === true) turn.meta = true;
     if (t.pending === true) turn.pending = true;
     // A message that reached a Claude session while a turn ran (typed into a busy session or a subagent's agent panel).
@@ -75,9 +77,9 @@ export function dedupeTurns(turns) {
 export function mergeTranscript(state, response, { since } = {}) {
   const fresh = normalizeTurns(response?.turns);
   const prev = state?.turns ?? [];
-  // Only Claude transcript files honour `since`; headless agents (also engine claude) answer whole snapshots.
+  // Headless agents answer whole snapshots, even when their engine supports cursors.
   const headless = response?.headless === true;
-  const append = !headless && typeof since === 'number' && since > 0 && response?.engine === 'claude' && typeof response?.offset === 'number' && response.offset >= since;
+  const append = !headless && typeof since === 'number' && since > 0 && INCREMENTAL_ENGINES.has(response?.engine) && (!state || state.engine === response.engine) && typeof response?.offset === 'number' && response.offset >= since;
   const turns = dedupeTurns(append ? [...prev, ...fresh] : fresh).slice(-MAX_TURNS);
   return {
     turns,
@@ -88,8 +90,8 @@ export function mergeTranscript(state, response, { since } = {}) {
   };
 }
 
-const signature = (turns) => JSON.stringify(turns.map((t) => [t.role, t.ts, t.text, t.tools, t.pending ?? false, t.results?.length ?? 0]));
+const signature = (turns) => JSON.stringify(turns.map((t) => [t.role, turnKey(t), t.ts, t.text, t.tools, t.pending ?? false, t.results?.length ?? 0]));
 
 export function canIncrement(state) {
-  return state?.engine === 'claude' && !state.headless && state.offset > 0;
+  return INCREMENTAL_ENGINES.has(state?.engine) && !state.headless && state.offset > 0;
 }

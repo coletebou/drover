@@ -109,7 +109,7 @@ export async function pressKey(client, item, key, { actor = 'chrome' } = {}) {
     return answerOutcome(await client.op('sessions.answer', args), key);
   } catch (e) {
     if (!isUnknownOp(e, 'sessions.answer')) throw e;
-    if (!item.tmux) return UNSUPPORTED;
+    if (item.reported === true || !item.tmux) return UNSUPPORTED;
     return answerOutcome(await client.op('tmux.answer', { target: item.tmux, key, host, actor, expect: f.hash }), key);
   }
 }

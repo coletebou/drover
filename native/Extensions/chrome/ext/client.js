@@ -4,8 +4,8 @@ import { createClient, originPattern, ApiError, ErrorKind } from '../lib/api.js'
 import { loadSettings, isConfigured } from '../lib/settings.js';
 
 /** @returns {Promise<{ client: ReturnType<typeof createClient>, settings: object }>} client plus normalized settings */
-export async function getClient() {
-  const settings = await loadSettings(chrome.storage.local);
+export async function getClient(stored) {
+  const settings = stored ?? await loadSettings(chrome.storage.local);
   if (!isConfigured(settings)) throw new ApiError(ErrorKind.NOT_CONFIGURED, 'Set the server URL and token in options.');
   const pattern = originPattern(settings.baseUrl);
   const granted = chrome.permissions?.contains ? await chrome.permissions.contains({ origins: [pattern] }) : true;

@@ -19,9 +19,9 @@ So extension state and Safari preferences go through the `nonisolated` async hel
 - Namespace: `chrome` is aliased to `browser` when only `browser` exists.
 - No side panel: the Chrome code detects the missing API and opens the chat in a popup window or tab instead.
 - No omnibox and no offscreen document: both are stubbed so the Chrome code degrades gracefully.
-- Notifications go through the native handler, which posts them with UserNotifications in the `drover.session` (with a session) and `drover.info` categories. The containing Drover app registers those categories and handles Reply and Open (`NotificationCoordinator` on macOS, `NotificationManager` on iOS), the same as for its own alerts.
-- `/api/op/*` calls are proxied through the native handler, so ops need no host permission and no `DROVER_ALLOW_ORIGINS` entry.
-- Proxied op calls that time out or fail on the network are reported as a network error and never retried, so a reply is never sent twice.
+- The containing Drover app delivers notifications for its shared connection. With a manually configured connection, Safari posts through UserNotifications using the daemon item ID and reports permission failures in Options.
+- The native handler proxies `/api/op/*` and the two approval routes. Those calls need no host permission or `DROVER_ALLOW_ORIGINS` entry. Per-request native timeouts are capped at 60 seconds.
+- The extension can retry reads directly after an ambiguous native failure. A write is sent at most once.
 - Native networking allows plain HTTP only to local addresses (loopback, `.local`, bare IP addresses such as Tailscale's `100.x`) and `*.ts.net` (App Transport Security exceptions in every Info.plist). Any other host needs HTTPS.
 - The `/api/stream` SSE connection is not proxied. If the Chrome code uses it from the extension, the daemon's `DROVER_ALLOW_ORIGINS` needs `safari-web-extension://<uuid>` (the uuid is shown in Safari's extension settings and changes per install). Without it the pages poll: a manager reply then appears from transcript reads (a reply in flight carries its text so far) instead of streaming.
 - Dialog keys in the popup and the side panel's answer card go through the op proxy (`sessions.answer` is a mutation: an ambiguous failure is never replayed). Notifications keep Reply and Open: their actions belong to the containing app's `drover.session` category, so Approve and Deny are Chrome only.
@@ -33,7 +33,7 @@ Nothing to set in the extension: pair the Drover app, and the extension reads th
 - Keychain: access group `$(AppIdentifierPrefix)dev.drover.shared`, service `dev.drover.token`, account `main`.
 - App Group `group.dev.drover`, `UserDefaults` key `drover.baseURL`.
 
-When the apps hold a server URL and token, they win: the extension copies them into its settings each time it starts, so edits made in the copied options page are replaced. Change the server in the app instead. A token typed into the options page is still tested for real (it is sent directly, not through the native proxy).
+When the app has a server URL and token, Safari mirrors them in local extension storage and Options marks the connection as managed. Change the server in the app. After app sign-out, the next native configuration check clears the mirrored token. A manually configured connection can be paired or tested in Safari Options.
 
 
 ## Building

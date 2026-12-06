@@ -4,10 +4,10 @@
 // marked, no turn twice); a session waiting on a dialog gets an answer card with its own keys. Live over SSE (topics
 // turn, manager, board); polling is the fallback.
 import { h, render, clear } from './ui/dom.js';
-import { SESSION, LOCAL } from './lib/settings.js';
-import { targetSessions, normalizeBoard } from './lib/summary.js';
+import { SESSION, LOCAL, normalizeSettings, connectionChanged, loadSettings } from './lib/settings.js';
+import { targetSessions, normalizeBoard, engineLabel, followableClaude, workingStrip } from './lib/summary.js';
 import { sessionUrl, managerUrl } from './lib/links.js';
-import { replyState, panelPoll } from './lib/board.js';
+import { replyState, panelPoll, replyTone, deliveryError } from './lib/board.js';
 import { mergeTranscript, canIncrement, normalizeTurns, dedupeTurns, MAX_TURNS } from './lib/transcript.js';
 import { chatItems } from './lib/chat.js';
 import { answerPlan, pressKey, isUnknownOp } from './lib/answer.js';
@@ -17,6 +17,8 @@ import { getClient, needsOptions } from './ext/client.js';
 import { readSummary, onSummary, requestRefresh } from './ext/summary-store.js';
 import { chatNodes } from './ui/chat.js';
 import { answerButtons, answerStatus } from './ui/answer.js';
+import { approvalControls } from './ui/approval.js';
+import { followSession } from './ext/follow.js';
 import { promptsSection } from './ui/prompts.js';
 
 const LIMIT = 120;
@@ -24,6 +26,7 @@ const POLL_MS = 5000;
 const LIVE_POLL_MS = 15000;
 const ANSWER_SHOWN_MS = 8000;
 
+let ready = false;
 let target = null;          // { host, id, name, engine }
 let summaryEntry = null;
 let board = null;           // normalizeBoard(native.board), null on a daemon without it
@@ -41,12 +44,16 @@ let answersSupported = true;
 let sse = null;
 let debounce = null;
 let origin = null;
-let followed = null;        // id the daemon streams turns for
+let streamClient = null;
+let connectionGen = 0;
+const follower = followSession();
+let blockedHash = null;
+let approvalCard = null;
 let lastPoll = 0;
 let lastBoard = 0;          // when the board was last read or pushed
 let boardFailedAt = 0;      // when reading it last failed
 let myActor = 'chrome';
-const chatState = { open: new Set(), full: new Set(), onToggle: () => renderLog(false) };
+const chatState = { open: new Set(), full: new Set() };
 
 const same = (a, b) => a && b && a.host === b.host && a.id === b.id;
 const isManager = (t) => t?.id === MANAGER_ID;
@@ -93,8 +100,9 @@ function setMode(m, persist) {
   promptsTab.setAttribute('aria-pressed', String(!chat));
   for (const el of [pickRow, header.querySelector('.sp-chat-actions'), log, compose]) el.hidden = !chat;
   if (chat) { renderNotice(); renderCard(); } else { notice.hidden = true; card.hidden = true; }
-  if (chat) prompts.hide(); else prompts.show();
-  if (persist) chrome.storage.session.set({ [SESSION.PANEL_MODE]: mode });
+  if (chat) { prompts.hide(); if (target?.engine === 'grok') refresh(false); } else prompts.show();
+  followTarget();
+  if (persist && !detached) chrome.storage.session.set({ [SESSION.PANEL_MODE]: mode });
 }
 
 function openOptions() { chrome.runtime.openOptionsPage(); }
@@ -124,7 +132,7 @@ function managerEntry() {
 function sessionList() {
   if (board) {
     const lanes = { wait: [], work: [], idle: [] };
-    for (const s of board.strips) if (s.id !== MANAGER_ID && s.kind === 'session') lanes[s.lane].push({ ...s, state: s.lane === 'wait' ? 'waiting' : s.lane === 'work' ? 'working' : 'idle' });
+    for (const s of board.strips) if (s.id !== MANAGER_ID) lanes[s.lane].push({ ...s, state: s.lane === 'wait' ? 'waiting' : s.lane === 'work' ? 'working' : 'idle' });
     return [...lanes.wait, ...lanes.work, ...lanes.idle.slice(0, 20)];
   }
   return targetSessions(summaryEntry?.data);
@@ -145,9 +153,12 @@ function targetStrip() {
 function renderPicker() {
   const m = managerEntry();
   const list = sessionList();
-  const label = (s) => `${s.state === 'waiting' ? 'Waiting: ' : s.state === 'idle' ? 'Idle: ' : ''}${s.name} · ${s.host}`;
+  const label = (s) => [
+    `${s.state === 'waiting' ? 'Waiting: ' : s.state === 'idle' ? 'Idle: ' : ''}${s.name || s.id.slice(0, 8)}`,
+    s.host, engineLabel(s.engine), s.statusStale ? 'Stale' : '', s.unread ? `${s.unread} unread` : '',
+  ].filter(Boolean).join(' · ');
   const opts = list.map((s) => ({ s, label: label(s) }));
-  if (target && !isManager(target) && !list.some((s) => same(s, target))) opts.unshift({ s: target, label: `${target.name || target.id.slice(0, 8)} · ${target.host}` });
+  if (target && !isManager(target) && !list.some((s) => same(s, target))) opts.unshift({ s: target, label: label(target) });
   if (m || isManager(target)) opts.unshift({ s: m ?? { ...target, name: 'Manager' }, label: `Manager${m && !m.up ? ' (not running)' : ''}${m?.host && m.host !== 'local' ? ` · ${m.host}` : ''}` });
   render(select, !opts.length ? h('option', { value: '' }, 'No sessions') : opts.map(({ s, label: l }) => h('option', { value: isManager(s) ? 'manager' : keyOf(s), selected: target && (isManager(s) ? isManager(target) : same(s, target)) }, l)));
   select.disabled = !opts.length;
@@ -169,10 +180,12 @@ function setTarget(t, persist) {
   loading = false;
   pending = false;
   answer = null;
+  blockedHash = null;
+  approvalCard = null;
   chatState.open.clear();
   chatState.full.clear();
   reply = replyState(null, { type: 'edit' });
-  if (persist) chrome.storage.session.set({ [SESSION.PANEL_TARGET]: t });
+  if (persist && !detached) chrome.storage.session.set({ [SESSION.PANEL_TARGET]: t });
   composeLabel.textContent = isManager(t) ? 'Ask the manager' : 'Message';
   input.placeholder = isManager(t) ? 'Ask the manager' : 'Message';
   renderPicker();
@@ -195,16 +208,10 @@ function pickDefault() {
   return s ? { host: s.host, id: s.id, name: s.name, engine: s.engine } : null;
 }
 
-/** Local Claude sessions: ask the daemon to stream new turns (SSE `turn`), and stop for the previous target. */
-async function followTarget() {
-  const want = target && !isManager(target) && target.host === 'local' && conn === 'live' ? target.id : null;
-  if (want === followed) return;
-  try {
-    const { client } = await getClient();
-    if (followed) client.follow(followed, false);
-    followed = want;
-    if (want) client.follow(want, true);
-  } catch { followed = null; }
+/** Only a local interactive Claude transcript has a daemon-side turn follower. */
+function followTarget() {
+  const wants = followableClaude(target, targetStrip(), tstate, conn === 'live' && mode === 'chat');
+  follower.update(streamClient, wants ? target.id : null);
 }
 
 // ---- transcript ----
@@ -218,6 +225,7 @@ async function refresh(manual) {
   const since = !isManager(t) && canIncrement(tstate) ? tstate.offset : undefined;
   try {
     const { client } = await getClient();
+    if (myGen !== gen) return;
     origin = client.origin;
     if (isManager(t)) {
       const res = await client.op('sessions.transcript', { id: MANAGER_ID, limit: LIMIT, ...(t.host && t.host !== 'local' ? { host: t.host } : {}) });
@@ -226,12 +234,15 @@ async function refresh(manual) {
       loadError = null;
       renderLog(false);
     } else {
+      const engine = targetStrip()?.engine ?? tstate?.engine ?? t.engine;
       const args = { host: t.host, id: t.id, limit: LIMIT };
+      if ((engine === 'grok' || t.id.startsWith('grok:')) && mode === 'chat' && !document.hidden) args.seenBy = myActor;
       if (since) args.since = since;
-      const res = await client.op('sessions.transcript', args);
+      const res = await client.op('sessions.transcript', args, { timeoutMs: t.host === 'local' ? 15_000 : 35_000 });
       if (myGen !== gen) return;
       const before = tstate;
       tstate = mergeTranscript(tstate, res, { since });
+      followTarget();
       loadError = null;
       if (!before || tstate.changed) renderLog(!before);
     }
@@ -239,7 +250,11 @@ async function refresh(manual) {
   } catch (e) {
     if (myGen !== gen) return;
     const msg = String(e?.message ?? 'Could not load the transcript.');
-    loadError = { message: msg, options: needsOptions(e), gone: /not found/i.test(msg) };
+    const missing = e?.status === 404 || /^session not found/i.test(msg);
+    if (missing && targetStrip()?.kind === 'window') {
+      tstate = mergeTranscript(null, { engine: t.engine, turns: [] });
+      loadError = null;
+    } else loadError = { message: msg, options: needsOptions(e), gone: missing };
     renderNotice();
     renderLog(false);
   } finally {
@@ -292,9 +307,13 @@ function renderLog(forceBottom) {
     if (!mgr.turns.length) { render(log, h('p', { class: 'log-empty' }, loadError ? '' : 'Ask the manager anything about the fleet.')); return; }
   } else {
     const turns = tstate?.turns ?? [];
-    if (!turns.length) { render(log, h('p', { class: 'log-empty' }, tstate ? 'No messages yet.' : (loadError ? '' : 'Loading'))); return; }
     const strip = targetStrip();
-    items = chatItems(turns, { working: strip?.lane === 'work' || strip?.status === 'busy', me: myActor, owner: summaryEntry?.data?.owner });
+    if (!turns.length && !workingStrip(strip)) {
+      render(log, h('p', { class: 'log-empty' },
+        loadError ? '' : tstate ? (strip?.kind === 'window' ? 'No transcript for this window.' : 'No messages yet.') : 'Loading'));
+      return;
+    }
+    items = chatItems(turns, { working: workingStrip(strip), me: myActor, owner: summaryEntry?.data?.owner });
   }
   render(log, chatNodes(items, chatState));
   if (forceBottom || near) log.scrollTop = log.scrollHeight;
@@ -309,27 +328,42 @@ function answerState() {
 
 function renderCard() {
   const strip = targetStrip();
+  if (strip?.hash !== blockedHash) blockedHash = null;
+  if (strip?.approval?.id !== approvalCard?.id) approvalCard = null;
+  if (mode === 'chat' && strip?.approval) {
+    const id = strip.approval.id;
+    const myGen = gen;
+    if (!approvalCard) approvalCard = { id, el: approvalControls(strip, {
+      getClient,
+      isCurrent: () => myGen === gen && mode === 'chat' && targetStrip()?.approval?.id === id,
+      onSettled: loadBoard,
+    }) };
+    card.hidden = false;
+    if (card.firstChild !== approvalCard.el) render(card, approvalCard.el);
+    return;
+  }
   const plan = strip ? answerPlan(strip, { supported: answersSupported }) : { mode: 'none', buttons: [] };
   const st = answerState();
-  const awaiting = st && !st.pressing && !st.error && st.hash && st.hash === strip?.hash;
   if ((plan.mode !== 'keys' && !st) || mode !== 'chat') { card.hidden = true; if (mode === 'chat') clear(card); return; }
   card.hidden = false;
   render(card,
     h('div', { class: 'card-q' }, h('span', { class: 'dot waiting', 'aria-hidden': 'true' }), plan.question || strip?.headline || 'A dialog is open'),
-    plan.mode === 'keys' && !awaiting ? answerButtons(plan, { busy: st?.pressing ?? null, onPress: (k) => press(strip, k) }) : null,
+    plan.mode === 'keys' ? answerButtons(plan, { disabled: Boolean(blockedHash), busy: st?.pressing ?? null, onPress: (k) => press(strip, k) }) : null,
     answerStatus(st));
 }
 
 async function press(strip, key) {
-  if (!strip || answer?.pressing) return;
+  if (!strip || answer?.pressing || (blockedHash && blockedHash === strip.hash)) return;
   const myGen = gen;
   answer = { pressing: key, at: Date.now() };
   renderCard();
   try {
     const { client, settings } = await getClient();
+    if (myGen !== gen) return;
     const out = await pressKey(client, strip, key, { actor: settings.actor });
     if (myGen !== gen) return;
     if (out.unsupported) answersSupported = false;
+    if ((out.ok || out.refused) && strip.hash) blockedHash = strip.hash;
     answer = { message: out.message, error: !out.ok, hash: out.ok ? strip.hash ?? null : null, at: Date.now() };
     // A refusal: read the screen as it is now. Sent: without the stream nothing pushes the next screen, so read
     // it shortly instead of waiting for the poll.
@@ -337,7 +371,7 @@ async function press(strip, key) {
     else if (conn !== 'live') setTimeout(() => { if (myGen === gen) loadBoard(); }, 1500);
   } catch (e) {
     if (myGen !== gen) return;
-    answer = { message: e?.message || 'Could not send.', error: true, at: Date.now() };
+    answer = { message: deliveryError(e), error: true, at: Date.now() };
   }
   renderCard();
   setTimeout(() => { if (myGen === gen) renderCard(); }, ANSWER_SHOWN_MS + 50);
@@ -347,7 +381,7 @@ async function press(strip, key) {
 // ---- compose ----
 function renderStatus() {
   status.textContent = reply.message;
-  status.className = `compose-status ${reply.phase === 'error' ? 'err' : reply.phase === 'sent' || reply.phase === 'queued' ? 'ok' : ''}`;
+  status.className = `compose-status ${replyTone(reply)}`;
   sendBtn.disabled = reply.phase === 'sending' || !target;
 }
 function onEdit() { reply = replyState(reply, { type: 'edit' }); renderStatus(); }
@@ -368,6 +402,7 @@ async function send() {
   }
   try {
     const { client, settings } = await getClient();
+    if (myGen !== gen) return;
     const host = t.host && t.host !== 'local' ? { host: t.host } : {};
     const res = isManager(t)
       ? await client.op('sessions.message', { id: MANAGER_ID, text, wait: false, actor: settings.actor, ...host }, { timeoutMs: 600_000 })
@@ -380,7 +415,7 @@ async function send() {
       if (managerBusy(mgr)) startCatchUp(myGen);
     } else {
       if (input.value.trim() === text) input.value = '';
-      reply = replyState(reply, { type: 'ok', queued: Boolean(res?.queuedBehindTurn) });
+      reply = replyState(reply, { type: 'ok', result: res });
       refresh(false);
       setTimeout(() => { if (myGen === gen) refresh(false); }, 2000);
     }
@@ -393,7 +428,7 @@ async function send() {
       if (!input.value.trim()) input.value = text;
       renderLog(false);
     }
-    reply = replyState(reply, { type: 'fail', message: e?.message || 'Could not send.' });
+    reply = replyState(reply, { type: 'fail', message: deliveryError(e) });
     renderStatus();
   }
 }
@@ -432,32 +467,45 @@ function renderConn() {
   render(connEl, h('span', { class: `dot ${conn === 'live' ? 'idle' : ''}`, 'aria-hidden': 'true' }), conn === 'live' ? 'Live' : 'Polling');
 }
 
-async function loadBoard() {
-  try {
-    const { client } = await getClient();
-    board = normalizeBoard(await client.op('native.board'));
-    lastBoard = Date.now();
-    prompts.boardChanged();
-  } catch (e) {
-    if (isUnknownOp(e, 'native.board')) board = null;
-    else boardFailedAt = Date.now();
-  }
+function boardChanged(wasWorking) {
+  prompts.boardChanged();
   renderPicker();
   renderCard();
+  if (wasWorking !== workingStrip(targetStrip())) renderLog(false);
+  followTarget();
+  if (ready && !target) { const t = pickDefault(); if (t) setTarget(t, false); }
+}
+
+async function loadBoard() {
+  const mine = connectionGen;
+  const wasWorking = workingStrip(targetStrip());
+  try {
+    const { client } = await getClient();
+    if (mine !== connectionGen) return;
+    const next = normalizeBoard(await client.op('native.board'));
+    if (mine !== connectionGen || Date.parse(board?.generatedAt) > Date.parse(next.generatedAt)) return;
+    board = next;
+    lastBoard = Date.now();
+  } catch (e) {
+    if (mine !== connectionGen) return;
+    if (isUnknownOp(e, 'native.board') || needsOptions(e)) board = null;
+    else boardFailedAt = Date.now();
+  }
+  boardChanged(wasWorking);
 }
 
 function onStreamEvent(name, data) {
   const r = routeEvent(name, data, PANEL_TOPICS);
   switch (r.kind) {
     case 'hello': legacy = !honoursTopics(r.data); break;
-    case 'board':
+    case 'board': {
+      const wasWorking = workingStrip(targetStrip());
+      if (Date.parse(board?.generatedAt) > Date.parse(r.data.generatedAt)) break;
       board = normalizeBoard(r.data);
       lastBoard = Date.now();
-      prompts.boardChanged();
-      renderPicker();
-      renderCard();
-      if (!target) { const t = pickDefault(); if (t) setTarget(t, false); }
+      boardChanged(wasWorking);
       break;
+    }
     case 'manager':
       lastMgrEvent = Date.now();
       if (isManager(target)) { mgr = managerReduce(mgr, { type: 'stream', data: r.data }); renderLog(false); }
@@ -476,10 +524,14 @@ function onStreamEvent(name, data) {
 }
 
 async function startStream() {
+  const mine = connectionGen;
   sse?.close();
   sse = null;
   try {
     const [{ connectStream }, { client }] = await Promise.all([import('./lib/sse.js'), getClient()]);
+    if (mine !== connectionGen) return;
+    streamClient = client;
+    legacy = false;
     sse = connectStream({
       request: client.streamRequest({ topics: PANEL_TOPICS }),
       fetch: globalThis.fetch.bind(globalThis),
@@ -491,69 +543,81 @@ async function startStream() {
         if (was !== conn) { followTarget(); if (conn === 'live') loadBoard(); }
       },
     });
-  } catch { conn = 'polling'; renderConn(); }
+  } catch { if (mine === connectionGen) { conn = 'polling'; renderConn(); } }
 }
 
 // ---- boot ----
+const q = new URLSearchParams(location.search);
+const detached = q.has('mode') || q.has('id');
 function queryTarget() {
-  const q = new URLSearchParams(location.search);
   const id = q.get('id');
   return id ? { host: q.get('host') || 'local', id, name: q.get('name') ?? '', engine: q.get('engine') ?? '' } : null;
 }
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && changes[LOCAL.SETTINGS]) {
-    // New server or token: drop the cached origin and reconnect the stream with the new client.
+    const { oldValue, newValue } = changes[LOCAL.SETTINGS];
+    myActor = normalizeSettings(newValue).actor;
+    if (!connectionChanged(oldValue, newValue)) { renderLog(false); return; }
+    connectionGen++;
+    sse?.close();
+    streamClient = null;
     origin = null;
-    followed = null;
     conn = 'polling';
+    board = null;
+    summaryEntry = null;
+    lastBoard = boardFailedAt = 0;
+    answersSupported = true;
+    input.value = '';
+    prompts.reset();
+    setTarget(null, false);
     renderConn();
     startStream();
     loadBoard();
-    refresh(false);
-    if (mode === 'prompts') prompts.refresh();
     return;
   }
   if (area !== 'session') return;
   const pm = changes[SESSION.PANEL_MODE]?.newValue;
-  if (pm && pm !== mode) setMode(pm, false);
+  if (pm && pm !== mode && !detached) setMode(pm, false);
   const pt = changes[SESSION.PANEL_TARGET]?.newValue;
-  if (pt && pt.id && !same(pt, target)) setTarget({ host: pt.host || 'local', id: pt.id, name: pt.name ?? '', engine: pt.engine ?? '' }, false);
+  if (!detached && pt && pt.id && !same(pt, target)) setTarget({ host: pt.host || 'local', id: pt.id, name: pt.name ?? '', engine: pt.engine ?? '' }, false);
   const d = changes[SESSION.DRAFT]?.newValue;
-  if (d) applyDraft(d);
+  if (!detached && d) applyDraft(d);
 });
 
 onSummary((e) => {
   summaryEntry = e;
   renderPicker();
   renderCard();
-  if (!target) { const t = pickDefault(); if (t) setTarget(t, false); }
+  if (!board) renderLog(false);
+  if (ready && !target) { const t = pickDefault(); if (t) setTarget(t, false); }
 });
 
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(false); });
-window.addEventListener('pagehide', () => { if (followed) getClient().then(({ client }) => client.follow(followed, false)).catch(() => {}); });
+window.addEventListener('pagehide', () => follower.close());
 // Fewer reads while turns stream in. Without the stream (Safari without the origin allowed, a dropped connection)
 // the board is read again too, or new waiting sessions and fresh keys and hashes would never show. The card's
 // outcome line expires on the same tick.
 setInterval(() => {
   if (document.hidden) return;
   const now = Date.now();
-  const p = panelPoll({ now, live: conn === 'live', streaming: Boolean(followed || isManager(target)), lastTranscript: lastPoll, lastBoard, boardFailedAt, every: POLL_MS, liveEvery: LIVE_POLL_MS });
+  const p = panelPoll({ now, live: conn === 'live', streaming: Boolean(follower.active || isManager(target)), lastTranscript: lastPoll, lastBoard, boardFailedAt, every: POLL_MS, liveEvery: LIVE_POLL_MS });
   if (p.transcript) refresh(false);
-  if (p.dropBoard) { board = null; renderPicker(); renderCard(); }
+  if (p.dropBoard) { const wasWorking = workingStrip(targetStrip()); board = null; boardChanged(wasWorking); }
   else if (p.board) loadBoard();
   if (answer && !answer.pressing && now - answer.at >= ANSWER_SHOWN_MS) { answer = null; renderCard(); }
 }, POLL_MS);
 
 renderConn();
 renderStatus();
-getClient().then(({ settings }) => { myActor = settings.actor; }).catch(() => {});
+myActor = (await loadSettings(chrome.storage.local)).actor;
 summaryEntry = await readSummary();
 const stored = (await chrome.storage.session.get([SESSION.PANEL_TARGET, SESSION.DRAFT, SESSION.PANEL_MODE]));
 // ?mode=prompts (the popup's Prompts link where there is no side panel) or the stored section.
 if ((new URLSearchParams(location.search).get('mode') ?? stored[SESSION.PANEL_MODE]) === 'prompts') setMode('prompts', false);
 await loadBoard();
-const initial = queryTarget() ?? stored[SESSION.PANEL_TARGET] ?? pickDefault();
+ready = true;
+const initial = queryTarget() ?? (detached ? null : stored[SESSION.PANEL_TARGET]) ?? pickDefault();
 renderPicker();
 if (initial?.id) setTarget({ host: initial.host || 'local', id: initial.id, name: initial.name ?? '', engine: initial.engine ?? '' }, false);
 else renderLog(false);

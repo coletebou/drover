@@ -9,13 +9,16 @@ import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import assert from 'node:assert/strict';
+import { startFakeDaemon, FAKE_TOKEN } from './fake-daemon.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const ID = 'pbcfbpefenbfkhkdfflnapdlfglfanoj';
 const arg = (k, d) => { const i = process.argv.indexOf(`--${k}`); return i > 0 ? process.argv[i + 1] : d; };
-const BASE = arg('url', 'http://127.0.0.1:7338');
-const OUT = arg('out', join(tmpdir(), 'drover-ext-shots'));
 const SCENE = arg('scene', 'all');
+const smoke = SCENE === 'smoke' ? await smokeDaemon() : null;
+const BASE = smoke?.url ?? arg('url', 'http://127.0.0.1:7338');
+const OUT = arg('out', join(tmpdir(), 'drover-ext-shots'));
 /** Chrome for Testing (it still loads unpacked extensions from the command line), else branded Chrome. */
 function findChrome() {
   const cache = join(homedir(), 'Library/Caches/ms-playwright');
@@ -52,6 +55,7 @@ const chrome = spawn(CHROME, [
   // Branded Chrome dropped --load-extension (137); this brings it back where it still can. Chrome for Testing
   // (--chrome ".../Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing") always takes it.
   '--disable-features=DisableLoadExtensionCommandLineSwitch',
+  ...(process.argv.includes('--no-sandbox') ? ['--no-sandbox'] : []),
 ], { stdio: 'ignore' });
 let cleaned = false;
 const cleanup = () => {
@@ -154,7 +158,7 @@ async function until(page, expr, ms = 15000) {
 const exceptions = () => events.filter((e) => e.method === 'Runtime.exceptionThrown').map((e) => e.params.exceptionDetails?.exception?.description ?? e.params.exceptionDetails?.text);
 
 // ---- settings: the server and token, as Save and connect would store them
-const token = readFileSync(join(process.env.DROVER_STATE ?? join(homedir(), '.local/state/drover'), 'token'), 'utf8').trim();
+const token = smoke ? FAKE_TOKEN : readFileSync(join(process.env.DROVER_STATE ?? join(homedir(), '.local/state/drover'), 'token'), 'utf8').trim();
 await workerSession();
 const setup = await openPage('options.html');
 await until(setup, `typeof chrome !== 'undefined' && Boolean(chrome.storage?.local)`);
@@ -268,8 +272,8 @@ async function promptsScene(dark) {
       await evaluate(page.sessionId, `${rows}.every((li) => li.querySelector('.pr-text').textContent.toLowerCase().includes('line numbers'))`));
     // A prompt whole, then Copy.
     await evaluate(page.sessionId, `${rows}[0].click()`, { gesture: true });
-    await until(page, `document.querySelector('.pr-row.open pre.pr-text') !== null`, 5000);
-    const whole = await evaluate(page.sessionId, `document.querySelector('.pr-row.open pre.pr-text').textContent`);
+    await until(page, `document.querySelector('.pr-row.open .pr-text.whole') !== null`, 5000);
+    const whole = await evaluate(page.sessionId, `document.querySelector('.pr-row.open .pr-text.whole').textContent`);
     await evaluate(page.sessionId, `document.querySelector('.pr-row.open .pr-copy').click()`, { gesture: true });
     await until(page, `document.querySelector('.pr-row.open .pr-copy')?.textContent !== 'Copy'`, 5000);
     const copyState = await evaluate(page.sessionId, `document.querySelector('.pr-row.open .pr-copy').textContent`);
@@ -408,7 +412,115 @@ async function reviewScene() {
   await send('Target.closeTarget', { targetId: panel.targetId });
 }
 
+async function smokeDaemon() {
+  const summary = JSON.parse(readFileSync(join(ROOT, 'test/fixtures/native-summary-dialog.json'), 'utf8'));
+  const board = JSON.parse(readFileSync(join(ROOT, 'test/fixtures/native-board.json'), 'utf8'));
+  const tools = JSON.parse(readFileSync(join(ROOT, 'test/fixtures/sessions-transcript-tools.json'), 'utf8'));
+  const approval = {
+    id: 'ap_000000000001', botName: 'Demo', question: 'Continue the synthetic task?',
+    options: [{ n: 1, label: 'Continue the task as described' }, { n: 2, label: 'Stop' }],
+    details: 'Full task details for browser smoke.', status: 'pending', kind: 'action',
+  };
+  const bot = { id: 'grok:demo', name: 'Demo', engine: 'grok', host: 'local', kind: 'decision', answer: 'approval', approval };
+  summary.waiting.push(bot);
+  const agy = { id: 'demo-agy', name: 'Demo AGY', host: 'local', engine: 'antigravity', kind: 'window', lane: 'work', status: 'busy', statusStale: true };
+  board.strips.push({ ...bot, kind: 'session', lane: 'wait' }, agy);
+  const reads = [];
+  const daemon = await startFakeDaemon({
+    approval, allowOrigins: [`chrome-extension://${ID}`], streamMs: 200,
+    overrideOp(op, args) {
+      if (op === 'native.summary') return summary;
+      if (op === 'native.board') return board;
+      if (op === 'sessions.transcript') {
+        reads.push(args);
+        if (args.id === agy.id) return { ...tools, engine: 'antigravity' };
+      }
+      if (op === 'sessions.answer') return { ok: false, refused: true, reason: 'the dialog changed' };
+      if (op === 'sessions.message' && args.id === agy.id) return { queued: true, warning: 'Use the pane to run commands.' };
+    },
+  });
+  return { ...daemon, reads, board, agy };
+}
+
+async function smokeScene() {
+  const popup = await openPage('popup.html', { width: 400 });
+  const panel = await openPage('sidepanel.html?id=demo-agy&mode=chat');
+  const prompts = await openPage('sidepanel.html?mode=prompts');
+  const options = await openPage('options.html');
+  const check = async (page, expr) => assert.equal(await until(page, expr), true, expr);
+  await check(popup, "document.querySelector('.conn')?.textContent === 'Live' && document.querySelectorAll('.row').length > 2");
+  await check(popup, 'document.documentElement.scrollWidth <= 400 && document.querySelector(".pop-head-row").scrollWidth <= 376');
+
+  // Refused hash stays disabled through a refresh that still shows that hash.
+  assert.equal(await evaluate(popup.sessionId, clickKey('demo-build', '1')), true);
+  await check(popup, `(${rowText('demo-build')} ?? '').includes('Not sent')`);
+  assert.equal(await evaluate(popup.sessionId, clickKey('demo-build', '1')), false);
+
+  const replyOpen = `[...document.querySelectorAll('.row-actions button')].find((b) => b.textContent === 'Reply')`;
+  await evaluate(popup.sessionId, `${replyOpen}.click()`);
+  await check(popup, "document.activeElement?.tagName === 'TEXTAREA'");
+  await evaluate(popup.sessionId, "document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))");
+  await check(popup, "!document.querySelector('.row.open') && document.activeElement?.textContent === 'Reply'");
+
+  // A Review click must load full details before it exposes the choice buttons.
+  await check(popup, "document.querySelector('.approval-choices button')?.textContent === 'Review'");
+  await evaluate(popup.sessionId, "document.querySelector('.approval-choices button').click()");
+  await check(popup, "document.querySelector('.approval')?.textContent.includes('Full task details') && document.querySelector('.approval-choices button')?.textContent === 'Continue the task as described'");
+  await evaluate(popup.sessionId, "document.querySelector('.approval-choices button').click()");
+  await check(popup, "document.querySelector('.approval-status')?.textContent === 'Decision recorded.'");
+  assert.deepEqual(smoke.approvalAnswers, [{ id: 'ap_000000000001', choice: 1, via: 'chrome' }]);
+
+  await check(panel, "document.querySelector('.log .working') && document.querySelector('#picker option:checked').textContent.includes('AGY · Stale')");
+  const idle = { ...smoke.agy, lane: 'idle' };
+  smoke.board.strips = smoke.board.strips.map((s) => s.id === idle.id ? idle : s);
+  smoke.broadcast('board', smoke.board);
+  await check(panel, "!document.querySelector('.log .working') && document.querySelector('.log .turn')");
+  await evaluate(panel.sessionId, "document.querySelector('#msg').value = '/demo'; document.querySelector('.compose button').click()");
+  await check(panel, "document.querySelector('.compose-status.warn')?.textContent.includes('Queued for delivery')");
+
+  await send('Target.activateTarget', { targetId: panel.targetId });
+  await check(panel, 'document.visibilityState === "visible"');
+  await evaluate(panel.sessionId, `(() => {
+    const picker = document.querySelector('#picker');
+    picker.value = [...picker.options].find((o) => o.textContent.includes(' · Grok')).value;
+    picker.dispatchEvent(new Event('change'));
+  })()`);
+  await check(panel, "document.querySelector('#picker option:checked').textContent.includes(' · Grok')");
+  await sleep(500);
+  assert.ok(smoke.reads.some((r) => r.id === 'grok:demo' && r.seenBy === 'chrome'));
+
+  await check(prompts, "document.querySelector('.pr-row .pr-copy')");
+  const keyboard = await evaluate(prompts.sessionId, `(() => {
+    const row = document.querySelector('.pr-row');
+    const copy = row.querySelector('.pr-copy');
+    copy.focus();
+    const childKey = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    copy.dispatchEvent(childKey);
+    const childUnaffected = !childKey.defaultPrevented && row.getAttribute('aria-expanded') === 'false';
+    row.focus();
+    row.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    const open = row.getAttribute('aria-expanded') === 'true' && document.activeElement === row;
+    getSelection().selectAllChildren(row.querySelector('.pr-text'));
+    row.querySelector('.pr-text').click();
+    return { childUnaffected, open, selectionPreserved: row.getAttribute('aria-expanded') === 'true' && !getSelection().isCollapsed };
+  })()`);
+  assert.deepEqual(keyboard, { childUnaffected: true, open: true, selectionPreserved: true });
+
+  await send('Target.activateTarget', { targetId: options.targetId });
+  await check(options, `document.querySelector('#server-form #save')?.type === 'submit' && document.querySelector('#url').value === ${JSON.stringify(BASE)}`);
+  await evaluate(options.sessionId, "document.querySelector('#url').focus()");
+  await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' }, options.sessionId);
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }, options.sessionId);
+  await check(options, "document.querySelector('#status')?.textContent.startsWith('Connected to')");
+  await evaluate(options.sessionId, "document.querySelector('#forget').click()");
+  await check(popup, "[...document.querySelectorAll('.notice button')].some((b) => b.textContent === 'Open options') && !document.querySelector('.row')");
+  await check(panel, "!document.querySelector('.log .turn')");
+  for (const page of [popup, panel, prompts, options]) await send('Target.closeTarget', { targetId: page.targetId });
+  log('Extension smoke passed: popup, refused dialog, Escape, Grok approval, idle transition, delivery warning, read receipt, Prompts keyboard and selection, Options submit and token removal.');
+}
+
 try {
+  if (smoke) await smokeScene();
   if (SCENE === 'review') await reviewScene();
   if (SCENE === 'popup' || SCENE === 'all') { await popupScene(false); await popupScene(true); }
   if (SCENE === 'panel' || SCENE === 'all') { await panelScene(false); await panelScene(true); }
@@ -416,11 +528,13 @@ try {
   if (SCENE === 'prompts' || SCENE === 'all') { await promptsScene(false); await promptsScene(true); }
   const ex = exceptions();
   log('page exceptions:', ex.length ? ex : 'none');
+  if (smoke) assert.deepEqual(ex, []);
 } catch (e) {
   log('failed:', e.message);
   process.exitCode = 1;
 } finally {
   ws.close();
+  await smoke?.close();
   cleanup();
   process.exit(process.exitCode ?? 0);
 }

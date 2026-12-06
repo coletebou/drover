@@ -73,7 +73,7 @@ struct NativeRouter: Sendable {
     }
 
     private func perform(_ payload: OpPayload) async -> NativeResponse {
-        guard let base = credentials.baseURL(), let token = payload.token ?? credentials.token() else {
+        guard let base = credentials.baseURL(), let sharedToken = credentials.token() else {
             return .failure(.notConfigured)
         }
         if let expected = payload.origin, expected != Self.origin(of: base) {
@@ -82,7 +82,8 @@ struct NativeRouter: Sendable {
         let request: URLRequest
         do {
             request = try OpRequestBuilder.make(
-                base: base, token: token, op: payload.op, method: payload.method, args: payload.args)
+                base: base, token: payload.token ?? sharedToken, op: payload.op, method: payload.method, args: payload.args,
+                timeoutMs: payload.timeoutMs, route: payload.route)
         } catch {
             return .failure(error)
         }

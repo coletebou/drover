@@ -1,7 +1,7 @@
 // Options page: server, pairing or token, host permission, notifications, access.
 import { h, render, clear } from './ui/dom.js';
 import { createClient, originPattern, normalizeBaseUrl, ApiError, ErrorKind } from './lib/api.js';
-import { loadSettings, saveSettings, POLL_MINUTES } from './lib/settings.js';
+import { loadSettings, saveSettings, POLL_MINUTES, LOCAL, SESSION, normalizeSettings } from './lib/settings.js';
 import { normalizeSummary } from './lib/summary.js';
 import { plural } from './lib/text.js';
 import { startPairing, pairingView, deviceLabel } from './lib/pairing.js';
@@ -22,7 +22,7 @@ function setStatus(kind, ...children) {
   render(el, ...children);
 }
 
-function showHint(on) { $('origin-hint').hidden = !on; }
+function showHint(on) { $('origin-hint').hidden = !on || settings?.seededFromNative; }
 
 async function copy(text, btn) {
   try {
@@ -83,7 +83,7 @@ function requestAccess(pattern) {
 
 /** Save and connect, Pair and Forget wait for each other; the URL stays put while pairing runs. */
 function lockForm() {
-  for (const id of ['save', 'pair', 'pair-retry']) $(id).disabled = saving || pairBusy;
+  for (const id of ['save', 'pair', 'pair-retry']) $(id).disabled = saving || pairBusy || Boolean(settings.seededFromNative);
   $('forget').disabled = pairBusy;
   $('url').readOnly = pairBusy;
 }
@@ -106,6 +106,7 @@ async function store(origin, token) {
 }
 
 async function save() {
+  if (saving || pairBusy || settings.seededFromNative) return;
   const target = readServer();
   if (target.error) { showHint(false); setStatus('error', target.error); return; }
   // Must be the first async call: it needs the click's user gesture.
@@ -215,6 +216,7 @@ async function saveNotify(patch) {
 }
 
 async function refreshAccess() {
+  if (settings.seededFromNative) return;
   const list = $('origins');
   if (!chrome.permissions?.getAll) { render(list, h('li', { class: 'muted' }, 'Not available in this browser.')); return; }
   const all = await chrome.permissions.getAll();
@@ -227,6 +229,24 @@ async function refreshAccess() {
       'aria-label': `Remove access to ${o}`,
       onclick: async () => { try { await chrome.permissions.remove({ origins: [o] }); } catch { /* ignore */ } await refreshAccess(); },
     }, 'Remove access'))));
+}
+
+function applyManagedUi() {
+  const managed = Boolean(settings.seededFromNative);
+  $('managed').hidden = !managed;
+  $('server-fields').disabled = managed;
+  $('save').hidden = managed;
+  $('daemon-setup').hidden = managed;
+  $('access').hidden = managed;
+  $('managed-notifications').hidden = !managed;
+  $('notification-checks').hidden = managed;
+  lockForm();
+}
+
+function showNotificationError(message) {
+  const el = $('notification-error');
+  el.textContent = message || '';
+  el.hidden = !message || Boolean(settings.seededFromNative);
 }
 
 function init() {
@@ -251,7 +271,7 @@ function init() {
     e.currentTarget.textContent = show ? 'Hide' : 'Show';
     e.currentTarget.setAttribute('aria-pressed', String(show));
   });
-  $('save').addEventListener('click', save);
+  $('server-form').addEventListener('submit', (e) => { e.preventDefault(); save(); });
   $('forget').addEventListener('click', forget);
   $('pair').addEventListener('click', pair);
   $('pair-retry').addEventListener('click', pair);
@@ -261,10 +281,31 @@ function init() {
   const nb = (id, key) => $(id).addEventListener('change', (e) => saveNotify({ notify: { [key]: e.currentTarget.checked } }));
   nb('n-enabled', 'enabled'); nb('n-decision', 'decision'); nb('n-question', 'question'); nb('n-finished', 'finished');
   $('poll').addEventListener('change', (e) => saveNotify({ pollMinutes: Number(e.currentTarget.value) }));
-  $('actor').addEventListener('change', (e) => saveNotify({ actor: e.currentTarget.value }).then(() => { e.currentTarget.value = settings.actor; }));
+  $('actor').addEventListener('change', (e) => {
+    const field = e.currentTarget;
+    saveNotify({ actor: field.value }).then(() => { field.value = settings.actor; });
+  });
+  const safari = Boolean(globalThis.__droverSafari);
+  $('omnibox').hidden = safari;
+  $('chrome-permissions').hidden = safari;
+  applyManagedUi();
 
   refreshAccess();
 }
 
 settings = await loadSettings(chrome.storage.local);
 init();
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  const change = changes[LOCAL.SETTINGS];
+  if (area === 'local' && change && (change.oldValue?.seededFromNative || change.newValue?.seededFromNative)) {
+    settings = normalizeSettings(change.newValue);
+    $('url').value = settings.baseUrl;
+    applyTokenUi();
+    applyManagedUi();
+    refreshAccess();
+  }
+  if (area === 'session' && changes[SESSION.NOTIF_ERROR]) showNotificationError(changes[SESSION.NOTIF_ERROR].newValue);
+});
+const errors = await chrome.storage.session.get(SESSION.NOTIF_ERROR);
+showNotificationError(errors[SESSION.NOTIF_ERROR]);

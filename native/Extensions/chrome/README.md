@@ -107,6 +107,9 @@ with textContent only.
 Links into the web UI use its workspace routes (`lib/links.js`: `#/agents/lanes`, `#/manager`, `#/prompts/mine`);
 `test/prompts.test.js` checks each against `web/ui/routes.js` when it is in the checkout.
 
+`node tools/headless.mjs --scene smoke --chrome /path/to/chrome` starts a synthetic daemon and checks the unpacked
+extension in Chrome for Testing. It covers the popup, Chat, Prompts, and Options.
+
 `node tools/headless.mjs --url http://127.0.0.1:7338 --out /tmp/shots [--scene popup|panel|prompts|bg|review]` runs the real
 popup and side panel in headless Chrome for Testing (branded Chrome no longer loads unpacked extensions from the
 command line) against the dev world (`node web/test/devworld.js --port 7338 --gateway 18799`), presses dialog keys,

@@ -19,7 +19,14 @@ targets:
     postCompileScripts:
       - name: Build and copy web extension resources
         script: |
+          set -e
           "${DROVER_SAFARI_DIR}/build/xcode-copy-resources.sh"
+          if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+            "${DROVER_SAFARI_DIR}/build/run-native-tests.sh"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              echo "Safari native XCTest passed." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
         basedOnDependencyAnalysis: false
     settings:
       base:

@@ -159,6 +159,56 @@ final class NativeRouterTests: XCTestCase {
         XCTAssertTrue(http.requests.isEmpty)
     }
 
+    func testOpDeadlineDefaultsAndClamps() async {
+        let http = FakeHTTP()
+        let router = makeRouter(http: http)
+        let base: [String: Any] = ["type": "op", "op": "prompts.list", "method": "POST"]
+        _ = await router.handle(base)
+        for deadline in [30_000, 720_000] {
+            var message = base
+            message["timeoutMs"] = deadline
+            _ = await router.handle(message)
+        }
+        XCTAssertEqual(http.requests.map(\.timeoutInterval), [20, 30, 60])
+        for invalid: Any in [true, -1, 0, "30000", Double.infinity] {
+            var message = base
+            message["timeoutMs"] = invalid
+            let response = object(await router.handle(message))
+            XCTAssertEqual(response["error"] as? String, "badRequest")
+        }
+        XCTAssertEqual(http.requests.count, 3)
+    }
+
+    func testFixedApprovalRoutes() async {
+        let http = FakeHTTP()
+        let router = makeRouter(http: http)
+        let read: [String: Any] = ["type": "request", "route": "/api/approvals", "method": "GET",
+                                   "args": ["id": "ap_000000000001"]]
+        let answer: [String: Any] = ["type": "request", "route": "/api/approvals/answer", "method": "POST",
+                                     "args": ["id": "ap_000000000001", "choice": 1] as [String: Any]]
+        _ = await router.handle(read)
+        _ = await router.handle(answer)
+        XCTAssertEqual(http.requests.map { $0.url!.absoluteString }, [
+            "http://127.0.0.1:7337/api/approvals?id=ap_000000000001",
+            "http://127.0.0.1:7337/api/approvals/answer",
+        ])
+        for route in ["/api/approvals/answer", "/api/stream", "//other.invalid/api/approvals"] {
+            var message = read
+            message["route"] = route
+            let response = object(await router.handle(message))
+            XCTAssertEqual(response["error"] as? String, "badRequest")
+        }
+        XCTAssertEqual(http.requests.count, 2)
+    }
+
+    func testRevokedKeychainCredentialCannotBeOverridden() async {
+        let http = FakeHTTP()
+        let message: [String: Any] = ["type": "op", "op": "sessions.message", "method": "POST", "token": "old-token"]
+        let response = object(await makeRouter(token: nil, http: http).handle(message))
+        XCTAssertEqual(response["error"] as? String, "notConfigured")
+        XCTAssertTrue(http.requests.isEmpty)
+    }
+
     func testOpNetworkError() async {
         let http = FakeHTTP()
         http.error = URLError(.notConnectedToInternet)

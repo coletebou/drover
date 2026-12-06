@@ -11,13 +11,13 @@
 
 import { isOwner } from './summary.js';
 
-const COMMAND = /^(bash|shell|exec_command|local_shell|container\.exec|run_terminal_cmd)$/i;
-const READ = /^(read|view|read_file|cat)$/i;
-const EDIT = /^(edit|multiedit|write|notebookedit|apply_patch|str_replace_editor|create_file)$/i;
-const SEARCH = /^(grep|glob|search|find|list|ls)$/i;
-const FETCH = /^(webfetch|websearch|web_search|fetch)$/i;
-const AGENT = /^(task|agent)$/i;
-const TODO = /^(todowrite|update_plan)$/i;
+const COMMAND = /^(bash|shell|exec_command|local_shell|container\.exec|run_terminal_cmd|run_command|terminal|command_status|send_command_input)$/i;
+const READ = /^(read|view|read_file|view_file|view_file_outline|view_code_item|cat)$/i;
+const EDIT = /^(edit|multiedit|write|notebookedit|apply_patch|str_replace_editor|create_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|patch)$/i;
+const SEARCH = /^(grep|glob|search|find|list|ls|find_by_name|grep_search|search_files|list_dir)$/i;
+const FETCH = /^(webfetch|websearch|web_search|search_web|read_url_content|web_extract|fetch)$/i;
+const AGENT = /^(task|agent|delegate_task)$/i;
+const TODO = /^(todowrite|update_plan|todo)$/i;
 
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 

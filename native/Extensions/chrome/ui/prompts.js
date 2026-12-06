@@ -26,6 +26,7 @@ export function promptsSection(deps) {
   let copied = null;         // { id, at }
   let marking = null;        // the id of a prompts.mark call in flight
   let seq = 0;
+  let connection = 0;
   let timer = null;
   let origin = null;
 
@@ -43,8 +44,9 @@ export function promptsSection(deps) {
     h('div', { class: 'pr-head' }, q, who, webBtn), statusEl, listEl, moreBtn);
 
   async function client() {
+    const mine = connection;
     const { client: c } = await deps.getClient();
-    origin = c.origin;
+    if (mine === connection) origin = c.origin;
     return c;
   }
 
@@ -101,8 +103,10 @@ export function promptsSection(deps) {
   }
 
   async function readStatus() {
-    try { status = await (await client()).op('prompts.status', {}); } catch { status = null; }
-    drawStatus();
+    const mine = connection;
+    let next;
+    try { next = await (await client()).op('prompts.status', {}); } catch { next = null; }
+    if (mine === connection) { status = next; drawStatus(); }
   }
 
   async function copy(p, btn) {
@@ -114,17 +118,18 @@ export function promptsSection(deps) {
 
   /** prompts.mark (a write), fleet-wide, then re-read this page so the row (and the scope, if it filters on mine) updates. */
   async function mark(p, mine) {
+    const source = connection;
     marking = p.id;
     draw();
     try {
       const c = await client();
+      if (source !== connection) return;
       await c.op('prompts.mark', markArgs({ ids: [p.id], mine }));
-      await reload();
+      if (source === connection) await reload();
     } catch (e) {
-      error = { message: `Could not mark the prompt: ${e?.message ?? 'error'}`, options: deps.needsOptions(e) };
+      if (source === connection) error = { message: `Could not mark the prompt: ${e?.message ?? 'error'}`, options: deps.needsOptions(e) };
     } finally {
-      marking = null;
-      draw();
+      if (source === connection) { marking = null; draw(); }
     }
   }
 
@@ -152,14 +157,42 @@ export function promptsSection(deps) {
     const li = h('li', { class: `pr-row${whole ? ' open' : ''}${r.mine ? ' mine' : ''}`, 'data-id': p.id, tabindex: '0', 'aria-expanded': whole ? 'true' : 'false', title: whole ? '' : 'Show the whole prompt' },
       h('div', { class: 'pr-meta' }, h('time', { datetime: r.when, title: new Date(r.when).toLocaleString() }, r.meta), r.fromSink ? h('span', { class: 'pr-sink', title: 'From a sink copy: this host did not answer' }, 'copy') : null, r.marked ? h('span', { class: 'pr-marked', title: 'A person marked this' }, '•') : null, h('span', { class: 'spacer' }), openBtn, markBtn, copyBtn),
       text);
-    const toggle = () => { open = whole ? null : p.id; draw(); };
+    const toggle = () => {
+      if (selectionInList()) return;
+      const previous = listEl.querySelector('.pr-row.open');
+      const expanding = open !== p.id;
+      if (previous) expand(previous, false);
+      open = expanding ? p.id : null;
+      if (expanding) expand(li, true);
+    };
     li.addEventListener('click', toggle);
-    li.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } });
+    li.addEventListener('keydown', (e) => {
+      if (e.target !== li || e.isComposing || (e.key !== 'Enter' && e.key !== ' ')) return;
+      if (selectionInList()) return;
+      e.preventDefault();
+      toggle();
+    });
     return li;
+  }
+
+  function selectionInList() {
+    const selected = document.getSelection();
+    return selected && !selected.isCollapsed
+      && (listEl.contains(selected.anchorNode) || listEl.contains(selected.focusNode));
+  }
+
+  function expand(row, whole) {
+    row.classList.toggle('open', whole);
+    row.setAttribute('aria-expanded', String(whole));
+    row.title = whole ? '' : 'Show the whole prompt';
+    row.querySelector('.pr-text').classList.toggle('whole', whole);
   }
 
   function draw() {
     drawStatus();
+    const focus = document.activeElement;
+    const rowId = focus?.closest('.pr-row')?.dataset.id;
+    const buttonClass = focus?.matches('button') ? [...focus.classList].find((name) => name.startsWith('pr-')) : null;
     clear(listEl);
     moreBtn.hidden = !more;
     if (unsupported) {
@@ -176,6 +209,11 @@ export function promptsSection(deps) {
       return;
     }
     for (const p of list) listEl.append(row(p));
+    if (rowId) {
+      const current = [...listEl.children].find((el) => el.dataset.id === rowId);
+      const button = buttonClass && current?.querySelector(`.${buttonClass}`);
+      (button && !button.disabled ? button : current ?? q).focus({ preventScroll: true });
+    }
   }
 
   return {
@@ -188,8 +226,19 @@ export function promptsSection(deps) {
     hide() { root.hidden = true; },
     /** Read the first page again (Refresh, new settings), keeping the search. */
     refresh() { reload(); readStatus(); },
+    reset() {
+      connection++;
+      seq++;
+      clearTimeout(timer);
+      list = [];
+      more = loading = loaded = unsupported = false;
+      status = error = open = copied = marking = origin = null;
+      moreBtn.disabled = false;
+      draw();
+      if (!root.hidden) { reload(); readStatus(); }
+    },
     /** The board changed: Open buttons follow it. */
-    boardChanged() { if (!root.hidden && list.length) draw(); },
+    boardChanged() { if (!root.hidden && list.length && !selectionInList()) draw(); },
     focus() { q.focus(); },
     get count() { return list.length; },
   };

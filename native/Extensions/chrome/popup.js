@@ -2,19 +2,20 @@
 // dialog's own keys, then what works, then idle totals. Live over SSE (topics summary, alerts, manager, turn)
 // while open; the service worker's poll is the fallback.
 import { h, render } from './ui/dom.js';
-import { boardModel, replyState } from './lib/board.js';
-import { sessionUrl, boardUrl, managerUrl, promptsUrl } from './lib/links.js';
-import { SESSION } from './lib/settings.js';
+import { boardModel, replyState, replyTone, deliveryError } from './lib/board.js';
+import { sessionUrl, boardUrl } from './lib/links.js';
+import { LOCAL, SESSION, normalizeSettings, connectionChanged } from './lib/settings.js';
 import { plural } from './lib/text.js';
-import { normalizeSummary, normalizeBoard, isOwner } from './lib/summary.js';
+import { normalizeSummary, normalizeBoard, isOwner, engineLabel } from './lib/summary.js';
 import { answerPlan, pressKey } from './lib/answer.js';
 import { managerInit, managerReduce, managerBusy, lastExchange, MANAGER_ID } from './lib/manager.js';
 import { POPUP_TOPICS, routeEvent, honoursTopics } from './lib/topics.js';
 import { connectStream } from './lib/sse.js';
 import { getClient } from './ext/client.js';
-import { readSummary, onSummary, requestRefresh, pushSummary } from './ext/summary-store.js';
-import { openSessionPanel } from './ext/panel.js';
+import { readSummary, onSummary, requestRefresh } from './ext/summary-store.js';
+import { openSessionPanel, openPanelWindow } from './ext/panel.js';
 import { answerButtons, answerStatus } from './ui/answer.js';
+import { approvalControls } from './ui/approval.js';
 import { markdown } from './ui/markdown.js';
 
 const app = document.getElementById('app');
@@ -40,6 +41,9 @@ let mgrNote = null;
 let lastMgrEvent = 0;
 let catchUp = null;
 let historyLoaded = false;
+let generation = 0;
+const approvals = new Map();
+const blockedHashes = new Map();
 let myActor = 'chrome';
 
 chrome.windows?.getCurrent().then((w) => { windowId = w?.id ?? null; }).catch(() => {});
@@ -67,7 +71,9 @@ async function refresh() {
   if (refreshing) return;
   refreshing = true;
   renderHeader();
+  const mine = generation;
   const fresh = await requestRefresh();
+  if (mine !== generation) return;
   refreshing = false;
   if (fresh) entry = fresh;
   renderAll();
@@ -92,27 +98,29 @@ function renderHeader() {
       h('button', { type: 'button', class: 'ghost icon', onclick: refresh, disabled: refreshing, 'aria-label': 'Refresh', title: 'Refresh now' }, '↻'),
       hasPanel ? h('button', { type: 'button', class: 'ghost', onclick: () => panelFor(target) }, 'Side panel') : null,
       h('button', { type: 'button', class: 'ghost icon', 'aria-label': 'Options', title: 'Options', onclick: openOptions }, '⚙'),
-      h('button', { type: 'button', class: 'ghost', onclick: openPrompts, title: hasPanel ? 'Your prompts, in the side panel' : 'Prompts › Mine in Drover' }, 'Prompts'),
-      h('button', { type: 'button', onclick: () => openWeb(null) }, 'Open Drover')),
+      h('button', { type: 'button', class: 'ghost', onclick: openPrompts, title: 'Your prompts' }, 'Prompts'),
+      h('button', { type: 'button', onclick: () => hasPanel ? openWeb(null) : panelFor(target) }, 'Open Drover')),
     m.status === 'ok' || m.status === 'stale' ? totalsLine(m) : null,
     h('div', { class: 'status-line', 'aria-live': 'polite', role: 'status' }, refreshing ? 'Refreshing' : live ? '' : (m.updated === 'now' ? 'Updated just now' : m.updated ? `Updated ${m.updated} ago` : '')));
 }
 
-/** Prompts: the side panel's Prompts section where there is one (opened inside the click), else the web UI's. */
-function openPrompts() {
+/** Open the native panel inside the click gesture and let storage finish before closing the popup. */
+async function openPrompts() {
   if (hasPanel && windowId != null) {
-    chrome.storage.session.set({ [SESSION.PANEL_MODE]: 'prompts' });
-    chrome.sidePanel.open({ windowId });
-    window.close();
-    return;
+    const opening = chrome.sidePanel.open({ windowId });
+    const storing = chrome.storage.session.set({ [SESSION.PANEL_MODE]: 'prompts' });
+    try { await Promise.all([opening, storing]); }
+    catch { await openPanelWindow(null, 'prompts'); }
+  } else {
+    await openPanelWindow(null, 'prompts');
   }
-  getOrigin().then((o) => { if (!o) return openOptions(); chrome.tabs.create({ url: promptsUrl(o) }); });
+  window.close();
 }
 
-function panelFor(s) {
-  // Must run synchronously in the click handler: windowId is cached at load.
-  if (s) openSessionPanel({ windowId }, s);
-  else if (hasPanel && windowId != null) chrome.sidePanel.open({ windowId });
+async function panelFor(s) {
+  if (s) await openSessionPanel({ windowId }, s);
+  else if (hasPanel && windowId != null) await chrome.sidePanel.open({ windowId });
+  else await openPanelWindow();
   window.close();
 }
 
@@ -125,8 +133,11 @@ const managerTarget = () => ({ host: managerHost() || 'local', id: MANAGER_ID, n
 
 /** The `host` arg for manager ops ({} for the daemon's own machine). */
 async function managerHostArg(client) {
+  const mine = generation;
   if (!entry?.data?.manager?.host && boardHost === undefined) {
-    try { boardHost = normalizeBoard(await client.op('native.board')).manager?.host ?? null; } catch { boardHost = null; }
+    let host = null;
+    try { host = normalizeBoard(await client.op('native.board')).manager?.host ?? null; } catch { /* older daemon */ }
+    if (mine === generation) boardHost = host;
   }
   const host = managerHost();
   return host && host !== 'local' ? { host } : {};
@@ -142,17 +153,12 @@ const mgrAskRow = h('div', { class: 'mgr-ask' }, askInput, askBtn);
 const mgrChips = h('div', { class: 'mgr-chips' },
   QUICK.map((q) => h('button', { type: 'button', class: 'chip', onclick: () => ask(q) }, q)),
   h('button', { type: 'button', class: 'chip', onclick: sweep, title: 'Ask the manager to sweep the fleet now' }, 'Sweep now'));
-const mgrOpenBtn = h('button', { type: 'button', class: 'ghost', onclick: openManager, title: hasPanel ? 'The whole conversation in the side panel' : 'The Manager view in Drover' }, 'Open');
+const mgrOpenBtn = h('button', { type: 'button', class: 'ghost', onclick: openManager, title: 'The whole conversation' }, 'Open');
 render(managerEl,
   h('div', { class: 'mgr-head' }, h('span', { class: 'dot manager', 'aria-hidden': 'true' }), h('h2', {}, 'Manager'), mgrStatusEl, h('span', { class: 'spacer' }), mgrOpenBtn),
   mgrExchangeEl, mgrAskRow, mgrChips, mgrNoteEl);
 
-async function openManager() {
-  if (hasPanel) { panelFor(managerTarget()); return; }
-  const o = await getOrigin();
-  if (!o) return openOptions();
-  chrome.tabs.create({ url: managerUrl(o) });
-}
+function openManager() { return panelFor(managerTarget()); }
 
 function renderManager() {
   const m = entry?.data?.manager ?? null;
@@ -189,15 +195,20 @@ function note(text, error = false) {
 async function ask(raw) {
   const text = String(raw ?? '').trim();
   if (!text || mgr.sending) return;
+  const mine = generation;
   if (askInput.value.trim() === text) askInput.value = '';
   mgr = managerReduce(mgr, { type: 'send', text });
   renderManager();
   try {
     const { client, settings } = await getClient();
-    // An older daemon holds this call until the reply: give it the time a reply can take.
-    const res = await client.op('sessions.message', { id: MANAGER_ID, text, wait: false, actor: settings.actor, ...(await managerHostArg(client)) }, { timeoutMs: 600_000 });
+    const host = await managerHostArg(client);
+    if (mine !== generation) return;
+    // An older daemon may hold the request until the reply.
+    const res = await client.op('sessions.message', { id: MANAGER_ID, text, wait: false, actor: settings.actor, ...host }, { timeoutMs: 600_000 });
+    if (mine !== generation) return;
     mgr = managerReduce(mgr, { type: 'sent', res });
   } catch (e) {
+    if (mine !== generation) return;
     mgr = managerReduce(mgr, { type: 'fail', message: e?.message || 'Could not send.' });
     if (!askInput.value.trim()) askInput.value = text;
   }
@@ -206,17 +217,25 @@ async function ask(raw) {
 }
 
 async function sweep() {
+  const mine = generation;
   try {
     const { client, settings } = await getClient();
-    await client.op('openclaw.sweep', { actor: settings.actor, ...(await managerHostArg(client)) });
+    const host = await managerHostArg(client);
+    if (mine !== generation) return;
+    await client.op('openclaw.sweep', { actor: settings.actor, ...host });
+    if (mine !== generation) return;
     note('Sweep requested. The manager\'s notes land in its feed.');
-  } catch (e) { note(e?.message || 'That did not work.', true); }
+  } catch (e) { if (mine === generation) note(e?.message || 'That did not work.', true); }
 }
 
 async function readManager() {
+  const mine = generation;
   try {
     const { client } = await getClient();
-    const res = await client.op('sessions.transcript', { id: MANAGER_ID, limit: 8, ...(await managerHostArg(client)) });
+    const host = await managerHostArg(client);
+    if (mine !== generation) return;
+    const res = await client.op('sessions.transcript', { id: MANAGER_ID, limit: 8, ...host });
+    if (mine !== generation) return;
     mgr = managerReduce(mgr, { type: 'transcript', res });
     renderManager();
   } catch { /* no manager on this daemon */ }
@@ -243,12 +262,16 @@ function answerState(s) {
 }
 
 async function press(s, key) {
-  if (answers.get(s.key)?.pressing) return;
+  if (answers.get(s.key)?.pressing || blockedHashes.get(s.key) === s.hash) return;
+  const mine = generation;
   answers.set(s.key, { pressing: key, at: Date.now() });
   renderBody();
   try {
     const { client, settings } = await getClient();
+    if (mine !== generation) return;
     const out = await pressKey(client, s, key, { actor: settings.actor });
+    if (mine !== generation) return;
+    if ((out.ok || out.refused) && s.hash) blockedHashes.set(s.key, s.hash);
     if (out.unsupported) answersSupported = false;
     answers.set(s.key, { message: out.message, error: !out.ok, hash: out.ok ? s.hash ?? null : null, at: Date.now() });
     // A refusal means the screen moved on: show it as it is now. Sent, without the stream: read the next screen
@@ -256,6 +279,7 @@ async function press(s, key) {
     if (!out.ok) refresh();
     else if (!live) setTimeout(refresh, 1500);
   } catch (e) {
+    if (mine !== generation) return;
     answers.set(s.key, { message: e?.message || 'Could not send.', error: true, at: Date.now() });
   }
   renderBody();
@@ -266,31 +290,50 @@ function waitingRow(s) {
   const plan = answerPlan(s, { supported: answersSupported });
   const st = answerState(s);
   // A key went to this very screen: hold the buttons back until the board shows what came next.
-  const awaiting = st && !st.pressing && !st.error && st.hash && st.hash === s.hash;
+  const blocked = Boolean(s.hash && blockedHashes.get(s.key) === s.hash);
   const open = openKey === s.key;
   return h('li', { class: `row wait${open ? ' open' : ''}`, 'data-key': s.key },
     h('div', { class: 'row-main' },
       h('div', { class: 'row-top' },
         h('span', { class: 'dot waiting', 'aria-hidden': 'true' }),
         h('span', { class: 'title' }, s.name),
-        h('span', { class: 'row-meta' }, `${s.host} · ${s.engine}${s.ago ? ` · ${s.ago}` : ''}`)),
-      h('div', { class: 'row-q' }, plan.question || s.headline || s.kindLabel),
-      plan.mode === 'keys' && !awaiting ? answerButtons(plan, { busy: st?.pressing ?? null, onPress: (k) => press(s, k) }) : null,
+        h('span', { class: 'row-meta' }, `${s.host}${s.ago ? ` · ${s.ago}` : ''}`), sessionBadges(s)),
+      s.approval ? approvalFor(s) : h('div', { class: 'row-q' }, plan.question || s.headline || s.kindLabel),
+      plan.mode === 'keys' && !s.approval ? answerButtons(plan, { disabled: blocked, busy: st?.pressing ?? null, onPress: (k) => press(s, k) }) : null,
       answerStatus(st),
       h('div', { class: 'row-actions' },
-        plan.mode !== 'keys' ? h('button', { type: 'button', 'aria-expanded': open ? 'true' : 'false', onclick: () => toggle(s.key) }, open ? 'Cancel' : 'Reply') : null,
-        hasPanel ? h('button', { type: 'button', onclick: () => panelFor(s) }, 'Open') : null,
-        h('button', { type: 'button', class: 'ghost', onclick: () => openWeb(s) }, 'Open in Drover'))),
+        plan.mode !== 'keys' && !s.approval ? h('button', { type: 'button', 'aria-expanded': open ? 'true' : 'false', onclick: () => toggle(s.key) }, open ? 'Cancel' : 'Reply') : null,
+        h('button', { type: 'button', onclick: () => panelFor(s) }, 'Open'),
+        hasPanel ? h('button', { type: 'button', class: 'ghost', onclick: () => openWeb(s) }, 'Open in Drover') : null)),
     open ? replyBox(s) : null);
+}
+
+function sessionBadges(s) {
+  return [
+    h('span', { class: 'engine-badge' }, engineLabel(s.engine)),
+    s.statusStale ? h('span', { class: 'stale-badge', title: 'The reported status may be out of date' }, 'Stale') : null,
+    s.unread ? h('span', { class: 'row-meta' }, `${s.unread} unread`) : null,
+  ];
+}
+
+function approvalFor(s) {
+  const id = s.approval.id;
+  const mine = generation;
+  if (!approvals.has(id)) approvals.set(id, approvalControls(s, {
+    getClient,
+    isCurrent: () => mine === generation && entry?.data?.waiting.some((x) => x.approval?.id === id),
+    onSettled: refresh,
+  }));
+  return approvals.get(id);
 }
 
 function workingRow(s) {
   return h('li', { class: 'row work', 'data-key': s.key },
-    h('button', { type: 'button', class: 'row-btn', onclick: () => (hasPanel ? panelFor(s) : openWeb(s)), title: hasPanel ? 'Open in the side panel' : 'Open in Drover' },
+    h('button', { type: 'button', class: 'row-btn', onclick: () => panelFor(s), title: 'Open chat' },
       h('div', { class: 'row-top' },
         h('span', { class: 'dot working', 'aria-hidden': 'true' }),
         h('span', { class: 'title' }, s.name),
-        h('span', { class: 'row-meta' }, `${s.host} · ${s.engine}`)),
+        h('span', { class: 'row-meta' }, `${s.host}`), sessionBadges(s)),
       s.headline ? h('div', { class: 'row-head' }, s.headline) : null));
 }
 
@@ -298,9 +341,17 @@ function replyBox(s) {
   const st = replies.get(s.key) ?? replyState(null, { type: 'edit' });
   const ta = h('textarea', { 'aria-label': `Reply to ${s.name}`, placeholder: `Reply to ${s.name}`, rows: '2',
     oninput: (e) => { drafts.set(s.key, e.target.value); if (replies.get(s.key)?.phase !== 'sending') { replies.set(s.key, replyState(replies.get(s.key), { type: 'edit' })); updateStatus(); } },
-    onkeydown: (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(s, ta); } } });
+    onkeydown: (e) => {
+      if (e.isComposing) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        toggle(s.key);
+        [...bodyEl.querySelectorAll('li')].find((row) => row.getAttribute('data-key') === s.key)?.querySelector('[aria-expanded]')?.focus();
+      } else if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(s, ta); }
+    } });
   ta.value = drafts.get(s.key) ?? '';
-  const status = h('span', { class: `reply-status ${st.phase === 'error' ? 'err' : st.phase === 'sent' || st.phase === 'queued' ? 'ok' : ''}`, 'aria-live': 'polite', role: 'status', 'data-reply-status': '' }, st.message);
+  const status = h('span', { class: `reply-status ${replyTone(st)}`, 'aria-live': 'polite', role: 'status', 'data-reply-status': '' }, st.message);
   const sendBtn = h('button', { type: 'button', class: 'primary', disabled: st.phase === 'sending', onclick: () => send(s, ta) }, 'Send');
   return h('div', { class: 'reply' }, ta, h('div', { class: 'reply-actions' }, sendBtn, status));
 }
@@ -308,27 +359,31 @@ function replyBox(s) {
 function updateStatus() {
   const el = bodyEl.querySelector('[data-reply-status]');
   const st = replies.get(openKey);
-  if (el && st) { el.textContent = st.message; el.className = `reply-status ${st.phase === 'error' ? 'err' : st.phase === 'sent' || st.phase === 'queued' ? 'ok' : ''}`; }
+  if (el && st) { el.textContent = st.message; el.className = `reply-status ${replyTone(st)}`; }
 }
 
 async function send(s, ta) {
   const text = ta.value.trim();
   const cur = replies.get(s.key);
   if (!text || cur?.phase === 'sending') return;
+  const mine = generation;
   replies.set(s.key, replyState(cur, { type: 'send' }));
   renderBody();
   try {
     const { client, settings } = await getClient();
+    if (mine !== generation) return;
     origin = client.origin;
     const res = await client.op('sessions.message', { host: s.host, id: s.id, text, actor: settings.actor });
+    if (mine !== generation) return;
     drafts.delete(s.key);
     if (ta.isConnected && ta.value.trim() === text) ta.value = '';
     else bodyEl.querySelectorAll('.row.open textarea').forEach((x) => { if (x.value.trim() === text) x.value = ''; });
-    replies.set(s.key, replyState(replies.get(s.key), { type: 'ok', queued: Boolean(res?.queuedBehindTurn) }));
+    replies.set(s.key, replyState(replies.get(s.key), { type: 'ok', result: res }));
     renderBody();
     if (!live) refresh();
   } catch (e) {
-    replies.set(s.key, replyState(replies.get(s.key), { type: 'fail', message: e?.message || 'Could not send.' }));
+    if (mine !== generation) return;
+    replies.set(s.key, replyState(replies.get(s.key), { type: 'fail', message: deliveryError(e) }));
     renderBody();
   }
 }
@@ -347,15 +402,18 @@ function renderBody() {
   snapshotDraft();
   const keep = bodyEl.querySelector('.row.open textarea');
   const hadFocus = keep && document.activeElement === keep;
+  const focusedApproval = document.activeElement?.closest?.('.approval') ? document.activeElement : null;
   const focusedKey = document.activeElement?.closest?.('.keys') ? document.activeElement.getAttribute('data-key') : null;
   const focusedRow = focusedKey ? document.activeElement.closest('li')?.getAttribute('data-key') : null;
   const m = boardModel(entry);
   const parts = [];
+  for (const id of approvals.keys()) if (!m.waiting.some((s) => s.approval?.id === id)) approvals.delete(id);
+  for (const [key, hash] of blockedHashes) if (!m.waiting.some((s) => s.key === key && s.hash === hash)) blockedHashes.delete(key);
   if (m.status === 'error' || m.status === 'stale') {
     const opts = OPTION_KINDS.includes(m.error?.kind);
     const msg = m.status === 'stale' ? `Last update failed: ${m.error.message}` : m.error.message;
     parts.push(h('div', { class: 'notice error', role: 'alert' }, msg,
-      m.status === 'error' ? h('div', { class: 'notice-actions' }, opts ? h('button', { type: 'button', onclick: openOptions }, 'Open options') : h('button', { type: 'button', onclick: refresh }, 'Retry')) : null));
+      h('div', { class: 'notice-actions' }, opts ? h('button', { type: 'button', onclick: openOptions }, 'Open options') : h('button', { type: 'button', onclick: refresh }, 'Retry'))));
   }
   if (m.status === 'empty') {
     parts.push(h('p', { class: 'empty' }, 'Loading'));
@@ -372,7 +430,8 @@ function renderBody() {
       !m.idle.byHost.length && !offline.length ? h('span', {}, plural(m.idle.total, 'session')) : null)));
   }
   render(bodyEl, parts);
-  if (hadFocus) bodyEl.querySelector('.row.open textarea')?.focus();
+  if (focusedApproval?.isConnected) focusedApproval.focus({ preventScroll: true });
+  else if (hadFocus) bodyEl.querySelector('.row.open textarea')?.focus();
   else if (focusedRow && focusedKey) [...bodyEl.querySelectorAll('li')].find((li) => li.getAttribute('data-key') === focusedRow)?.querySelector(`.keys [data-key="${CSS.escape(focusedKey)}"]`)?.focus();
 }
 
@@ -392,8 +451,8 @@ function onStreamEvent(name, data) {
   switch (r.kind) {
     case 'hello': legacy = !honoursTopics(r.data); break;
     case 'summary':
+      if (Date.parse(entry?.data?.generatedAt) > Date.parse(r.data.generatedAt)) break;
       entry = { at: Date.now(), data: normalizeSummary(r.data), error: null };
-      pushSummary(r.data);
       renderAll();
       if (!historyLoaded && entry.data.manager.up) { historyLoaded = true; readManager(); }
       break;
@@ -420,10 +479,13 @@ function scheduleRefresh() {
 }
 
 async function startStream() {
+  const mine = generation;
   sse?.close();
   sse = null;
   try {
     const { client } = await getClient();
+    if (mine !== generation) return;
+    legacy = false;
     sse = connectStream({
       request: client.streamRequest({ topics: POPUP_TOPICS }),
       fetch: globalThis.fetch.bind(globalThis),
@@ -437,8 +499,39 @@ async function startStream() {
   } catch { live = false; renderHeader(); }
 }
 
+chrome.storage.onChanged.addListener((changes, area) => {
+  const change = changes[LOCAL.SETTINGS];
+  if (area !== 'local' || !change) return;
+  myActor = normalizeSettings(change.newValue).actor;
+  if (!connectionChanged(change.oldValue, change.newValue)) { renderManager(); return; }
+  generation++;
+  sse?.close();
+  entry = null;
+  openKey = null;
+  origin = null;
+  boardHost = undefined;
+  historyLoaded = false;
+  refreshing = false;
+  mgr = managerInit();
+  mgrNote = null;
+  clearInterval(catchUp);
+  catchUp = null;
+  clearTimeout(refreshTimer);
+  refreshTimer = null;
+  lastMgrEvent = 0;
+  askInput.value = '';
+  drafts.clear();
+  replies.clear();
+  answers.clear();
+  approvals.clear();
+  blockedHashes.clear();
+  answersSupported = true;
+  renderAll();
+  startStream();
+});
+
 onSummary((e) => {
-  if (e?.data?.generatedAt && e.data.generatedAt === entry?.data?.generatedAt && !e.error) return;
+  if (e?.data?.generatedAt && e.data.generatedAt === entry?.data?.generatedAt && !e.error && !entry?.error) return;
   entry = e;
   renderAll();
 });

@@ -94,3 +94,5 @@ body.panel { min-width: 300px; max-width: 640px; margin: 0 auto; overflow: hidde
 .pr-empty { color: var(--ink-3); padding: 12px 4px; text-align: center; }
 .pr-more { align-self: center; }
 .offscreen { position: fixed; left: -9999px; top: 0; opacity: 0; }
+
+.compose-status.warn { color: var(--amber); }
