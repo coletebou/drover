@@ -454,6 +454,49 @@ describe('ops: sessions.list/get/transcript/lastReply and paneAgents reach Antig
     const r = await api.dispatch('tmux.windows', { classify: false });
     assert.ok(Array.isArray(r));
   });
+
+  // The list filters (core/session-filter.js) hold for Antigravity rows too: status and live on sessions.list, and
+  // session, name, agentOnly, limit and compact on tmux.windows, whose agent comes from the lock holder's pane.
+  test('sessions.list status and live filters: a running agy session is busy and live, a stored one is neither', async () => {
+    const busy = await api.dispatch('sessions.list', { engine: 'antigravity', status: 'busy', includeRecent: true });
+    assert.deepEqual(busy.sessions.map((s) => s.id), [A.running]);
+    const live = await api.dispatch('sessions.list', { engine: 'antigravity', live: true, includeRecent: true });
+    assert.deepEqual(live.sessions.map((s) => s.id), [A.running]);
+    const done = await api.dispatch('sessions.list', { engine: 'antigravity', live: false, includeRecent: true });
+    assert.ok(done.sessions.some((s) => s.id === A.full) && !done.sessions.some((s) => s.id === A.running));
+    const stored = await api.dispatch('sessions.list', { engine: 'antigravity', status: 'STORED', includeRecent: true });
+    assert.ok(stored.sessions.length >= 1 && stored.sessions.every((s) => s.status === 'stored' && s.live === false));
+  });
+
+  test('tmux.windows agentOnly, session, name, limit and compact keep the antigravity pane and its agent', async () => {
+    // A stand-in tmux on PATH for this test only: list-sessions succeeds, list-windows prints two windows in
+    // tmux.listWindows' format, the agy pane (pid 7001 holds the running session's lock) and a plain shell.
+    const fake = path.join(tmp, 'fake-tmux');
+    mkdirSync(fake, { recursive: true });
+    const row = (f) => f.join('<|>');
+    writeFileSync(path.join(fake, 'windows.txt'), [
+      row(['agents', '5', '@5', 'agy-work', '1', '1', '%50', '7001', 'agy', '/work/a', '1800000000', '1']),
+      row(['other', '6', '@6', 'shell', '1', '1', '%60', '8000', 'zsh', '/work/z', '1800000100', '0']),
+    ].join('\n') + '\n');
+    writeFileSync(path.join(fake, 'tmux'), `#!/bin/sh\ncase "$1" in\n  list-sessions) echo "agents: 1 windows"; exit 0 ;;\n  list-windows) cat "${path.join(fake, 'windows.txt')}"; exit 0 ;;\n  *) exit 1 ;;\nesac\n`, { mode: 0o755 });
+    const PATH0 = process.env.PATH;
+    process.env.PATH = `${fake}:${PATH0}`;
+    try {
+      const all = await api.dispatch('tmux.windows', { classify: false });
+      assert.deepEqual(all.map((w) => w.target), ['agents:5', 'other:6'], 'no filter: every window, as before');
+      const agents = await api.dispatch('tmux.windows', { classify: false, agentOnly: true });
+      assert.deepEqual(agents.map((w) => w.target), ['agents:5']);
+      assert.deepEqual(agents[0].agent, { engine: 'antigravity', sessionId: A.running, name: 'op running', status: 'busy', pid: 7001 });
+      assert.deepEqual((await api.dispatch('tmux.windows', { classify: false, session: 'agents' })).map((w) => w.target), ['agents:5']);
+      assert.deepEqual((await api.dispatch('tmux.windows', { classify: false, name: 'AGY' })).map((w) => w.target), ['agents:5']);
+      assert.deepEqual((await api.dispatch('tmux.windows', { classify: false, limit: 1 })).map((w) => w.target), ['other:6'], 'most recently active first');
+      const compact = await api.dispatch('tmux.windows', { classify: false, agentOnly: true, compact: true });
+      assert.equal(compact.length, 1);
+      assert.equal(compact[0].agent.engine, 'antigravity');
+      assert.equal(compact[0].paneId, undefined, 'compact drops pane ids');
+      assert.equal(compact[0].cwd, '/work/a');
+    } finally { process.env.PATH = PATH0; }
+  });
 });
 
 // ---------------------------------------------------------------- the presence scan itself (real /proc/locks)

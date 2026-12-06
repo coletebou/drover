@@ -22,6 +22,9 @@ drover op sessions.list '{"host":"box-a","cwd":"~/code/webapp","engine":"claude"
 drover op files.wait '{"host":"box-a","path":"~/runs/status","glob":"WS-*.md"}'   # blocks until one changes (see Waiting on files)
 drover op tmux.capture '{"target":"agents:3","lines":40}'
 drover op sessions.message '{"id":"webapp-f8","text":"status?"}'
+drover op features.list '{"titlePrefix":"needs-owner:","state":"in-progress"}'   # features alone, filtered on the host (no jq)
+drover op features.upsert '{"fid":"feat-1","appendNotes":"step 2 done","addLinks":["#42"]}'   # adds to notes and links, no read first
+drover op tmux.windows '{"host":"box-a","agentOnly":true,"compact":true}'   # agent windows only, small rows
 drover op sessions.message '{"host":"devbox","id":"manager","text":"who is waiting on me?"}'   # the OpenClaw fleet manager; reply in the result
 drover op launch.start '{"engine":"claude","mode":"tmux","profile":"claude-default","cwd":"~/code/webapp","prompt":"hi","name":"demo"}'
 drover op launch.start '{"engine":"codex","mode":"tmux","profile":"codex-workspace","effort":"xhigh","cwd":"~/code/webapp","prompt":"hi"}'   # one session at that reasoning effort
@@ -276,6 +279,24 @@ Ops, all local to the host that holds the box: `mailbox.take` `{ for: ["macbook"
 `{ acks: [{ mid, ok, error }] }`, `mailbox.status`. The puller is the caller. `drover op mailbox.status`
 on the sender shows what is still waiting.
 
+## Messages that miss
+
+`sessions.message` (`drover_send`) failed 5 to 7% of the time, mostly on a session that was somewhere else or not
+yet visible. Three things now say or settle what happened:
+
+- **Another host.** A session not found on the host asked whose id, name or id prefix (4+ characters) the board's
+  cached rows show live on another host fails with an error that names that host and session and says to resend
+  with `host` (`elsewhere: [{ host, route, id, name, engine, status, seenAgoS }]`). Only the daemon's in-memory board
+  is read: no ssh is opened to find it. A message forwarded to a host that does not have the session gets the same
+  hint from the front.
+- **A session that just started.** A pid file read half written was skipped, so a name or id prefix missed a session
+  started seconds earlier until someone retried. When the registry read skipped a pid file written in the last 10 s,
+  the lookup reads the registry once more (250 ms later) before it says not found. The daemon also no longer serves
+  a cached "not found" for `sessions.get`: a cached `null` is read again.
+- **A slash command.** Text that starts with `/` sent to a Claude Code session through its inbox arrives as a user
+  message, not as a command (`/goal`, `/compact` and `/model` are read as words). It is still delivered; the result's
+  `warning` says so, and that slash commands are typed into the pane with `tmux.send` (`drover_tmux_send`).
+
 ## Handoff successors
 
 A long-running Claude Code session can hand its work to a fresh one, which then hands off again: generation 3 of a
@@ -516,12 +537,48 @@ its argv uses `--session-id` (`headlessArgv`). Hermes keeps its own title
 `sessions.list` (and `drover_sessions`) takes optional filters, applied on the host that holds the sessions, so only
 what passes travels: `cwd` (that folder or inside it, on path boundaries; `~` is that host's home, a trailing slash
 is ignored), `name` (substring, any case), `engine` (`claude`, `codex`, `hermes`, `antigravity`, `openclaw`, `grok`; comma-separated for
-several; the filter matches the session's `engine` string, `core/session-filter.js`), `live` (true or false), and `limit` (that many, the most recently active first). Add `compact` for what a
+several; the filter matches the session's `engine` string, `core/session-filter.js`), `status` (one or several,
+comma-separated, any case: `busy,waiting`), `live` (true or false), and `limit` (that many, the most recently active
+first). A row whose status says it ended (`exited`, `stopped`, `dead`, `done`, `failed`, `error`, `crashed`, `killed`,
+`ended` and the like, `ENDED_STATUSES`) is never live, whatever its engine reported: a headless agent is live until its
+status says it ended, and `live: true` (with `compact` or not) never lists one that did. Add `compact` for what a
 board reads (live sessions and dead Claude or headless ones, previews cut to 200 characters): a busy host's whole
 list ran to about 300 KB, mostly Codex first prompts, and overflowed the context of the agent that asked. With any
 filter the answer carries `matched`, the count before `limit`. A host on Drover code from before the filters
 ignores them and answers without `matched`; `drover_sessions` then applies them itself and adds a `note` (except a
-`~` cwd for another host, whose home it cannot know: pass it absolute).
+`~` cwd for another host, whose home it cannot know: pass it absolute). `status` and `live` are applied again by
+`drover_sessions` over any answer, so a host on code from before them cannot leak an ended row either.
+
+A Claude Code session whose registry says `busy` while it sits at its prompt (a turn that ended without the registry
+being written again) is listed `idle` once both its registry status and its transcript have been still for an hour and
+its pane shows an idle screen; `statusReconciled: { from: "busy", why }` says so (`core/claude.js`
+`reconcileStaleBusy`). A busy screen (a long tool shows "esc to interrupt"), a dialog, or no pane to read leaves it
+busy, marked `statusStale: true`. Each pane is read at most once a minute.
+
+`tmux.windows` (and `drover_tmux_windows`) answered every window of every tmux session, with each agent pane's last
+lines: 50 KB and more on a busy host. It takes `session` (exact, comma-separated), `name` (substring, any case),
+`agentOnly` and `limit` (the most recently active first), applied on that host before any pane is captured, and
+`compact`, which cuts each row to `target`, `session`, `index`, `windowId`, `name`, `cmd`, `cwd`, `activityTs`,
+`agent`, `screen: { state }` and a dialog with its `hash`, a held message or typed input when there is one. The answer
+is a list either way; with none of them it is exactly what it was.
+
+## Feature queries
+
+Agents asked the whole truth-file state for one feature and filtered it with jq (`drover op events.state | jq
+'.features[] | select(...)'`, 163 times in two weeks), and a whole state over MCP is tens of MB. `features.list`
+(`drover_features_list`) answers `{ features, total, matched }` with only the features that pass: `fid` (exact,
+comma-separated), `state` (comma-separated), `repo` (any case; `drover` also matches `owner/drover`), `titlePrefix`
+(any case: `needs-owner:` finds the decisions waiting on the owner), `q` (every word found in the fid, title, repo,
+notes or links), `limit` (newest update first) and `compact` (notes cut to 200 characters, `notesChars` the full
+length). `features.get` (`drover_features_get`) reads one by fid, or by the one fid that starts with what is given;
+none, or a prefix of several, is an error that names them. `events.state` takes the same filters: they narrow
+`features` and add `featuresTotal` and `featuresMatched`, and without `keys` they mean `keys: ["features"]`. Without
+any of them `events.state` answers exactly as before. A bad state or limit is an error, never an empty answer.
+
+`features.upsert` (`drover_feature_upsert`) replaced the notes whenever it was given them, so adding a line meant
+reading the feature first. `appendNotes` adds a line under the current notes (after `notes`, when one call gives
+both); `addLinks` joins links like `links` does (links were always joined, never replaced). Both are new fields of
+the feature event, so every older event folds exactly as it did.
 
 ## Stalled work
 
@@ -597,7 +654,10 @@ drover op files.wait '{"host":"box-a","path":"~/runs/status","glob":"WS-*.md","s
 - One MCP reply carries at most 8 MB (`DROVER_MCP_MAX_REPLY_BYTES`). Claude Code disconnects a stdio server that
   writes 16 MB without a line break, and the session then has no `drover_*` tool until it restarts; a whole
   `events.state` is tens of MB on a busy fleet. A bigger answer is an error for that one call, naming its size and
-  its largest top-level keys; `drover_state` / `events.state` take `keys` (`["features"]`) to ask for less.
+  its largest top-level keys; `drover_state` / `events.state` take `keys` (`["features"]`) and the feature filters to
+  ask for less, and `drover_features_list` answers features alone (see Feature queries).
+- A fleet search over MCP (`drover_search_fleet`) asks for compact hits with 240-character snippets unless the call
+  passes `compact: false` or its own `maxSnippetChars`: a third of fleet answers ran past 30 KB (see Search).
 
 ## Alerts, sounds and the browser
 
@@ -883,6 +943,11 @@ drover op launch.start '{"host":"auto","engine":"claude","prompt":"hi"}'   # lau
   (a production box gets a weight under 1), with the
   caller's own machine winning a near tie. The answer names the host (`local`, or the ssh alias), the reason, and
   every candidate with why it was passed over. Outside the daemon the daemon answers, through its warm ssh peers.
+  Placement answers in seconds with hosts offline (an offline burst host cost every call its whole ssh wait, 33 s):
+  a host the last probe found down within 5 minutes is skipped in any process (the probe is persisted with the time it
+  was taken), a host whose vitals failed is not asked again for 2 minutes (`PLACE_BACKOFF_MS`; its why says when it
+  failed), and no host's vitals are waited on past 5 s (`PLACE_TIMEOUT_MS` 4 s, even when a slower `fleet.vitals` read
+  of that host is in flight).
 - `launch.start` with `host: "auto"` (`drover_launch` too) places, then launches there; nothing starts when no host is
   eligible. A chosen host that never accepts the ssh connection is excluded and the launch placed once more.
 - `resource` is an alert category of its own in the browser's settings (sound `fall` by default).
@@ -997,7 +1062,12 @@ drover embed status
 Ops: `search.semantic` (one host), `search.fleet` (every reachable host of this machine's fleet, merged, with
 `coverage.notCovered` naming the hosts it could not see; with a fleet catalog only this identity's machines are asked
 or reported, as for `fleet.vitals`, and a named host the catalog gives another identity is refused), `search.grep` / `search.grepFleet` (ripgrep over the raw transcripts),
-`search.status`, `search.reindex`; MCP tools `drover_search_*`. UI: the Search view (`g`, or
+`search.status`, `search.reindex`; MCP tools `drover_search_*`. `maxSnippetChars` (40 to 4000, default 320) sets
+each hit's snippet length on `search.semantic` and `search.fleet`, and `compact` (on `search.fleet`) cuts each hit to
+what opens it (score, kind, host and hosts, sessionId, title, project, cwd, role, ts, snippet, ref, path, and id,
+status or restore when it has them), dropping the ranking legs, the text hash and per-copy provenance; both are
+applied after the merge, so hits from hosts on older code and from remote sources are bounded too. Over MCP a fleet
+search asks for both (240 characters, compact) unless told otherwise. UI: the Search view (`g`, or
 `search <words>` in Cmd+K). In `~/.local/state/drover/env`: `DROVER_SEARCH=off` turns indexing off on a host;
 `DROVER_SEARCH_DAYS=N` limits it; `DROVER_SEARCH_KINDS=claude,subagent` indexes only those kinds (an archive
 host); `DROVER_SEARCH_DOCS` replaces the document patterns (`|`-separated, `off` for none).

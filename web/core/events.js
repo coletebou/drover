@@ -47,6 +47,9 @@ export function validateEvent(ev) {
     case 'feature':
       if (!ev.fid || typeof ev.fid !== 'string') throw new Error('feature.fid required');
       if (ev.state !== undefined && !FEATURE_STATES.includes(ev.state)) throw new Error(`bad feature.state ${ev.state}`);
+      // Additive edits (fold): appendNotes adds a line under the notes, addLinks joins the links. Older events have neither.
+      if (ev.appendNotes !== undefined && typeof ev.appendNotes !== 'string') throw new Error('feature.appendNotes must be a string');
+      if (ev.addLinks !== undefined && (!Array.isArray(ev.addLinks) || ev.addLinks.some((l) => typeof l !== 'string'))) throw new Error('feature.addLinks must be a list of strings');
       break;
     case 'note':
       if (!ev.about || typeof ev.text !== 'string') throw new Error('note.about and note.text required');
@@ -400,6 +403,10 @@ export function fold(events) {
     switch (e.type) {
       case 'feature': {
         const prev = features.get(e.fid) ?? { fid: e.fid, created: e.ts, state: 'not-started', title: '', repo: '', notes: '', links: [] };
+        // notes replaces, then appendNotes adds a line under whatever the notes are now (so one event can do both).
+        const notesNow = e.notes !== undefined ? e.notes : prev.notes;
+        const appended = typeof e.appendNotes === 'string' && e.appendNotes !== '' ? (notesNow ? `${notesNow}\n${e.appendNotes}` : e.appendNotes) : undefined;
+        const addLinks = [...(Array.isArray(e.links) ? e.links : []), ...(Array.isArray(e.addLinks) ? e.addLinks : [])];
         features.set(e.fid, {
           ...prev,
           updated: e.ts,
@@ -407,7 +414,8 @@ export function fold(events) {
           ...(e.title !== undefined && { title: e.title }),
           ...(e.repo !== undefined && { repo: e.repo }),
           ...(e.notes !== undefined && { notes: e.notes }),
-          ...(Array.isArray(e.links) && { links: [...new Set([...(prev.links ?? []), ...e.links])] }),
+          ...(appended !== undefined && { notes: appended }),
+          ...((Array.isArray(e.links) || Array.isArray(e.addLinks)) && { links: [...new Set([...(prev.links ?? []), ...addLinks])] }),
           // Written to by a Grok bot (an untrusted event, core/bots/tools.js): marked for good, with every bot that did.
           ...(e.untrusted === true && { untrusted: true, untrustedBy: [...new Set([...(prev.untrustedBy ?? []), e.source ?? e.actor])] }),
         });
@@ -449,6 +457,80 @@ export function fold(events) {
     count: events.length,
     last: events.at(-1)?.id ?? null,
   };
+}
+
+// ---------------------------------------------------------------- feature queries
+// The folded features, narrowed where they are folded: agents asked for the whole state and filtered it with jq
+// (`drover op events.state | jq '.features[] | select(...)'`), 163 times in two weeks, and a whole state over MCP ran
+// past what one reply carries. These filters answer those questions with the features that match and nothing else.
+export const FEATURE_FILTERS = ['fid', 'state', 'repo', 'titlePrefix', 'q', 'limit', 'compact'];
+const givenArg = (v) => v !== undefined && v !== null && v !== '';
+/** Whether any feature filter (other than compact, which only shapes rows) is given. */
+export const featureFiltersGiven = (args = {}) => FEATURE_FILTERS.some((k) => k !== 'compact' && givenArg(args?.[k]));
+const csvList = (v) => (Array.isArray(v) ? v : String(v).split(',')).map((x) => String(x).trim()).filter(Boolean);
+const truthy = (v) => v === true || v === 'true';
+const COMPACT_NOTES = 200;
+
+/** A feature row cut for a list: notes to their first 200 characters (notesChars keeps the full length). */
+export function compactFeature(f) {
+  const notes = typeof f?.notes === 'string' ? f.notes : '';
+  return { ...f, notes: notes.length > COMPACT_NOTES ? notes.slice(0, COMPACT_NOTES - 1) + '…' : notes, ...(notes.length > COMPACT_NOTES ? { notesChars: notes.length } : {}) };
+}
+
+/**
+ * The features that pass every filter given, in the fold's order (most recently updated first):
+ * fid (one or several, comma-separated, exact), state (one or several of FEATURE_STATES), repo (any case; "drover"
+ * also matches "owner/drover"), titlePrefix (the title starts with it, any case: "needs-owner:"), q (words found
+ * anywhere in fid, title, repo, notes or links, any case; every word must be found). matched counts them before
+ * limit keeps that many; total is every feature. compact cuts each row's notes. Bad values throw, so a typo is not
+ * an empty answer.
+ */
+export function filterFeatures(features = [], { fid, state, repo, titlePrefix, q, limit, compact } = {}) {
+  const all = Array.isArray(features) ? features : [];
+  let out = all;
+  if (givenArg(fid)) { const want = new Set(csvList(fid)); out = out.filter((f) => want.has(f?.fid)); }
+  if (givenArg(state)) {
+    const want = csvList(state);
+    const bad = want.filter((s) => !FEATURE_STATES.includes(s));
+    if (bad.length) throw new Error(`unknown feature state ${bad.join(', ')}; the states are ${FEATURE_STATES.join(', ')}`);
+    const set = new Set(want); out = out.filter((f) => set.has(f?.state));
+  }
+  if (givenArg(repo)) {
+    const r = String(repo).trim().toLowerCase();
+    out = out.filter((f) => { const fr = String(f?.repo ?? '').toLowerCase(); return fr === r || fr.endsWith(`/${r}`); });
+  }
+  if (givenArg(titlePrefix)) { const p = String(titlePrefix).toLowerCase(); out = out.filter((f) => String(f?.title ?? '').toLowerCase().startsWith(p)); }
+  if (givenArg(q)) {
+    const words = String(q).toLowerCase().split(/\s+/).filter(Boolean);
+    out = out.filter((f) => {
+      const hay = [f?.fid, f?.title, f?.repo, f?.notes, ...(Array.isArray(f?.links) ? f.links : [])].map((x) => String(x ?? '')).join('\n').toLowerCase();
+      return words.every((w) => hay.includes(w));
+    });
+  }
+  const matched = out.length;
+  if (givenArg(limit)) {
+    const n = Number(limit);
+    if (!Number.isInteger(n) || n < 0) throw new Error('limit must be a whole number, 0 or more');
+    out = out.slice(0, n);
+  }
+  if (truthy(compact)) out = out.map(compactFeature);
+  return { features: out, total: all.length, matched };
+}
+
+/**
+ * One feature by fid: the exact fid, else the one feature whose fid starts with it. Throws when none does, or when a
+ * prefix names several (listing them), so a caller never acts on a guess.
+ */
+export function findFeature(features = [], fid) {
+  const id = String(fid ?? '').trim();
+  if (!id) throw new Error('fid must be a non-empty string');
+  const all = Array.isArray(features) ? features : [];
+  const exact = all.find((f) => f?.fid === id);
+  if (exact) return exact;
+  const pre = all.filter((f) => typeof f?.fid === 'string' && f.fid.startsWith(id));
+  if (pre.length === 1) return pre[0];
+  if (pre.length > 1) throw Object.assign(new Error(`fid ${JSON.stringify(id)} is the start of ${pre.length} features: ${pre.slice(0, 10).map((f) => f.fid).join(', ')}${pre.length > 10 ? ', …' : ''}`), { candidates: pre.slice(0, 10).map((f) => f.fid) });
+  throw new Error(`feature not found: ${JSON.stringify(id)} (features.list with q finds features by words)`);
 }
 
 /** One-time import of the legacy feature-log.jsonl rows as feature events (idempotent). */

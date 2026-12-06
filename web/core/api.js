@@ -40,7 +40,7 @@ import { ops as askOps, _deps as askDeps } from './ask/ops.js';
 import { ops as uploadOps } from './uploads.js';
 import { ops as fileOps } from './files.js';
 import { ops as fileWaitOps, waitLimits } from './filewait.js';
-import { filterSessions, filtersGiven } from './session-filter.js';
+import { filterSessions, filtersGiven, endedStatus, filterWindows, windowFiltersGiven, compactWindow } from './session-filter.js';
 import * as version from './version.js';
 import { ops as searchOps } from './search/service.js';
 import * as prompts from './prompts.js';
@@ -49,7 +49,7 @@ import * as docker from './docker.js';
 import * as prs from './prs.js';
 import * as vitals from './vitals.js';
 import * as placement from './placement.js';
-import { mergeHosts } from './search/query.js';
+import { mergeHosts, boundHits, snippetMax } from './search/query.js';
 import * as remoteSearch from './search/remote.js';
 import { OWNER, OWNER_NAME } from './owner.js';
 import { UPDATE_HINT } from './util.js';
@@ -113,7 +113,8 @@ const readCodexThread = (threadId) => preferDaemon('codex.thread', { threadId },
 /** Merge Claude registry, Codex threads, headless sessions, the OpenClaw manager, the Grok bots, Hermes and Antigravity sessions into one list. */
 async function listSessionsLocal({ includeRecent = true } = {}) {
   const [cl, cx, recent, rollouts, manager, bots, hermesSessions, agySessions] = await Promise.all([
-    claude.listSessions(),
+    // A Claude session stuck "busy" in its registry for an hour with an idle screen is listed idle (claude.reconcileStaleBusy).
+    claude.listSessions().then((list) => claude.reconcileStaleBusy(list)),
     readCodexThreads({ limit: 60 }).catch((e) => ({ error: e.message })),
     includeRecent ? claude.recentTranscripts({ days: 4, limit: 200 }) : [],
     includeRecent ? codex.recentRollouts({ days: 4, limit: 100 }) : [],
@@ -146,12 +147,14 @@ async function listSessionsLocal({ includeRecent = true } = {}) {
   const out = [
     ...cl.map((s) => ({ ...s, id: s.sessionId, engine: 'claude', live: s.alive })),
     ...codexThreads.map((t) => ({ ...t, id: t.threadId, engine: 'codex', live: t.loaded || /active|running|busy/i.test(t.status) })),
-    ...headless.map((h) => ({ ...h, kind: 'headless', engine: h.engine, live: !['exited', 'stopped'].includes(h.status) })),
+    // A headless entry is live until its status says it ended (core/session-filter.js ENDED_STATUSES: exited and stopped
+    // from core/launch.js, and whatever an entry from other code reports), never by listing a few statuses as dead.
+    ...headless.map((h) => ({ ...h, kind: 'headless', engine: h.engine, live: !endedStatus(h.status) })),
     ...manager,
     ...bots,
     ...hermesSessions.filter((s) => !headlessHermes.has(s.id)),
     ...agySessions,
-  ];
+  ].map((s) => (s.live && endedStatus(s.status) ? { ...s, live: false } : s));
   for (const r of recent) if (!live.has(r.sessionId)) out.push({ ...r, id: r.sessionId, engine: 'claude', live: false, status: 'transcript', cwd: null });
   for (const r of rollouts) if (!codexIds.has(r.threadId)) out.push({ ...r, id: r.threadId, engine: 'codex', live: false, status: 'rollout', cwd: null });
   return { sessions: out, codexError: Array.isArray(cx) ? null : cx.error, host: hosts.localShortName() };
@@ -400,6 +403,63 @@ async function handoffSuccessor(id, s) {
 /** An error message with what the target's handoff chain holds, when it is in one. */
 const withNote = (message, handoff) => (handoff?.note ? `${message}; ${handoff.note}` : message);
 
+/**
+ * A value from this process's memory cache only, never loaded or joined to a load in flight: null when it holds no copy
+ * (or one older than maxAgeMs). The daemon, which every MCP and CLI call goes through when it runs, holds the board's
+ * rows; a lookup that must not open an ssh connection (a hint in an error) reads them through this.
+ */
+function cachedOnly(key, maxAgeMs = 24 * 3600_000) {
+  const p = cache.peek(key);
+  return p && p.value !== undefined && p.meta.age <= maxAgeMs ? p.value : null;
+}
+
+/**
+ * Live sessions named by id (or an id prefix of 4+ characters, or a name) on other hosts, from the board's cached
+ * per-host rows (fleet.host, hostSummary): no ssh, so an error can say where a session is without a slow fan-out.
+ * Hosts in exclude are skipped (the host already asked). [{ host, route, id, name, engine, status, seenAgoS }]
+ */
+export async function elsewhereFromCache(id, { exclude = [] } = {}) {
+  const want = typeof id === 'string' ? id.trim() : '';
+  if (!want) return [];
+  let known = [];
+  try { known = await hosts.knownHosts(); } catch { /* no fleet file: this host's own copy only */ }
+  const skip = new Set(exclude.map((x) => String(x || hosts.LOCAL)));
+  const routes = [hosts.LOCAL, ...known.map((h) => h.name).filter((n) => n !== hosts.LOCAL)];
+  const out = [];
+  for (const route of routes) {
+    if (skip.has(route)) continue;
+    const v = cachedOnly(cache.keyFor('fleet.host', {}, { host: route }));
+    for (const row of Array.isArray(v?.sessions) ? v.sessions : []) {
+      if (!row?.live || endedStatus(row.status)) continue;
+      const sid = String(row.id ?? row.sessionId ?? row.threadId ?? '');
+      if (!(sid === want || (typeof row.name === 'string' && row.name === want) || (want.length >= 4 && sid.startsWith(want)))) continue;
+      const age = Date.parse(v.ts ?? '');
+      out.push({ host: route === hosts.LOCAL ? hosts.localShortName() : route, route, id: sid, name: row.name ?? null, engine: row.engine ?? null, status: row.status ?? null, seenAgoS: Number.isFinite(age) ? Math.max(0, Math.round((Date.now() - age) / 1000)) : null });
+      if (out.length >= 5) return out;
+    }
+  }
+  return out;
+}
+
+/** An error message (from host onHost) with where else the board last saw a session of that id or name live, when it did. */
+function withElsewhere(message, elsewhere, onHost = hosts.localShortName()) {
+  if (!elsewhere?.length) return message;
+  const one = (e) => `${e.name ? `"${e.name}" ` : ''}(${e.engine ?? 'session'} ${e.id}${e.status ? `, ${e.status}` : ''}) on ${e.host}${e.seenAgoS !== null ? ` as of ${e.seenAgoS}s ago` : ''}: resend with ${e.route === hosts.LOCAL ? 'no host (it is this machine)' : `host "${e.route}"`}`;
+  return `${message} (asked ${onHost}); the board last saw a live session ${elsewhere.map(one).join('; and ')}`;
+}
+
+/**
+ * A slash command sent through a Claude Code session's inbox (its UDS socket) arrives as a user message, not as a
+ * command typed into its prompt: /goal, /compact or /model would be read as words. The send stands (it may be meant
+ * as text); the result says so and how to run it instead.
+ */
+function slashWarning(s, text) {
+  if (s?.engine !== 'claude' || s.headless || typeof text !== 'string' || !text.trimStart().startsWith('/')) return null;
+  const cmd = text.trimStart().split(/\s/)[0];
+  const where = s.tmux ? ` (its window is ${windowOf(s.tmux)})` : '';
+  return `${cmd} was delivered through the session's inbox as plain user text: Claude Code does not run a slash command that arrives this way. To run it, type it into the session's tmux pane with drover_tmux_send / tmux.send${where}.`;
+}
+
 // A tmux target that names a window or pane itself: "work:3", "work:@12", "%7".
 const WINDOW_TARGET = /^(?:[A-Za-z0-9_.-]+:@?\d+|%\d+)$/;
 const windowOf = (t) => String(t).replace(/\.%\d+$/, '');
@@ -485,7 +545,7 @@ export const local = {
   async 'host.vitals'({ fresh = false } = {}) { return localVitals({ fresh: fresh === true || fresh === 'true' }); },
 
   // ---- tmux
-  async 'tmux.windows'({ classify = true } = {}) {
+  async 'tmux.windows'({ classify = true, compact, ...filters } = {}) {
     const [wins, reg] = await Promise.all([tmux.listWindows(), claude.listRegistry()]);
     // paneAgents reuses the window list just read (never a second tmux call), so it goes after the await, not inside it.
     const agy = antigravity.configured() ? await antigravity.paneAgents(wins).catch(() => []) : [];
@@ -495,13 +555,15 @@ export const local = {
     // An Antigravity session is matched by the pid holding its presence lock, else a lone antigravity pane in its cwd.
     const agyByWin = new Map();
     for (const a of agy) { const m = String(a.target).match(/^(.+?):(@\d+)$/); if (m) agyByWin.set(`${m[1]}|${m[2]}`, a); }
-    const out = wins.map((w) => {
+    const all = wins.map((w) => {
       const r = byWin.get(`${w.session}|${w.windowId}`);
       if (r) return { ...w, agent: { engine: 'claude', sessionId: r.sessionId, name: r.name, status: r.status, pid: r.pid } };
       const a = agyByWin.get(`${w.session}|${w.windowId}`);
       if (a) return { ...w, agent: { engine: antigravity.ENGINE, sessionId: a.sessionId, name: a.name, status: a.status, pid: a.pid } };
       return { ...w, agent: /codex/i.test(w.cmd) ? { engine: 'codex', status: 'unknown' } : null };
     });
+    // session, name, agentOnly and limit (core/session-filter.js) narrow the list before any pane is captured.
+    const out = windowFiltersGiven(filters) ? filterWindows(all, filters) : all;
     if (classify && classify !== 'false') {
       // Screen classification for agent windows (idle / busy / dialog) in one pass,
       // so the Home view does not have to capture every pane itself.
@@ -526,7 +588,7 @@ export const local = {
         } catch (e) { w.screen = { state: 'unknown', reason: e.message }; w.tail = []; }
       }));
     }
-    return out;
+    return compact === true || compact === 'true' ? out.map(compactWindow) : out;
   },
   async 'tmux.sessions'() { return tmux.listSessions(); },
   async 'tmux.capture'({ target, lines }) {
@@ -636,7 +698,11 @@ export const local = {
     let s = await sessionById(str(id, 'id'));
     // A Claude session that handed off is gone or dead; its handoff chain says which live session carries on.
     const handoff = await handoffSuccessor(id, s);
-    if (!s && !handoff?.to) throw Object.assign(new Error(withNote('session not found', handoff)), handoff ? { candidates: handoff.candidates } : {});
+    if (!s && !handoff?.to) {
+      // Not here: the board's cached rows (no ssh) may show it live on another host, the commonest wrong turn.
+      const elsewhere = await elsewhereFromCache(id, { exclude: [hosts.LOCAL] });
+      throw Object.assign(new Error(withElsewhere(withNote('session not found', handoff), elsewhere)), handoff ? { candidates: handoff.candidates } : {}, elsewhere.length ? { elsewhere } : {});
+    }
     str(text, 'text');
     let resolved = null;
     if (handoff?.to) {
@@ -667,7 +733,8 @@ export const local = {
     // A Grok bot answers later, through the bot gateway, quoting ref (its inbox reads this event).
     const ev = await events.append({ type: 'message', to, text, ...(delivery.ref ? { ref: delivery.ref } : {}), delivery, ...resolved }, { actor });
     if (!delivery.ok) throw Object.assign(new Error(delivery.error ?? 'delivery failed'), { event: ev.id }, handoff && !handoff.to ? { candidates: handoff.candidates } : {});
-    return { ...delivery, event: ev.id, session: { id: s.id ?? s.sessionId ?? s.threadId, name: s.name, status: s.status }, ...resolved };
+    const warning = slashWarning(s, text);
+    return { ...delivery, event: ev.id, session: { id: s.id ?? s.sessionId ?? s.threadId, name: s.name, status: s.status }, ...resolved, ...(warning ? { warning } : {}) };
   },
 
   // ---- launch
@@ -688,16 +755,36 @@ export const local = {
   async 'headless.stop'({ id }) { return launchMod.headlessStop(str(id, 'id')); },
 
   // ---- truth file
-  async 'events.state'({ keys } = {}) {
+  async 'events.state'({ keys, ...featureArgs } = {}) {
     const all = await events.readAll();
     const state = { ...events.fold(all), file: await events.fileInfo() };
-    if (keys === undefined || keys === null || keys === '') return state;
+    // Feature filters (events.filterFeatures: fid, state, repo, titlePrefix, q, limit, compact) narrow state.features and
+    // add featuresTotal and featuresMatched; given without keys, they mean keys: features. Without them, as before.
+    const filtering = events.featureFiltersGiven(featureArgs) || featureArgs.compact === true || featureArgs.compact === 'true';
+    const noKeys = keys === undefined || keys === null || keys === '';
+    if (noKeys && !filtering) return state;
     // keys narrows the answer to the sections asked for (the whole state is tens of MB on a busy fleet); a comma
     // list works too, for `drover op events.state keys=features,pins`.
-    const want = (Array.isArray(keys) ? keys : String(keys).split(',')).map((k) => String(k).trim()).filter(Boolean);
+    const want = noKeys ? ['features'] : (Array.isArray(keys) ? keys : String(keys).split(',')).map((k) => String(k).trim()).filter(Boolean);
     const unknown = want.filter((k) => !Object.hasOwn(state, k));
     if (unknown.length) throw new Error(`unknown events.state key${unknown.length > 1 ? 's' : ''} ${unknown.join(', ')}; the keys are ${Object.keys(state).join(', ')}`);
-    return Object.fromEntries(want.map((k) => [k, state[k]]));
+    const out = Object.fromEntries(want.map((k) => [k, state[k]]));
+    if (filtering) {
+      const f = events.filterFeatures(state.features, featureArgs);
+      Object.assign(out, { features: f.features, featuresTotal: f.total, featuresMatched: f.matched });
+    }
+    return out;
+  },
+  /**
+   * The features that match, without the rest of the state: { features, total, matched } (events.filterFeatures).
+   * What `drover op events.state | jq '.features[] | select(...)'` was for.
+   */
+  async 'features.list'(args = {}) {
+    return events.filterFeatures(events.fold(await events.readAll()).features, args);
+  },
+  /** One feature by fid (or the one fid that starts with it). */
+  async 'features.get'({ fid } = {}) {
+    return events.findFeature(events.fold(await events.readAll()).features, str(fid, 'fid', { max: 300 }));
   },
   async 'events.tail'({ since, limit = 200 }) { const r = await events.since(since); return r.slice(-limit); },
   async 'events.append'({ event, actor = OWNER }) {
@@ -717,9 +804,12 @@ export const local = {
     return events.append(await enrichHookNotify(event && typeof event === 'object' ? body : event), { actor });
   },
   async 'events.importLegacy'() { return events.importLegacyFeatureLog(); },
-  async 'features.upsert'({ fid, state, title, repo, notes, links, source, untrusted, actor = OWNER }) {
+  async 'features.upsert'({ fid, state, title, repo, notes, links, appendNotes, addLinks, source, untrusted, actor = OWNER }) {
     const ev = { type: 'feature', fid: fid || `feat-${Date.now()}` };
     if (state !== undefined) ev.state = state; if (title !== undefined) ev.title = title; if (repo !== undefined) ev.repo = repo; if (notes !== undefined) ev.notes = notes; if (links !== undefined) ev.links = links;
+    // Additive edits that need no read first: appendNotes adds a line under the notes, addLinks joins the links (the fold).
+    if (appendNotes !== undefined && appendNotes !== null && appendNotes !== '') ev.appendNotes = appendNotes;
+    if (addLinks !== undefined && addLinks !== null) ev.addLinks = typeof addLinks === 'string' ? addLinks.split(',').map((l) => l.trim()).filter(Boolean) : addLinks;
     // A write from a Grok bot (core/bots/tools.js): the fold keeps the mark on the feature.
     if (untrusted === true) Object.assign(ev, { untrusted: true, ...(typeof source === 'string' && source ? { source: source.slice(0, 80) } : {}) });
     return events.append(ev, { actor });
@@ -950,11 +1040,14 @@ export const front = {
    */
   async 'search.fleet'({ hosts: names, host: named, query, limit = 20, ...rest } = {}) {
     str(query, 'query', { max: 2000 });
+    snippetMax(rest.maxSnippetChars);   // a bad value fails before any host is asked
     const lim = Math.max(1, Math.min(100, Number(limit) || 20));
     const t0 = Date.now();
     const leg = remoteSearch.begin({ ...rest, query, limit: lim }, { hosts: names, host: named });
     const [fleet, rem] = await Promise.all([leg.local ? searchHosts(names, leg.localArgs) : noHosts(names), leg.done]);
-    const results = remoteSearch.withRemote(mergeHosts(fleet.perHost, { limit: lim }), rem.lists, lim);
+    // maxSnippetChars and compact bound the answer here, after the merge (which needs every hit's hash), so hits from
+    // hosts on older code and from remote sources are bounded too.
+    const results = boundHits(remoteSearch.withRemote(mergeHosts(fleet.perHost, { limit: lim }), rem.lists, lim), rest);
     return { query, ms: Date.now() - t0, results, perHost: fleet.perHost.map(({ results: r, ...h }) => ({ ...h, hits: r.length })), coverage: fleet.coverage, ...(rem.remote ? { remote: rem.remote } : {}) };
   },
   /** search.grep on several hosts in parallel (same host choice as search.fleet), newest hit first. */
@@ -1150,19 +1243,40 @@ async function fleetHostsFor(purpose, names) {
   return { cat, me, targets };
 }
 
+// Placement must answer in seconds: a launch waits on it, and the launch gate may ask twice. An offline burst host cost
+// every call its whole ssh wait (33 s seen on 2026-12-05), and again on the next call. So a host the last probe found
+// down is skipped (the daemon's probe, or its persisted copy in any other process), a host that just failed is not
+// asked again for PLACE_BACKOFF_MS, and no host's vitals are waited on past PLACE_WAIT_MS, even when a slower read of
+// them (fleet.vitals, 15 s) is already in flight and placement would otherwise join it.
+export const PLACE_TIMEOUT_MS = 4_000;
+const PLACE_WAIT_MS = PLACE_TIMEOUT_MS + 1_000;
+export const PLACE_BACKOFF_MS = 2 * 60_000;
+const PROBE_DOWN_MS = 5 * 60_000;
+const placeFailures = new Map();   // route -> { ts, error }
+/** Tests: forget placement failures. */
+export const _resetPlaceFailures = () => placeFailures.clear();
+const placeFailed = (route, error) => { placeFailures.set(route, { ts: Date.now(), error }); return { vitals: null, error }; };
+
 /** One candidate's vitals for placement: this machine's, or another's no older than 45 s; null with why when it cannot answer. */
 async function vitalsForPlacement(t) {
   try {
     if (t.local) return { vitals: await localVitals(), error: null };
-    // The daemon probes every two minutes: a host it just found down is not waited for.
-    const p = notifier.daemon ? lastProbe.get(t.route) : null;
-    if (p && p.up === false && Date.now() - p.ts < 5 * 60_000) return { vitals: null, error: `down at the last probe${p.error ? `: ${p.error}` : ''}` };
-    const r = await remoteVitals(t.route, { maxAgeMs: 45_000, timeoutMs: 6_000 });
-    if (r.meta.error) return { vitals: null, error: r.meta.error };
+    // The probe (every two minutes in the daemon, persisted for every other process): a host found down is not waited for.
+    await probeRestored;
+    const p = lastProbe.get(t.route);
+    if (p && p.up === false && Date.now() - p.ts < PROBE_DOWN_MS) return { vitals: null, error: `down at the last probe${p.error ? `: ${p.error}` : ''}` };
+    const f = placeFailures.get(t.route);
+    if (f && Date.now() - f.ts < PLACE_BACKOFF_MS) return { vitals: null, error: `not asked again for ${Math.ceil((PLACE_BACKOFF_MS - (Date.now() - f.ts)) / 1000)} s: it failed ${Math.round((Date.now() - f.ts) / 1000)} s ago (${f.error})` };
+    let timer;
+    const late = new Promise((resolve) => { timer = setTimeout(() => resolve(null), PLACE_WAIT_MS); timer.unref?.(); });
+    const r = await Promise.race([remoteVitals(t.route, { maxAgeMs: 45_000, timeoutMs: PLACE_TIMEOUT_MS }), late]).finally(() => clearTimeout(timer));
+    if (!r) return placeFailed(t.route, `no vitals within ${PLACE_WAIT_MS / 1000} s`);
+    if (r.meta.error) return placeFailed(t.route, r.meta.error);
+    placeFailures.delete(t.route);
     const age = Date.now() - Date.parse(r.value?.ts ?? '');
     if (!(age < 5 * 60_000)) return { vitals: null, error: `its last sample is ${Number.isFinite(age) ? `${Math.round(age / 60_000)} min` : 'of unknown'} age` };
     return { vitals: r.value, error: null };
-  } catch (e) { return { vitals: null, error: e.message }; }
+  } catch (e) { return placeFailed(t.route, e.message); }
 }
 
 const given = (v) => v !== undefined && v !== null && v !== '';
@@ -1380,11 +1494,15 @@ export function fleetCoverage({ known = [], targets = [], perHost = [], probes =
 }
 
 const lastProbe = new Map(); // host -> { up, ms, ts }
-export function rememberProbe(list) { for (const p of list) lastProbe.set(p.host, { ...p, ts: Date.now() }); }
+/** Record probe results, stamped now; restored ones (keepTs) keep the time they were taken. */
+export function rememberProbe(list, { keepTs = false } = {}) {
+  for (const p of list) lastProbe.set(p.host, { ...p, ts: keepTs && Number.isFinite(p.ts) ? p.ts : Date.now() });
+}
 // Restore the last probe from the persisted cache so a restarted daemon (or a fresh CLI / MCP
 // process, which shares the cache directory) knows which hosts answered. Awaitable: search.fleet
-// in a one-shot `drover search` must not pick its hosts before this lands.
-const probeRestored = (async () => { const p = await cache.get(cache.keyFor('host.probe.last'), async () => [], { ttl: Infinity, maxStale: Infinity }).catch(() => null); if (p?.value?.length) rememberProbe(p.value); })();
+// in a one-shot `drover search` must not pick its hosts before this lands. Each restored row keeps the time it was
+// taken: placement trusts a "down" only while it is recent, and a copy from yesterday must not read as fresh.
+const probeRestored = (async () => { const p = await cache.get(cache.keyFor('host.probe.last'), async () => [], { ttl: Infinity, maxStale: Infinity }).catch(() => null); if (p?.value?.length) rememberProbe(p.value, { keepTs: true }); })();
 
 /** Dispatch an op locally. */
 export async function dispatchLocal(op, args = {}) {
@@ -1473,6 +1591,12 @@ export async function dispatch(op, args = {}) {
 async function messageOrQueue(host, rest) {
   try { return await callOn(host, 'sessions.message', rest, dispatchLocal, { timeoutMs: hostTimeoutMs('sessions.message', rest) }); }
   catch (e) {
+    // That host has no such session: the board's cached rows here may show it live on another (this one included).
+    if (/^session not found/.test(e?.message ?? '') && !e.elsewhere && !/resend with/.test(e.message)) {
+      const elsewhere = await elsewhereFromCache(rest.id, { exclude: [host] }).catch(() => []);
+      if (elsewhere.length) { e.message = withElsewhere(e.message, elsewhere, host); e.elsewhere = elsewhere; }
+      throw e;
+    }
     if (!mailbox.isUnreachable(e)) throw e;
     const text = str(rest.text, 'text');
     const mid = await mailbox.enqueue({ to: host, id: str(rest.id, 'id', { max: 200 }), text, actor: rest.actor, why: e.message });
@@ -1543,7 +1667,7 @@ export const CACHE_POLICY = {
   'prs.list': 60_000, 'prs.get': 30_000,
   'tmux.windows': 5_000, 'tmux.sessions': 10_000, 'sessions.list': 10_000, 'sessions.get': 10_000,
   'host.facts': 60_000, 'host.identity': 600_000, 'host.list': 60_000, 'launch.profiles': 60_000,
-  'events.state': 5_000, 'events.tail': 5_000, 'memory.overview': 30_000, 'memory.repos': 300_000,
+  'events.state': 5_000, 'events.tail': 5_000, 'features.list': 5_000, 'features.get': 5_000, 'memory.overview': 30_000, 'memory.repos': 300_000,
   'reflections.list': 30_000, 'reflections.repos': 30_000, 'skills.workshop.list': 15_000, 'skills.workshop.changes': 15_000, 'skills.workshop.drafts': 15_000, 'skills.workshop.usage': 60_000, 'terminals.list': 5_000, 'headless.list': 3_000,
   'credentials.status': 3_000, 'survey.list': 10_000,
   'files.roots': 30_000, 'openclaw.status': 30_000, 'openclaw.check': 30_000, 'openclaw.feed': 10_000, 'native.summary': 5_000, 'native.board': 3_000, 'openclaw.threads': 3_000,
@@ -1553,7 +1677,7 @@ const INVALIDATES = {
   'tmux.send': ['tmux.'], 'tmux.keys': ['tmux.'], 'tmux.new': ['tmux.', 'fleet.'], 'tmux.kill': ['tmux.', 'fleet.'], 'tmux.rename': ['tmux.', 'fleet.'],
   'sessions.message': ['events.', 'openclaw.threads'], 'launch.start': ['sessions.', 'tmux.', 'fleet.', 'events.', 'headless.', 'credentials.'],
   'headless.send': ['headless.', 'events.'], 'headless.stop': ['headless.', 'sessions.', 'fleet.'],
-  'events.append': ['events.'], 'events.importLegacy': ['events.'], 'features.upsert': ['events.'],
+  'events.append': ['events.', 'features.'], 'events.importLegacy': ['events.', 'features.'], 'features.upsert': ['events.', 'features.'],
   'memory.handoff.write': ['memory.', 'events.'], 'reflections.add': ['reflections.', 'memory.'], 'reflections.mark': ['reflections.', 'memory.'],
   'reflections.edit': ['reflections.', 'memory.'], 'reflections.apply': ['reflections.', 'memory.'],
   'skills.workshop.archive': ['skills.'], 'skills.workshop.restore': ['skills.'], 'skills.workshop.undo': ['skills.'],
@@ -1648,7 +1772,8 @@ export async function dispatchRecorded(op, args = {}, { actor } = {}) {
   catch (e) { await wal(op, rec, { ok: false, ms: Date.now() - t0, error: e.message }); throw e; }
   if (inv) cache.invalidate(...inv);
   await wal(op, rec, { ok: true, ms: Date.now() - t0, result });
-  cache.invalidate('events.');
+  // features.list and features.get are folds of the same truth file: any write may have added a feature event.
+  cache.invalidate('events.', 'features.');
   return result;
 }
 
@@ -1659,9 +1784,14 @@ export async function dispatchCached(op, args = {}) {
   // An uncached op that keeps its own cache (fleet.summary, or a plugin's) still has to hear fresh.
   if (!ttl) return { result: await dispatchRecorded(op, force ? { ...rest, fresh: true } : rest), cache: null };
   const key = cache.keyFor(op, rest, { host: rest.host });
-  const r = await cache.get(key, () => dispatch(op, rest), { ttl, fresh: force });
+  let r = await cache.get(key, () => dispatch(op, rest), { ttl, fresh: force });
+  // A cached miss is not an answer: a session started since (seconds ago) would stay "not found" until the cache
+  // turned over, so a lookup that found nothing is read again before it is believed.
+  if (MISS_RELOAD.has(op) && r.meta.hit && (r.value === null || r.value === undefined)) r = await cache.get(key, () => dispatch(op, rest), { ttl, fresh: true });
   return { result: r.value, cache: r.meta };
 }
+// Lookups whose cached "nothing" (null) is loaded again instead of served (dispatchCached).
+const MISS_RELOAD = new Set(['sessions.get']);
 
 Object.assign(local, survey.ops, credentialOps, settingsOps, notifyOps, uploadOps, fileOps, fileWaitOps, openclaw.consoleOps, native.ops, searchOps, docker.ops, askOps, prs.ops, prompts.ops);
 // The mailbox for hosts that take no inbound ssh (core/mailbox.js): the puller on such a host calls these over rpc.

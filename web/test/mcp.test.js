@@ -526,8 +526,9 @@ describe('search tools carry the calling session\'s working directory', () => {
     for (const r of results) assert.notEqual(r.result.isError, true, JSON.stringify(r.result));
     assert.deepEqual(dispatch.calls, [
       { op: 'search.semantic', args: { query: 'drover search index', kinds: ['brain', 'claude'], host: 'box-a', callerCwd: process.cwd(), remote: true } },
-      { op: 'search.fleet', args: { query: 'drover search index', kinds: ['brain'], callerCwd: process.cwd(), remote: true } },
-      { op: 'search.fleet', args: { query: 'q', callerCwd: process.cwd(), remote: true } },
+      // A fleet search over MCP also asks for a bounded answer (compact hits, 240-character snippets) unless told otherwise.
+      { op: 'search.fleet', args: { query: 'drover search index', kinds: ['brain'], maxSnippetChars: 240, compact: true, callerCwd: process.cwd(), remote: true } },
+      { op: 'search.fleet', args: { query: 'q', maxSnippetChars: 240, compact: true, callerCwd: process.cwd(), remote: true } },
     ]);
     const tool = (await s.handleMessage(req(2, 'tools/list'))).result.tools.find((t) => t.name === 'drover_search_fleet');
     assert.ok(tool.inputSchema.properties.kinds.items.enum.includes('brain'));
