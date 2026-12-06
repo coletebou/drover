@@ -1,10 +1,10 @@
 // Service worker: listeners are registered synchronously at top level.
 import { pollOnce, scheduleAlarm, applyStreamedSummary, checkNotifications, ALARM } from './bg/poll.js';
-import { ensureStream, stopStream } from './bg/stream.js';
+import { ensureStream, resetStream } from './bg/stream.js';
 import { registerNotificationHandlers, resetNotificationCursor } from './bg/notifications.js';
 import { registerMenus } from './bg/menus.js';
 import { registerOmnibox } from './bg/omnibox.js';
-import { loadSettings, isConfigured } from './lib/settings.js';
+import { LOCAL, SESSION, loadSettings, isConfigured, connectionChanged } from './lib/settings.js';
 
 registerNotificationHandlers();
 registerMenus();
@@ -36,22 +36,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     pollOnce().then((summary) => sendResponse({ ok: true, summary }), () => sendResponse({ ok: false }));
     return true;
   }
-  if (msg?.type === 'drover:summary') {
-    applyStreamedSummary(msg.summary).then((summary) => sendResponse({ ok: true, summary }), () => sendResponse({ ok: false }));
-    return true;
-  }
   if (msg?.type === 'drover:settings-changed') {
-    (async () => {
-      try {
-        await resetNotificationCursor();
-        await scheduleAlarm();
-        stopStream();
-        const summary = await pollOnce({ fresh: true });
-        ensureStream(streamHandlers);
-        sendResponse({ ok: true, summary });
-      } catch { sendResponse({ ok: false }); }
-    })();
+    tick().then(() => sendResponse({ ok: true }), () => sendResponse({ ok: false }));
     return true;
   }
   return false;
+});
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  const change = changes[LOCAL.SETTINGS];
+  if (area !== 'local' || !change || !connectionChanged(change.oldValue, change.newValue)) return;
+  resetStream();
+  // Start removing server-scoped state before the new poll can return.
+  const cleared = Promise.all([
+    resetNotificationCursor(),
+    chrome.storage.session.remove([SESSION.PANEL_TARGET, SESSION.DRAFT]),
+  ]);
+  const fresh = pollOnce({ fresh: true });
+  Promise.all([cleared, fresh]).then(() => ensureStream(streamHandlers)).catch(() => {});
 });

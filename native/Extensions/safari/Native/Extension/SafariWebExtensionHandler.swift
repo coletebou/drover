@@ -28,6 +28,8 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         Task { await box.run(request, router: router) }
     }
 
+    private static let http = URLSessionHTTP()
+
     private static func makeRouter() -> NativeRouter {
         #if os(macOS)
         let platform = "macOS"
@@ -40,7 +42,7 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
             credentials: credentials,
             // Alerts carry the server they came from, so the Mac app will not send a Reply to a server it switched to.
             notifier: UserNotificationPoster(server: credentials.baseURL()?.absoluteString),
-            http: URLSessionHTTP(),
+            http: http,
             platform: platform,
             version: version)
     }

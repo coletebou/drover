@@ -1,5 +1,6 @@
 // Pure view model for the popup board. No chrome.*, no DOM.
 import { sessionKey } from './summary.js';
+import { safeMessage } from './api.js';
 import { ago, KIND_LABEL } from './text.js';
 
 /**
@@ -39,15 +40,37 @@ export function replyState(prev, event) {
   switch (event?.type) {
     case 'send':
       return cur.phase === 'sending' ? cur : { phase: 'sending', message: 'Sending' };
-    case 'ok':
-      return event.queued ? { phase: 'queued', message: 'Queued: the session is busy' } : { phase: 'sent', message: 'Sent' };
+    case 'ok': {
+      const result = event.result ?? {};
+      const queued = result.queued === true;
+      const busy = result.queuedBehindTurn === true || event.queued === true;
+      const who = safeMessage(result.resolvedTo?.name) ?? safeMessage(result.resolvedTo?.id);
+      const message = queued ? 'Queued for delivery' : busy ? 'Queued: the session is busy' : 'Sent';
+      const warning = safeMessage(result.warning);
+      return {
+        phase: warning ? 'warning' : queued || busy ? 'queued' : 'sent',
+        message: [who ? `${message} to ${who}.` : message, warning].filter(Boolean).join(' '),
+      };
+    }
     case 'fail':
       return { phase: 'error', message: event.message || 'Could not send.' };
     case 'edit':
-      return ['sent', 'queued', 'error'].includes(cur.phase) ? { phase: 'idle', message: '' } : cur;
+      return ['sent', 'queued', 'warning', 'error'].includes(cur.phase) ? { phase: 'idle', message: '' } : cur;
     default:
       return cur;
   }
+}
+
+/** HTTP currently sends routing hints in the error text. Also accept structured hints from newer daemons. */
+export function deliveryError(err) {
+  const base = safeMessage(err?.message) ?? 'Could not send.';
+  const hosts = (Array.isArray(err?.elsewhere) ? err.elsewhere : [])
+    .map((row) => safeMessage(row?.host ?? row?.route)).filter((host) => host && !base.includes(host));
+  return hosts.length ? `${base} Try ${[...new Set(hosts)].join(', ')}.` : base;
+}
+
+export function replyTone(state) {
+  return { error: 'err', sent: 'ok', queued: 'ok', warning: 'warn' }[state.phase] ?? '';
 }
 
 /**

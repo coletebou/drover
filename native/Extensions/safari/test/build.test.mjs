@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import vm from 'node:vm';
+import { startFakeDaemon } from '../../chrome/tools/fake-daemon.mjs';
 import { build } from '../build/build-resources.mjs';
 
 const here = (p) => fileURLToPath(new URL(p, import.meta.url));
@@ -109,4 +111,63 @@ test('out dir guard refuses unsafe paths before deleting anything', () => {
   // A directory named Resources outside tmp is allowed by the guard (not built here).
   const tmp = fs.realpathSync(os.tmpdir());
   assert.throws(() => build({ chromeDir: FIXTURE, outDir: tmp, log: quiet }), /refusing/);
+});
+
+test('real Chrome sources build into a Safari package whose native proxy can read Chat and Prompts', async (t) => {
+  const out = freshOut();
+  t.after(() => fs.rmSync(path.dirname(out), { recursive: true, force: true }));
+  const built = build({ chromeDir: here('../../chrome'), outDir: out, strict: true, log: quiet });
+  assert.equal(built.source, 'Extensions/chrome');
+  const manifest = JSON.parse(read(out, 'manifest.json'));
+  assert.equal(manifest.background.service_worker, 'safari-background.js');
+  assert.equal(manifest.action.default_popup, 'popup.html');
+  assert.equal(manifest.options_ui.page, 'options.html');
+  for (const removed of ['sidePanel', 'offscreen', 'omnibox']) assert.ok(!manifest.permissions.includes(removed));
+  assert.equal(manifest.side_panel, undefined);
+  assert.equal(manifest.omnibox, undefined);
+  for (const [page, entry] of [['popup.html', 'popup.js'], ['options.html', 'options.js'], ['sidepanel.html', 'sidepanel.js']]) {
+    const html = read(out, page);
+    assert.ok(html.indexOf('src="/safari-shim.js"') >= 0);
+    assert.ok(html.indexOf('src="/safari-shim.js"') < html.indexOf(`src="${entry}"`));
+  }
+  for (const name of built.files.filter((name) => name.endsWith('.js'))) {
+    for (const match of read(out, name).matchAll(/(?:from\s+|import\s*\(?\s*)['"](\.[^'"]+\.js)['"]/g)) {
+      assert.ok(fs.existsSync(path.resolve(out, path.dirname(name), match[1])), `${name} imports ${match[1]}`);
+    }
+  }
+  assert.ok(built.files.includes('icons/icon-128.png'));
+  assert.ok(built.files.every((name) => !/^(?:test|tools)\//.test(name)));
+
+  const token = 'synthetic-smoke-token';
+  const daemon = await startFakeDaemon({ token });
+  t.after(() => daemon.close());
+  const store = {};
+  const bridged = [];
+  const ctx = vm.createContext({
+    setTimeout, clearTimeout, URL, URLSearchParams, Response, DOMException,
+    fetch: () => { throw new Error('ordinary fetch is unavailable'); },
+    browser: {
+      storage: { local: { get: async () => ({ ...store }), set: async (o) => { Object.assign(store, o); } } },
+      runtime: { sendNativeMessage: async (_, msg) => {
+        if (msg.type === 'config') return { ok: true, result: { baseURL: daemon.url, token } };
+        bridged.push({ op: msg.op, timeoutMs: msg.timeoutMs });
+        const res = await fetch(`${daemon.url}/api/op/${msg.op}`, {
+          method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+          body: JSON.stringify(msg.args),
+        });
+        return { ok: true, result: { status: res.status, body: await res.text() } };
+      } },
+    },
+  });
+  vm.runInContext(read(out, 'safari-shim.js'), ctx);
+  const { settings } = await ctx.chrome.storage.local.get('settings');
+  assert.equal(settings.seededFromNative, true);
+  assert.equal(ctx.chrome.sidePanel, undefined);
+  const { createClient } = await import(pathToFileURL(path.join(out, 'lib/api.js')));
+  const client = createClient({ ...settings, fetch: ctx.fetch });
+  assert.ok((await client.op('native.board')).strips.length);
+  assert.ok((await client.op('sessions.transcript', { id: 'manager' })).turns.length);
+  assert.ok((await client.op('prompts.list', { who: 'mine' }, { timeoutMs: 30_000 })).prompts.length);
+  assert.deepEqual(bridged.map(({ op }) => op), ['native.board', 'sessions.transcript', 'prompts.list']);
+  assert.equal(bridged.at(-1).timeoutMs, 30_000);
 });

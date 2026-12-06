@@ -17,18 +17,27 @@ export function openSessionPanel(ctx, target, text) {
     try { opened = chrome.sidePanel.open(ctx.tabId != null ? { tabId: ctx.tabId } : { windowId: ctx.windowId }); } catch { opened = null; }
   }
   const t = { host: target.host || 'local', id: target.id, name: target.name ?? '', engine: target.engine ?? '' };
-  const writes = { [SESSION.PANEL_TARGET]: t };
+  const writes = { [SESSION.PANEL_TARGET]: t, [SESSION.PANEL_MODE]: 'chat' };
   if (typeof text === 'string' && text) writes[SESSION.DRAFT] = { ...t, text, at: Date.now() };
   const stored = chrome.storage.session.set(writes);
-  const fallback = () => openPanelWindow(t);
+  const fallback = () => openPanelWindow(t, 'chat');
   if (!opened) return stored.then(fallback);
   return Promise.all([opened, stored]).then(() => undefined, fallback);
 }
 
 /** The side panel page as a popup window (query carries the target; the draft stays in storage). */
-export function openPanelWindow(target) {
-  const q = new URLSearchParams({ host: target.host || 'local', id: target.id, name: target.name ?? '', engine: target.engine ?? '' });
+export async function openPanelWindow(target = null, mode = 'chat') {
+  const q = new URLSearchParams({ mode });
+  if (target?.id) {
+    q.set('host', target.host || 'local');
+    q.set('id', target.id);
+    q.set('name', target.name ?? '');
+    q.set('engine', target.engine ?? '');
+  }
   const url = chrome.runtime.getURL(`sidepanel.html?${q}`);
-  if (chrome.windows?.create) return chrome.windows.create({ url, type: 'popup', width: 440, height: 680 });
+  if (chrome.windows?.create) {
+    try { return await chrome.windows.create({ url, type: 'popup', width: 440, height: 680 }); }
+    catch { /* Safari on iOS can open a tab when it cannot create a window. */ }
+  }
   return chrome.tabs.create({ url });
 }

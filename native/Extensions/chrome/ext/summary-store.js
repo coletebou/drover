@@ -20,15 +20,7 @@ export async function requestRefresh() {
   try { const r = await chrome.runtime.sendMessage({ type: 'drover:refresh' }); return r?.summary ?? null; } catch { return null; }
 }
 
-/**
- * Hand a native.summary result that arrived on a page's stream to the service worker, which stores it and sets the
- * badge as a poll would: the board stays current without another fetch.
- */
-export async function pushSummary(raw) {
-  try { await chrome.runtime.sendMessage({ type: 'drover:summary', summary: raw }); } catch { /* worker asleep: the next poll catches up */ }
-}
-
-/** Tell the service worker that settings changed (reschedule, reset notification cursor, poll). */
+/** Tell the service worker that settings changed (reschedule and poll). */
 export async function notifySettingsChanged() {
   try { await chrome.runtime.sendMessage({ type: 'drover:settings-changed' }); } catch { /* worker asleep: the next alarm picks it up */ }
 }

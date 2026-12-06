@@ -11,15 +11,20 @@ let conn = null;
 let starting = null;
 let legacy = false;
 let alertTimer = null;
+let generation = 0;
+let rejected = false;
 
 /**
- * @param {{ onSummary: (raw: any) => Promise<any>, onAlerts: () => Promise<any>, onLegacy: () => Promise<any> }} handlers
+ * @param {{ onSummary: (raw: any) => Promise<any>, onAlerts: () => Promise<any> }} handlers
  */
 export function ensureStream(handlers) {
+  if (rejected) return Promise.resolve();
   if (conn || starting) return starting ?? Promise.resolve();
+  const mine = generation;
   starting = (async () => {
     try {
       const { client } = await getClient();
+      if (mine !== generation) return;
       conn = connectStream({
         request: client.streamRequest({ topics: BG_TOPICS }),
         fetch: globalThis.fetch.bind(globalThis),
@@ -35,19 +40,27 @@ export function ensureStream(handlers) {
         },
         onState: (state) => {
           // A rejected token or origin: stop until the settings change (the alarm keeps polling).
-          if (state === 'error') stopStream();
+          if (state === 'error') { rejected = true; stopStream(); }
         },
       });
-    } catch { conn = null; /* not configured or no access: polling only */ }
-    finally { starting = null; }
+    } catch { /* not configured or no access: polling only */ }
+    finally { if (mine === generation) starting = null; }
   })();
   return starting;
 }
 
 export function stopStream() {
+  generation++;
+  starting = null;
+  legacy = false;
   try { conn?.close(); } catch { /* ignore */ }
   conn = null;
   clearTimeout(alertTimer);
+}
+
+export function resetStream() {
+  stopStream();
+  rejected = false;
 }
 
 export const streamOpen = () => conn !== null;

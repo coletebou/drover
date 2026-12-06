@@ -24,3 +24,5 @@ input.mono { font-family: var(--mono); font-size: var(--fs-1); }
 .or { display: flex; align-items: center; gap: 10px; margin: 20px 0 4px; color: var(--ink-3); font-size: var(--fs-1); }
 .or::before, .or::after { content: ''; flex: 1; border-top: 1px solid var(--line); }
 [hidden] { display: none !important; }
+
+#server-fields { border: 0; padding: 0; margin: 0; min-width: 0; }

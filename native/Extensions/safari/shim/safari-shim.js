@@ -14,7 +14,7 @@
   const DEFAULTS = {
     proxyApi: true,
     storage: { key: 'settings', baseUrlField: 'baseUrl', tokenField: 'token', actorField: 'actor', actor: 'safari', chromeActor: 'chrome' },
-    notificationIdPattern: '^drover\\|(?<host>[^|]*)\\|(?<session>[^|]*)\\|[^|]*$',
+    notificationIdPattern: '^drover\\|(?<host>[^|]*)\\|(?<session>[^|]*)\\|(?<item>[^|]*)$',
   };
   const cfg = {
     proxyApi: CFG?.proxyApi ?? DEFAULTS.proxyApi,
@@ -36,8 +36,7 @@
   const unavailable = () => ({ ok: false, error: 'native-unavailable' });
   // The handler ran (or may have) but its answer was lost or unusable: not proof that nothing happened.
   const ambiguous = () => ({ ok: false, error: 'native-no-answer' });
-  // The native op proxy gives the daemon 20 s, so wait longer than that before giving up on it.
-  const NATIVE_OP_TIMEOUT_MS = 25000;
+  const MAX_OP_TIMEOUT_MS = 60000;
 
   /**
    * Send one message to the Swift handler. Always resolves to { ok, result?, error? }.
@@ -68,7 +67,8 @@
   }
 
   // Native config (set once the config call returns). Holds the token: keep it in here only.
-  let nativeCfg = null; // { baseURL, token, origin } when both exist
+  let nativeCfg = null; // { token, origin } when both exist
+  let retiredOrigin = null;
   const proxyReady = () => cfg.proxyApi && nativeCfg !== null;
   const originOf = (u) => { try { return new URL(u).origin; } catch { return null; } };
 
@@ -106,6 +106,8 @@
   const decodePart = (v) => { if (!v) return null; try { return decodeURIComponent(v) || null; } catch { return null; } };
   const idPattern = (() => { try { return new RegExp(cfg.notificationIdPattern); } catch { return null; } })();
 
+  const notificationId = (id) => decodePart(idPattern?.exec(id)?.groups?.item) ?? id;
+
   function makeNotifications() {
     return {
       // create(id?, options, cb?). Ids look like drover|<host>|<session>|<item>.
@@ -117,17 +119,21 @@
         const groups = idPattern?.exec(id)?.groups ?? {};
         const p = native({
           type: 'notify',
-          id,
+          id: notificationId(id),
           title: options.title,
           body: options.message,
           sessionId: decodePart(groups.session),
           host: decodePart(groups.host),
           kind: null, // Chrome's options carry no kind (contextMessage is the host)
-        }).then(() => id);
+        }).then((r) => {
+          if (!r.ok) throw new Error(r.error === 'notAuthorized'
+            ? 'Allow Drover notifications in System Settings.' : 'Drover could not post a notification.');
+          return id;
+        });
         return withCallback(p, cb);
       },
       clear(id, cb) {
-        return withCallback(native({ type: 'clearNotification', id }).then(() => true), cb);
+        return withCallback(native({ type: 'clearNotification', id: notificationId(id) }).then(() => true), cb);
       },
       getAll: (cb) => withCallback(Promise.resolve({}), cb),
       getPermissionLevel: (cb) => withCallback(Promise.resolve('granted'), cb),
@@ -180,36 +186,54 @@
   // copied Chrome code finds them where it expects them. Resolves when done; never rejects.
   async function seed() {
     const r = await native({ type: 'config' });
-    const res = r.ok ? r.result : null;
-    const origin = res && typeof res.baseURL === 'string' && res.baseURL && typeof res.token === 'string' && res.token ? originOf(res.baseURL) : null;
-    if (!origin) { nativeCfg = null; return; } // nothing shared (any more): no proxying, storage left alone
-    nativeCfg = { baseURL: res.baseURL, token: res.token, origin };
+    if (!r.ok) return; // A transport failure is not a sign-out.
+    const res = r.result;
+    if (!res || !('baseURL' in res) || !('token' in res)) return;
+    const origin = typeof res.baseURL === 'string' && res.token ? originOf(res.baseURL) : null;
+    if (nativeCfg && nativeCfg.origin !== origin) retiredOrigin = nativeCfg.origin;
+    nativeCfg = origin ? { token: res.token, origin } : null;
 
     const s = cfg.storage;
     const area = api.storage?.local;
     if (!area || !rawLocalGet) return;
-    const keys = s.key ? [s.key] : [s.baseUrlField, s.tokenField, s.actorField];
+    const keys = s.key ? [s.key] : [s.baseUrlField, s.tokenField, s.actorField, 'seededFromNative'];
     const got = (await rawLocalGet(keys)) || {};
-    const cur = s.key ? (got[s.key] && typeof got[s.key] === 'object' ? got[s.key] : {}) : got;
-
-    const next = { ...cur };
-    next[s.baseUrlField] = res.baseURL;
-    next[s.tokenField] = res.token;
+    const cur = s.key ? (got[s.key] ?? {}) : got;
+    if (!origin) {
+      if (cur.seededFromNative) {
+        retiredOrigin = originOf(cur[s.baseUrlField]);
+        const next = { ...cur, [s.tokenField]: '', seededFromNative: false };
+        await area.set(s.key ? { [s.key]: next } : next);
+      }
+      return;
+    }
+    const next = { ...cur, [s.baseUrlField]: res.baseURL, [s.tokenField]: res.token, seededFromNative: true };
     if (typeof cur[s.actorField] !== 'string' || !cur[s.actorField] || cur[s.actorField] === s.chromeActor) {
       next[s.actorField] = s.actor;
     }
-    const changed = [s.baseUrlField, s.tokenField, s.actorField].some((f) => next[f] !== cur[f]);
-    if (!changed) return;
-    await area.set(s.key ? { [s.key]: next } : { [s.baseUrlField]: next[s.baseUrlField], [s.tokenField]: next[s.tokenField], [s.actorField]: next[s.actorField] });
+    if (['seededFromNative', s.baseUrlField, s.tokenField, s.actorField].some((f) => next[f] !== cur[f])) {
+      await area.set(s.key ? { [s.key]: next } : next);
+    }
   }
-  // Keep the original storage.local.get for the seed, then make every other reader wait for the
-  // seed, so Chrome code reading settings on first run sees the Keychain values, not empty ones.
-  // Listener registration stays synchronous; only the reads wait (at most the native timeout).
+
+  // Recheck on settings reads so a running page or background worker notices host app sign-out.
   const localArea = api.storage?.local;
   const rawLocalGet = typeof localArea?.get === 'function' ? localArea.get.bind(localArea) : null;
-  const ready = seed().catch(() => {});
+  let seeding;
+  let lastSeed = -Infinity;
+  function refreshConfig() {
+    if (!seeding) seeding = seed().catch(() => {}).finally(() => { seeding = null; lastSeed = Date.now(); });
+    return seeding;
+  }
+  const ready = refreshConfig();
   if (rawLocalGet) {
-    const gatedGet = (keys, cb) => withCallback(ready.then(() => rawLocalGet(keys)), cb);
+    const gatedGet = (keys, cb) => withCallback((async () => {
+      if (keys == null || (Array.isArray(keys) ? keys : [keys]).includes(cfg.storage.key ?? cfg.storage.tokenField)) {
+        if (Date.now() - lastSeed >= 5000) await refreshConfig();
+      }
+      await ready;
+      return rawLocalGet(keys);
+    })(), cb);
     for (const area of new Set(spaces.map((ns) => ns.storage?.local).filter(Boolean))) put(area, 'get', gatedGet);
   }
 
@@ -268,15 +292,18 @@
   }
 
   // Failures where the native side certainly sent nothing to the daemon: safe to use the network.
-  const NOT_SENT = new Set(['native-unavailable', 'notConfigured', 'badRequest']);
+  const NOT_SENT = new Set(['native-unavailable', 'badRequest']);
   // Read-only ops (Chrome posts every op) may also use the network after an ambiguous failure.
   const READ_OPS = new Set(['fleet.summary', 'native.summary', 'native.notifications', 'native.board', 'sessions.list',
     'sessions.get', 'sessions.transcript', 'sessions.lastReply', 'openclaw.threads', 'openclaw.status', 'openclaw.feed',
-    'tmux.capture', 'host.list', 'events.state', 'events.tail']);
+    'tmux.capture', 'tmux.windows', 'tmux.captureMany', 'host.list', 'events.state', 'events.tail',
+    'prompts.list', 'prompts.status', 'features.list', 'features.get', 'hermes.status']);
+  const ROUTES = { '/api/approvals': 'GET', '/api/approvals/answer': 'POST' };
 
   if (cfg.proxyApi && typeof g.fetch === 'function') {
     const realFetch = g.fetch;
     const passthrough = (input, init) => realFetch.call(g, input, init);
+    const rejectedConnection = () => new Response('{"ok":false}', { status: 401 });
 
     g.fetch = async function droverSafariFetch(input, init) {
       let url;
@@ -287,10 +314,23 @@
       }
       const method = String(init?.method ?? input?.method ?? 'GET').toUpperCase();
       // Cheap check first so unrelated requests (including /api/stream) never wait for config.
-      if (!url.pathname.startsWith(OP_PREFIX) || (method !== 'GET' && method !== 'POST')) return passthrough(input, init);
+      const isOp = url.pathname.startsWith(OP_PREFIX) && (method === 'GET' || method === 'POST');
+      const route = ROUTES[url.pathname] === method ? url.pathname : null;
+      if (!isOp && !route) return passthrough(input, init);
 
       await ready;
-      if (!proxyReady() || url.origin !== nativeCfg.origin) return passthrough(input, init);
+      if (!proxyReady() || url.origin !== nativeCfg.origin) {
+        if (url.origin === retiredOrigin && rawLocalGet) {
+          const s = cfg.storage;
+          const got = await rawLocalGet(s.key ?? [s.baseUrlField, s.tokenField]);
+          const current = s.key ? got?.[s.key] : got;
+          const token = current?.[s.tokenField];
+          if (!token || originOf(current[s.baseUrlField]) !== url.origin || token !== bearerOf(input, init)) {
+            return rejectedConnection();
+          }
+        }
+        return passthrough(input, init);
+      }
       // A different token (e.g. the options page testing a newly typed one) must really be tested: the
       // native side then uses it instead of the stored one for this request only. Still no host permission.
       const bearer = bearerOf(input, init);
@@ -299,7 +339,7 @@
       let op;
       let args;
       try {
-        op = decodeURIComponent(url.pathname.slice(OP_PREFIX.length));
+        if (isOp) op = decodeURIComponent(url.pathname.slice(OP_PREFIX.length));
         if (method === 'GET') {
           args = Object.fromEntries(url.searchParams);
         } else {
@@ -317,10 +357,23 @@
       const signal = init?.signal ?? input?.signal;
       if (signal?.aborted) throw abortError();
       // `origin` lets the native side refuse when the shared server changed since this page loaded.
-      const call = native({ type: 'op', op, method, args, origin: nativeCfg.origin, ...(typedToken ? { token: typedToken } : {}) }, NATIVE_OP_TIMEOUT_MS);
-      const r = signal
-        ? await Promise.race([call, new Promise((resolve) => signal.addEventListener('abort', () => resolve(null), { once: true }))])
-        : await call;
+      const requested = init?.droverTimeoutMs;
+      const timeoutMs = Number.isFinite(requested) && requested > 0 ? Math.min(MAX_OP_TIMEOUT_MS, requested) : undefined;
+      const message = route ? { type: 'request', route } : { type: 'op', op };
+      const call = native({ ...message, method, args, origin: nativeCfg.origin,
+        ...(typedToken ? { token: typedToken } : {}), ...(timeoutMs ? { timeoutMs } : {}) }, (timeoutMs ?? 20000) + 5000);
+      let abort;
+      let r;
+      try {
+        r = signal
+          ? await Promise.race([call, new Promise((resolve) => {
+            abort = () => resolve(null);
+            signal.addEventListener('abort', abort, { once: true });
+          })])
+          : await call;
+      } finally {
+        if (abort) signal.removeEventListener('abort', abort);
+      }
       if (r === null || signal?.aborted) throw abortError();
 
       const res = r.ok ? r.result : null;
@@ -330,11 +383,11 @@
           return new Response(nullBody ? null : res.body, { status: res.status, headers: { 'content-type': 'application/json' } });
         } catch { /* bad status for Response: treated as a network failure below */ }
       }
-      if (!r.ok && (NOT_SENT.has(r.error) || READ_OPS.has(op))) {
-        // notConfigured also covers "the shared server changed": refresh, then let the page's own request go out.
-        if (r.error === 'notConfigured') seed().catch(() => {});
-        return passthrough(input, init);
+      if (!r.ok && r.error === 'notConfigured') {
+        await refreshConfig();
+        return rejectedConnection();
       }
+      if (!r.ok && (NOT_SENT.has(r.error) || READ_OPS.has(op) || method === 'GET')) return passthrough(input, init);
       // A mutation may have reached the daemon (timeout, lost answer, network error): never replay it.
       throw new TypeError('Failed to fetch');
     };

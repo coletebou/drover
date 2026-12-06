@@ -8,17 +8,47 @@
 
 // Waiting items may also carry the dialog answer fields (answer, dialog, hash, keys: lib/answer.js).
 import { dialogFields } from './answer.js';
+import { normalizeApproval } from './approval.js';
 
 // waiting[].kind is decision|question (a finished session is idle); notifications add more kinds.
 export const KINDS = Object.freeze(['decision', 'question']);
 // grok: the owner's Grok bots (grok:<name>), which the daemon lists as sessions on the host that runs the bot gateway.
 // hermes: Hermes Agent sessions, on a host with ~/.hermes.
 // antigravity: Antigravity CLI sessions, on a host with agy's app data dir.
-export const ENGINES = Object.freeze(['claude', 'codex', 'headless', 'openclaw', 'grok', 'hermes', 'antigravity']);
+export const ENGINES = Object.freeze(['claude', 'codex', 'headless', 'openclaw', 'grok', 'hermes', 'antigravity', 'cursor']);
 
 const str = (v, max = 400) => (typeof v === 'string' ? v.slice(0, max) : v == null ? '' : String(v).slice(0, max));
 const count = (v) => (Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0);
 const time = (v) => (typeof v === 'string' && !Number.isNaN(Date.parse(v)) ? v : typeof v === 'number' && Number.isFinite(v) ? new Date(v).toISOString() : null);
+
+const ENGINE_LABELS = {
+  claude: 'Claude', codex: 'Codex', headless: 'Headless', openclaw: 'OpenClaw',
+  grok: 'Grok', hermes: 'Hermes', antigravity: 'AGY', cursor: 'Cursor',
+};
+export const engineLabel = (engine) => ENGINE_LABELS[engine] ?? engine ?? '';
+
+function sessionFlags(raw) {
+  const approval = raw.answer === 'approval' ? normalizeApproval(raw.approval) : null;
+  return {
+    ...(raw.reported === true ? { reported: true } : {}),
+    ...(count(raw.unread) ? { unread: count(raw.unread) } : {}),
+    ...(approval ? { answer: 'approval', approval } : {}),
+    ...(count(raw.moreApprovals) ? { moreApprovals: count(raw.moreApprovals) } : {}),
+    ...(raw.statusStale === true ? { statusStale: true } : {}),
+    ...(raw.statusReconciled && typeof raw.statusReconciled === 'object'
+      ? { statusReconciled: { from: str(raw.statusReconciled.from), why: str(raw.statusReconciled.why) } } : {}),
+    ...(raw.headless === true ? { headless: true } : {}),
+  };
+}
+
+export const workingStrip = (strip) => strip?.lane === 'work';
+
+export function followableClaude(target, strip, transcript, live) {
+  // Headless Claude launches can have ordinary UUIDs and the same engine label as interactive sessions.
+  return Boolean(live && target?.host === 'local' && transcript?.engine === 'claude'
+    && !transcript.headless && !strip?.headless && strip?.entrypoint !== 'sdk-cli'
+    && (strip?.kind !== 'window' || strip.id !== strip.tmux));
+}
 
 /**
  * @typedef {{ id: string, name: string, host: string, engine: string, headline: string, state: 'waiting'|'working', kind: string|null, since: string|null }} BoardSession
@@ -53,6 +83,7 @@ function session(raw, state) {
     state,
     kind: state === 'waiting' ? (KINDS.includes(raw.kind) ? raw.kind : 'question') : null,
     since: state === 'waiting' ? time(raw.since) : null,
+    ...sessionFlags(raw),
   };
   return state === 'waiting' ? { ...s, ...dialogFields(raw) } : s;
 }
@@ -107,8 +138,10 @@ export function normalizeBoard(raw) {
       since: time(x.since),
       headline: str(x.headline, 140),
       kind: x.kind === 'window' ? 'window' : 'session',
+      ...(x.entrypoint ? { entrypoint: str(x.entrypoint, 40) } : {}),
       finished: x.finished && typeof x.finished === 'object' ? { text: str(x.finished.text, 400), ts: time(x.finished.ts) } : null,
       ...dialogFields(x),
+      ...sessionFlags(x),
     };
   }).filter(Boolean);
   const m = r.manager && typeof r.manager === 'object' ? r.manager : null;

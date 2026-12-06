@@ -66,27 +66,44 @@ export function createClient({ baseUrl, token, fetch: fetchImpl = globalThis.fet
    */
   async function op(name, args = {}, o = {}) {
     if (!/^[a-zA-Z.]+$/.test(name)) throw new ApiError(ErrorKind.BAD_RESPONSE, `Bad op name.`, { op: name });
+    return jsonRequest(`/api/op/${name}`, { body: args ?? {}, ...o, label: name });
+  }
+
+  async function jsonRequest(path, { body, signal, timeoutMs: deadline = timeoutMs, label } = {}) {
     const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), o.timeoutMs ?? timeoutMs);
+    const timer = setTimeout(() => ctrl.abort(), deadline);
     const onAbort = () => ctrl.abort();
-    o.signal?.addEventListener('abort', onAbort, { once: true });
-    let res;
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener('abort', onAbort, { once: true });
     try {
-      res = await fetchImpl(`${origin}/api/op/${name}`, {
-        method: 'POST',
-        headers: { authorization: auth, 'content-type': 'application/json' },
-        body: JSON.stringify(args ?? {}),
-        signal: ctrl.signal,
-        credentials: 'omit',
-        cache: 'no-store',
-      });
-    } catch (e) {
-      throw new ApiError(ErrorKind.UNREACHABLE, ctrl.signal.aborted && !o.signal?.aborted ? `${origin} did not answer in time.` : `Cannot reach ${origin}.`, { op: name });
+      let res;
+      try {
+        res = await fetchImpl(`${origin}${path}`, {
+          method: body === undefined ? 'GET' : 'POST',
+          headers: { authorization: auth, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+          signal: ctrl.signal,
+          credentials: 'omit',
+          cache: 'no-store',
+          droverTimeoutMs: deadline, // consumed by Safari's native fetch proxy
+        });
+      } catch {
+        throw new ApiError(ErrorKind.UNREACHABLE, ctrl.signal.aborted && !signal?.aborted ? `${origin} did not answer in time.` : `Cannot reach ${origin}.`, { op: label });
+      }
+      return await parseEnvelope(res, label);
     } finally {
-      clearTimeout(t);
-      o.signal?.removeEventListener('abort', onAbort);
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
     }
-    return parseEnvelope(res, name);
+  }
+
+  async function readApproval(id) {
+    const result = await jsonRequest(`/api/approvals?${new URLSearchParams({ id })}`, { label: 'approvals.get' });
+    return result?.items?.find((item) => item?.id === id) ?? null;
+  }
+
+  function answerApproval(id, choice, via) {
+    return jsonRequest('/api/approvals/answer', { body: { id, choice, via }, label: 'approvals.answer' });
   }
 
   /**
@@ -115,7 +132,7 @@ export function createClient({ baseUrl, token, fetch: fetchImpl = globalThis.fet
     } catch { return false; }
   }
 
-  return { origin, op, streamRequest, follow };
+  return { origin, op, streamRequest, follow, readApproval, answerApproval };
 }
 
 async function parseEnvelope(res, op) {
@@ -135,5 +152,6 @@ async function parseEnvelope(res, op) {
 /** Server error strings are shown in the UI: cap their length and drop anything token-like. */
 export function safeMessage(s) {
   if (typeof s !== 'string' || !s.trim()) return null;
-  return s.replace(/[A-Za-z0-9_-]{32,}/g, '[redacted]').slice(0, 200);
+  return s.replace(/[A-Za-z0-9_-]{32,}/g, (word) =>
+    /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(word) ? word : '[redacted]').slice(0, 450);
 }

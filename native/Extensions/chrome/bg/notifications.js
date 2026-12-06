@@ -7,34 +7,52 @@ import { getClient } from '../ext/client.js';
 import { openPanelWindow } from '../ext/panel.js';
 
 const OVERFLOW_ID = 'drover|overflow';
+let generation = 0;
+
+// The containing Apple app owns notifications for its shared connection.
+export const notificationsEnabled = (settings) => settings.notify.enabled && !settings.seededFromNative;
 
 export async function pollNotifications(client, settings) {
+  if (!notificationsEnabled(settings)) return null;
+  const mine = generation;
   const got = await chrome.storage.session.get([SESSION.NOTIF_CURSOR, SESSION.NOTIF_SEEN]);
   const cursor = typeof got[SESSION.NOTIF_CURSOR] === 'string' ? got[SESSION.NOTIF_CURSOR] : null;
   const seen = Array.isArray(got[SESSION.NOTIF_SEEN]) ? got[SESSION.NOTIF_SEEN] : [];
   const response = await client.op('native.notifications', cursor ? { since: cursor, limit: 50 } : { limit: 50 });
+  if (mine !== generation) return null;
   const plan = planNotifications({ cursor, seen, response, settings: settings.notify });
   const writes = { [SESSION.NOTIF_SEEN]: plan.seen };
   if (plan.cursor != null) writes[SESSION.NOTIF_CURSOR] = plan.cursor;
   await chrome.storage.session.set(writes);
-  if (!chrome.notifications?.create) return plan;
+  if (mine !== generation || !chrome.notifications?.create) return plan;
   const iconUrl = chrome.runtime.getURL('icons/icon-128.png');
   const dialogs = {};
+  const alerts = [];
   for (const item of plan.show) {
     const nid = encodeNotificationId({ host: item.host, sessionId: item.sessionId, id: item.id });
     // Bound to the daemon that raised it, so a press after a server change is refused, not sent to the new one.
     const d = rememberDialog(item, client.origin);
     if (d) dialogs[nid] = d;
-    chrome.notifications.create(nid, notificationOptions(item, { iconUrl }));
+    alerts.push([nid, notificationOptions(item, { iconUrl })]);
   }
-  if (Object.keys(dialogs).length) await rememberDialogs(dialogs);
-  if (plan.overflow > 0) chrome.notifications.create(OVERFLOW_ID, overflowOptions(plan.overflow, { iconUrl }));
+  if (Object.keys(dialogs).length) await rememberDialogs(dialogs, mine);
+  if (plan.overflow > 0) alerts.push([OVERFLOW_ID, overflowOptions(plan.overflow, { iconUrl })]);
+  if (mine !== generation || !alerts.length) return plan;
+  try {
+    await Promise.all(alerts.map(([id, options]) => chrome.notifications.create(id, options)));
+    if (mine === generation) await chrome.storage.session.remove(SESSION.NOTIF_ERROR);
+  } catch (err) {
+    if (mine === generation && globalThis.__droverSafari) {
+      await chrome.storage.session.set({ [SESSION.NOTIF_ERROR]: err.message });
+    }
+  }
   return plan;
 }
 
 /** What each dialog alert's buttons answer, kept across service worker restarts (capped, newest kept). */
-async function rememberDialogs(add) {
+async function rememberDialogs(add, mine) {
   const got = (await chrome.storage.session.get(SESSION.NOTIF_DIALOGS))[SESSION.NOTIF_DIALOGS] ?? {};
+  if (mine !== generation) return;
   const all = Object.entries({ ...got, ...add }).sort((a, b) => (a[1]?.at ?? 0) - (b[1]?.at ?? 0)).slice(-50);
   await chrome.storage.session.set({ [SESSION.NOTIF_DIALOGS]: Object.fromEntries(all) });
 }
@@ -46,12 +64,13 @@ async function dialogFor(nid) {
 
 function toast(message) {
   try {
-    chrome.notifications.create(`drover|answer|${Date.now()}`, { type: 'basic', iconUrl: chrome.runtime.getURL('icons/icon-128.png'), title: 'Drover', message: String(message).slice(0, 300) });
+    Promise.resolve(chrome.notifications.create(`drover|answer|${Date.now()}`, { type: 'basic', iconUrl: chrome.runtime.getURL('icons/icon-128.png'), title: 'Drover', message: String(message).slice(0, 300) })).catch(() => {});
   } catch { /* ignore */ }
 }
 
 export function resetNotificationCursor() {
-  return chrome.storage.session.remove(SESSION.NOTIF_CURSOR);
+  generation++;
+  return chrome.storage.session.remove([SESSION.NOTIF_CURSOR, SESSION.NOTIF_SEEN, SESSION.NOTIF_DIALOGS, SESSION.NOTIF_ERROR]);
 }
 
 async function openInWeb(target) {

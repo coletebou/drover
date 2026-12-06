@@ -15,6 +15,7 @@ export const SESSION = Object.freeze({
   DRAFT: 'draft',              // { host, id, name, text, at }: context menu hand-off to the side panel
   PANEL_TARGET: 'panelTarget', // { host, id, name, engine }: the session the side panel shows
   PANEL_MODE: 'panelMode',     // 'chat' | 'prompts': which section the side panel shows
+  NOTIF_ERROR: 'notifError',   // last native delivery error, if any
   NOTIF_DIALOGS: 'notifDialogs', // { [notificationId]: { id, host, hash, keys, at } }: what a dialog alert's buttons answer
 });
 
@@ -41,6 +42,7 @@ export function normalizeSettings(raw) {
     baseUrl: typeof r.baseUrl === 'string' ? r.baseUrl.trim() : '',
     token: typeof r.token === 'string' ? r.token.trim() : '',
     actor,
+    ...(r.seededFromNative === true ? { seededFromNative: true } : {}),
     pollMinutes: POLL_MINUTES.includes(r.pollMinutes) ? r.pollMinutes : DEFAULTS.pollMinutes,
     notify: {
       enabled: bool(n.enabled, DEFAULTS.notify.enabled),
@@ -85,4 +87,11 @@ export function saveSettings(area, patch) {
 /** Settings safe to hand to UI code that only needs to know whether a token exists. */
 export function redacted(s) {
   return { ...s, token: s.token ? '[redacted]' : '' };
+}
+
+/** A server or credential change invalidates every session-derived view. */
+export function connectionChanged(oldValue, newValue) {
+  const old = normalizeSettings(oldValue);
+  const next = normalizeSettings(newValue);
+  return old.baseUrl !== next.baseUrl || old.token !== next.token;
 }

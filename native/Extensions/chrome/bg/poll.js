@@ -2,9 +2,9 @@
 import { SESSION, loadSettings, isConfigured } from '../lib/settings.js';
 import { normalizeSummary } from '../lib/summary.js';
 import { badgeFor } from '../lib/badge.js';
-import { getClient, errorInfo } from '../ext/client.js';
+import { getClient, errorInfo, needsOptions } from '../ext/client.js';
 import { refreshMenus } from './menus.js';
-import { pollNotifications } from './notifications.js';
+import { pollNotifications, notificationsEnabled } from './notifications.js';
 
 export const ALARM = 'drover-poll';
 
@@ -18,60 +18,78 @@ async function applyBadge(entry, configured) {
   } catch { /* badge is best effort */ }
 }
 
-async function run() {
-  const settings = await loadSettings(chrome.storage.local);
-  const configured = isConfigured(settings);
-  const prev = (await chrome.storage.session.get(SESSION.SUMMARY))[SESSION.SUMMARY];
-  let entry;
-  let fetched = false;
-  let client = null;
-  try {
-    ({ client } = await getClient());
-    const raw = await client.op('native.summary');
-    entry = { at: Date.now(), data: normalizeSummary(raw), error: null };
-    fetched = true;
-  } catch (err) {
-    entry = { at: Date.now(), data: prev?.data ?? null, error: errorInfo(err) };
-  }
-  await chrome.storage.session.set({ [SESSION.SUMMARY]: entry });
-  await applyBadge(entry, configured);
-  try { await refreshMenus(entry.data); } catch { /* a menu failure never breaks polling */ }
-  if (fetched && settings.notify.enabled) {
-    try { await pollNotifications(client, settings); } catch { /* older daemon (unknown op) or transient error */ }
-  }
-  return entry;
+let generation = 0;
+let writing = Promise.resolve();
+let inFlight = null;
+
+function publish(mine, configured, update) {
+  const write = writing.then(async () => {
+    if (mine !== generation) return null;
+    const prev = (await chrome.storage.session.get(SESSION.SUMMARY))[SESSION.SUMMARY];
+    if (mine !== generation) return null;
+    const entry = update(prev);
+    if (!entry || entry === prev) return prev ?? null;
+    await chrome.storage.session.set({ [SESSION.SUMMARY]: entry });
+    await applyBadge(entry, configured);
+    try { await refreshMenus(entry.data); } catch { /* a menu failure never breaks polling */ }
+    return entry;
+  });
+  writing = write.catch(() => {});
+  return write;
 }
 
-/**
- * A summary a page received on its stream (topics summary): stored and shown like a fetched one, no request.
- * Only while the settings are complete; never replaces a newer entry.
- */
-export async function applyStreamedSummary(raw) {
+const summaryEntry = (data, error = null) => ({ at: Date.now(), data, error });
+
+async function run(mine) {
   const settings = await loadSettings(chrome.storage.local);
   const configured = isConfigured(settings);
-  if (!configured || !raw || typeof raw !== 'object') return null;
-  const entry = { at: Date.now(), data: normalizeSummary(raw), error: null };
-  await chrome.storage.session.set({ [SESSION.SUMMARY]: entry });
-  await applyBadge(entry, configured);
-  try { await refreshMenus(entry.data); } catch { /* best effort */ }
-  return entry;
+  try {
+    const { client } = await getClient(settings);
+    const raw = await client.op('native.summary');
+    const entry = await storeSummary(mine, raw);
+    if (mine === generation && notificationsEnabled(settings)) {
+      try { await pollNotifications(client, settings); } catch { /* older daemon or transient network error */ }
+    }
+    return entry;
+  } catch (err) {
+    return publish(mine, configured, (prev) =>
+      summaryEntry(configured && !needsOptions(err) ? prev?.data ?? null : null, errorInfo(err)));
+  }
+}
+
+function storeSummary(mine, raw) {
+  const data = normalizeSummary(raw);
+  return publish(mine, true, (prev) => {
+    const current = prev?.data?.generatedAt;
+    if (current && data.generatedAt && Date.parse(current) > Date.parse(data.generatedAt)) return prev;
+    return summaryEntry(data);
+  });
+}
+
+/** A summary from the worker's current stream. */
+export async function applyStreamedSummary(raw) {
+  const mine = generation;
+  const settings = await loadSettings(chrome.storage.local);
+  if (!isConfigured(settings) || !raw || typeof raw !== 'object') return null;
+  return storeSummary(mine, raw);
 }
 
 /** The alert feed now (an alerts event arrived on the worker's stream), as a poll tick would check it. */
 export async function checkNotifications() {
+  const mine = generation;
   const settings = await loadSettings(chrome.storage.local);
-  if (!isConfigured(settings) || !settings.notify.enabled) return null;
-  const { client } = await getClient();
-  return pollNotifications(client, settings);
+  if (!isConfigured(settings) || !notificationsEnabled(settings)) return null;
+  const { client } = await getClient(settings);
+  return mine === generation ? pollNotifications(client, settings) : null;
 }
 
-let inFlight = null;
-
-/** One poll at a time. `fresh` (after a settings change) never reuses a poll that started with the old settings. */
+/** Start the new connection with an empty view, even if an old poll is still awaiting the network. */
 export function pollOnce({ fresh = false } = {}) {
   if (inFlight && !fresh) return inFlight;
-  const start = () => run().finally(() => { if (inFlight === p) inFlight = null; });
-  const p = inFlight ? inFlight.then(start, start) : start();
+  const mine = fresh ? ++generation : generation;
+  const cleared = fresh ? publish(mine, false, () => summaryEntry(null)) : Promise.resolve();
+  const p = cleared.then(() => mine === generation ? run(mine) : null)
+    .finally(() => { if (inFlight === p) inFlight = null; });
   inFlight = p;
   return p;
 }

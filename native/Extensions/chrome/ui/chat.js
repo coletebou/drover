@@ -7,7 +7,7 @@ import { ago } from '../lib/text.js';
 
 /**
  * @param {any[]} items
- * @param {{ open: Set<string>, full: Set<string>, onToggle?: () => void }} state which groups are open and which
+ * @param {{ open: Set<string>, full: Set<string> }} state which groups are open and which
  *   results show in full (keys survive repaints)
  */
 export function chatNodes(items, state) {
@@ -42,18 +42,27 @@ function callRow(c, key, state) {
   const res = c.result;
   let resultNode = null;
   if (res && res.text) {
-    const full = state.full.has(key);
     const p = resultPreview(res.text, 6);
-    // The daemon sends at most 2000 characters of a result; `chars` is its whole length.
-    const cut = Number.isFinite(res.chars) && res.chars > res.text.length;
+    const pre = h('pre', {});
+    const cut = Number.isFinite(res.chars) && res.chars > res.text.length
+      ? h('span', { class: 'faint cut' }, `First ${res.text.length} of ${res.chars} characters`) : null;
+    const button = p.more ? h('button', { type: 'button', class: 'ghost show-all' }) : null;
+    function update() {
+      const full = state.full.has(key);
+      pre.textContent = full ? res.text : p.head;
+      if (button) {
+        button.textContent = full ? 'Show less' : 'Show all';
+        button.setAttribute('aria-expanded', String(full));
+      }
+      if (cut) cut.hidden = !full && p.more;
+    }
+    button?.addEventListener('click', () => {
+      if (state.full.has(key)) state.full.delete(key); else state.full.add(key);
+      update();
+    });
+    update();
     resultNode = h('div', { class: `result${res.isError ? ' error' : ''}` },
-      res.isError ? h('span', { class: 'sr-only' }, 'Error: ') : null,
-      h('pre', {}, full ? res.text : p.head),
-      p.more ? h('button', {
-        type: 'button', class: 'ghost show-all',
-        onclick: () => { if (full) state.full.delete(key); else state.full.add(key); state.onToggle?.(); },
-      }, full ? 'Show less' : 'Show all') : null,
-      cut && (full || !p.more) ? h('span', { class: 'faint cut' }, `First ${res.text.length} of ${res.chars} characters`) : null);
+      res.isError ? h('span', { class: 'sr-only' }, 'Error: ') : null, pre, button, cut);
   }
   return h('li', { class: 'call' },
     h('div', { class: 'call-head' }, h('span', { class: 'tool' }, c.name), c.summary ? h('span', { class: 'summary' }, c.summary) : null),

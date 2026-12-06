@@ -12,7 +12,7 @@ import { normalizeBaseUrl, safeMessage, ApiError, ErrorKind } from './api.js';
 
 export const PAIR_REQUEST_PATH = '/api/pair/request';
 export const PAIR_STATUS_PATH = '/api/pair/status';
-export const PAIR_CLIENT = 'Drover for Chrome';
+export const PAIR_CLIENT = globalThis.__droverSafari ? 'Drover for Safari' : 'Drover for Chrome';
 
 /** Error kinds pairing adds to ErrorKind (lib/api.js). */
 export const PairErrorKind = Object.freeze({

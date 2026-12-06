@@ -13,45 +13,50 @@
 
     <section aria-labelledby="h-server">
       <h2 id="h-server">Server</h2>
-      <div class="field">
-        <label for="url">Server URL</label>
-        <input id="url" class="mono" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:7337">
-      </div>
-      <div class="field">
-        <div class="row">
-          <button id="pair" type="button" class="primary">Pair with Drover</button>
-        </div>
-        <p class="help">Shows a code to approve on your Mac. Drover then hands this browser its token, so there is nothing to copy.</p>
-        <div id="pairing" class="pairing" hidden>
-          <p id="pair-code" class="pair-code" hidden></p>
-          <p id="pair-msg" role="status" aria-live="polite"></p>
-          <p id="pair-timer" class="help" hidden></p>
-          <div id="pair-actions" class="row">
-            <button id="pair-copy" type="button" hidden>Copy command</button>
-            <button id="pair-cancel" type="button" hidden>Cancel</button>
-            <button id="pair-retry" type="button" hidden>Try again</button>
+      <p id="managed" class="help" hidden>Managed by Drover app. Change the server or sign out in the app.</p>
+      <form id="server-form" novalidate>
+        <fieldset id="server-fields">
+          <div class="field">
+            <label for="url">Server URL</label>
+            <input id="url" class="mono" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:7337">
           </div>
+          <div class="field">
+            <div class="row">
+              <button id="pair" type="button" class="primary">Pair with Drover</button>
+            </div>
+            <p class="help">Shows a code to approve on your Mac. Drover then hands this browser its token, so there is nothing to copy.</p>
+            <div id="pairing" class="pairing" hidden>
+              <p id="pair-code" class="pair-code" hidden></p>
+              <p id="pair-msg" role="status" aria-live="polite"></p>
+              <p id="pair-timer" class="help" hidden></p>
+              <div id="pair-actions" class="row">
+                <button id="pair-copy" type="button" hidden>Copy command</button>
+                <button id="pair-cancel" type="button" hidden>Cancel</button>
+                <button id="pair-retry" type="button" hidden>Try again</button>
+              </div>
+            </div>
+          </div>
+          <p class="or">Or paste the token</p>
+          <div class="field">
+            <label for="token">Token</label>
+            <div class="row">
+              <input id="token" class="mono grow" type="password" autocomplete="off" spellcheck="false">
+              <button id="show" type="button" aria-pressed="false">Show</button>
+              <button id="forget" type="button" hidden>Forget token</button>
+            </div>
+            <p class="help">The token is kept in this browser profile only (chrome.storage.local). It is never synced.</p>
+            <p class="help">Find it on the daemon machine in ~/.local/state/drover/token.</p>
+          </div>
+        </fieldset>
+        <div class="field">
+          <label for="actor">Sender name</label>
+          <input id="actor" type="text" maxlength="40" autocomplete="off">
+          <p class="help">Recorded with each message you send.</p>
         </div>
-      </div>
-      <p class="or">Or paste the token</p>
-      <div class="field">
-        <label for="token">Token</label>
         <div class="row">
-          <input id="token" class="mono grow" type="password" autocomplete="off" spellcheck="false">
-          <button id="show" type="button" aria-pressed="false">Show</button>
-          <button id="forget" type="button" hidden>Forget token</button>
+          <button id="save" type="submit" class="primary">Save and connect</button>
         </div>
-        <p class="help">The token is kept in this browser profile only (chrome.storage.local). It is never synced.</p>
-        <p class="help">Find it on the daemon machine in ~/.local/state/drover/token.</p>
-      </div>
-      <div class="field">
-        <label for="actor">Sender name</label>
-        <input id="actor" type="text" maxlength="40" autocomplete="off">
-        <p class="help">Recorded with each message you send.</p>
-      </div>
-      <div class="row">
-        <button id="save" type="button" class="primary">Save and connect</button>
-      </div>
+      </form>
     </section>
 
     <section aria-labelledby="h-conn">
@@ -66,7 +71,7 @@
       </div>
     </section>
 
-    <section aria-labelledby="h-setup">
+    <section id="daemon-setup" aria-labelledby="h-setup">
       <h2 id="h-setup">Daemon setup</h2>
       <p class="help">Allow this extension's origin when you start the daemon:</p>
       <div class="row">
@@ -79,7 +84,9 @@
 
     <section aria-labelledby="h-notif">
       <h2 id="h-notif">Notifications</h2>
-      <div class="checks">
+      <p id="managed-notifications" class="help" hidden>Notifications are managed by the Drover app.</p>
+      <p id="notification-error" class="notice error" role="status" hidden></p>
+      <div id="notification-checks" class="checks">
         <label><input id="n-enabled" type="checkbox"> Enabled</label>
         <label><input id="n-decision" type="checkbox"> Needs a decision</label>
         <label><input id="n-question" type="checkbox"> Asked a question</label>
@@ -92,21 +99,23 @@
       <p id="saved" class="help" role="status" aria-live="polite"></p>
     </section>
 
-    <section aria-labelledby="h-access">
+    <section id="access" aria-labelledby="h-access">
       <h2 id="h-access">Access</h2>
       <p class="help">Servers this extension can reach:</p>
       <ul id="origins" class="plain"></ul>
-      <p class="help">Permissions in the manifest:</p>
-      <ul class="plain perms">
-        <li><code>storage</code> · settings and token</li>
-        <li><code>alarms</code> · background refresh</li>
-        <li><code>notifications</code> · alerts</li>
-        <li><code>contextMenus</code> · send selection or page URL</li>
-        <li><code>sidePanel</code> · chat panel</li>
-      </ul>
+      <div id="chrome-permissions">
+        <p class="help">Permissions in the manifest:</p>
+        <ul class="plain perms">
+          <li><code>storage</code> · settings and token</li>
+          <li><code>alarms</code> · background refresh</li>
+          <li><code>notifications</code> · alerts</li>
+          <li><code>contextMenus</code> · send selection or page URL</li>
+          <li><code>sidePanel</code> · chat panel</li>
+        </ul>
+      </div>
     </section>
 
-    <section aria-labelledby="h-omni">
+    <section id="omnibox" aria-labelledby="h-omni">
       <h2 id="h-omni">Omnibox</h2>
       <p>Type <code>drover</code> then a space in the address bar, then <code>&lt;session&gt; &lt;message&gt;</code>.</p>
     </section>

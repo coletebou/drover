@@ -104,9 +104,14 @@ async function until(fn, ms = 1000) {
   while (!fn()) { if (Date.now() - t0 > ms) throw new Error('timeout waiting'); await tick(1); }
 }
 function timers() {
-  const t = { calls: [], cleared: [] };
-  t.setTimer = (cb, delay) => { const h = { cb, delay }; t.calls.push(h); return h; };
-  t.clearTimer = (h) => t.cleared.push(h);
+  const t = { calls: [], cleared: [], watchdogs: [], clearedWatchdogs: [] };
+  t.setTimer = (cb, delay) => {
+    const h = { cb, delay };
+    const storage = delay === 15_000 || delay === 50_000 ? t.watchdogs : t.calls;
+    storage.push(h);
+    return h;
+  };
+  t.clearTimer = (h) => (t.watchdogs.includes(h) ? t.clearedWatchdogs : t.cleared).push(h);
   return t;
 }
 
@@ -232,7 +237,7 @@ test('connectStream: close() during an open stream stops event delivery', async 
   const conn = connectStream({ request, fetch: async () => ({ ok: true, status: 200, body }), onEvent: (e, d) => events.push(d), setTimer: tm.setTimer, clearTimer: tm.clearTimer });
   await until(() => events.length === 1);
   conn.close();
-  ctl.enqueue(enc.encode('data: 2\n\n'));
+  assert.throws(() => ctl.enqueue(enc.encode('data: 2\n\n')), /closed/);
   await tick(20);
   assert.deepEqual(events, [1]);
   assert.equal(tm.calls.length, 0);
@@ -256,5 +261,52 @@ test('connectStream: multibyte characters split across chunks decode correctly',
   const conn = connectStream({ request, fetch: async () => ({ ok: true, status: 200, body }), onEvent: (e, d) => seen.push(d), setTimer: tm.setTimer, clearTimer: tm.clearTimer });
   await until(() => tm.calls.length === 1);
   assert.deepEqual(seen, ['café']);
+  conn.close();
+});
+
+test('a connection that stalls before headers is aborted and retried', async () => {
+  const tm = timers();
+  const states = [];
+  let signal;
+  const conn = connectStream({
+    request,
+    fetch: (_url, init) => new Promise((_, reject) => {
+      signal = init.signal;
+      signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+    }),
+    onEvent() {}, onState: (s) => states.push(s), setTimer: tm.setTimer, clearTimer: tm.clearTimer,
+  });
+  assert.equal(tm.watchdogs[0].delay, 15_000);
+  tm.watchdogs[0].cb();
+  await until(() => states.includes('retrying'));
+  assert.equal(signal.aborted, true);
+  assert.equal(tm.calls.length, 1);
+  conn.close();
+});
+
+test('a ping re-arms the heartbeat, a silent stream retries, and the next stream delivers events', async () => {
+  const tm = timers();
+  const states = [];
+  const events = [];
+  let ctl;
+  let opens = 0;
+  let cancelled = false;
+  const body = new ReadableStream({ start(c) { ctl = c; }, cancel() { cancelled = true; } });
+  const conn = connectStream({
+    request, fetch: async () => ++opens === 1 ? { ok: true, status: 200, body } : okRes('data: 9\n\n'),
+    onEvent: (_e, d) => events.push(d), onState: (s) => states.push(s), setTimer: tm.setTimer, clearTimer: tm.clearTimer,
+  });
+  await until(() => states.includes('open'));
+  const first = tm.watchdogs.at(-1);
+  ctl.enqueue(enc.encode(': ping\n\n'));
+  await until(() => tm.clearedWatchdogs.includes(first));
+  assert.deepEqual(events, []);
+  assert.equal(tm.watchdogs.at(-1).delay, 50_000);
+  tm.watchdogs.at(-1).cb();
+  await until(() => tm.calls.length === 1);
+  assert.equal(cancelled, true);
+  tm.calls[0].cb();
+  await until(() => events.length === 1);
+  assert.deepEqual(events, [9]);
   conn.close();
 });
