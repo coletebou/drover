@@ -7,7 +7,8 @@ import Foundation
 extension Suites {
     static var promptsSuites: [(String, () async throws -> Void)] {
         [("prompts tabs", promptsTabs), ("prompts store", promptsStore), ("prompts session", promptsSession),
-         ("prompts format", promptsFormat), ("prompts http", promptsHTTP), ("prompts older daemon", promptsOlderDaemon)]
+         ("prompts format", promptsFormat), ("prompts http", promptsHTTP), ("prompts older daemon", promptsOlderDaemon),
+         ("prompts status survives a reload", promptsStatusSurvivesReload)]
     }
 
     @MainActor
@@ -166,6 +167,50 @@ extension Suites {
         func approval(id: String) async throws -> ApprovalRequest? { try await base.approval(id: id) }
         func events() -> AsyncThrowingStream<ServerEvent, Error> { base.events() }
         func prompts(_ query: PromptsQuery) async throws -> PromptsList { throw DroverError.server("unknown op prompts.list") }
+    }
+    /// The status line answers slowly, after a list reload has started.
+    struct SlowStatus: DroverAPI {
+        let base = MockDroverAPI(delay: .zero)
+        func summary() async throws -> NativeSummary { try await base.summary() }
+        func notifications(since cursor: String?, wait: Int?) async throws -> NotificationFeed { try await base.notifications(since: cursor, wait: wait) }
+        func sessions(host: String?) async throws -> [SessionInfo] { try await base.sessions(host: host) }
+        func transcript(_ ref: SessionRef, since: Int?, limit: Int) async throws -> TranscriptPage { try await base.transcript(ref, since: since, limit: limit) }
+        func lastReply(_ ref: SessionRef) async throws -> LastReply { try await base.lastReply(ref) }
+        func message(_ ref: SessionRef, text: String) async throws -> MessageResult { try await base.message(ref, text: text) }
+        func capture(host: String?, target: String, lines: Int) async throws -> ScreenCapture { try await base.capture(host: host, target: target, lines: lines) }
+        func sendKeys(host: String?, target: String, keys: [PaneKey]) async throws -> PaneSendResult { try await base.sendKeys(host: host, target: target, keys: keys) }
+        func answer(id: String, host: String?, key: String, expect: String?) async throws -> SessionAnswerResult { try await base.answer(id: id, host: host, key: key, expect: expect) }
+        func sendToPane(host: String?, target: String, text: String, enter: Bool) async throws -> PaneSendResult { try await base.sendToPane(host: host, target: target, text: text, enter: enter) }
+        func upload(_ ref: SessionRef, name: String, mime: String, data: Data) async throws -> UploadResult { try await base.upload(ref, name: name, mime: mime, data: data) }
+        func managerStatus(host: String?) async throws -> JSONValue { try await base.managerStatus(host: host) }
+        func managerFeed(host: String?, limit: Int) async throws -> JSONValue { try await base.managerFeed(host: host, limit: limit) }
+        func managerSweep(host: String?) async throws -> JSONValue { try await base.managerSweep(host: host) }
+        func answerApproval(id: String, choice: Int, via: String) async throws -> ApprovalAnswerResult { try await base.answerApproval(id: id, choice: choice, via: via) }
+        func approval(id: String) async throws -> ApprovalRequest? { try await base.approval(id: id) }
+        func events() -> AsyncThrowingStream<ServerEvent, Error> { base.events() }
+        func prompts(_ query: PromptsQuery) async throws -> PromptsList { try await base.prompts(query) }
+        func promptsStatus() async throws -> PromptsStatus {
+            try await Task.sleep(for: .milliseconds(60))
+            return try await base.promptsStatus()
+        }
+    }
+
+    /// The status line does not depend on the query: a list reload while it is read must not drop it (appear() reads
+    /// both at once), and only another server (reset) does.
+    @MainActor
+    static func promptsStatusSurvivesReload() async throws {
+        let m = AppModel(api: SlowStatus())
+        let s = m.prompts
+        let status = Task { await s.refreshStatus() }
+        await Task.yield()
+        await s.reload()
+        await status.value
+        expect(s.status?.records == 412, "a reload during the status read keeps the status")
+        let late = Task { await s.refreshStatus() }
+        await Task.yield()
+        s.reset()
+        await late.value
+        expect(s.status == nil, "another server drops the old server's status")
     }
 
     @MainActor
