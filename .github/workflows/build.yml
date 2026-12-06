@@ -52,6 +52,9 @@ jobs:
         working-directory: native/Extensions/safari
         run: node --test test/*.test.mjs
 
+      - name: Drover Deck tests
+        run: npm exec --yes --package=@anthropic-ai/claude-code@2.1.337 -- claude plugin test integrations/claude-code/drover-deck
+
   # The portable native logic only: Apple frameworks, URLProtocol mocking and live streaming need the macOS job below.
   # Public: the Swift 6.4 container on hosted Ubuntu. Private: our ARM Linux runners, Swift 6.4 in /opt/swift.
   swift-linux:

@@ -72,8 +72,8 @@ export async function fleetHosts() {
 
 /** This machine's fleet alias (DF_MACHINE from ~/.df-profile), so it is not listed as a remote. */
 async function selfAliases() {
-  const out = new Set([localShortName(), localShortName().toLowerCase()]);
-  try { const prof = await readFile(path.join(process.env.HOME, '.df-profile'), 'utf8'); const m = prof.match(/DF_MACHINE=(\S+)/); if (m) out.add(m[1]); } catch { /* no profile */ }
+  const out = new Set([localShortName().toLowerCase()]);
+  try { const prof = await readFile(path.join(process.env.HOME, '.df-profile'), 'utf8'); const m = prof.match(/^(?:export\s+)?DF_MACHINE=["']?([A-Za-z0-9_.-]+)["']?\s*$/m); if (m) out.add(m[1].toLowerCase()); } catch { /* no profile */ }
   return out;
 }
 
@@ -83,18 +83,33 @@ async function selfAliases() {
  * they are allowed as explicit targets but not shown by default.
  */
 export async function knownHosts({ includeSsh = false } = {}) {
-  const [fleet, ssh, self] = await Promise.all([fleetHosts(), sshAliases(), selfAliases()]);
-  const sshSet = new Set(ssh);
+  return listedHosts(selfAliases(), includeSsh);
+}
+
+async function listedHosts(aliases, includeSsh) {
+  const [fleet, ssh, self] = await Promise.all([fleetHosts(), sshAliases(), aliases]);
+  const sshSet = new Set(ssh.map((h) => h.toLowerCase()));
   const seen = new Set();
   // home: the daemon's own HOME, so a client can write the paths under it as ~ (any home, not only /Users/x or /home/x).
   const out = [{ name: LOCAL, display: localShortName(), source: 'local', inSshConfig: false, home: homedir() }];
-  for (const h of fleet) { if (seen.has(h) || self.has(h)) continue; seen.add(h); out.push({ name: h, display: h, source: 'fleet', inSshConfig: sshSet.has(h) }); }
-  if (includeSsh) for (const h of ssh) { if (seen.has(h) || self.has(h) || SSH_EXCLUDE.test(h)) continue; seen.add(h); out.push({ name: h, display: h, source: 'ssh-config', inSshConfig: true }); }
+  for (const [names, source] of [[fleet, 'fleet'], [includeSsh ? ssh : [], 'ssh-config']]) {
+    for (const h of names) {
+      const key = h.toLowerCase();
+      if (key === LOCAL || seen.has(key) || self.has(key) || (source === 'ssh-config' && SSH_EXCLUDE.test(h))) continue;
+      seen.add(key);
+      out.push({ name: h, display: h, source, inSshConfig: sshSet.has(key) });
+    }
+  }
   return out;
 }
 
 export async function assertKnownHost(name) {
-  if (name === LOCAL || name === undefined || name === null || name === '') return LOCAL;
+  if (name === undefined || name === null || name === '') return LOCAL;
+  if (typeof name !== 'string') throw new Error(`bad host ${JSON.stringify(name)}`);
+  const key = name.toLowerCase();
+  if (key === LOCAL) return LOCAL;
+  const self = await selfAliases();
+  if (self.has(key)) return LOCAL;
   // A provider's host is accepted when its provider knows it (from its own cached list).
   const provider = plugins.hostProvider(name);
   if (provider) {
@@ -102,9 +117,9 @@ export async function assertKnownHost(name) {
     throw new Error(provider.unknownError?.(name) ?? `host ${name} is not known to its provider`);
   }
   if (!HOST_RE.test(name)) throw new Error(`bad host ${JSON.stringify(name)}`);
-  const known = await knownHosts({ includeSsh: true });
-  if (!known.some((h) => h.name === name)) throw new Error(`host ${name} is not in fleet-hosts.txt or ~/.ssh/config`);
-  return name;
+  const known = (await listedHosts(self, true)).find((h) => h.name.toLowerCase() === key);
+  if (!known) throw new Error(`host ${name} is not in fleet-hosts.txt or ~/.ssh/config`);
+  return known.name;
 }
 
 export function sshArgv(host, remoteArgv, { connectTimeout = 12 } = {}) {

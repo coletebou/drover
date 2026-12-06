@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, chmod, mkdir } from 'node:fs/promises';
+import { appendFile, mkdtemp, open, writeFile, chmod, mkdir, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -13,6 +13,13 @@ process.stdin.setEncoding('utf8'); let buf='';
 process.stdin.on('data', d => { buf += d; let i; while ((i = buf.indexOf('\\n')) >= 0) { const l = buf.slice(0, i); buf = buf.slice(i+1); if (!l.trim()) continue; const m = JSON.parse(l);
   if (m.method === 'initialize') process.stdout.write(JSON.stringify({ id: m.id, result: { userAgent: 'fake' } }) + '\\n');
   else if (m.method === 'thread/list' && process.env.FAKE_CODEX_LIST_FAIL) process.stdout.write(JSON.stringify({ id: m.id, error: { code: -1, message: 'thread/list failed' } }) + '\\n');
+  else if (m.method === 'thread/list' && process.env.FAKE_CODEX_LIST_MODES) {
+    const indexed = m.params.useStateDbOnly === true;
+    const response = indexed && m.params.cwd === '/missing-db'
+      ? { error: { code: -32603, message: 'state DB unavailable' } }
+      : { result: { data: [{ id: indexed ? 'indexed' : 'repaired' }] } };
+    process.stdout.write(JSON.stringify({ id: m.id, ...response }) + '\\n');
+  }
   else if (m.method === 'thread/list') process.stdout.write(JSON.stringify({ id: m.id, result: { data: [{ id: 't1', name: 'one', cwd: '/x', status: { type: 'idle' } }, { id: 't2', cwd: '/y', status: 'active' }] } }) + '\\n');
   else if (m.method === 'thread/loaded/list') process.stdout.write(JSON.stringify({ id: m.id, result: { threadIds: ['t2'] } }) + '\\n');
   else if (m.method === 'thread/start') { process.stdout.write(JSON.stringify({ method: 'thread/started', params: { thread: { id: 'new1' } } }) + '\\n'); process.stdout.write(JSON.stringify({ id: m.id, result: { thread: { id: 'new1' } } }) + '\\n'); }
@@ -192,6 +199,26 @@ test('identical listings within the TTL share one thread/list call; an expired o
   } finally { delete process.env.DROVER_CODEX_LIST_TTL_MS; codex.clearListCache(); }
 });
 
+test('Codex refreshes from its index and falls back when the index cannot answer', async () => {
+  codex.stopReadClient();
+  codex.clearListCache();
+  process.env.FAKE_CODEX_LIST_MODES = '1';
+  try {
+    const normal = { limit: 5, cwd: '/indexed' };
+    const fallback = { limit: 10, cwd: '/missing-db', includeArchived: true };
+    assert.equal((await codex.listThreads(normal))[0].threadId, 'repaired');
+    assert.equal((await codex.listThreads(fallback))[0].threadId, 'repaired');
+    process.env.DROVER_CODEX_LIST_MAX_STALE_MS = '0';
+    assert.equal((await codex.listThreads(normal))[0].threadId, 'indexed');
+    assert.equal((await codex.listThreads(fallback))[0].threadId, 'repaired');
+  } finally {
+    delete process.env.FAKE_CODEX_LIST_MODES;
+    delete process.env.DROVER_CODEX_LIST_MAX_STALE_MS;
+    codex.clearListCache();
+    codex.stopReadClient();
+  }
+});
+
 test('concurrent first calls for a key share one load', async () => {
   codex.clearListCache();
   const [x, y] = await Promise.all([codex.listThreads({ limit: 12 }), codex.listThreads({ limit: 12 })]);
@@ -280,4 +307,50 @@ test('readRollout parses session_meta and messages', async () => {
   assert.equal(recent[0].threadId, 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee');
   codex.sharedClient().stop();
   codex.stopReadClient();
+});
+
+const message = (text) => JSON.stringify({ type: 'response_item', payload: { type: 'agent_message', text } }) + '\n';
+
+test('readRollout coalesces unchanged reads across limits and invalidates on mtime or size', async (t) => {
+  const file = path.join(process.env.CODEX_HOME, 'versions.jsonl');
+  const ts = 1796000000;
+  await writeFile(file, message('one') + message('two'));
+  await utimes(file, ts, ts);
+  const handle = await open(file);
+  const proto = Object.getPrototypeOf(handle);
+  await handle.close();
+  const read = proto.read;
+  const reads = t.mock.method(proto, 'read', function (...args) { return read.apply(this, args); });
+  const [short, long] = await Promise.all([codex.readRollout(file, { limit: 1 }), codex.readRollout(file, { limit: 10 })]);
+  assert.deepEqual(short.turns.map((turn) => turn.text), ['two']);
+  assert.deepEqual(long.turns.map((turn) => turn.text), ['one', 'two']);
+  assert.equal(reads.mock.callCount(), 1);
+  short.turns[0].text = 'caller edit';
+  assert.equal((await codex.readRollout(file, { limit: 1 })).turns[0].text, 'two');
+  assert.equal(reads.mock.callCount(), 1);
+  await writeFile(file, message('one') + message('new'));
+  await utimes(file, ts + 1, ts + 1);
+  assert.equal((await codex.readRollout(file, { limit: 1 })).turns[0].text, 'new');
+  await appendFile(file, message('appended'));
+  await utimes(file, ts + 1, ts + 1);
+  assert.equal((await codex.readRollout(file, { limit: 1 })).turns[0].text, 'appended');
+  assert.equal(reads.mock.callCount(), 3);
+});
+
+test('readRollout reads only a bounded head and tail of an oversized file', async (t) => {
+  const file = path.join(process.env.CODEX_HOME, 'large.jsonl');
+  const handle = await open(file, 'w+');
+  await handle.write(JSON.stringify({ type: 'session_meta', payload: { id: 'large' } }) + '\n' + message('older'));
+  await handle.write('\n' + message('newest 🐄'), 64 * 1024 * 1024, 'utf8');
+  const proto = Object.getPrototypeOf(handle);
+  await handle.close();
+  const read = proto.read;
+  const reads = t.mock.method(proto, 'read', function (...args) { return read.apply(this, args); });
+  const result = await codex.readRollout(file);
+  assert.equal(result.meta.threadId, 'large');
+  assert.deepEqual(result.turns.map(({ text }) => text), ['newest 🐄']);
+  assert.equal(reads.mock.callCount(), 2);
+  assert.ok(reads.mock.calls.reduce((bytes, { arguments: args }) => bytes + args[2], 0) <= 8 * 1024 * 1024 + 1);
+  assert.deepEqual(await codex.readRollout(file), result);
+  assert.equal(reads.mock.callCount(), 2);
 });

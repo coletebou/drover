@@ -80,6 +80,15 @@ describe('HTTP /api/clients', () => {
   after(async () => { await new Promise((r) => { srv?.server.close(r); srv?.server.closeAllConnections?.(); }); });
   beforeEach(() => clients._reset());
 
+  test('the listening daemon advertises a keep-alive window past the client pool idle timeout', async () => {
+    assert.equal(srv.server.keepAliveTimeout, 65_000);
+    assert.equal(srv.server.headersTimeout, 70_000);
+    const r = await fetch(base + '/api/op/host.identity', { headers: { authorization: `Bearer ${main}` } });
+    assert.equal(r.status, 200);
+    assert.match(r.headers.get('keep-alive'), /\btimeout=65\b/);
+    assert.equal((await r.json()).ok, true);
+  });
+
   test('authenticated requests are recorded with their scope, route and extension; the list needs the main token', async () => {
     // A widget request outside its scope is refused, but it still shows the app reached the daemon with a valid token.
     // (Not native.summary: that reads live sessions, and spawns codex.)
