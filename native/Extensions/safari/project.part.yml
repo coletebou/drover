@@ -21,7 +21,8 @@ targets:
         script: |
           set -e
           "${DROVER_SAFARI_DIR}/build/xcode-copy-resources.sh"
-          if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+          # The Apple workflow explicitly passes CODE_SIGNING_ALLOWED=NO to xcodebuild.
+          if [ "${CODE_SIGNING_ALLOWED:-}" = "NO" ]; then
             "${DROVER_SAFARI_DIR}/build/run-native-tests.sh"
             if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
               echo "Safari native XCTest passed." >> "$GITHUB_STEP_SUMMARY"

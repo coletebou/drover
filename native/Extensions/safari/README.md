@@ -44,7 +44,7 @@ xcodebuild -scheme DroverMac build         # embeds DroverSafariExtension-macOS
 xcodebuild -scheme DroveriOS -destination 'generic/platform=iOS' build   # embeds DroverSafariExtension-iOS
 ```
 
-The root `project.yml` includes `Extensions/safari/project.part.yml`. Targets: `DroverSafariExtension-macOS` (`dev.drover.macos.safari`, embedded in `DroverMac`), `DroverSafariExtension-iOS` (`dev.drover.app.safari`, embedded in `DroveriOS`), `DroverSafariNativeTests-macOS` (the `DroverMac` scheme's test action runs it).
+The root `project.yml` includes `Extensions/safari/project.part.yml`. Targets: `DroverSafariExtension-macOS` (`dev.drover.macos.safari`, embedded in `DroverMac`), `DroverSafariExtension-iOS` (`dev.drover.app.safari`, embedded in `DroveriOS`), `DroverSafariNativeTests-macOS` (the `DroverMac` scheme's test action runs it). A build with `CODE_SIGNING_ALLOWED=NO`, as used by Apple CI, runs the native suite when building the macOS extension.
 
 ## Enabling the extension
 
