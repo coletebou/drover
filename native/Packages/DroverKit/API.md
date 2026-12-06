@@ -24,7 +24,29 @@ add `-Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/
   Decoding is tolerant: only `id`, `ts` and `text` are required, unknown fields are ignored, and a record (or perHost
   row, sink, gap) that does not decode is dropped from its list instead of failing the answer.
 - `DroverTimestamp`: ISO 8601 string or epoch number (ms if > 1e11, else s); encodes ISO 8601 with fractional seconds.
-- Open enums (unknown raw values decode fine): `Engine`, `AskKind`, `NotificationKind`, `NotificationCategory`, `TurnRole`.
+- Open enums (unknown raw values decode fine): `Engine` (`.claude`, `.codex`, `.hermes`, `.antigravity`, `.cursor`,
+  `.grok`, `.openclaw`, `.headless`, `.shell`; `displayLabel` "Claude", "OpenClaw", unknown capitalized), `AskKind`,
+  `NotificationKind` (`.resource` too), `NotificationCategory` (`.resource` in `.all`), `TurnRole`, `AnswerMode`
+  (`.keys`, `.reply`, `.approval`), `ApprovalKind` (`.purchase`, `.action`, `.post`, `.other`; `heading` "Asks to
+  post"), `FeatureState`, `BoardLane`.
+- Answering (added 2026-12-06, `Models/Answers.swift`): `DialogInfo` (+ `DialogOption`), `AnswerResult`
+  (`sessions.answer`; `wasRefused`), `AnswerRouting` (`usesSessionsAnswer(engine:reported:tmux:)`: reported, Claude,
+  Hermes, Antigravity or no window; `allowsTmuxFallback(reported:)` is false for a reported dialog),
+  `StatusReconciled` (`note`), `ElsewhereSession` (`hint`). `WaitingItem`, `NotificationItem` and `NativeBoard.Strip`
+  carry `answer`, `dialog`, `hash`, `keys`, `reported`, `approval` (and `moreApprovals`); the newer fields decode
+  leniently, so a malformed one drops itself, never the item. `WaitingItem.hostKey`/`Strip.key` are unique across hosts.
+- `NativeSummary` adds `owner`, `stopped`, `stalled`; `ManagerState` adds `host`, `status` (board). `NativeBoard`
+  (`native.board`: `Host`, `Strip`, `Ask`, `Finished`). `SessionInfo` adds `statusStale`, `statusReconciled`, `unread`.
+  `Transcript.Turn` adds `id`, `results` (`ToolResult`), `via`, `actor`, `from`, `queued`, `pending`, `inReplyTo` and
+  `isVisible` (tool-only and `tool_result` turns stay visible); `ToolUse` adds `id`, `input`, `summary`, `description`.
+  `MessageDelivery` adds `warning` (a slash command reached a Claude inbox as text), `queued`, `pending`, `turnId`,
+  `resolvedFrom`/`resolvedTo`/`resolvedWhy`, and decodes without `ok` (the manager's `{pending, turnId}`).
+- Grok bot approvals (`Models/Approvals.swift`): `ApprovalRequest` (+ `Option`, `Decision`, `Action`;
+  `answerableInOneTap`, never for a `post`), `ApprovalOutcome` (`state` done/failed/unknown/running,
+  `summary(kind:)` says "posted" only when `ok` is true, `isError`, `isWarning`), `ApprovalAnswerResult` (the request
+  plus `delivery`, `via`), `ApprovalList`.
+- Features (`Models/Features.swift`): `Feature` (`needsOwner`), `FeatureList`, `FeatureQuery` (`.needsOwner`,
+  `arguments`), `FeatureUpsert` (`appendNotes`, `addLinks`; `arguments(actor:)`).
 - `DroverIdentifiers`: App Group, Keychain service/group suffix, summary cache file name, defaults key, URL scheme.
 
 ## Tokens (`Sources/DroverKit/Client`)
@@ -66,21 +88,23 @@ public struct DroverClient: Sendable {
     // generic
     public func call<T: Decodable & Sendable>(_ op: String, _ args: [String: JSONValue] = [:], as type: T.Type) async throws -> T   // POST /api/op/<op>
     public func get<T: Decodable & Sendable>(_ op: String, _ query: [String: String] = [:], as type: T.Type) async throws -> T      // GET  /api/op/<op>?k=v (read ops only)
-    /// Authorized GET /api/stream request (Accept: text/event-stream, no timeout) for EventStream.
-    public func streamRequest() async throws -> URLRequest
+    /// Authorized GET /api/stream request (Accept: text/event-stream, no timeout) for EventStream; topics -> ?topics=a,b.
+    public func streamRequest(topics: [String]? = nil) async throws -> URLRequest
 
     // typed ops (host nil = the daemon's own machine; pass items' `host` through unchanged)
     public func summary() async throws -> NativeSummary                                        // native.summary (widget scope ok)
     public func notifications(since cursor: String?, limit: Int? = nil, wait: Int? = nil) async throws -> NativeNotifications  // widget scope ok
     public func hosts() async throws -> [HostEntry]                                            // host.list
     public func sessions(host: String? = nil) async throws -> SessionList                      // sessions.list {includeRecent:false}
-    public func transcript(id: String, host: String? = nil, since: Int? = nil, limit: Int? = nil) async throws -> Transcript
+    public func board() async throws -> NativeBoard                                            // native.board (main scope)
+    public func transcript(id: String, host: String? = nil, since: Int? = nil, limit: Int? = nil, seenBy: String? = nil) async throws -> Transcript  // seenBy: a Grok bot's replies count as read
     public func lastReply(id: String, host: String? = nil) async throws -> JSONValue           // sessions.lastReply
     public func sendMessage(id: String, text: String, host: String? = nil) async throws -> MessageDelivery   // sessions.message, actor = client actor
     public func capture(target: String, host: String? = nil, lines: Int? = nil) async throws -> PaneCapture
     public func sendToPane(target: String, text: String, host: String? = nil, enter: Bool = true, force: Bool = false) async throws -> PaneSendResult
     public func sendKeys(target: String, keys: [String], host: String? = nil) async throws -> PaneSendResult
     public func answer(target: String, key: String, expect: String? = nil, host: String? = nil) async throws -> PaneSendResult  // tmux.answer
+    public func answer(id: String, key: String, expect: String? = nil, host: String? = nil) async throws -> AnswerResult       // sessions.answer (main scope; a refusal is a result)
     public func fleetSummary() async throws -> JSONValue                                       // fleet.summary (unmodelled)
     public func call<T>(_ op: String, _ args: [String: JSONValue], timeout: TimeInterval, as type: T.Type) async throws -> T   // a slow op's own timeout
 
@@ -89,16 +113,28 @@ public struct DroverClient: Sendable {
     public func markPrompts(ids: [String], mine: Bool?) async throws -> PromptsMarkResult      // prompts.mark (a write; mine: nil sends a literal JSON null, which clears the mark)
     public func promptsStatus(host: String? = nil) async throws -> PromptsStatus               // prompts.status
     public func syncPrompts(sinks: [String]? = nil, host: String? = nil) async throws -> PromptsSyncResult  // prompts.sync (a write, actor = client actor, 150 s)
+
+    // features and Grok bot approvals: main scope only
+    public func features(_ query: FeatureQuery = FeatureQuery(), host: String? = nil) async throws -> FeatureList    // features.list
+    public func feature(fid: String, host: String? = nil) async throws -> Feature                                    // features.get
+    public func upsertFeature(_ change: FeatureUpsert, host: String? = nil) async throws -> Feature                  // features.upsert (a write)
+    public static let approvalAnswerTimeout: TimeInterval                                                            // 75 s: a post runs its action first
+    public func approvals(id: String? = nil, status: String? = nil) async throws -> ApprovalList                     // GET /api/approvals
+    public func answerApproval(id: String, choice: Int, via: String) async throws -> ApprovalAnswerResult            // POST /api/approvals/answer
 }
 ```
 Request rules: `Authorization: Bearer <token>` header only (never `?token=`), `Content-Type: application/json`,
 `Accept: application/json`, 30 s timeout for ops (`wait` adds its seconds), body = JSON args. A 2xx body with
 `ok:false` is `DroverError.server(status:200, message:error)`. 401 -> `.unauthorized`, 403 -> `.forbidden(error)`.
+An error body's `elsewhere` (a session not found here but live on another host) rides on
+`.server(status:message:elsewhere:)` and `DroverError.elsewhere`; `errorDescription` keeps the whole message (never cut)
+and adds the hint when the daemon's text does not already name the host.
 
 ## Live updates (`Sources/DroverKit/Stream`)
 ```swift
 public struct ServerEvent: Sendable, Equatable {
-    public enum Kind: String, Sendable { case hello, mutation, notify, alerts, snapshot, fleet, probe, settings, turn, headless, codex, unknown }
+    public enum Kind: String, Sendable { case hello, mutation, notify, alerts, snapshot, fleet, probe, settings, turn, headless, codex, board, summary, manager, unknown }
+    public struct ManagerDelta: Decodable { phase, text, turnId, inReplyTo, thread, error }   // a `manager` event
     public let name: String          // raw event name ("message" when the server sent none)
     public let data: String          // joined data lines
     public let id: String?
@@ -122,7 +158,7 @@ public enum StreamUpdate: Sendable, Equatable {
 public struct EventStream: Sendable {
     public typealias Connect = @Sendable (URLRequest) async throws -> (status: Int, lines: AsyncThrowingStream<String, any Error>)
     public init(request: @escaping @Sendable () async throws -> URLRequest, backoff: Backoff = .standard, connect: Connect? = nil)  // nil = URLSession bytes
-    public init(client: DroverClient, backoff: Backoff = .standard)
+    public init(client: DroverClient, topics: [String]? = nil, backoff: Backoff = .standard)
     /// init(client:) streams through the client's URLSession (so MockServer clients get Fixtures/events.sse.txt).
     /// Connects on first iteration, reconnects with backoff forever, resets backoff after a good connection,
     /// ends with .stopped(.unauthorized) on 401/403 (no point retrying), ends when the consumer cancels.
@@ -152,7 +188,8 @@ public struct SummaryCache: Sendable {
     public func refresh() async                                  // keeps the old summary on error
     public func startPolling(every interval: Duration)           // idempotent; refresh now, then every interval
     public func stopPolling()
-    public func follow(_ stream: EventStream)                    // refresh (debounced 2 s) on mutation/notify/alerts/fleet
+    public func follow(_ stream: EventStream)                    // refresh (debounced 2 s) on mutation/notify/alerts/fleet; a `summary` event applies as is
+    public func apply(_ fresh: NativeSummary)                    // show and cache a summary that arrived another way
     public func stopFollowing()
 }
 public actor NotificationFeed {

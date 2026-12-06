@@ -20,6 +20,26 @@ public struct Engine: RawRepresentable, Sendable, Hashable, Codable, CustomStrin
     /// An Antigravity CLI session (Google), read from agy's state and typed into at its tmux pane.
     public static let antigravity = Engine("antigravity")
     public static let shell = Engine("shell")
+    /// A Grok bot (`grok:<name>`), reached through the bot gateway.
+    public static let grok = Engine("grok")
+    /// A Cursor agent session.
+    public static let cursor = Engine("cursor")
+
+    /// The engine's name as people write it ("Claude", "OpenClaw"); an unknown engine is its raw value, capitalized.
+    public var displayLabel: String {
+        switch rawValue {
+        case "claude": "Claude"
+        case "codex": "Codex"
+        case "headless": "Headless"
+        case "openclaw": "OpenClaw"
+        case "hermes": "Hermes"
+        case "antigravity": "Antigravity"
+        case "shell": "Shell"
+        case "grok": "Grok"
+        case "cursor": "Cursor"
+        default: rawValue.isEmpty ? "Agent" : rawValue.prefix(1).uppercased() + rawValue.dropFirst()
+        }
+    }
 }
 
 /// Why a session waits (`native.summary` `waiting[].kind`).
@@ -55,6 +75,8 @@ public struct NotificationKind: RawRepresentable, Sendable, Hashable, Codable, C
     public static let mr = NotificationKind("mr")
     public static let launch = NotificationKind("launch")
     public static let manager = NotificationKind("manager")
+    /// A machine short of memory, disk or CPU.
+    public static let resource = NotificationKind("resource")
 
     /// Decision and question items want an answer from the owner.
     public var needsYou: Bool { self == .decision || self == .question }
@@ -72,11 +94,13 @@ public struct NotificationCategory: RawRepresentable, Sendable, Hashable, Codabl
     public static let needsYou = NotificationCategory("needs-you")
     public static let finished = NotificationCategory("finished")
     public static let error = NotificationCategory("error")
+    /// A machine short of memory, disk or CPU.
+    public static let resource = NotificationCategory("resource")
     public static let held = NotificationCategory("held")
     public static let mr = NotificationCategory("mr")
     public static let launch = NotificationCategory("launch")
     public static let manager = NotificationCategory("manager")
-    public static let all: [NotificationCategory] = [.needsYou, .finished, .error, .held, .mr, .launch, .manager]
+    public static let all: [NotificationCategory] = [.needsYou, .finished, .error, .resource, .held, .mr, .launch, .manager]
 }
 
 /// Transcript turn role.
@@ -97,4 +121,46 @@ public struct TurnRole: RawRepresentable, Sendable, Hashable, Codable, CustomStr
     public static let queue = TurnRole("queue")
     public static let result = TurnRole("result")
     public static let system = TurnRole("system")
+}
+
+/// How a waiting item is answered (`answer` on summary waiting items, board strips and notification items).
+public struct AnswerMode: RawRepresentable, Sendable, Hashable, Codable, CustomStringConvertible {
+    public var rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+    public init(_ raw: String) { self.rawValue = raw }
+    public init(from decoder: any Decoder) throws { rawValue = try decoder.singleValueContainer().decode(String.self) }
+    public func encode(to encoder: any Encoder) throws { var c = encoder.singleValueContainer(); try c.encode(rawValue) }
+    public var description: String { rawValue }
+
+    /// Press one of `keys` with `sessions.answer` (pass `hash` as `expect`).
+    public static let keys = AnswerMode("keys")
+    /// The session asked a question: answer with a message.
+    public static let reply = AnswerMode("reply")
+    /// A Grok bot's approval request: `POST /api/approvals/answer` by its id.
+    public static let approval = AnswerMode("approval")
+}
+
+/// What a Grok bot's approval request asks for (`approval.kind`).
+public struct ApprovalKind: RawRepresentable, Sendable, Hashable, Codable, CustomStringConvertible {
+    public var rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+    public init(_ raw: String) { self.rawValue = raw }
+    public init(from decoder: any Decoder) throws { rawValue = try decoder.singleValueContainer().decode(String.self) }
+    public func encode(to encoder: any Encoder) throws { var c = encoder.singleValueContainer(); try c.encode(rawValue) }
+    public var description: String { rawValue }
+
+    public static let purchase = ApprovalKind("purchase")
+    public static let action = ApprovalKind("action")
+    /// A post to one of the owner's channels; always has details, never answered in one tap.
+    public static let post = ApprovalKind("post")
+    public static let other = ApprovalKind("other")
+
+    /// The card heading: what the bot asks for.
+    public var heading: String {
+        switch rawValue {
+        case "purchase": "Asks to buy"
+        case "post": "Asks to post"
+        default: "Asks for your approval"
+        }
+    }
 }

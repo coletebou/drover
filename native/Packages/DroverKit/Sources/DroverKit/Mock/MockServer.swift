@@ -101,6 +101,12 @@ public final class MockURLProtocol: URLProtocol, @unchecked Sendable {
             return (403, json, #"{"ok":false,"error":"widget token: read-only scope"}"#)
         }
         if isStream { return (200, "text/event-stream", Fixtures.all["events.sse.txt"] ?? "") }
+        // Grok bot approvals live off the op table (main token only); `approvals` / `approvals.answer` in overrides.
+        if path.hasSuffix("/api/approvals") || path.hasSuffix("/api/approvals/answer") {
+            let op = path.hasSuffix("/answer") ? "approvals.answer" : "approvals"
+            if let o = overrides[op] { return (Int(overrides["\(op)#status"] ?? "") ?? 200, json, o) }
+            return (200, json, Fixtures.all[op == "approvals" ? "approvals.list.post-running.json" : "approvals.answer.post.json"] ?? "{}")
+        }
         guard let range = path.range(of: "/api/op/") else {
             return (404, json, #"{"ok":false,"error":"not found"}"#)
         }
@@ -108,10 +114,12 @@ public final class MockURLProtocol: URLProtocol, @unchecked Sendable {
         if bearer == widgetToken, op != "native.summary", op != "native.notifications" {
             return (403, json, #"{"ok":false,"error":"widget token: read-only scope"}"#)
         }
-        if let o = overrides[op] { return (200, json, o) }
+        // `overrides["<op>#status"]` answers the override with that HTTP status (a 404 error body, say).
+        if let o = overrides[op] { return (Int(overrides["\(op)#status"] ?? "") ?? 200, json, o) }
         let fixture: String
         switch op {
         case "tmux.keys", "tmux.answer": fixture = "tmux.send.json"
+        case "features.get": fixture = "features.upsert.json"
         case "sessions.lastReply":
             return (200, json, #"{"ok":true,"ms":5,"cache":null,"result":{"id":"demo-build","text":"Done. The build passes."}}"#)
         default: fixture = "\(op).json"

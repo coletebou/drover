@@ -83,6 +83,26 @@ struct SummaryStoreTests {
         store.stopFollowing()
     }
 
+    @Test func summaryEventAppliesWithoutAFetch() async throws {
+        let summary = try TestFixtures.summary()
+        var pushed = summary
+        pushed.owner = "pushed-owner"
+        let payload = String(decoding: try JSONEncoder().encode(pushed), as: UTF8.self)
+        let calls = Counter(), saved = Counter()
+        let store = SummaryStore(fetch: { calls.increment(); return summary }, onSave: { saved.increment() })
+        store.debounce = .seconds(30)
+        let connector = FakeConnector([
+            .init(status: 200, lines: ["event: summary", "data: \(payload)", ""], hold: true),
+        ])
+        store.follow(EventStream(request: { URLRequest(url: EventStreamTests.url) },
+                                 backoff: EventStreamTests.fast, connect: connector.connect()))
+        await waitUntil { store.summary?.owner == "pushed-owner" }
+        #expect(store.summary == pushed)
+        #expect(calls.value == 1, "only the refresh on open fetched")
+        #expect(saved.value == 2)
+        store.stopFollowing()
+    }
+
     @Test func irrelevantEventDoesNotRefreshAfterOpen() async throws {
         let summary = try TestFixtures.summary()
         let calls = Counter()

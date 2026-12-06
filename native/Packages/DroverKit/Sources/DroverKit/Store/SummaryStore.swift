@@ -55,6 +55,17 @@ public final class SummaryStore {
         }
     }
 
+    /// A summary that arrived another way (an SSE `summary` event): shown and cached as a fetch would be.
+    public func apply(_ fresh: NativeSummary) {
+        debounceTask?.cancel()
+        debounceTask = nil
+        summary = fresh
+        fetchedAt = Date()
+        lastError = nil
+        try? cache?.save(fresh)
+        onSave?()
+    }
+
     public func startPolling(every interval: Duration) {
         pollTask?.cancel()
         pollTask = Task { [weak self] in
@@ -79,6 +90,9 @@ public final class SummaryStore {
                 switch update {
                 case .event(let event):
                     switch event.kind {
+                    case .summary:
+                        // The event carries native.summary's result: apply it as is; refresh if it does not decode.
+                        if let fresh = try? event.decode(NativeSummary.self) { self.apply(fresh) } else { self.scheduleRefresh() }
                     case .mutation, .notify, .alerts, .fleet: self.scheduleRefresh()
                     default: break
                     }
