@@ -8,7 +8,7 @@ import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { Screen } from './screen.js';
 import { colorDepth, hoverOf } from './style.js';
-import { fromNativeBoard, fromFleet, pressKey, replyPlan, stripKey } from './board.js';
+import { fromNativeBoard, fromFleet, pressKey, replyPlan, stripKey, messageToast, notSentText } from './board.js';
 import { ManagerView, COMMANDS } from './views/manager.js';
 import { BoardView } from './views/board.js';
 import { SessionView } from './views/session.js';
@@ -178,7 +178,7 @@ export class App {
       const f = await this.client.call('fleet.summary', {}, { timeoutMs: 90_000 });
       this.lastFleet = f;
       this.setBoard(fromFleet(f, { notifies: this.notifies, finished: this.finished }));
-      if (!this.notifiesAsked) { this.notifiesAsked = true; this.client.call('events.state', {}, { timeoutMs: 90_000 }).then((st) => { this.notifies = { ...(st?.notifies ?? {}), ...this.notifies }; if (this.lastFleet) this.setBoard(fromFleet(this.lastFleet, { notifies: this.notifies, finished: this.finished })); }, () => {}); }
+      if (!this.notifiesAsked) { this.notifiesAsked = true; this.client.call('events.state', { keys: ['notifies'] }, { timeoutMs: 90_000 }).then((st) => { this.notifies = { ...(st?.notifies ?? {}), ...this.notifies }; if (this.lastFleet) this.setBoard(fromFleet(this.lastFleet, { notifies: this.notifies, finished: this.finished })); }, () => {}); }
     } catch (e) { this.board = { ...this.board, loading: false, error: e.message }; this.invalidate(); }
     finally { this.boardBusy = false; }
   }
@@ -223,9 +223,10 @@ export class App {
         try {
           const r = await this.client.call(p.op, p.args, { timeoutMs: strip.engine === 'openclaw' ? 16 * 60_000 : 30_000 });
           if (r?.refused) this.toast('refused: a dialog is on screen; answer it with its keys first', 'err', 8000);
-          else this.toast(r?.queuedBehindTurn ? `queued for ${oneLine(strip.name)} (busy)` : `sent to ${oneLine(strip.name)}`, 'ok');
+          else if (p.op === 'sessions.message') { const [said, style] = messageToast(r, strip.name); this.toast(said, style, style === 'ok' ? 4000 : 10_000); }
+          else this.toast(`pasted into ${oneLine(strip.name)}`, 'ok');
           this.refreshBoardSoon(800);
-        } catch (e) { this.toast(`reply: ${e.message}`, 'err', 8000); }
+        } catch (e) { this.toast(`reply: ${notSentText(e)}`, 'err', 10_000); }
       },
     });
     this.invalidate();

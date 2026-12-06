@@ -117,6 +117,9 @@ export class Palette {
   cursor() { return this.cur ?? null; }
 }
 
+/** How many of a prompt's lines its box shows; a longer text scrolls to keep the cursor inside. */
+export const PROMPT_ROWS = 8;
+
 /** A one or more line prompt: Enter submits, Ctrl-J adds a line, Esc cancels. */
 export class Prompt {
   constructor(app, { title, placeholder = '', initial = '', onSubmit }) { this.app = app; this.title = title; this.placeholder = placeholder; this.onSubmit = onSubmit; this.input = new Composer(); this.input.set(initial); }
@@ -126,15 +129,27 @@ export class Prompt {
     if (r === 'submit') { const v = this.input.value; this.app.closeModal(); if (v.trim()) this.onSubmit(v); }
   }
   hints() { return hints([['Enter', 'send'], ['C-j', 'new line'], ['Esc', 'cancel']]); }
+  /**
+   * The lines the box shows, PROMPT_ROWS at most, and where they start: the window follows the cursor (as the session
+   * composer's does), so a cursor moved up a long text never lands above the box's border.
+   */
+  window(L) {
+    const n = L.rows.length, max = Math.max(0, n - PROMPT_ROWS);
+    let top = this.top ?? max;
+    if (L.cursorRow < top) top = L.cursorRow;
+    else if (L.cursorRow >= top + PROMPT_ROWS) top = L.cursorRow - PROMPT_ROWS + 1;
+    this.top = top = Math.max(0, Math.min(top, max));
+    return { top, lines: L.rows.slice(top, top + PROMPT_ROWS).map((r, i) => [[i === 0 && top === 0 ? '› ' : '  ', 'accent'], [r, null]]) };
+  }
   overlay(frame, cols, rows) {
     const w = Math.min(100, cols - 4); this.w = w - 6;
     const L = this.input.layout(this.w);
-    const body = [...L.rows.slice(-8).map((r, i) => [[i === 0 ? '› ' : '  ', 'accent'], [r, null]])];
+    const { top, lines } = this.window(L);
+    const body = [...lines];
     if (!this.input.value) body[0] = [['› ', 'accent'], [this.placeholder, 'dim']];
-    body.push([], [[' Enter sends · Ctrl-J new line · Esc cancels', 'dim']]);
-    const r = boxOver(frame, cols, rows, { title: this.title, body, width: w });
-    const shown = Math.min(8, L.rows.length);
-    this.cur = { row: r.y0 + 1 + (L.cursorRow - (L.rows.length - shown)), col: r.left + 4 + L.cursorCol };
+    body.push([], [[` Enter sends · Ctrl-J new line · Esc cancels${L.rows.length > PROMPT_ROWS ? ` · line ${L.cursorRow + 1} of ${L.rows.length}` : ''}`, 'dim']]);
+    const r = boxOver(frame, cols, rows, { title: this.title, body, width: w }); this.box = r;
+    this.cur = { row: r.y0 + 1 + (L.cursorRow - top), col: r.left + 4 + L.cursorCol };
   }
   cursor() { return this.cur ?? null; }
 }
@@ -158,13 +173,13 @@ export class LaunchPrompt extends Prompt {
   overlay(frame, cols, rows) {
     const w = Math.min(100, cols - 4); this.w = w - 6;
     const L = this.input.layout(this.w);
-    const body = [...L.rows.slice(-8).map((r, i) => [[i === 0 ? '› ' : '  ', 'accent'], [r, null]])];
+    const { top, lines } = this.window(L);
+    const body = [...lines];
     if (!this.input.value) body[0] = [['› ', 'accent'], [this.placeholder, 'dim']];
     const label = (h) => (h === 'local' ? this.app.hostLabel?.(h) ?? h : h);
     body.push([], [['host ', 'dim'], ['‹ ', 'dim'], [label(this.host), 'accent'], [' ›', 'dim'], ['   engine ', 'dim'], [this.engine, 'accent'], ...(this.cwd ? [['   in ', 'dim'], [this.cwd, null]] : [])]);
     body.push([], [[' Enter launches in a tmux window · Tab host · Ctrl-E engine · Ctrl-J new line · Esc cancels', 'dim']]);
-    const r = boxOver(frame, cols, rows, { title: this.title, body, width: w });
-    const shown = Math.min(8, L.rows.length);
-    this.cur = { row: r.y0 + 1 + (L.cursorRow - (L.rows.length - shown)), col: r.left + 4 + L.cursorCol };
+    const r = boxOver(frame, cols, rows, { title: this.title, body, width: w }); this.box = r;
+    this.cur = { row: r.y0 + 1 + (L.cursorRow - top), col: r.left + 4 + L.cursorCol };
   }
 }

@@ -6,13 +6,15 @@
 // as Enter), on the composer types there; the wheel scrolls without selecting.
 import { Composer } from '../composer.js';
 import { chatItems, chatRows, answerCardRows, keyHints } from '../chat.js';
-import { answerKeys, pressDrawn } from '../board.js';
+import { answerKeys, pressDrawn, messageToast, notSentText } from '../board.js';
 import { rule, hints, block, kvRows, ago, tilde, spansOf, hitAt } from '../ui.js';
 import { sanitize, truncate, oneLine } from '../width.js';
 import { renderMarkdown } from '../markdown.js';
 
 const TABS = [['chat', 'Chat'], ['screen', 'Screen'], ['info', 'Info']];
-const INBOX = new Set(['claude', 'codex', 'headless', 'openclaw', 'grok', 'hermes']);
+// Engines sessions.message reaches: Antigravity too (the daemon pastes into the pane its process holds, found by pid,
+// guarded against an open dialog), which a raw tmux.send would skip.
+const INBOX = new Set(['claude', 'codex', 'headless', 'openclaw', 'grok', 'hermes', 'antigravity']);
 const winTarget = (t) => { const m = String(t ?? '').match(/^(.+?):(@\d+)/); return m ? `${m[1]}:${m[2]}` : (t || null); };
 // As the web UI's turnKey (ui/chat-model.js): without an id, a turn's calls and results are part of what it is, so two
 // tool-only turns (Codex's thread/read gives them no id and maybe no time) stay two.
@@ -135,7 +137,8 @@ export class SessionView {
     try {
       if (this.mode === 'inbox' && this.canInbox()) {
         const r = await this.app.client.call('sessions.message', { id: sid, text, ...this.hostArg }, { timeoutMs: this.engine() === 'openclaw' ? 16 * 60_000 : 30_000 });
-        this.app.toast(r?.queuedBehindTurn ? 'queued: the session takes it after this turn' : `delivered${r?.via ? ` via ${r.via}` : ''}`, 'ok');
+        const [said, style] = messageToast(r, this.title);
+        this.app.toast(said, style, style === 'ok' ? 4000 : 10_000);
       } else {
         if (!win) throw new Error('this session has no pane');
         const r = await this.app.client.call('tmux.send', { target: win, text, enter: true, ...this.hostArg });
@@ -144,7 +147,7 @@ export class SessionView {
       }
       this.pendingForce = null;
       setTimeout(() => (this.tab === 'chat' ? this.loadChat({ incremental: true }) : this.loadScreen()), 600);
-    } catch (e) { this.app.toast(`not sent: ${e.message}`, 'err', 8000); this.composer.set(text); this.focus = 'input'; }
+    } catch (e) { this.app.toast(`not sent: ${notSentText(e)}`, 'err', 10_000); this.composer.set(text); this.focus = 'input'; }
   }
   async force() {
     const text = this.pendingForce; if (!text) return;
@@ -261,8 +264,10 @@ export class SessionView {
   // ------------------------------------------------------------ render
   render(width, height) {
     const s = this.session ?? {}; const w = this.window ?? {};
-    const status = s.status ?? w.agent?.status ?? this.strip()?.status ?? this.screen?.state ?? '';
     const strip = this.strip();
+    const status0 = s.status ?? w.agent?.status ?? strip?.status ?? this.screen?.state ?? '';
+    // A busy status the daemon could not confirm on screen (statusStale) reads as such, not as plain busy.
+    const status = status0 && (s.statusStale ?? strip?.statusStale) ? `${status0} (stale)` : status0;
     const head = [[` ${this.title}`, 'bold'], [`  ${this.engine() ?? (this.t.kind === 'window' ? 'window' : '')}`, 'dim'], [status ? `  ${status}` : '', status === 'busy' ? 'work' : strip?.lane === 'wait' ? 'waitBold' : 'dim'], [`  ${[this.t.host !== 'local' ? this.t.host : null, this.win(), tilde(s.cwd ?? w.cwd ?? this.t.cwd ?? '')].filter(Boolean).join('  ')}`, 'dim']];
     const tabs = [[' ', null]]; const tabIds = [null];
     for (const [id, label] of TABS) { tabs.push([` ${label} `, id === this.tab ? 'tabOn' : 'dim'], [' ', null]); tabIds.push(id, null); }
@@ -340,8 +345,12 @@ export class SessionView {
     const sid = s.sessionId ?? s.threadId ?? this.sid() ?? '';
     const cwd = s.cwd ?? w.cwd;
     const resume = this.engine() === 'codex' && (s.threadId ?? sid) ? `codex resume ${s.threadId ?? sid}` : this.engine() === 'hermes' && sid ? `hermes --tui --resume ${sid}` : this.engine() === 'antigravity' && sid ? `agy --conversation=${sid}` : sid && (this.engine() === 'claude' || !this.engine()) ? `claude --resume ${sid}` : null;
+    const strip = this.strip();
+    const stale = s.statusStale ?? strip?.statusStale;
+    const reconciled = s.statusReconciled ?? strip?.statusReconciled;
     const rows = kvRows([
-      ['engine', this.engine()], ['name', t.name ?? s.name], ['status', s.status ?? w.agent?.status], ['host', t.host === 'local' ? `${this.app.frontHost ?? 'local'} (this machine)` : t.host],
+      ['engine', this.engine()], ['name', t.name ?? s.name], ['status', (s.status ?? w.agent?.status) && stale ? `${s.status ?? w.agent?.status} (stale: nothing moved for a long while and the screen could not confirm it)` : s.status ?? w.agent?.status],
+      ['reconciled', reconciled ? `${reconciled.from ?? 'busy'} → idle: ${reconciled.why ?? ''}` : null], ['host', t.host === 'local' ? `${this.app.frontHost ?? 'local'} (this machine)` : t.host],
       ['session id', sid], ['tmux', this.win()], ['pid', s.pid ?? w.panePid], ['cwd', cwd ? tilde(cwd) : null], ['started', s.startedAt ? new Date(s.startedAt < 1e11 ? s.startedAt * 1000 : s.startedAt).toLocaleString() : null],
       ['version', s.version], ['model', s.model], ['resume', resume ? `${cwd ? `cd ${tilde(cwd)} && ` : ''}${resume}` : null], ['transcript', s.transcript ? tilde(s.transcript) : null],
       ['socket', s.socket], ['kind', s.sessionKind ?? s.kind], ['command', w.cmd], ['panes', w.panes], ['entrypoint', s.entrypoint],

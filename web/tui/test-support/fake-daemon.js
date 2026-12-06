@@ -89,7 +89,7 @@ export async function startFakeDaemon({ token = 'test-token', mode = 'new', port
       .filter((p) => pred(p) && (!hosts?.length || hosts.includes(p.host)) && words.every((w) => p.text.toLowerCase().includes(w)));
     const total = list.length;
     if (before) { const i = list.findIndex((p) => p.id === before); list = i >= 0 ? list.slice(i + 1) : list; }
-    return { prompts: list.slice(0, Math.min(2000, limit)).map((p) => ({ ...p, route: 'local' })), perHost: [{ host: 'fakehost', ok: true, count: total }, { host: 'box-a', ok: true, count: 0 }], coverage: { covered: ['fakehost', 'box-a'], notCovered: [] }, total };
+    return { prompts: list.slice(0, Math.min(2000, limit)).map((p) => ({ ...p, route: p.host === 'fakehost' ? 'local' : p.host })), perHost: [{ host: 'fakehost', ok: true, count: total }, { host: 'box-a', ok: true, count: 0 }], coverage: { covered: ['fakehost', 'box-a'], notCovered: [] }, total };
   }
   function markPrompts({ ids, mine }) {
     const list = Array.isArray(ids) ? ids : [ids];
