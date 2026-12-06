@@ -247,7 +247,8 @@ describe('judge, choose, reasonFor', () => {
 });
 
 describe('fleet.place, fleet.vitals and launch.start host auto through the op table', () => {
-  afterEach(() => { remote.stopAll(); api.cache.invalidate('fleet.'); api._resetReservations(); calls.length = 0; });
+  // Each test sets its own host answers: neither a reservation nor a placement failure (backoff) may carry over.
+  afterEach(() => { remote.stopAll(); api.cache.invalidate('fleet.'); api._resetReservations(); api._resetPlaceFailures(); calls.length = 0; });
 
   test('the eligible host with the most headroom; other identities and hosts without placement are never asked', async () => {
     await setLocal(sampleOf({ host: 'box-a', availGB: 5 }));   // 5 - 3.5 < its 3 GB reserve
@@ -382,6 +383,49 @@ describe('fleet.place, fleet.vitals and launch.start host auto through the op ta
       await assert.rejects(api.front['fleet.vitals']({ hosts: ['box-b'] }), /fleet catalog is invalid/);
       assert.equal(calls.length, 0, 'no other host was read');
     } finally { process.env.DROVER_FLEET_CATALOG = good; }
+  });
+  test('a host whose vitals failed is not asked again for two minutes; the backoff says so, and ends', async () => {
+    await setLocal(sampleOf({ host: 'box-a', availGB: 5 }));
+    answers = { 'box-b': null, 'box-c': () => sampleOf({ host: 'box-c', availGB: 12 }), 'mac-a': null };
+    const first = await api.front['fleet.place']({ class: 'claude-session' });
+    assert.equal(first.host, 'box-c');
+    assert.match(first.candidates.find((c) => c.name === 'box-b').why[0], /^unreachable: .*exited 255/);
+    const asked = () => calls.filter((c) => c.op === 'host.vitals' && c.host === 'box-b').length;
+    const before = asked();
+    api.cache.invalidate('fleet.');
+    const second = await api.front['fleet.place']({ class: 'claude-session' });
+    assert.equal(asked(), before, 'box-b is not asked again within the backoff');
+    assert.match(second.candidates.find((c) => c.name === 'box-b').why[0], /^unreachable: not asked again for \d+ s: it failed \d+ s ago \(.*exited 255/);
+    api._resetPlaceFailures(); api.cache.invalidate('fleet.');
+    answers['box-b'] = () => sampleOf({ host: 'box-b', availGB: 15 });
+    assert.equal((await api.front['fleet.place']({ class: 'claude-session' })).host, 'box-b', 'asked again once the backoff is over, and chosen');
+  });
+  test('a recent down probe skips a host outside the daemon too (persisted probes keep their own time); an old one does not', async () => {
+    await setLocal(sampleOf({ host: 'box-a', availGB: 5 }));
+    answers = { 'box-b': () => sampleOf({ host: 'box-b', availGB: 12 }), 'box-c': () => sampleOf({ host: 'box-c', availGB: 9 }), 'mac-a': null };
+    try {
+      api.rememberProbe([{ host: 'box-b', up: false, error: 'ssh: connect timed out', ts: Date.now() - 30_000 }], { keepTs: true });
+      const r = await api.front['fleet.place']({ class: 'claude-session' });
+      assert.equal(r.host, 'box-c');
+      assert.match(r.candidates.find((c) => c.name === 'box-b').why[0], /down at the last probe: ssh: connect timed out/);
+      assert.equal(calls.filter((c) => c.op === 'host.vitals' && c.host === 'box-b').length, 0, 'never asked');
+      api.rememberProbe([{ host: 'box-b', up: false, error: 'old', ts: Date.now() - 3600_000 }], { keepTs: true });
+      api.cache.invalidate('fleet.');
+      assert.equal((await api.front['fleet.place']({ class: 'claude-session' })).host, 'box-b', 'an hour-old probe is not trusted');
+      api.rememberProbe([{ host: 'box-b', up: false, ts: Date.now() - 3600_000 }]);
+      api.cache.invalidate('fleet.');
+      assert.equal((await api.front['fleet.place']({ class: 'claude-session' })).host, 'box-c', 'without keepTs a probe is stamped now (a fresh probe result)');
+    } finally { api.rememberProbe([{ host: 'box-b', up: true }]); }
+  });
+  test('a host that never answers holds placement no longer than its short timeout', async () => {
+    await setLocal(sampleOf({ host: 'box-a', availGB: 5 }));
+    answers = { 'box-b': () => new Promise(() => {}), 'box-c': () => sampleOf({ host: 'box-c', availGB: 9 }), 'mac-a': null };
+    const t0 = Date.now();
+    const r = await api.front['fleet.place']({ class: 'claude-session' });
+    const ms = Date.now() - t0;
+    assert.equal(r.host, 'box-c');
+    assert.ok(ms < api.PLACE_TIMEOUT_MS + 1_500, `placement took ${ms} ms`);
+    assert.match(r.candidates.find((c) => c.name === 'box-b').why[0], /^unreachable: (box-b: host\.vitals timed out|no vitals within)/);
   });
   test('a launch that fails after it may have started is not placed again', async () => {
     await setLocal(sampleOf({ host: 'box-a', availGB: 5 }));

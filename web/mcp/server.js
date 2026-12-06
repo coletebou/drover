@@ -14,7 +14,7 @@ import { envvar } from '../core/envvars.js';
 import { isManagerActor, isOwnerClient, UPDATE_HINT } from '../core/util.js';
 import { daemonEndpoint, callDaemon } from '../core/daemon-client.js';
 import { ALL_EFFORTS, EFFORT_LEVELS } from '../core/effort.js';
-import { filterSessions, filtersGiven } from '../core/session-filter.js';
+import { filterSessions, filtersGiven, filterWindows, windowFiltersGiven, compactWindow } from '../core/session-filter.js';
 import { callerSession } from '../core/ask/caller.js';
 
 export const SERVER_INFO = { name: 'drover', version: '0.1.0' };
@@ -26,7 +26,7 @@ const INSTRUCTIONS = [
   'Start with drover_fleet to learn the host aliases, then drover_sessions / drover_tmux_windows to find agents on a machine.',
   'drover_capture reads a tmux screen; drover_send messages a live Claude Code or Codex session as if the user typed it; drover_tmux_send pastes into a tmux pane and is guarded against open dialogs (refused:true means read the screen first).',
   'drover_launch starts new Claude or Codex agents (tmux window or headless); drover_headless manages headless ones.',
-  'drover_state, drover_events_tail, drover_event_append and drover_feature_upsert work on the append-only truth file (drover-events.jsonl) shared across the fleet.',
+  'drover_state, drover_events_tail, drover_event_append and drover_feature_upsert work on the append-only truth file (drover-events.jsonl) shared across the fleet; drover_features_list and drover_features_get answer feature questions (by state, repo, title prefix such as "needs-owner:", or words) without the whole state.',
   'drover_memory, drover_handoff_write and drover_reflections cover the per-repo memory surfaces (session handoff, MEMORY.md, reflections; drover_reflections also finds items by meaning and applies batches of changes).',
   'drover_learned_skills covers learned skills, the skills agents wrote for themselves (dotfiles skill-workshop CLI): what they are and how often they are read, the change feed, saved versions and drafts, and undo, restore, archive, apply or discard a draft, and the learning mode.',
   'drover_docker_fleet and drover_docker_stacks list every Docker compose stack (each service healthy, up with no healthcheck, unhealthy, completed one-shot job or failed, with why) and the code each runs (repo, branch or worktree, HEAD, dirty files, the commit label, stale images); drover_docker_logs reads one service; drover_docker_restart, drover_docker_start, drover_docker_exec (an argv, never a shell string) and drover_docker_run act only on a project that discovery finds on that host and never take a stack down, build or pull.',
@@ -74,7 +74,7 @@ export function tooLargeMessage(what, bytes, value) {
     const sizes = Object.entries(value).map(([k, v]) => [k, Buffer.byteLength(JSON.stringify(v) ?? '')]).sort((a, b) => b[1] - a[1]);
     parts = ` Its largest top-level keys: ${sizes.slice(0, 8).map(([k, n]) => `${k} ${mb(n)}`).join(', ')}.`;
   }
-  return `${what} answered ${mb(bytes)}, over the ${mb(MAX_REPLY_BYTES)} one MCP reply may carry (a stdio client disconnects the server past 16 MB).${parts} Ask for less: narrow the arguments (drover_state and events.state take keys, events.tail takes limit), or run \`drover op <op>\` in a shell and filter it with jq.`;
+  return `${what} answered ${mb(bytes)}, over the ${mb(MAX_REPLY_BYTES)} one MCP reply may carry (a stdio client disconnects the server past 16 MB).${parts} Ask for less: narrow the arguments (drover_state and events.state take keys and the feature filters, drover_features_list answers features alone, events.tail takes limit, drover_sessions and drover_tmux_windows take compact, filters and limit), or run \`drover op <op>\` in a shell and filter it with jq.`;
 }
 
 // Who this MCP server acts as in the WAL: 'mcp' by default; the OpenClaw manager runs with DROVER_MCP_ACTOR=manager.
@@ -115,13 +115,18 @@ export const TOOLS = [
       cwd: { type: 'string', description: 'Only sessions whose working directory is this folder or inside it (~ is that host\'s home; a trailing slash is ignored).' },
       name: { type: 'string', description: 'Only sessions whose name contains this, any case.' },
       engine: { type: 'string', description: 'Only this engine: claude, codex, hermes, openclaw or grok (comma-separated for several).' },
-      live: { type: 'boolean', description: 'true: only live sessions; false: only finished ones.' },
+      status: { type: 'string', description: 'Only sessions with this status, any case (comma-separated for several, e.g. "busy,waiting").' },
+      live: { type: 'boolean', description: 'true: only live sessions (never a row whose status says it ended: exited, stopped, dead, failed and the like); false: only finished ones.' },
       limit: { type: 'number', description: 'At most this many sessions, the most recently active first.' },
       subagents: { type: 'boolean', description: 'Each Claude session also lists the subagents it started (id, agentType, description, model, status running/finished/stopped, lastActivity); read one with drover_session_transcript by its id. Default false.' },
     }),
     async run(dispatch, args) {
-      const r = await dispatch('sessions.list', { includeRecent: args.includeRecent ?? false, ...pick(args, ['host', 'compact', 'cwd', 'name', 'engine', 'live', 'limit', 'subagents']) });
-      return filtersGiven(args) && r && Array.isArray(r.sessions) && r.matched === undefined ? filterHere(r, args) : r;
+      const r = await dispatch('sessions.list', { includeRecent: args.includeRecent ?? false, ...pick(args, ['host', 'compact', 'cwd', 'name', 'engine', 'status', 'live', 'limit', 'subagents']) });
+      if (filtersGiven(args) && r && Array.isArray(r.sessions) && r.matched === undefined) return filterHere(r, args);
+      // A host on code from before the status filter (or before ended rows stopped counting as live) answers matched but
+      // did not apply them: applied again here, which changes nothing in an answer that already did.
+      if (r && Array.isArray(r.sessions) && (args.status !== undefined || args.live !== undefined)) return { ...r, sessions: filterSessions(r.sessions, pick(args, ['status', 'live'])).sessions };
+      return r;
     },
   },
   {
@@ -148,7 +153,7 @@ export const TOOLS = [
   {
     name: 'drover_send',
     title: 'Message a live session',
-    description: 'Send a message to a live agent session; it is delivered as if the user typed it. Claude Code sessions (by session id or registry name) receive it through their UDS inbox, Codex threads through turn/start, Hermes sessions (by id or exact title) as a turn through their gateway (a question the session is waiting on gets the message as its answer), headless agents through stdin, and id "manager" reaches the OpenClaw fleet manager through its loopback gateway (its reply comes back in the result and is recorded as a "chat" event; thread picks the conversation, default main, and each thread is its own manager conversation). id "grok:<name>" (on the host that runs the bot gateway) messages one of the owner\'s Grok bots: its Routine webhook runs the bot, or without one the message waits in the bot\'s inbox; the bot answers later (a "chat" event quoting the returned ref; read it with drover_session_transcript). "grok:*" queues it for every bot. Appends a "message" event to the truth file with actor "mcp" and returns the delivery result. A Claude Code session that handed off (its handoff chain records the session that continues it) and is no longer live is not a dead end: the message goes to the chain\'s newest live generation, and resolvedFrom, resolvedTo and resolvedWhy in the result and the event say so. Never when the session you named is live, and never when the name belongs to more than one chain. Fails when the session is not live or delivery is refused; for a session in a handoff chain the error also lists the chain\'s later generations and where each is (live, ended, or on another host to resend with host). To type into an arbitrary tmux pane use drover_tmux_send instead.',
+    description: 'Send a message to a live agent session; it is delivered as if the user typed it. Claude Code sessions (by session id or registry name) receive it through their UDS inbox, Codex threads through turn/start, Hermes sessions (by id or exact title) as a turn through their gateway (a question the session is waiting on gets the message as its answer), headless agents through stdin, and id "manager" reaches the OpenClaw fleet manager through its loopback gateway (its reply comes back in the result and is recorded as a "chat" event; thread picks the conversation, default main, and each thread is its own manager conversation). id "grok:<name>" (on the host that runs the bot gateway) messages one of the owner\'s Grok bots: its Routine webhook runs the bot, or without one the message waits in the bot\'s inbox; the bot answers later (a "chat" event quoting the returned ref; read it with drover_session_transcript). "grok:*" queues it for every bot. Appends a "message" event to the truth file with actor "mcp" and returns the delivery result. A Claude Code session that handed off (its handoff chain records the session that continues it) and is no longer live is not a dead end: the message goes to the chain\'s newest live generation, and resolvedFrom, resolvedTo and resolvedWhy in the result and the event say so. Never when the session you named is live, and never when the name belongs to more than one chain. Fails when the session is not live or delivery is refused; for a session in a handoff chain the error also lists the chain\'s later generations and where each is (live, ended, or on another host to resend with host). A session not found on the host asked that the board last saw live on another host gets an error naming that host and session, to resend with host (no ssh is opened to find it). Text starting with / (/goal, /compact) reaches a Claude Code session as plain user text, not as a command: the result carries a warning; type slash commands into its pane with drover_tmux_send. To type into an arbitrary tmux pane use drover_tmux_send instead.',
     inputSchema: schema({
       id: { type: 'string', description: 'Session id or Claude session name, from drover_sessions.' },
       text: { type: 'string', description: 'The message to deliver.' },
@@ -178,9 +183,22 @@ export const TOOLS = [
   {
     name: 'drover_tmux_windows',
     title: 'tmux windows',
-    description: 'List every tmux window across all tmux sessions on a machine: target ("session:index"), window name, active pane command and cwd, last activity, whether the session is attached, and the matched agent (Claude session id/name/status from the registry, or a Codex guess from the pane command). Targets feed drover_capture and drover_tmux_send.',
-    inputSchema: schema({}),
-    run: (dispatch, args) => dispatch('tmux.windows', pick(args, ['host'])),
+    description: 'List every tmux window across all tmux sessions on a machine: target ("session:index"), window name, active pane command and cwd, last activity, whether the session is attached, and the matched agent (Claude session id/name/status from the registry, or a Codex guess from the pane command). Targets feed drover_capture and drover_tmux_send. A busy machine answers 50 KB and more: narrow it with session, name, agentOnly and limit (applied on that machine before any pane is captured) and compact.',
+    inputSchema: schema({
+      session: { type: 'string', description: 'Only windows of this tmux session (comma-separated for several; exact names).' },
+      name: { type: 'string', description: 'Only windows whose name contains this, any case.' },
+      agentOnly: { type: 'boolean', description: 'Only windows with an agent in them. Default false.' },
+      limit: { type: 'number', description: 'At most this many windows, the most recently active first.' },
+      compact: { type: 'boolean', description: 'Each row only target, session, index, windowId, name, cmd, cwd, activityTs, agent, screen state and a dialog (with its hash) when there is one. Default false.' },
+    }),
+    async run(dispatch, args) {
+      const r = await dispatch('tmux.windows', pick(args, ['host', 'session', 'name', 'agentOnly', 'limit', 'compact']));
+      // A machine on code from before these filters answers every window: narrowed here, which changes nothing in an
+      // answer that already was.
+      if (!Array.isArray(r)) return r;
+      const narrowed = windowFiltersGiven(args) ? filterWindows(r, args) : r;
+      return args.compact === true ? narrowed.map(compactWindow) : narrowed;
+    },
   },
   {
     name: 'drover_capture',
@@ -255,9 +273,18 @@ export const TOOLS = [
   {
     name: 'drover_state',
     title: 'Truth file state',
-    description: 'The folded truth file (claude/drover-events.jsonl in the dotfiles repo, synced across the fleet): current features (fid, state, title, repo, notes, links), pins, notes, launches, message and chat index, plus file info. This is the fleet-wide source of truth the Drover web UI shows. The whole state runs to tens of MB on a busy fleet, more than one reply carries: name the sections you need in keys (features alone is the usual ask).',
-    inputSchema: schema({ keys: { type: 'array', items: { type: 'string' }, description: 'top-level sections to return, e.g. ["features"] or ["features", "pins"]; omit for all (often too large to send)' } }),
-    run: (dispatch, args) => dispatch('events.state', pick(args, ['host', 'keys'])),
+    description: 'The folded truth file (claude/drover-events.jsonl in the dotfiles repo, synced across the fleet): current features (fid, state, title, repo, notes, links), pins, notes, launches, message and chat index, plus file info. This is the fleet-wide source of truth the Drover web UI shows. The whole state runs to tens of MB on a busy fleet, more than one reply carries: name the sections you need in keys, and narrow features with the feature filters (fid, state, repo, titlePrefix, q, limit, compact), which add featuresTotal and featuresMatched and, without keys, return features alone. For features only, drover_features_list is the shorter answer and drover_features_get reads one.',
+    inputSchema: schema({
+      keys: { type: 'array', items: { type: 'string' }, description: 'top-level sections to return, e.g. ["features"] or ["features", "pins"]; omit for all (often too large to send)' },
+      fid: { type: 'string', description: 'Feature filter: only these feature ids (comma-separated, exact).' },
+      state: { type: 'string', description: 'Feature filter: not-started, in-progress, shipped or abandoned (comma-separated for several).' },
+      repo: { type: 'string', description: 'Feature filter: only this repo, any case ("drover" matches "owner/drover").' },
+      titlePrefix: { type: 'string', description: 'Feature filter: the title starts with this, any case (e.g. "needs-owner:").' },
+      q: { type: 'string', description: 'Feature filter: every word found in fid, title, repo, notes or links, any case.' },
+      limit: { type: 'number', description: 'Feature filter: at most this many features, the most recently updated first.' },
+      compact: { type: 'boolean', description: 'Feature notes cut to 200 characters.' },
+    }),
+    run: (dispatch, args) => dispatch('events.state', pick(args, ['host', 'keys', 'fid', 'state', 'repo', 'titlePrefix', 'q', 'limit', 'compact'])),
   },
   {
     name: 'drover_events_tail',
@@ -286,16 +313,18 @@ export const TOOLS = [
   {
     name: 'drover_feature_upsert',
     title: 'Upsert a feature',
-    description: 'Record a feature\'s current state in the truth file: appends a "feature" event with actor "mcp"; the fold keeps the latest value of each field per fid. fid is the stable feature id (omit to mint a new one; it is returned in the event). state is one of not-started, in-progress, shipped, abandoned. title, repo, notes and links only overwrite when provided.',
+    description: 'Record a feature\'s current state in the truth file: appends a "feature" event with actor "mcp"; the fold keeps the latest value of each field per fid. fid is the stable feature id (omit to mint a new one; it is returned in the event). state is one of not-started, in-progress, shipped, abandoned. title, repo and notes replace their values only when provided; links are joined with the links already there, never replace them. To add to the notes without reading them first, pass appendNotes (a new line under them) instead of notes; addLinks adds links the same way links does.',
     inputSchema: schema({
       fid: { type: 'string', description: 'Stable feature id. Omit to create a new feature.' },
       state: { type: 'string', enum: ['not-started', 'in-progress', 'shipped', 'abandoned'], description: 'Feature state.' },
       title: { type: 'string', description: 'Short title.' },
       repo: { type: 'string', description: 'Repository the feature belongs to, e.g. webapp.' },
       notes: { type: 'string', description: 'Free-form notes (replaces previous notes).' },
-      links: { type: 'array', items: { type: 'string' }, description: 'URLs or refs such as !4435 or #8536.' },
+      appendNotes: { type: 'string', description: 'A line to add under the current notes, which stay (no need to read them first).' },
+      links: { type: 'array', items: { type: 'string' }, description: 'URLs or refs such as !4435 or #8536, joined with the links already recorded.' },
+      addLinks: { type: 'array', items: { type: 'string' }, description: 'Links to add (joined with those recorded, duplicates dropped); the same as links.' },
     }),
-    run: (dispatch, args) => dispatch('features.upsert', { ...pick(args, ['fid', 'state', 'title', 'repo', 'notes', 'links', 'host']), actor: ACTOR }),
+    run: (dispatch, args) => dispatch('features.upsert', { ...pick(args, ['fid', 'state', 'title', 'repo', 'notes', 'appendNotes', 'links', 'addLinks', 'host']), actor: ACTOR }),
   },
   {
     name: 'drover_memory',
@@ -481,13 +510,17 @@ const withCallerCwd = (a) => ({ ...a, callerCwd: process.cwd(), remote: true });
 const withSeenBy = (a) => ({ ...a, seenBy: writeActor(undefined) });
 // A transcript page through MCP: Claude Code holds a tool result to about 25k tokens.
 const MCP_TRANSCRIPT_PAGE = 80_000;
+// A fleet search's snippet length over MCP unless the call names one (core/search/query.js default: 320).
+export const MCP_SNIPPET_CHARS = 240;
 const MCP_ARGS = {
   'files.wait': (a) => { const n = Number(a.timeoutSec ?? MCP_WAIT_MAX_SEC); return { ...a, timeoutSec: Number.isFinite(n) ? Math.min(n, MCP_WAIT_MAX_SEC) : a.timeoutSec }; },
   'sessions.transcript': withSeenBy,
   'sessions.lastReply': withSeenBy,
   'sessions.seen': (a) => ({ ...a, actor: writeActor(undefined) }),
   'search.semantic': withCallerCwd,
-  'search.fleet': withCallerCwd,
+  // An MCP reply is held in the conversation: a fleet search answers compact hits with 240-character snippets unless the
+  // call asks otherwise (compact: false, a larger maxSnippetChars). A third of fleet answers ran past 30 KB.
+  'search.fleet': (a) => withCallerCwd({ ...a, maxSnippetChars: a.maxSnippetChars ?? MCP_SNIPPET_CHARS, compact: a.compact ?? true }),
 };
 const mcpArgs = (op, a) => (MCP_ARGS[op] ? MCP_ARGS[op](a) : a);
 const generatedTool = (op) => ({

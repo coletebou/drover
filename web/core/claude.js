@@ -12,11 +12,12 @@ import { createHash } from 'node:crypto';
 import { connect } from 'node:net';
 import path from 'node:path';
 import { pidAlive, run, startLines } from './proc.js';
-import { listWindows } from './tmux.js';
+import { listWindows, capture as tmuxCapture, classifyScreen } from './tmux.js';
 import { uuidv7 } from './ids.js';
 import { checkEffort } from './effort.js';
 import { toolSummary, toolDescription, resultEntry } from './toolcalls.js';
 import { peerSender, queuedMessage } from './claude-queued.js';
+import { endedStatus } from './session-filter.js';
 
 export const CLAUDE_HOME = process.env.CLAUDE_CONFIG_DIR ?? path.join(process.env.HOME, '.claude');
 const SESSIONS_DIR = path.join(CLAUDE_HOME, 'sessions');
@@ -35,16 +36,28 @@ export function transcriptPath(cwd, sessionId) {
   return path.join(PROJECTS_DIR, projectSlug(cwd), `${sessionId}.jsonl`);
 }
 
+// Whether the last registry read skipped a pid file written in the last few seconds that did not parse yet, or did not
+// name its session yet: a session starting, whose file was read half written. findSession reads the registry once
+// more before it gives up on a name or id prefix then (a message to a session started seconds earlier missed it, and
+// a retry by hand found it).
+const UNSETTLED_MS = 10_000;
+let registryUnsettled = false;
+/** Whether the last listRegistry() skipped a just-written pid file it could not read yet. */
+export const registryWasUnsettled = () => registryUnsettled;
+async function freshFile(file) { try { return Date.now() - (await stat(file)).mtimeMs < UNSETTLED_MS; } catch { return false; } }
+
 /** Live registry entries (pid files whose process is alive). */
 export async function listRegistry() {
+  registryUnsettled = false;
   if (!existsSync(SESSIONS_DIR)) return [];
   const names = await readdir(SESSIONS_DIR);
   const out = [];
   for (const n of names) {
     if (!/^\d+\.json$/.test(n)) continue;
+    const file = path.join(SESSIONS_DIR, n);
     let d;
-    try { d = JSON.parse(await readFile(path.join(SESSIONS_DIR, n), 'utf8')); } catch { continue; }
-    if (!d?.pid || !d.sessionId) continue;
+    try { d = JSON.parse(await readFile(file, 'utf8')); } catch { if (await freshFile(file)) registryUnsettled = true; continue; }
+    if (!d?.pid || !d.sessionId) { if (await freshFile(file)) registryUnsettled = true; continue; }
     const alive = pidAlive(d.pid);
     out.push({
       kind: 'claude', pid: d.pid, sessionId: d.sessionId, cwd: d.cwd, name: d.name, nameSource: d.nameSource,
@@ -94,26 +107,80 @@ export async function listSessions() {
     if (!a.sessionId || byId.has(a.sessionId)) continue;
     byId.set(a.sessionId, {
       kind: 'claude', pid: a.pid ?? null, sessionId: a.sessionId, cwd: a.cwd, name: a.name, status: a.state ?? a.status ?? 'unknown',
-      alive: a.pid ? pidAlive(a.pid) : a.state !== 'completed', tmux: null, sessionKind: a.kind, startedAt: a.startedAt,
+      // Without a pid, its state says: any state that means it ended (completed, done, failed, ...) is not alive.
+      alive: a.pid ? pidAlive(a.pid) : !endedStatus(a.state ?? a.status), tmux: null, sessionKind: a.kind, startedAt: a.startedAt,
       socket: null, transcript: a.cwd ? transcriptPath(a.cwd, a.sessionId) : null, fromCli: true,
     });
   }
   return [...byId.values()];
 }
 
-export async function findSession(idOrName, { windows = listWindows, registry = listRegistry, sessions = listSessions } = {}) {
-  const hit = (s) => s.sessionId === idOrName || s.name === idOrName || s.sessionId.startsWith(idOrName);
+// ---------------------------------------------------------------- stale busy
+// Claude Code writes its status into its registry file. A session whose turn ended without the file being written again
+// (a crash in the turn, a killed tool) stays "busy" there for hours or days while it sits at its prompt, and every board,
+// stall report and sessions.list counted it as working. A busy entry is checked only once both its registry status
+// and its transcript have been still for STALE_BUSY_MS: then its pane is read, and an idle screen makes it idle, with
+// statusReconciled saying so. A screen that is busy (a long tool shows "esc to interrupt"), a dialog, or no pane to read
+// leaves the status as it is, marked statusStale. Pane reads are memoized per session for a minute.
+export const STALE_BUSY_MS = 60 * 60_000;
+const STALE_MEMO_MS = 60_000;
+const staleMemo = new Map();   // sessionId -> { key, at, state }
+const msOf = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? (v < 1e12 ? v * 1000 : v) : typeof v === 'string' ? (Date.parse(v) || 0) : 0);
+async function mtimeMs(file) { try { return (await stat(file)).mtimeMs; } catch { return 0; } }
+/** Tests: forget the memoized pane reads. */
+export const _resetStaleBusy = () => staleMemo.clear();
+
+/**
+ * The sessions with every stale "busy" entry checked against its pane (see above). Entries that are not busy, not
+ * running, or not stale come back as they are (the same objects).
+ */
+export async function reconcileStaleBusy(list = [], { now = Date.now(), staleMs = STALE_BUSY_MS, capture = tmuxCapture, classify = classifyScreen, mtime = mtimeMs } = {}) {
+  return Promise.all((Array.isArray(list) ? list : []).map(async (s) => {
+    if (s?.status !== 'busy' || !running(s)) return s;
+    const statusAt = msOf(s.statusUpdatedAt) || msOf(s.updatedAt);
+    if (!statusAt || now - statusAt < staleMs) return s;
+    const wrote = s.transcript ? await mtime(s.transcript) : 0;
+    if (wrote && now - wrote < staleMs) return s;
+    const quietMin = Math.round((now - Math.max(statusAt, wrote)) / 60_000);
+    if (!s.tmux) return { ...s, statusStale: true };
+    const key = `${statusAt}|${wrote}|${s.tmux}`;
+    let hit = staleMemo.get(s.sessionId);
+    if (!hit || hit.key !== key || now - hit.at > STALE_MEMO_MS) {
+      let state = 'unknown';
+      try { state = classify(await capture(String(s.tmux).replace(/\.%\d+$/, ''), { lines: 40 })).state; } catch { /* window gone */ }
+      hit = { key, at: now, state };
+      staleMemo.set(s.sessionId, hit);
+      if (staleMemo.size > 500) staleMemo.delete(staleMemo.keys().next().value);
+    }
+    if (hit.state !== 'idle') return { ...s, statusStale: true };
+    return { ...s, status: 'idle', statusReconciled: { from: 'busy', why: `the registry said busy with no status change or transcript write for ${quietMin} min, and the screen is idle` } };
+  }));
+}
+
+export async function findSession(idOrName, { windows = listWindows, registry = listRegistry, sessions = listSessions, unsettled = registry === listRegistry ? registryWasUnsettled : () => false, settleMs = 250 } = {}) {
+  if (typeof idOrName !== 'string' || !idOrName) return null;
+  const hit = (s) => typeof s?.sessionId === 'string' && (s.sessionId === idOrName || s.name === idOrName || s.sessionId.startsWith(idOrName));
   // Fast path: every live interactive session (the ones with an inbox) has a registry file, read in about a
   // millisecond. The full list also runs `claude agents` (a CLI spawn, ~120 ms), so only pay that on a miss.
   const live = (await registry()).find((s) => running(s) && hit(s));
   if (live) return live;
+  const wasUnsettled = unsettled();
   const all = await sessions();
   // A name or an id prefix can also match sessions that ended: a running one answers first.
   const found = all.find((s) => running(s) && hit(s)) ?? all.find(hit);
   if (found) return found;
   // Else the name of the tmux window a session runs in: the name a launch gave, for a session launched before
   // launches passed --name, or one started by hand in a window someone named.
-  return byWindowName(all, idOrName, await windows().catch(() => []));
+  const wins = await windows().catch(() => []);
+  const byName = byWindowName(all, idOrName, wins);
+  if (byName) return byName;
+  // A session starting right now may have had its pid file read half written: read the registry once more.
+  if (wasUnsettled || unsettled()) {
+    await new Promise((r) => setTimeout(r, settleMs));
+    const again = await registry();
+    return again.find((s) => running(s) && hit(s)) ?? byWindowName(again, idOrName, wins);
+  }
+  return null;
 }
 
 /**

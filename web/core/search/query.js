@@ -83,8 +83,21 @@ const where = ({ kinds, days, project, repoIdentity, originHosts, role, session,
   return { sql: sql.length ? ' AND ' + sql.join(' AND ') : '', args };
 };
 
+// A hit's snippet: 320 characters by default; maxSnippetChars asks for fewer (a compact answer) or more, up to the
+// whole chunk in practice (4000), so full text stays one argument away while the usual answer stays small.
+export const SNIPPET_DEFAULT = 320;
+export const SNIPPET_MIN = 40;
+export const SNIPPET_MAX = 4000;
+/** maxSnippetChars as given (a number or a numeric string), clamped to 40..4000; the default when not given. Throws on junk. */
+export function snippetMax(v, fallback = SNIPPET_DEFAULT) {
+  if (v === undefined || v === null || v === '') return fallback;
+  const n = Number(v);
+  if (!Number.isFinite(n)) throw new Error('maxSnippetChars must be a number');
+  return Math.max(SNIPPET_MIN, Math.min(SNIPPET_MAX, Math.round(n)));
+}
+
 /** A ~320-char window of a chunk around the first query term (or its start), on one line. */
-export function snippet(text, terms, max = 320) {
+export function snippet(text, terms, max = SNIPPET_DEFAULT) {
   const flat = String(text).replace(/\s+/g, ' ').trim();
   const low = flat.toLowerCase();
   let at = -1;
@@ -107,6 +120,7 @@ export async function search(store, engine, q) {
   if (query.length > 2000) throw new Error('query too long');
   const limit = Math.max(1, Math.min(100, Number(q.limit) || 20));
   const perSession = Math.max(1, Math.min(50, Number(q.perSession) || 3));
+  const snipMax = snippetMax(q.maxSnippetChars);
   const mode = ['hybrid', 'keyword', 'semantic'].includes(q.mode) ? q.mode : 'hybrid';
   const t0 = Date.now();
   const prov = store.provenance !== false;
@@ -199,7 +213,7 @@ export async function search(store, engine, q) {
     perKey.set(key, n + 1);
     const hit = {
       score: Number(x.score.toFixed(5)), kind: x.r.kind, sessionId: x.r.session_id, title: x.r.title, project: x.r.project, cwd: x.r.chunk_cwd ?? x.r.cwd,
-      role: x.r.role, ts: x.r.ts, snippet: snippet(x.r.text, [...exact.map((e) => e.toLowerCase()), ...terms]), hash: x.r.hash, ref: x.r.ref, path: x.r.path, legs: x.legs,
+      role: x.r.role, ts: x.r.ts, snippet: snippet(x.r.text, [...exact.map((e) => e.toLowerCase()), ...terms], snipMax), hash: x.r.hash, ref: x.r.ref, path: x.r.path, legs: x.legs,
       ...(x.r.chunk_cwd ? { provenance: { cwd: x.r.chunk_cwd, host: x.r.chunk_host ?? null } } : {}),
     };
     results.push(hit);
@@ -247,4 +261,32 @@ export function mergeHosts(perHost, { limit = 20 } = {}) {
     }
   }
   return [...byHash.values()].sort((a, b) => b.score - a.score || String(b.ts ?? '').localeCompare(String(a.ts ?? ''))).slice(0, limit);
+}
+
+// The fields of a hit a compact answer keeps: what it is, where it was found, when, the snippet, and what opens or acts
+// on it (sessionId, path, ref, id, status, restore). Dropped: the ranking detail (legs, counts), the text hash, and the
+// per-copy provenance (origins, provenance), which together were most of a fleet answer past 30 KB.
+const COMPACT_HIT = ['score', 'kind', 'host', 'hosts', 'route', 'sessionId', 'title', 'project', 'cwd', 'role', 'ts', 'snippet', 'ref', 'path', 'id', 'status', 'repo', 'restore', 'copies', 'source', 'untrusted'];
+
+/** A hit cut to COMPACT_HIT. */
+export function compactHit(hit) {
+  if (!hit || typeof hit !== 'object') return hit;
+  const out = {};
+  for (const k of COMPACT_HIT) if (hit[k] !== undefined && hit[k] !== null) out[k] = hit[k];
+  return out;
+}
+
+/**
+ * Hits bounded for the caller: each snippet no longer than maxSnippetChars (a hit from a host on older code, or a remote
+ * source, comes cut here too), and with compact true only the COMPACT_HIT fields. Neither given: the hits as they are.
+ */
+export function boundHits(results = [], { maxSnippetChars, compact } = {}) {
+  const max = maxSnippetChars === undefined || maxSnippetChars === null || maxSnippetChars === '' ? null : snippetMax(maxSnippetChars);
+  const small = compact === true || compact === 'true';
+  if (max === null && !small) return results;
+  return results.map((r) => {
+    let x = r;
+    if (max !== null && typeof x?.snippet === 'string' && x.snippet.length > max) x = { ...x, snippet: x.snippet.slice(0, max - 1).trimEnd() + '…' };
+    return small ? compactHit(x) : x;
+  });
 }
