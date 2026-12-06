@@ -161,16 +161,17 @@ export function buildSummary(fleet, alerts = [], { now = Date.now(), managerLast
   let managerUp = false;
   for (const hs of fleet?.hosts ?? []) {
     const strips = stripsFor(hs, notifyMap, now, finishedMap);
+    const byId = sessionsById(hs);
     const counts = { waiting: 0, working: 0, idle: 0 };
     for (const st of strips) {
       const engine = st.engine ?? 'claude';
       if (st.lane === 'wait') {
         counts.waiting++;
-        waiting.push({ id: st.sessionId ?? st.id, name: displayName(st), host: hs.host, engine, since: toIso(st.since), kind: st.ask?.kind === 'question' ? 'question' : 'decision', headline: headline(st.ask?.text || st.question || (st.tail ?? []).join(' ')), ...answerFields(st, { pathless: true }), ...approvalFields(st.approval, { pathless: true, detailsMax: 300, more: st.moreApprovals }) });
+        waiting.push({ id: st.sessionId ?? st.id, name: displayName(st), host: hs.host, engine, since: toIso(st.since), kind: st.ask?.kind === 'question' ? 'question' : 'decision', headline: headline(st.ask?.text || st.question || (st.tail ?? []).join(' ')), ...statusCaveats(st, byId), ...answerFields(st, { pathless: true }), ...approvalFields(st.approval, { pathless: true, detailsMax: 300, more: st.moreApprovals }) });
       } else if (st.lane === 'work') {
         counts.working++;
         const last = [...(st.tail ?? [])].reverse().find((l) => l && String(l).trim());
-        working.push({ id: st.sessionId ?? st.id, name: displayName(st), host: hs.host, engine, headline: headline(last ?? st.status ?? '') });
+        working.push({ id: st.sessionId ?? st.id, name: displayName(st), host: hs.host, engine, headline: headline(last ?? st.status ?? ''), ...statusCaveats(st, byId) });
       } else {
         counts.idle++;
         const at = ms(st.since);
@@ -204,8 +205,35 @@ export function buildSummary(fleet, alerts = [], { now = Date.now(), managerLast
 
 const LANE_ORDER = { wait: 0, work: 1, idle: 2 };
 
-/** One strip of the compact board: what a board row shows and what answering it needs, text cleaned. */
-export function boardStrip(st, host) {
+/**
+ * The status caveats of a strip's session (core/claude.js reconcile): statusStale when a busy registry entry has gone
+ * quiet and its screen could not confirm it (so "working" may be stale), statusReconciled { from, why } when the screen
+ * showed it idle and the status was corrected. Read from the host's session records, which strips do not carry. Pure.
+ */
+export function statusCaveats(st, byId) {
+  const s = byId?.get(st.sessionId ?? st.id) ?? byId?.get(st.id);
+  if (!s) return {};
+  const out = {};
+  if (s.statusStale === true) out.statusStale = true;
+  if (s.statusReconciled && typeof s.statusReconciled === 'object') out.statusReconciled = { from: clean(s.statusReconciled.from, 20) || 'busy', why: clean(s.statusReconciled.why, 200) };
+  return out;
+}
+
+/** A host's live session records by every id a strip may name them by. */
+function sessionsById(hs) {
+  const m = new Map();
+  for (const s of hs?.sessions ?? []) {
+    if (!s || s.live === false) continue;
+    for (const k of [s.sessionId, s.id]) if (k != null && !m.has(k)) m.set(k, s);
+  }
+  return m;
+}
+
+/**
+ * One strip of the compact board: what a board row shows and what answering it needs, text cleaned. byId: the host's
+ * session records (sessionsById), for the status caveats (statusCaveats).
+ */
+export function boardStrip(st, host, byId = null) {
   const engine = st.engine ?? 'claude';
   const last = [...(st.tail ?? [])].reverse().find((l) => l && String(l).trim());
   const head = st.lane === 'wait' ? st.ask?.text || st.question || (st.tail ?? []).join(' ') : st.lane === 'work' ? last ?? st.status ?? '' : st.finished?.text ?? '';
@@ -227,6 +255,7 @@ export function boardStrip(st, host) {
   if (st.faded) out.faded = true;
   if (st.reported) out.reported = true;   // its dialog is the session's own (a Hermes prompt), not drawn in its pane
   if (st.unread) out.unread = st.unread;   // a Grok bot's replies the owner has not read
+  Object.assign(out, statusCaveats(st, byId));
   // The board is the owner's (main token): it carries the whole request, so its card can answer it.
   if (st.lane === 'wait') Object.assign(out, answerFields(st), approvalFields(st.approval, { more: st.moreApprovals, detailsMax: 2000 }));
   return out;
@@ -243,9 +272,10 @@ export function buildBoard(fleet, alerts = [], { now = Date.now(), managerLastNo
   let manager = { up: false, host: null };
   for (const hs of fleet?.hosts ?? []) {
     const counts = { waiting: 0, working: 0, idle: 0 };
+    const byId = sessionsById(hs);
     for (const st of stripsFor(hs, notifyMap, now, finishedMap)) {
       counts[st.lane === 'wait' ? 'waiting' : st.lane === 'work' ? 'working' : 'idle']++;
-      strips.push(boardStrip(st, hs.host));
+      strips.push(boardStrip(st, hs.host, byId));
     }
     const mgr = (hs.sessions ?? []).find((s) => s.engine === 'openclaw' && s.live !== false);
     if (mgr && !manager.up) manager = { up: true, host: hs.host, status: mgr.status ?? null };
@@ -355,10 +385,13 @@ const numish = (v, name) => {
   return n;
 };
 
-/** What the summary and the board are built from: the fleet (cached), the detector's alerts, the manager's last note. */
-async function boardInputs() {
+/**
+ * What the summary and the board are built from: the fleet (cached), the detector's alerts, the manager's last note.
+ * fresh: true reads the fleet anew (fleet.summary's own cache), for a client that asked for a fresh board.
+ */
+async function boardInputs({ fresh } = {}) {
   const [fleet, recent] = await Promise.all([
-    _deps.dispatch('fleet.summary', {}),
+    _deps.dispatch('fleet.summary', fresh === true ? { fresh: true } : {}),
     _deps.dispatch('notify.recent', { limit: 400 }).catch(() => ({ items: [] })),
   ]);
   // openclaw.feed reads the local truth file (no ssh), so it is cheap; bound it anyway.
@@ -367,17 +400,17 @@ async function boardInputs() {
 }
 
 export const ops = {
-  'native.summary': async ({ stopped, stoppedHours, stalled } = {}) => {
+  'native.summary': async ({ stopped, stoppedHours, stalled, fresh } = {}) => {
     if (stopped != null && typeof stopped !== 'boolean') throw new Error('stopped must be a boolean');
     if (stalled != null && typeof stalled !== 'boolean') throw new Error('stalled must be a boolean');
     const hours = numish(stoppedHours, 'stoppedHours') ?? 12;
     if (hours < 1 || hours > 48) throw new Error('stoppedHours must be 1 to 48');
-    const { fleet, alerts, managerLastNoteAt } = await boardInputs();
+    const { fleet, alerts, managerLastNoteAt } = await boardInputs({ fresh });
     // owner: the actor the owner's own clients write as (core/owner.js), so an app shows their turns as "you".
     return { ...buildSummary(fleet, alerts, { now: _deps.now(), managerLastNoteAt, stoppedWithinMs: stopped ? hours * 3600_000 : 0, stalled: stalled === true }), owner: OWNER };
   },
-  'native.board': async () => {
-    const { fleet, alerts, managerLastNoteAt } = await boardInputs();
+  'native.board': async ({ fresh } = {}) => {
+    const { fleet, alerts, managerLastNoteAt } = await boardInputs({ fresh });
     return { ...buildBoard(fleet, alerts, { now: _deps.now(), managerLastNoteAt }), owner: OWNER };
   },
   'native.notifications': async ({ since, limit, wait } = {}) => {

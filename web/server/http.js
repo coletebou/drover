@@ -431,7 +431,8 @@ export async function startServer({ port = 7337, bind = '127.0.0.1' } = {}) {
       return json(res, 200, { ok: true, result, ms: Date.now() - t0, cache: meta });
     } catch (e) {
       const code = e.conflict ? 409 : /not found|no such/i.test(e.message) ? 404 : /^refused|outside the editable/i.test(e.message) ? 403 : /must|bad |required|unknown op|unknown setting|unknown category|unknown sound|too long|too large|invalid|expected|empty/i.test(e.message) ? 400 : 500;
-      return json(res, code, { ok: false, error: e.message, ...(e.event ? { event: e.event } : {}), ...(e.conflict ? { conflict: true, sha256: e.sha256 } : {}) });
+      // elsewhere: the hosts whose board rows show the session live (sessions.message), for a client to offer a resend there.
+      return json(res, code, { ok: false, error: e.message, ...(e.event ? { event: e.event } : {}), ...(e.conflict ? { conflict: true, sha256: e.sha256 } : {}), ...(Array.isArray(e.elsewhere) && e.elsewhere.length ? { elsewhere: e.elsewhere } : {}) });
     }
   });
 
