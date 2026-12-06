@@ -1096,11 +1096,35 @@ export async function setup({ role: name = 'manager', profile: profileName, over
       step('secrets', 'created', `${lay.env} (${Object.keys(profile.secrets).length} names, 0600)`);
     }
   } else {
-    const { missing, unexpected } = envProblems(envText, profile);
+    const read = (p) => { try { return readFileSync(p, 'utf8'); } catch { return null; } };
+    let envNow = envText;
+    // A profile switch (--profile naming another profile than the manifest's) finds the old profile's names:
+    // the ones the new profile does not use are dropped and the ones it needs are filled like a first
+    // install's, with the old file kept as .env.bak-<stamp>, so a switch needs no hand edit. Outside a switch
+    // an unexpected or missing name is refused below: someone wrote that file by hand.
+    const switching = prev?.profile != null && prev.profile !== profile.name;
+    const before = envProblems(envText, profile);
+    if (switching && (before.missing.length || before.unexpected.length)) {
+      const drop = new Set(before.unexpected);
+      const fill = before.missing.map((n) => {
+        const s = profile.secrets[n];
+        if (s.generate) return [n, randomBytes(30).toString('base64url').slice(0, 40)];
+        const v = secretValue(n, s, { home: lay.home, read });
+        if (!v) throw new Error(`switching profile ${prev.profile} to ${profile.name}: ${s.key ?? n} not found in ${s.from}; add it there, or write ${n}= into ${lay.env} by hand`);
+        return [n, v];
+      });
+      const kept = envText.replace(/\n?$/, '\n').split('\n').filter((raw) => {
+        const m = raw.trim().match(/^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/);
+        return !(m && drop.has(m[1]));
+      }).join('\n').replace(/\n*$/, '\n');
+      envNow = `${kept === '\n' ? '' : kept}${fill.map(([n, v]) => `${envLine(n, v)}\n`).join('')}`;
+      const r = await put(lay.env, envNow, { mode: 0o600, backup: true, dryRun, stamp });
+      step('secrets', dryRun ? 'would switch' : r === 'updated' ? 'switched' : r, `profile ${prev.profile} to ${profile.name}: ${[drop.size ? `dropped ${[...drop].join(', ')}` : '', fill.length ? `added ${fill.map(([n]) => n).join(', ')}` : ''].filter(Boolean).join('; ')}${dryRun ? '' : ` (the old file is ${path.basename(lay.env)}.bak-${stamp})`}`);
+    }
+    const { missing, unexpected } = envProblems(envNow, profile);
     if (missing.length || unexpected.length) throw new Error(`${lay.env}: ${[missing.length ? `missing ${missing.join(', ')}` : '', unexpected.length ? `unexpected ${unexpected.join(', ')} (profile ${profile.name} allows ${Object.keys(profile.secrets).join(', ')})` : ''].filter(Boolean).join('; ')}`);
     // An optional secret the profile can now derive (a trace header whose keys reached ~/.env_secrets) is added once.
-    const have = parseEnvFile(envText);
-    const read = (p) => { try { return readFileSync(p, 'utf8'); } catch { return null; } };
+    const have = parseEnvFile(envNow);
     const add = Object.entries(profile.secrets).filter(([n, s]) => s.optional && !have[n]).map(([n, s]) => [n, secretValue(n, s, { home: lay.home, read })]).filter(([, v]) => v);
     // A sourced secret whose source now holds another value (rotated there, or a profile that reads it from
     // another name) is refreshed, so no box needs a hand edit. A source that lacks it leaves the line alone:
@@ -1108,7 +1132,7 @@ export async function setup({ role: name = 'manager', profile: profileName, over
     const refresh = Object.entries(profile.secrets).filter(([n, s]) => !s.generate && have[n]).map(([n, s]) => [n, secretValue(n, s, { home: lay.home, read })]).filter(([n, v]) => v && v !== have[n]);
     if (add.length || refresh.length) {
       const fresh = new Map(refresh);
-      const kept = envText.replace(/\n?$/, '\n').split('\n').map((raw) => {
+      const kept = envNow.replace(/\n?$/, '\n').split('\n').map((raw) => {
         const m = raw.trim().match(/^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/);
         return m && fresh.has(m[1]) ? envLine(m[1], fresh.get(m[1])) : raw;
       }).join('\n');
@@ -1117,7 +1141,7 @@ export async function setup({ role: name = 'manager', profile: profileName, over
       if (refresh.length) step('secrets', r === 'updated' ? 'refreshed' : r, `${refresh.map(([n]) => n).join(', ')} (its source holds another value)`);
     } else {
       if (!dryRun) await chmod(lay.env, 0o600);
-      step('secrets', 'unchanged', `${Object.keys(have).length} names present`);
+      if (envNow === envText) step('secrets', 'unchanged', `${Object.keys(have).length} names present`);
     }
   }
 

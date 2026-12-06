@@ -843,6 +843,58 @@ describe('setup in a sandbox', () => {
     done();
   });
 
+  test('--profile to another profile rewrites the .env for it: the old names dropped, the new ones filled, the old file backed up; no switch still refuses a hand-added name', async () => {
+    const L = lay();
+    const by = (r, s) => r.steps.findLast((x) => x.step === s);
+    await install.setup({ scope: 'all', exclude: ['laptop'], digest: true, actor: 'manager' });
+    const oldText = await readFile(L.env, 'utf8');
+    const old = install.parseEnvFile(oldText);
+    // A profile with no bearer and no proxy key: its model calls go through a loopback relay whose base URL
+    // another tool writes to a dotenv file, and it generates one token of its own.
+    const RELAY = 'http://127.0.0.1:38611/t/EXAMPLE_relay_secret_123';
+    await mkdir(path.join(home, '.local', 'state'), { recursive: true });
+    await writeFile(path.join(home, '.local', 'state', 'relay.env'), `RELAY_BASE=${RELAY}\n`);
+    const p = JSON.parse(readFileSync(path.join(install.SRC, 'profiles', 'default.json'), 'utf8'));
+    const { AWS_BEARER_TOKEN_BEDROCK, CLIPROXY_API_KEY, ...kept } = p.secrets;
+    const dir = await makeOverlay({ 'profiles/relay.json': { ...p, secrets: { ...kept, RELAY_BASE: { from: '~/.local/state/relay.env' }, RELAY_TOKEN: { generate: true } } } });
+
+    // A dry run says what it would do and writes nothing.
+    const dry = await install.setup({ profile: 'relay', overlay: dir, dryRun: true });
+    assert.deepEqual([by(dry, 'secrets').action, by(dry, 'secrets').detail], ['would switch', 'profile default to relay: dropped AWS_BEARER_TOKEN_BEDROCK, CLIPROXY_API_KEY; added RELAY_BASE, RELAY_TOKEN']);
+    assert.equal(await readFile(L.env, 'utf8'), oldText, 'a dry run leaves the .env alone');
+
+    // A needed source that lacks the value stops the switch before anything is written.
+    await writeFile(path.join(home, '.local', 'state', 'relay.env'), '');
+    await assert.rejects(install.setup({ profile: 'relay', overlay: dir }), (e) => /switching profile default to relay: RELAY_BASE not found in ~\/\.local\/state\/relay\.env/.test(e.message) && !e.message.includes(BEARER));
+    assert.equal(await readFile(L.env, 'utf8'), oldText);
+    await writeFile(path.join(home, '.local', 'state', 'relay.env'), `RELAY_BASE=${RELAY}\n`);
+
+    const r = await install.setup({ profile: 'relay', overlay: dir });
+    const stamp = by(r, 'secrets').detail.match(/\.env\.bak-(\S+)\)$/)?.[1];
+    assert.deepEqual([r.profile, by(r, 'secrets').action, by(r, 'secrets').detail], ['relay', 'switched', `profile default to relay: dropped AWS_BEARER_TOKEN_BEDROCK, CLIPROXY_API_KEY; added RELAY_BASE, RELAY_TOKEN (the old file is .env.bak-${stamp})`]);
+    assert.equal(r.steps.filter((x) => x.step === 'secrets').length, 1, 'one secrets step for the switch');
+    const env = install.parseEnvFile(await readFile(L.env, 'utf8'));
+    assert.deepEqual(Object.keys(env).sort(), Object.keys(install.loadProfile('relay', install.SRC, dir).secrets).filter((n) => n in env).sort());
+    assert.deepEqual(install.envProblems(await readFile(L.env, 'utf8'), install.loadProfile('relay', install.SRC, dir)), { missing: [], unexpected: [] });
+    assert.equal(env.RELAY_BASE, RELAY);
+    assert.match(env.RELAY_TOKEN, /^[A-Za-z0-9_-]{40}$/);
+    assert.deepEqual([env.OPENCLAW_GATEWAY_TOKEN, env.OPENCLAW_HOOKS_TOKEN, env.EXA_API_KEY], [old.OPENCLAW_GATEWAY_TOKEN, old.OPENCLAW_HOOKS_TOKEN, old.EXA_API_KEY], 'names both profiles use keep their values');
+    assert.equal((await stat(L.env)).mode & 0o777, 0o600);
+    assert.equal(await readFile(`${L.env}.bak-${stamp}`, 'utf8'), oldText, 'the old file, dropped secrets included, is kept');
+    assert.equal((await stat(`${L.env}.bak-${stamp}`)).mode & 0o777, 0o600);
+    assert.match(by(r, 'service').detail, /secrets changed/);
+    assert.ok(![BEARER, PROXY, RELAY, env.RELAY_TOKEN].some((v) => JSON.stringify(r).includes(v)), 'no value in the report');
+    assert.equal(install.readManifest(L).profile, 'relay');
+    assert.equal(by(await install.setup({}), 'secrets').action, 'unchanged', 'switched once');
+
+    // Without a switch, a name written by hand is still refused.
+    await appendFile(L.env, 'OPENAI_API_KEY=EXAMPLE_x\n');
+    await assert.rejects(install.setup({}), /unexpected OPENAI_API_KEY \(profile relay allows /);
+    await assert.rejects(install.setup({ profile: 'relay' }), /unexpected OPENAI_API_KEY/, 'naming the installed profile is not a switch');
+    await rm(dir, { recursive: true, force: true });
+    done();
+  });
+
   describe('systemd linger, so the manager starts at boot', () => {
     const first = { scope: 'all', exclude: ['laptop'], digest: true, actor: 'manager' };
     const lingerStep = (r) => r.steps.find((x) => x.step === 'linger');
