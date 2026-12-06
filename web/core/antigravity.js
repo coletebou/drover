@@ -18,7 +18,7 @@
 // and stored or ended once the process is gone. Subagent conversations (a non-empty parent_conversation_id) are not
 // listed on their own. Everything here fails soft: a missing database, a locked one, an unknown schema or a missing
 // presence dir lists nothing and never breaks the rest of the list.
-import { existsSync, readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { tryRun } from './proc.js';
@@ -58,12 +58,12 @@ export function interactiveArgv(profile, { model, effort, prompt, resume, env = 
 
 // ---------------------------------------------------------------- the app data dir and its database
 
-/** Test seams: the environment, the clock, the tmux window list, the lock-holder probe and the pane writer. */
+/** Test seams: the environment, the clock, the tmux window list, the coalesced presence-lock scan and the pane writer. */
 export const _deps = {
   env: () => process.env,
   now: () => Date.now(),
   windows: () => tmux.listWindows(),
-  lockHolders: (file) => defaultLockHolders(file),
+  scanLocks: (files) => defaultScanLocks(files),
   sendText: (target, text, opts) => tmux.send(target, text, opts),
 };
 
@@ -199,47 +199,94 @@ export function linesToTurns(records) {
 
 // ---------------------------------------------------------------- which sessions are live (their lock is held)
 
-let procFdCache = { at: -Infinity, map: null };
-/** On Linux, the pids holding each lock file open, from /proc/<pid>/fd (null off Linux). Cached for 5 s. */
-function procHolders() {
+// A presence lock is an OS advisory lock (flock) on presence/<id>.lock, held only while its agy process runs. The scan
+// reads the kernel's own lock table where there is one (Linux /proc/locks, one read) and otherwise probes each file
+// non-blockingly, in parallel under a deadline. It is one bounded, coalesced pass over the presence dir: never one
+// spawn per file (32 files were 8.5 s of serial lsof) and never "the file is open" (an open fd is not a lock).
+
+const LOCK_SCAN_MS = 1_500;   // whole-scan deadline, well under tmux.windows' 5 s and sessions.list' 10 s RPC budgets
+const LOCK_PROBE_CONCURRENCY = 8;
+
+/** Linux device number -> [major, minor], as /proc/locks prints them (glibc makedev split). */
+function devMajorMinor(dev) {
+  return [Number((dev >> 8n) & 0xfffn | (dev >> 32n) & 0xfffff000n), Number((dev & 0xffn) | (dev >> 12n) & 0xffffff00n)];
+}
+
+// Every file with a lock right now, from /proc/locks (flock, POSIX and OFD locks): "major:minor:ino" -> Set<pid>.
+// Cached 2 s. null when /proc/locks is not there (not Linux, or a locked-down /proc).
+let procLockCache = { at: -Infinity, map: null };
+function procLockTable() {
   if (process.platform !== 'linux') return null;
   const now = _deps.now();
-  if (procFdCache.map && now - procFdCache.at < 5_000) return procFdCache.map;
+  if (procLockCache.map && now - procLockCache.at < 2_000) return procLockCache.map;
+  let text;
+  try { text = readFileSync('/proc/locks', 'utf8'); } catch { procLockCache = { at: now, map: null }; return null; }
   const map = new Map();
-  let pids = [];
-  try { pids = readdirSync('/proc'); } catch { procFdCache = { at: now, map }; return map; }
-  for (const n of pids) {
-    if (!/^\d+$/.test(n)) continue;
-    let fds;
-    try { fds = readdirSync(`/proc/${n}/fd`); } catch { continue; }
-    for (const fd of fds) {
-      let t;
-      try { t = readlinkSync(`/proc/${n}/fd/${fd}`); } catch { continue; }
-      if (!t.endsWith('.lock') || !t.includes('/presence/')) continue;
-      if (!map.has(t)) map.set(t, new Set());
-      map.get(t).add(Number(n));
-    }
+  for (const line of text.split('\n')) {
+    // "1: FLOCK  ADVISORY  WRITE 31147 08:01:12345 0 EOF" (a waiting request reads "1: -> FLOCK ...", skipped: its pid field is not a number)
+    const p = line.trim().split(/\s+/);
+    if (p.length < 6) continue;
+    const pid = Number(p[4]);
+    const dev = p[5].split(':');
+    if (!Number.isInteger(pid) || pid <= 0 || dev.length !== 3) continue;
+    const key = `${parseInt(dev[0], 16)}:${parseInt(dev[1], 16)}:${parseInt(dev[2], 10)}`;
+    if (!map.has(key)) map.set(key, new Set());
+    map.get(key).add(pid);
   }
-  procFdCache = { at: now, map };
+  procLockCache = { at: now, map };
   return map;
 }
 
-/**
- * Whether a presence lock file is held by a live process, and the pids holding it. lsof first (its pids are what the
- * tmux match needs), then a /proc scan on Linux, then a non-blocking `flock` probe (locked, no pid). Never throws.
- * { holders: pid[], locked }. Pure except for the probes; a test overrides _deps.lockHolders.
- */
-async function defaultLockHolders(file) {
-  const l = await tryRun('lsof', ['-t', '--', file], { timeoutMs: 3_000 });
-  if (l.code === 0 || l.code === 1) {
-    const holders = l.stdout.split('\n').map((s) => Number(s.trim())).filter((n) => Number.isInteger(n) && n > 0);
-    return { holders, locked: holders.length > 0 };
+/** path -> pid of the processes with the file open, from one lsof over every path (best effort; empty when lsof is absent). */
+async function lsofOpeners(files) {
+  const out = new Map();
+  const r = await tryRun('lsof', ['-F', 'pn', '--', ...files], { timeoutMs: 1_000 });
+  if (r.code !== 0) return out;
+  let pid = null;
+  for (const line of r.stdout.split('\n')) {
+    if (line.startsWith('p')) pid = Number(line.slice(1));
+    else if (line.startsWith('n') && Number.isInteger(pid)) out.set(line.slice(1), pid);
   }
-  const map = procHolders();
-  if (map) { const holders = [...(map.get(file) ?? map.get(path.resolve(file)) ?? [])]; return { holders, locked: holders.length > 0 }; }
-  const f = await tryRun('flock', ['-n', file, '-c', 'true'], { timeoutMs: 3_000 });
-  if (f.code === 0 || f.code === 1) return { holders: [], locked: f.code === 1 };
-  return { holders: [], locked: false };
+  return out;
+}
+
+/** Not Linux, or no /proc/locks: a non-blocking flock probe per file, run in parallel under the deadline (the pid, when known, from one lsof). */
+async function probeLocks(files) {
+  const out = new Map();
+  const openers = await lsofOpeners(files).catch(() => new Map());
+  const deadline = _deps.now() + LOCK_SCAN_MS;
+  let next = 0;
+  const worker = async () => {
+    while (next < files.length && _deps.now() < deadline) {
+      const f = files[next++];
+      const r = await tryRun('flock', ['-n', f, '-c', 'true'], { timeoutMs: 1_000 });
+      if (r.code === 1) out.set(f, { pid: openers.get(f) ?? null });   // exit 1: flock could not take it, so it is held
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(LOCK_PROBE_CONCURRENCY, files.length) }, worker));
+  return out;
+}
+
+/**
+ * The presence files held under a lock right now, and by which pid: Map<absPath, { pid: number|null }>. One bounded,
+ * coalesced pass — the Linux lock table in a single read, else parallel non-blocking flock probes under a deadline.
+ * Never throws. Overridden in tests through _deps.scanLocks.
+ */
+export async function defaultScanLocks(files) {
+  if (!files.length) return new Map();
+  const table = procLockTable();
+  if (table) {
+    const out = new Map();
+    for (const f of files) {
+      let st;
+      try { st = statSync(f, { bigint: true }); } catch { continue; }   // gone between readdir and stat
+      const [maj, min] = devMajorMinor(st.dev);
+      const pids = table.get(`${maj}:${min}:${Number(st.ino)}`);
+      if (pids && pids.size) out.set(f, { pid: [...pids].sort((a, b) => a - b)[0] });
+    }
+    return out;
+  }
+  return probeLocks(files);
 }
 
 // A conversation id: agy uses a uuid, but the check is a safe character set (it is a path segment and a DB key).
@@ -250,14 +297,21 @@ export async function liveSessions(dir = appDataDir()) {
   const presence = path.join(dir, 'presence');
   let names;
   try { names = readdirSync(presence); } catch { return new Map(); }
-  const out = new Map();
+  const files = [], byPath = new Map();
   for (const n of names) {
     if (!n.endsWith('.lock')) continue;
     const id = n.slice(0, -'.lock'.length);
     if (!SESSION_ID.test(id)) continue;
-    let r;
-    try { r = await _deps.lockHolders(path.join(presence, n)); } catch { r = null; }
-    if (r?.locked) out.set(id, { pid: r.holders?.[0] ?? null, pids: r.holders ?? [] });
+    const f = path.join(presence, n);
+    files.push(f); byPath.set(f, id);
+  }
+  if (!files.length) return new Map();
+  let held;
+  try { held = await _deps.scanLocks(files); } catch { held = new Map(); }
+  const out = new Map();
+  for (const [f, h] of held) {
+    const id = byPath.get(f);
+    if (id) out.set(id, { pid: h?.pid ?? null, pids: h?.pid != null ? [h.pid] : [] });
   }
   return out;
 }
@@ -313,7 +367,6 @@ function rowsForIds(dir, ids) {
 
 // ---------------------------------------------------------------- which tmux window a session is in
 
-const windowOf = (t) => String(t).replace(/\.%\d+$/, '');
 const isAgyCmd = (cmd) => /\bagy\b/.test(String(cmd ?? '')) || /antigravity/i.test(String(cmd ?? ''));
 
 /**
@@ -374,8 +427,8 @@ export async function paneAgents(windowsIn) {
 
 const LIST_MEMO_MS = 2_000;
 let listMemo = new Map();
-/** Forget the shared listing and the /proc fd cache (tests, and a caller that just changed what agy holds). */
-export function clearCaches() { listMemo = new Map(); procFdCache = { at: -Infinity, map: null }; }
+/** Forget the shared listing and the /proc/locks cache (tests, and a caller that just changed what agy holds). */
+export function clearCaches() { listMemo = new Map(); procLockCache = { at: -Infinity, map: null }; }
 
 export function listSessions(opts = {}) {
   const key = JSON.stringify([opts.includeRecent !== false, opts.days ?? 4, opts.limit ?? 200]);
@@ -515,20 +568,28 @@ export function recentTranscripts({ days = 4, limit = 200 } = {}) {
 
 // ---------------------------------------------------------------- acting on a session
 
-async function paneTargetFor(s) {
-  if (s?.tmux) return windowOf(s.tmux);
-  const wins = await panesFor([{ ...s, live: true }]).catch(() => new Map());
-  return wins.get(s?.id) ?? null;
+/**
+ * The pane a live session runs in, verified: the tmux pane whose process is the session's lock holder pid, as a pane
+ * id ("%7") so focus or window-renumbering cannot redirect it, else null. Never falls back to cwd: a heuristic that is
+ * fine for a listing (it cross-checks every live session) would let one stored session's message land in another agy.
+ */
+async function verifiedPane(s) {
+  if (!s?.live || !Number.isInteger(s.pid)) return null;
+  let wins = [];
+  try { wins = await _deps.windows(); } catch { return null; }
+  const w = (wins ?? []).find((x) => Number.isInteger(x.panePid) && x.panePid === s.pid);
+  return w ? (w.paneId ?? `${w.session}:${w.windowId}`) : null;
 }
 
 /**
- * Deliver a message into a live Antigravity session by pasting it into its tmux pane and pressing Enter, guarded so an
- * on-screen dialog is not answered by accident (tmux.send). The pane is the session's own window, or the one matched
- * by pid/cwd. With no pane there is nothing to type into, so this is a clean error.
+ * Deliver a message into a live Antigravity session by pasting it into the tmux pane its process holds and pressing
+ * Enter, guarded so an on-screen dialog is not answered by accident (tmux.send). Only a live session with a verified
+ * pane binding is delivered to; a stored session, or one whose pane cannot be proven, is a clean error.
  */
 export async function send(s, text) {
   if (typeof text !== 'string' || !text.trim()) throw new Error('empty message');
-  const target = await paneTargetFor(s);
+  if (!s?.live) throw new Error('this Antigravity session is not running, so nothing can be typed into it');
+  const target = await verifiedPane(s);
   if (!target) throw new Error('no tmux pane is running this Antigravity session; start it in a tmux window (launch.start engine antigravity) or type into its terminal');
   const r = await _deps.sendText(target, text, { enter: true });
   if (r?.ok === false) return { ok: false, refused: Boolean(r.refused), via: 'tmux paste', target, screen: r.screen ?? null, preview: r.preview ?? null, error: r.refused ? 'a dialog is on screen; read the pane and answer it first' : 'the agent did not take the message' };

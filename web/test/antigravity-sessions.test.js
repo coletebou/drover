@@ -8,7 +8,8 @@
 import { test, describe, beforeEach, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
-import { writeFileSync, mkdirSync, rmSync, realpathSync, utimesSync } from 'node:fs';
+import { writeFileSync, mkdirSync, rmSync, realpathSync, utimesSync, openSync, closeSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -46,14 +47,15 @@ const { classifyScreen } = await import('../core/tmux.js');
 const NOW_MS = 1_800_000_000_000;   // fixed clock; rows are written relative to it
 antigravity._deps.now = () => NOW_MS;
 const realEnv = antigravity._deps.env;
-let locks = new Map();     // lock file basename -> { holders, locked }
+let locks = new Map();     // full presence path -> { pid }
+let scanCalls = [];        // the file lists _deps.scanLocks was called with
 let wins = [];             // tmux windows
 let sent = [];             // messages written to a pane
 let sendResult = { ok: true };
-antigravity._deps.lockHolders = async (file) => locks.get(path.basename(file)) ?? { holders: [], locked: false };
+antigravity._deps.scanLocks = async (files) => { scanCalls.push(files); const m = new Map(); for (const f of files) if (locks.has(f)) m.set(f, locks.get(f)); return m; };
 antigravity._deps.windows = async () => wins;
 antigravity._deps.sendText = async (target, text, opts) => { sent.push({ target, text, opts }); return sendResult; };
-beforeEach(() => { antigravity.clearCaches(); antigravity._deps.env = realEnv; locks = new Map(); wins = []; sent = []; sendResult = { ok: true }; });
+beforeEach(() => { antigravity.clearCaches(); antigravity._deps.env = realEnv; locks = new Map(); scanCalls = []; wins = []; sent = []; sendResult = { ok: true }; });
 after(async () => { remote.stopAll(); await rm(tmp, { recursive: true, force: true }); });
 
 const id = (n) => `11111111-2222-3333-4444-${String(n).padStart(12, '0')}`;
@@ -77,7 +79,8 @@ function makeDb(dir, rows) {
   db.close();
   return dir;
 }
-const writeLock = (name, pid) => { mkdirSync(path.join(DIR, 'presence'), { recursive: true }); writeFileSync(path.join(DIR, 'presence', `${name}.lock`), `${pid}\n`); locks.set(`${name}.lock`, { holders: [pid], locked: true }); };
+const presenceDir = (dir) => path.join(dir, 'presence');
+const writeLock = (name, pid, dir = DIR) => { mkdirSync(presenceDir(dir), { recursive: true }); writeFileSync(path.join(presenceDir(dir), `${name}.lock`), `${pid}\n`); locks.set(path.join(presenceDir(dir), `${name}.lock`), { pid }); };
 const writeTranscript = (name, records, file = 'transcript.jsonl') => {
   const logs = path.join(DIR, 'brain', name, '.system_generated', 'logs');
   mkdirSync(logs, { recursive: true });
@@ -211,7 +214,7 @@ describe('state: listSessions, findSession, live locks, tmux match', () => {
   });
 
   test('a single live session in a cwd with one antigravity pane is matched by cwd', async () => {
-    locks = new Map([[`${A.idle}.lock`, { holders: [7777], locked: true }]]);   // pid 7777 is no pane
+    locks = new Map([[path.join(presenceDir(DIR), `${A.idle}.lock`), { pid: 7777 }]]);   // pid 7777 is no pane
     wins = [{ session: 'work', windowId: '@9', panePid: 4242, cmd: 'agy', cwd: '/work/b' }];
     const list = await antigravity.listSessions({ includeRecent: false });
     assert.equal(list.find((s) => s.id === A.idle).tmux, 'work:@9');
@@ -221,6 +224,13 @@ describe('state: listSessions, findSession, live locks, tmux match', () => {
     wins = [{ session: 'agents', windowId: '@1', panePid: 5001, cmd: 'agy', cwd: '/work/a' }];
     const a = await antigravity.paneAgents();
     assert.deepEqual(a, [{ target: 'agents:@1', sessionId: A.running, name: 'running one', status: 'busy', pid: 5001 }]);
+  });
+
+  test('the presence dir is scanned once per listing, not once per file', async () => {
+    for (let i = 10; i < 20; i++) writeLock(id(i), 9000 + i);
+    await antigravity.listSessions({});
+    assert.equal(scanCalls.length, 1, 'one coalesced scan for the whole presence dir');
+    assert.ok(scanCalls[0].length >= 10, 'every lock file was in that one call');
   });
 
   test('soft failures: a missing dir lists nothing; a broken database is swallowed; a missing presence dir is not live', async () => {
@@ -331,15 +341,15 @@ describe('acting: message and answer reach the tmux pane', () => {
   beforeEach(() => {
     makeDb(DIR, [{ conversation_id: A.running, title: 'live one', status: 'CASCADE_RUN_STATUS_IDLE', last_modified_time: NOW_MS - 1_000, workspaces: ['file:///work/a'] }]);
     writeLock(A.running, 6001);
-    wins = [{ session: 'agents', windowId: '@1', panePid: 6001, cmd: 'agy', cwd: '/work/a' }];
+    wins = [{ session: 'agents', windowId: '@1', paneId: '%11', panePid: 6001, cmd: 'agy', cwd: '/work/a' }];
   });
 
-  test('a message is pasted into the session\'s tmux pane and Enter pressed', async () => {
+  test('a message is pasted into the session\'s tmux pane (by pane id) and Enter pressed', async () => {
     const s = await antigravity.findSession(A.running);
     assert.equal(s.tmux, 'agents:@1');
     const r = await antigravity.send(s, 'keep going');
-    assert.equal(r.ok, true); assert.equal(r.via, 'tmux paste'); assert.equal(r.target, 'agents:@1');
-    assert.deepEqual(sent, [{ target: 'agents:@1', text: 'keep going', opts: { enter: true } }]);
+    assert.equal(r.ok, true); assert.equal(r.via, 'tmux paste'); assert.equal(r.target, '%11', 'the pane id, so a focus change cannot redirect the paste');
+    assert.deepEqual(sent, [{ target: '%11', text: 'keep going', opts: { enter: true } }]);
   });
 
   test('a refused pane (a dialog on screen) comes back refused, not ok', async () => {
@@ -349,16 +359,37 @@ describe('acting: message and answer reach the tmux pane', () => {
     assert.equal(r.ok, false); assert.equal(r.refused, true); assert.match(r.error, /dialog/);
   });
 
-  test('a session in no pane is a clean error', async () => {
+  test('a stored session is refused before any lookup: its message never lands in another agy in the same cwd', async () => {
+    // The trap: a stored conversation whose cwd happens to hold one live agy. The cwd heuristic must not be used to send.
+    makeDb(DIR, [
+      { conversation_id: A.running, title: 'live one', status: 'CASCADE_RUN_STATUS_IDLE', last_modified_time: NOW_MS - 1_000, workspaces: ['file:///work/a'] },
+      { conversation_id: A.recent, title: 'stored one', status: 'CASCADE_RUN_STATUS_IDLE', last_modified_time: NOW_MS - 2_000, workspaces: ['file:///work/a'] },
+    ]);
+    const stored = await antigravity.findSession(A.recent);
+    assert.equal(stored.live, false);
+    await assert.rejects(antigravity.send(stored, 'go'), /not running, so nothing can be typed into it/);
+    assert.deepEqual(sent, [], 'nothing was typed');
+  });
+
+  test('a live session whose pane cannot be proven is refused, never matched by cwd', async () => {
+    // One antigravity pane in the session\'s cwd, but its pid is not the session\'s lock holder: no verified binding.
+    wins = [{ session: 'agents', windowId: '@1', paneId: '%11', panePid: 4242, cmd: 'agy', cwd: '/work/a' }];
     const s = await antigravity.findSession(A.running);
-    delete s.tmux; wins = [];
+    assert.equal(s.live, true);
     await assert.rejects(antigravity.send(s, 'hello'), /no tmux pane is running this Antigravity session/);
+    assert.deepEqual(sent, []);
+  });
+
+  test('sent.rejects on an empty message', async () => {
+    const s = await antigravity.findSession(A.running);
+    await assert.rejects(antigravity.send(s, '   '), /empty message/);
   });
 
   test('sessions.message records the delivery for the op table', async () => {
     const r = await api.dispatchRecorded('sessions.message', { id: A.running, text: 'via drover', actor: 'tester' });
     assert.equal(r.ok, true);
     assert.equal(sent.at(-1).text, 'via drover');
+    assert.equal(sent.at(-1).target, '%11');
   });
 });
 
@@ -402,6 +433,47 @@ describe('ops: sessions.list/get/transcript/lastReply and paneAgents reach Antig
   test('paneAgents gives the tmux.windows agent for the window running it', async () => {
     const a = await antigravity.paneAgents();
     assert.deepEqual(a, [{ target: 'agents:@5', sessionId: A.running, name: 'op running', status: 'busy', pid: 7001 }]);
+  });
+
+  test('the real tmux.windows op runs with agy configured (no throw) and returns its window list', async () => {
+    // Regression: paneAgents must not be called with the window list inside the Promise.all that declares it — that reads
+    // `wins` in its own temporal dead zone and threw ReferenceError as soon as agy was configured.
+    const r = await api.dispatch('tmux.windows', { classify: false });
+    assert.ok(Array.isArray(r));
+  });
+});
+
+// ---------------------------------------------------------------- the presence scan itself (real /proc/locks)
+
+describe('scan: reads lock state, not openers, in one bounded pass', () => {
+  const scanDir = path.join(tmp, 'scan');
+  const flockBin = spawnSync('flock', ['--version'], { stdio: 'ignore' }).status === 0;
+
+  test('32 open files with no lock are reported as held by nobody, in one bounded scan', { skip: process.platform !== 'linux' }, async () => {
+    rmSync(scanDir, { recursive: true, force: true }); mkdirSync(scanDir, { recursive: true });
+    const files = [], fds = [];
+    for (let i = 0; i < 32; i++) { const f = path.join(scanDir, `c${i}.lock`); writeFileSync(f, ''); fds.push(openSync(f, 'r')); files.push(f); }
+    try {
+      const t0 = Date.now();
+      const held = await antigravity.defaultScanLocks(files);
+      const ms = Date.now() - t0;
+      assert.equal(held.size, 0, 'an open fd is not a lock: a merely-open file is not held');
+      assert.ok(ms < 1_000, `one bounded scan, not one spawn per file (32 files took ${ms} ms)`);
+    } finally { for (const fd of fds) closeSync(fd); }
+  });
+
+  test('a file held under flock is reported with its holder pid', { skip: process.platform !== 'linux' || !flockBin }, async () => {
+    rmSync(scanDir, { recursive: true, force: true }); mkdirSync(scanDir, { recursive: true });
+    const f = path.join(scanDir, 'held.lock');
+    writeFileSync(f, '');
+    const child = spawn('flock', ['-x', f, 'sleep', '3'], { stdio: 'ignore' });
+    try {
+      await new Promise((r) => setTimeout(r, 300));   // let flock take the lock
+      antigravity.clearCaches();                      // drop the /proc/locks cache the fixed test clock would pin
+      const held = await antigravity.defaultScanLocks([f]);
+      assert.ok(held.has(f), 'the held file is reported');
+      assert.equal(held.get(f).pid, child.pid, 'with the holder pid');
+    } finally { child.kill('SIGKILL'); }
   });
 });
 

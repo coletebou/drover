@@ -218,14 +218,17 @@ Drover was called apx-web (CLI `apxw`) until 2026-10-15. The compatibility shim 
   state. The app data dir is `$DROVER_ANTIGRAVITY_CLI_HOME`, else agy's own `$ANTIGRAVITY_CLI_HOME`, else
   `~/.gemini/antigravity-cli`. Conversations come from `conversation_summaries.db` (the `conversation_summaries` table;
   a subagent conversation, a non-empty `parent_conversation_id`, is not listed on its own). A conversation is **live**
-  while its `presence/<id>.lock` is held under an OS lock (the holder's pid comes from `lsof`, else a Linux `/proc` scan,
-  else a non-blocking `flock` probe), **busy** while its status is `CASCADE_RUN_STATUS_RUNNING` or `not_fully_idle` is set
+  while its `presence/<id>.lock` is held under an OS lock — read in one bounded, coalesced pass: the kernel's own lock
+  table on Linux (`/proc/locks`, a single read) or, elsewhere, parallel non-blocking `flock` probes under a deadline,
+  never one process per file and never "the file is open" (an open fd is not a lock). The holder's pid is used to match
+  the tmux window. A conversation is **busy** while its status is `CASCADE_RUN_STATUS_RUNNING` or `not_fully_idle` is set
   (a background command can still be running inside an otherwise idle turn), **idle** while live and not busy, and
   `stored` or `ended` once the process is gone. Its tmux window comes from that pid, or a lone `agy` pane in its cwd. Its
   transcript is `brain/<id>/.system_generated/logs/transcript.jsonl`, read as turns, or as messages/calls/full/raw like
-  any other engine; `sessions.lastReply` reads it too. `sessions.message` pastes into its tmux pane (guarded so an
-  on-screen dialog is not answered by accident) and `sessions.answer` presses a key on the pane's dialog; both say so
-  cleanly when the session runs in no pane. Everything fails soft: a missing or locked database, an unknown schema or a
+  any other engine; `sessions.lastReply` reads it too. `sessions.message` pastes into the tmux pane the session's
+  process holds — a live session only, resolved by that process's pid to a pane id so a focus change cannot redirect it,
+  never by cwd — guarded so an on-screen dialog is not answered by accident; `sessions.answer` presses a key on the
+  pane's dialog. Both say so cleanly when the session is not running or in no pane. Everything fails soft: a missing or locked database, an unknown schema or a
   missing presence dir lists nothing and never breaks the rest of the list. The binary is `agy` on the PATH, or
   `DROVER_AGY_BIN`.
 - While a call is in flight, `drover rpc` writes a blank line every 30 s (`DROVER_RPC_BEAT_MS`); callers skip blank

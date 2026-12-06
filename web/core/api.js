@@ -485,10 +485,9 @@ export const local = {
 
   // ---- tmux
   async 'tmux.windows'({ classify = true } = {}) {
-    const [wins, reg, agy] = await Promise.all([
-      tmux.listWindows(), claude.listRegistry(),
-      antigravity.configured() ? antigravity.paneAgents(wins).catch(() => []) : [],
-    ]);
+    const [wins, reg] = await Promise.all([tmux.listWindows(), claude.listRegistry()]);
+    // paneAgents reuses the window list just read (never a second tmux call), so it goes after the await, not inside it.
+    const agy = antigravity.configured() ? await antigravity.paneAgents(wins).catch(() => []) : [];
     // Agent match: registry tmux field is "session:@win.%pane"; match on window id.
     const byWin = new Map();
     for (const r of reg) { const m = r.tmux?.match(/^(.+?):(@\d+)\.(%\d+)$/); if (m) byWin.set(`${m[1]}|${m[2]}`, r); }
