@@ -1,7 +1,25 @@
 import Foundation
 
+/// A message the daemon delivered, with a warning: it went through the inbox as plain text (a slash command arriving
+/// that way does not run). `pane` is where to type the same text instead, when the session has a tmux pane.
+struct SendWarning: Equatable, Sendable {
+    var text: String
+    /// The message exactly as it was sent.
+    var message: String
+    var pane: String?
+    var canSendToPane: Bool { pane != nil }
+}
+
 /// Pure helpers for composing a message with attachments.
 enum ComposerText {
+    /// The warning to show after `sessions.message` answered with one (`warning`), or nil. Never a failure: the message
+    /// was delivered; the warning says it may not do what the sender meant.
+    static func warning(for result: MessageResult, message: String, pane: String?) -> SendWarning? {
+        guard let text = result.warning?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+        let p = pane?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return SendWarning(text: text, message: message, pane: p?.isEmpty == false ? p : nil)
+    }
+
     static let maxSide: Double = 2048
     static let maxBytes = 20 * 1024 * 1024
 

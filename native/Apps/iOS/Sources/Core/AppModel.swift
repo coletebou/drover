@@ -47,6 +47,11 @@ final class AppModel {
     /// Requests answered here or closed elsewhere (id -> what the card says instead of its buttons), until the board
     /// drops them: the daemon's board can lag an answer by seconds, and must not invite a second one meanwhile.
     private(set) var settledApprovals: [String: String] = [:]
+    /// Dialogs being answered (session key `host/id` -> the key pressed), so their buttons wait for the daemon.
+    private(set) var answeringDialogs: [String: String] = [:]
+    /// What the last answer to each session's dialog came to (session key -> notice), shown on its row and detail
+    /// until dismissed or replaced.
+    private(set) var dialogNotices: [String: ApprovalNotice] = [:]
 
     /// The Prompts tab.
     let prompts = PromptsStore()
@@ -57,6 +62,8 @@ final class AppModel {
     let settings: SharedSettings
     private let isMock: Bool
     private var liveTask: Task<Void, Never>?
+    /// Bumped on every start, so a task that ends late never clears the task that replaced it.
+    private var liveGeneration = 0
     /// True while the scene is active, so a reconnect can resume the SSE subscription.
     private var liveWanted = false
     /// One request in flight per channel; a call made meanwhile waits for it and triggers one rerun,
@@ -189,6 +196,8 @@ final class AppModel {
             }
             if !isMock { SummaryCache.store(s) }
             connection = hasMainToken ? .online : .readOnly
+        } catch where HTTPDroverAPI.isCancellation(error) {
+            return
         } catch {
             summaryError = error.localizedDescription
             if case DroverError.unauthorized = error { connection = .failed(error.localizedDescription) }
@@ -217,7 +226,7 @@ final class AppModel {
             for await (h, r) in group {
                 switch r {
                 case .success(let list): merged += list.map { var s = $0; s.host = h; return s }
-                case .failure(let e): errors.append("\(h): \(e.localizedDescription)")
+                case .failure(let e): if !HTTPDroverAPI.isCancellation(e) { errors.append("\(h): \(e.localizedDescription)") }
                 }
             }
         }
@@ -225,15 +234,54 @@ final class AppModel {
         sessionsError = errors.isEmpty ? nil : errors.sorted().joined(separator: "\n")
     }
 
+    /// The session on `ref`'s host. An id alone names a session only when no other host lists the same id.
     func session(for ref: SessionRef) -> SessionInfo? {
-        sessions.first { $0.id == ref.id && $0.ref.displayHost == ref.displayHost }
-            ?? sessions.first { $0.id == ref.id }
+        if let exact = sessions.first(where: { $0.id == ref.id && $0.ref.displayHost == ref.displayHost }) { return exact }
+        let sameID = sessions.filter { $0.id == ref.id }
+        return sameID.count == 1 ? sameID[0] : nil
     }
 
     /// The waiting item of a Grok bot with an approval request, when the summary lists one for `ref`.
     func approvalItem(for ref: SessionRef) -> NativeSummary.WaitingItem? {
         summary?.waiting.first { $0.approval != nil && $0.id == ref.id && $0.ref.displayHost == ref.displayHost }
     }
+
+    /// The waiting item of `ref` (a session on that host), whatever it waits for.
+    func waitingItem(for ref: SessionRef) -> NativeSummary.WaitingItem? {
+        summary?.waiting.first { $0.id == ref.id && $0.ref.displayHost == ref.displayHost }
+    }
+
+    /// The waiting item of `ref` whose dialog buttons answer it (`sessions.answer`), when the summary lists one.
+    func dialogItem(for ref: SessionRef) -> NativeSummary.WaitingItem? {
+        summary?.waiting.first { DialogAnswer.isAnswerable($0) && $0.id == ref.id && $0.ref.displayHost == ref.displayHost }
+    }
+
+    // MARK: dialogs
+
+    /// Presses `key` on the dialog `item` shows (`sessions.answer`, with the dialog's `hash` as `expect`, on the item's
+    /// host), says what came of it, and refreshes: a refusal (the screen changed) is a normal answer whose reason is
+    /// shown. One press per session at a time. Never a message: that would type into the session's inbox.
+    func answerDialog(_ item: NativeSummary.WaitingItem, key: String) async {
+        let sessionKey = item.ref.key
+        guard answeringDialogs[sessionKey] == nil else { return }
+        answeringDialogs[sessionKey] = key
+        let result: Result<SessionAnswerResult, Error>
+        do { result = .success(try await api.answer(id: item.id, host: item.ref.hostArg, key: key, expect: item.hash)) }
+        catch { result = .failure(error) }
+        answeringDialogs[sessionKey] = nil
+        let o = DialogAnswer.outcome(result, key: key, dialog: item.dialog)
+        // The row that held the buttons goes with the answer, so the notice names the session itself.
+        let notice = ApprovalNotice(text: "\(item.title): \(o.text)", isError: o.isError, isWarning: o.isWarning)
+        dialogNotices[sessionKey] = notice
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(12))
+            if self?.dialogNotices[sessionKey]?.id == notice.id { self?.dialogNotices[sessionKey] = nil }
+        }
+        await refreshAll()
+    }
+
+    func dismissDialogNotice(for ref: SessionRef) { dialogNotices[ref.key] = nil }
+    func dismissDialogNotice(forKey key: String) { dialogNotices[key] = nil }
 
     // MARK: approvals
 
@@ -247,7 +295,7 @@ final class AppModel {
         catch { result = .failure(error) }
         answeringApprovals[approval.id] = nil
         let o = ApprovalFormat.outcome(result, botName: botName)
-        showApprovalNotice(ApprovalNotice(text: o.text, isError: o.isError))
+        showApprovalNotice(ApprovalNotice(text: o.text, isError: o.isError, isWarning: o.isWarning))
         if case .success(let r) = result { settledApprovals[approval.id] = ApprovalFormat.settledText(r) }
         await refreshSummary()
     }
@@ -267,9 +315,10 @@ final class AppModel {
     }
 
     /// The board state of a session, from the summary when it is listed there.
+    /// Keyed by host and id: two hosts can list the same session id, and one's state is not the other's.
     func boardState(for ref: SessionRef) -> BoardState {
-        if summary?.waiting.contains(where: { $0.id == ref.id }) == true { return .waiting }
-        if summary?.working.contains(where: { $0.id == ref.id }) == true { return .working }
+        if summary?.waiting.contains(where: { $0.id == ref.id && $0.ref.displayHost == ref.displayHost }) == true { return .waiting }
+        if summary?.working.contains(where: { $0.id == ref.id && $0.ref.displayHost == ref.displayHost }) == true { return .working }
         let s = session(for: ref)
         return BoardState(status: s?.status, engine: s?.engine ?? .unknown)
     }
@@ -306,20 +355,40 @@ final class AppModel {
 
     // MARK: live updates (foreground only)
 
-    /// Subscribes to `/api/stream` and refreshes on relevant events, reconnecting with backoff.
+    /// Subscribes to `/api/stream` and refreshes on relevant events, reconnecting with backoff (`LiveBackoff`: the delay
+    /// resets only after a stream stayed open a while, so a daemon that accepts and drops cannot be hammered).
     /// Throttled, not debounced (a stream of `turn` events must not starve the refresh): at most one
-    /// summary refresh per 0.8 s, one session list refresh per 3 s, one alert poll per 1 s.
+    /// summary refresh per 0.8 s, one session list refresh per 3 s, one alert poll per 1 s. A stream that opens again
+    /// after a drop refreshes everything at once, since events in the gap were missed.
     func startLive() {
         liveWanted = true
         guard liveTask == nil, isConfigured, hasMainToken, !isMock else { return }
+        liveGeneration &+= 1
+        let generation = liveGeneration
         liveTask = Task { [weak self] in
-            var backoff: Double = 1
+            // However it ends (rejected token, model gone, cancelled), a later startLive() must be able to run again:
+            // but never clear a task that replaced this one.
+            defer { if let self, self.liveGeneration == generation { self.liveTask = nil } }
+            var backoff = LiveBackoff()
             var throttle = LiveThrottle()
+            var hadStream = false
+            let clock = ContinuousClock()
             while !Task.isCancelled {
                 guard let api = self?.api else { return }
+                var openedAt: ContinuousClock.Instant?
                 do {
                     for try await ev in api.events() {
-                        backoff = 1
+                        if openedAt == nil {
+                            // The first event of a stream says it is open (the daemon sends `hello` at once).
+                            openedAt = clock.now
+                            if hadStream {
+                                Task { [weak self] in
+                                    await self?.refreshAll()
+                                    self?.onAlertEvent?()
+                                }
+                            }
+                            hadStream = true
+                        }
                         let kind = LiveEventKind(name: ev.name)
                         if kind == .ignore { continue }
                         let now = ContinuousClock.now
@@ -346,8 +415,9 @@ final class AppModel {
                     if case DroverError.unauthorized = error { return }
                     if case DroverError.forbidden = error { return }
                 }
-                try? await Task.sleep(for: .seconds(backoff))
-                backoff = min(backoff * 2, 60)
+                if Task.isCancelled { return }
+                let open = openedAt.map { clock.now - $0 } ?? .zero
+                try? await Task.sleep(for: .seconds(backoff.delayAfterStream(openFor: open)))
             }
         }
     }
@@ -362,6 +432,25 @@ final class AppModel {
     private func cancelLive() {
         liveTask?.cancel()
         liveTask = nil
+    }
+}
+
+/// The wait before the live stream reconnects: 1 s, doubling to 60 s, and back to 1 s only after a stream stayed open
+/// for `healthyAfter`. Resetting on the first event (as the app did) let a daemon that sends `hello` and drops be
+/// retried every second forever.
+struct LiveBackoff: Sendable, Equatable {
+    static let healthyAfter: Duration = .seconds(10)
+    static let first: Double = 1
+    static let ceiling: Double = 60
+
+    private(set) var next: Double = LiveBackoff.first
+
+    /// The seconds to wait before the next connection, given how long the stream that just ended stayed open.
+    mutating func delayAfterStream(openFor open: Duration) -> Double {
+        if open >= Self.healthyAfter { next = Self.first }
+        let wait = next
+        next = min(next * 2, Self.ceiling)
+        return wait
     }
 }
 
@@ -380,10 +469,16 @@ struct LiveThrottle {
 
 /// How the app reacts to an SSE event name (unknown names are ignored).
 enum LiveEventKind: Equatable {
-    case board, alerts, ignore
+    /// Sessions changed: refresh the summary and the session list.
+    case board
+    /// The board's summary was recomputed (`summary` events carry `native.summary`'s result): refresh the summary. It is
+    /// read again, not applied from the event, so the answer fields it needs are exactly what the op sends this client.
+    case summary
+    case alerts, ignore
     init(name: String) {
         switch name {
-        case "mutation", "snapshot", "fleet", "turn", "headless", "codex": self = .board
+        case "mutation", "snapshot", "fleet", "turn", "headless", "codex", "board": self = .board
+        case "summary": self = .summary
         case "notify", "alerts": self = .alerts
         default: self = .ignore
         }

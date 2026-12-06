@@ -67,6 +67,7 @@ struct SettingsNotificationKind: Equatable, Sendable, Identifiable {
         .init(id: "question", label: "Questions"),
         .init(id: "finished", label: "Finished"),
         .init(id: "error", label: "Errors"),
+        .init(id: "resource", label: "Resources"),
         .init(id: "mr", label: "Merge requests"),
         .init(id: "launch", label: "Launches"),
         .init(id: "manager", label: "Manager"),

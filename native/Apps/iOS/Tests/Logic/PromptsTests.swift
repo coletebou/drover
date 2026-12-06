@@ -41,7 +41,7 @@ extension Suites {
         let s = m.prompts
         s.debounce = .milliseconds(30)
         await s.appear()
-        expect(s.loaded && s.records.count == 4, "Mine: four of the five, the peer message left out (\(s.records.count))")
+        expect(s.loaded && s.records.count == 3, "Mine: three of the five, the peer message and the headless launch left out (\(s.records.count))")
         expect(s.status?.records == 412, "status read with the first page")
         expect(s.records.map(\.ts) == s.records.map(\.ts).sorted(by: >), "newest first")
         s.scope = .all
@@ -51,16 +51,16 @@ extension Suites {
         await until { s.records.isEmpty }
         expect(s.records.isEmpty, "manager: none of the fixture's vias")
         s.scope = .agents
-        await until { s.records.count == 1 }
-        expect(s.records.first?.via == .peer, "agents: via peer or agent")
+        await until { s.records.first?.via == .peer }
+        expect(s.records.count == 1 && s.records.first?.via == .peer, "agents: via peer or agent")
         s.scope = .programs
-        await until { s.records.count == 1 }
-        expect(s.records.first?.via == .headless, "programs: via headless or sdk")
+        await until { s.records.first?.via == .headless }
+        expect(s.records.count == 1 && s.records.first?.via == .headless, "programs: via headless or sdk")
         s.scope = .notMine
-        await until { s.records.count == 1 }
-        expect(s.records.first?.via == .peer, "not mine: the peer message (the headless launch is marked mine)")
+        await until { s.records.count == 2 }
+        expect(Set(s.records.map(\.via)) == [.headless, .peer], "not mine: the peer message and the headless launch (the daemon's via default)")
         s.scope = .mine
-        await until { s.records.count == 4 }
+        await until { s.records.count == 3 }
         let before = s.records.count
         await s.mark(try need(s.records.first), mine: false)
         expect(s.error == nil, "mark did not throw")
@@ -71,14 +71,14 @@ extension Suites {
         await until { s.records.count == 1 }
         expect(s.records.map(\.id) == ["p_mock000000000001"], "every word must match: \(s.records.map(\.id))")
         s.search = ""
-        await until { s.records.count == 4 }
+        await until { s.records.count == 3 }
         s.pageSize = 2
         await s.reload()
         expect(s.records.count == 2 && s.more, "a first page of two, more to come")
         await s.loadMore()
-        expect(s.records.count == 4 && !s.more, "the second page, and the end (\(s.records.count), \(s.more))")
+        expect(s.records.count == 3 && !s.more, "the second page, and the end (\(s.records.count), \(s.more))")
         await s.loadMore()
-        expect(s.records.count == 4, "nothing past the end")
+        expect(s.records.count == 3, "nothing past the end")
         await s.sync()
         expect(s.syncNote == "Scanned 30, added 1 prompt", "sync result: \(s.syncNote ?? "nil")")
         expect(!s.syncing, "not syncing after")
@@ -129,7 +129,8 @@ extension Suites {
         let mine = try HTTPDroverAPI.promptArgs(PromptsQuery())
         expect(mine == ["limit": .number(200)], "Mine sends no who")
         for (scope, who) in [(PromptsQuery.Scope.manager, "manager"), (.agents, "agents"), (.programs, "programs"), (.notMine, "not-mine")] {
-            expect(try HTTPDroverAPI.promptArgs(PromptsQuery(scope: scope))["who"] == .string(who), "\(scope)")
+            let sent = try HTTPDroverAPI.promptArgs(PromptsQuery(scope: scope))["who"]
+            expect(sent == .string(who), "\(scope)")
         }
         // The daemon's envelope decodes into DroverKit's models.
         let list: PromptsList = try HTTPDroverAPI.decodeResult(try need(Fixtures.data("prompts.list.json")), op: "prompts.list")
@@ -155,6 +156,7 @@ extension Suites {
         func message(_ ref: SessionRef, text: String) async throws -> MessageResult { try await base.message(ref, text: text) }
         func capture(host: String?, target: String, lines: Int) async throws -> ScreenCapture { try await base.capture(host: host, target: target, lines: lines) }
         func sendKeys(host: String?, target: String, keys: [PaneKey]) async throws -> PaneSendResult { try await base.sendKeys(host: host, target: target, keys: keys) }
+        func answer(id: String, host: String?, key: String, expect: String?) async throws -> SessionAnswerResult { try await base.answer(id: id, host: host, key: key, expect: expect) }
         func sendToPane(host: String?, target: String, text: String, enter: Bool) async throws -> PaneSendResult { try await base.sendToPane(host: host, target: target, text: text, enter: enter) }
         func upload(_ ref: SessionRef, name: String, mime: String, data: Data) async throws -> UploadResult { try await base.upload(ref, name: name, mime: mime, data: data) }
         func managerStatus(host: String?) async throws -> JSONValue { try await base.managerStatus(host: host) }

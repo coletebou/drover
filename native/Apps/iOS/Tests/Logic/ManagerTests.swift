@@ -85,7 +85,7 @@ extension Suites {
         let bad = SettingsConnectionTest.outcome(hostCount: 1, sessionsError: DroverError.http(500))
         expect(!bad.ok && bad.text.contains("HTTP 500"), "sessions failure")
         expect(!SettingsConnectionTest.failure(DroverError.unauthorized).ok, "failure not ok")
-        expect(SettingsNotificationKind.all.count == 7 && SettingsNotificationKind.all[0].id == "decision", "kind catalog")
+        expect(SettingsNotificationKind.all.count == 8 && SettingsNotificationKind.all[0].id == "decision", "kind catalog")
         let muted = SettingsNotificationKind.updated([], kind: "mr", enabled: false)
         expect(muted == ["mr"] && !SettingsNotificationKind.isEnabled("mr", muted: muted), "mute")
         expect(SettingsNotificationKind.updated(muted, kind: "mr", enabled: true).isEmpty, "unmute")

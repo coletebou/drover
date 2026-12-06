@@ -67,12 +67,12 @@ extension HTTPDroverAPI {
         let data: Data
         let response: URLResponse
         do { (data, response) = try await session.data(for: req) }
-        catch { throw DroverError.transport(error.localizedDescription) }
+        catch { throw Self.transportError(error) }
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         if code == 401 { throw DroverError.unauthorized }
         if code == 403 { throw DroverError.forbidden }
         guard (200..<300).contains(code) else {
-            if let msg = try? JSONDecoder().decode(ErrorEnvelope.self, from: data).error { throw DroverError.server(msg) }
+            if let msg = try? JSONDecoder().decode(ErrorEnvelope.self, from: data).message { throw DroverError.server(msg) }
             throw DroverError.http(code)
         }
         return try Self.decodeResult(data, op: "prompts.mark")

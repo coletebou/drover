@@ -39,20 +39,42 @@ enum ChatMerge {
         return turns.filter { seen.insert($0.id).inserted }
     }
 
-    /// Turns the chat shows: user turns with meta are skipped, and empty turns (except thinking).
+    /// Turns the chat shows: user turns with meta are skipped, and empty turns (except thinking). A turn with no words
+    /// still shows when it carries tool calls (an assistant turn that only ran tools) or tool results (a tool_result
+    /// turn whose output is in `results`): hiding them hid what the agent did.
     static func isVisible(_ t: Turn) -> Bool {
         if t.role == "user", t.meta == true { return false }
         if t.role == "thinking" { return true }
-        return !(t.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if !(t.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        if !t.toolNames.isEmpty { return true }
+        return !t.resultText.isEmpty
+    }
+
+    /// A small label on a user turn that did not reach the session the usual way: sent while a turn ran ("Sent
+    /// mid-turn", by the coordinator or the owner), relayed from another session, or a manager reply still arriving.
+    /// nil for an ordinary turn.
+    static func pill(for t: Turn) -> String? {
+        if t.pending == true { return "Replying" }
+        if t.role != "user" { return nil }
+        let who = [t.from, t.actor].compactMap { $0 }.first { !$0.isEmpty }
+        if t.via == "coordinator" { return t.queued == true ? "From the coordinator, mid-turn" : "From the coordinator" }
+        if t.queued == true {
+            if t.via == "peer", let who { return "Sent mid-turn from \(who)" }
+            return "Sent mid-turn"
+        }
+        if t.via == "peer" { return who.map { "From \($0)" } ?? "From another session" }
+        return nil
     }
 
     static func visible(_ turns: [Turn]) -> [Turn] { turns.filter(isVisible) }
 
-    /// Plain-text export: "user: ...\nassistant: ..." for user and assistant turns.
+    /// Plain-text export: "user: ...\nassistant: ..." for user and assistant turns that have words.
     static func plainText(_ turns: [Turn]) -> String {
         visible(turns).compactMap { t -> String? in
             guard t.role == "user" || t.role == "assistant" else { return nil }
-            return "\(t.role): \((t.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines))"
+            let words = (t.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            // A turn that only ran tools shows in the chat but has no words to export.
+            return words.isEmpty ? nil : "\(t.role): \(words)"
         }.joined(separator: "\n")
     }
 }

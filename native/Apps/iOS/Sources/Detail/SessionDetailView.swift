@@ -24,6 +24,7 @@ struct SessionDetailView: View {
         VStack(spacing: 0) {
             header
             approval
+            dialog
             if tmux != nil {
                 Picker("View", selection: $mode) {
                     ForEach(Mode.allCases) { Text($0.rawValue).tag($0) }
@@ -37,7 +38,8 @@ struct SessionDetailView: View {
         .background(Theme.background)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
-                if mode == .chat, screen.isDialog, let tmux {
+                // The daemon's own answer buttons (above) replace the raw keys while it lists this dialog.
+                if mode == .chat, screen.isDialog, let tmux, model.dialogItem(for: ref) == nil {
                     VStack(alignment: .leading, spacing: 0) {
                         Label("A dialog is on screen", systemImage: BoardState.waiting.symbol)
                             .font(.caption.weight(.semibold)).foregroundStyle(Theme.waiting)
@@ -92,8 +94,14 @@ struct SessionDetailView: View {
                 .accessibilityAddTraits(.isHeader)
             layout {
                 StateBadge(state: model.boardState(for: ref))
+                if let note = info?.statusNote {
+                    Text("(\(note))").font(.caption).foregroundStyle(Theme.textSecondary)
+                }
                 Text(engine?.label ?? "Agent").font(.caption).foregroundStyle(Theme.textSecondary)
                 MonoText(text: ref.displayHost)
+            }
+            if let why = info?.statusExplanation {
+                Text(why).font(.caption).foregroundStyle(Theme.textSecondary).fixedSize(horizontal: false, vertical: true)
             }
             if let cwd = info?.cwd, !cwd.isEmpty {
                 MonoText(text: cwd)
@@ -119,6 +127,33 @@ struct SessionDetailView: View {
         if ref.id.hasPrefix("grok:"), let notice = model.approvalNotice {
             ApprovalNoticeView(notice: notice) { model.dismissApprovalNotice() }
                 .padding(.horizontal).padding(.bottom, 8)
+        }
+    }
+
+    /// The dialog the session shows or reports, answered here with `sessions.answer` (also for a session with no tmux
+    /// pane, and for one that reports its dialog itself), and what the last answer came to: that outlives the buttons.
+    @ViewBuilder
+    private var dialog: some View {
+        if let notice = model.dialogNotices[ref.key] {
+            ApprovalNoticeView(notice: notice) { model.dismissDialogNotice(for: ref) }
+                .padding(.horizontal).padding(.bottom, 8)
+        }
+        if let item = model.dialogItem(for: ref) {
+            DialogAnswerCard(item: item)
+                .padding(12)
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12))
+                .padding(.horizontal).padding(.bottom, 8)
+        } else if let item = model.waitingItem(for: ref), item.answer == "reply", let question = DialogAnswer.question(item) {
+            // A question to answer in words: read whole here, and reply in the composer below.
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Asks you a question").font(.caption.weight(.semibold)).foregroundStyle(Theme.waiting)
+                Text(question).font(.body).foregroundStyle(Theme.textPrimary).fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12))
+            .padding(.horizontal).padding(.bottom, 8)
+            .accessibilityElement(children: .combine)
         }
     }
 

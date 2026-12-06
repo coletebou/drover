@@ -1,0 +1,2 @@
+# Foundation-only files of the dialogs slice (sessions.answer), one per line, relative to Apps/iOS/Sources
+Core/DialogAnswer.swift

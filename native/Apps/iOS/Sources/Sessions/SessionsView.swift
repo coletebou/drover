@@ -101,6 +101,9 @@ struct SessionsRow: View {
             Text(session.title).font(Theme.title(.headline)).foregroundStyle(Theme.textPrimary)
             BoardAdaptiveStack(spacing: 8) {
                 StateBadge(state: state)
+                if let note = session.statusNote {
+                    Text("(\(note))").font(.caption).foregroundStyle(Theme.textSecondary)
+                }
                 Text(session.engine.label).font(.caption).foregroundStyle(Theme.textSecondary)
                 if let dir = SessionsFilter.lastPathComponent(session.cwd) {
                     Text(dir).font(.caption).foregroundStyle(Theme.textSecondary)
@@ -120,7 +123,10 @@ struct SessionsRow: View {
     }
 
     private var spoken: String {
-        var parts = [session.title, state.label.lowercased(), session.engine.label]
+        var parts = [session.title, state.label.lowercased()]
+        if session.statusStale == true { parts.append("status may be stale") }
+        if let from = session.statusReconciled?.from, !from.isEmpty { parts.append("corrected from \(from)") }
+        parts.append(session.engine.label)
         if let dir = SessionsFilter.lastPathComponent(session.cwd) { parts.append("in \(dir)") }
         if let t = session.tmux { parts.append("tmux \(t)") }
         if !session.isLive { parts.append("not live") }

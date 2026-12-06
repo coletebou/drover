@@ -60,6 +60,8 @@ final class PromptsStore {
         do { result = .success(try await api.prompts(q)) } catch { result = .failure(error) }
         guard gen == generation else { return }
         loading = false
+        // A request cancelled with its screen is no failure and no answer: keep what is shown.
+        if case .failure(let e) = result, HTTPDroverAPI.isCancellation(e) { return }
         loaded = true
         switch result {
         case .success(let page):
@@ -87,7 +89,7 @@ final class PromptsStore {
             records = PromptsMerge.merge(records, page.prompts)
             more = page.more && records.count > before
         } catch {
-            guard gen == generation else { return }
+            guard gen == generation, !HTTPDroverAPI.isCancellation(error) else { return }
             self.error = "Could not read older prompts: \(error.localizedDescription)"
             more = false
         }

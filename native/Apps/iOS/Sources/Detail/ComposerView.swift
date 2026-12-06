@@ -38,6 +38,9 @@ struct ComposerView: View {
     @State private var attachments: [ComposerAttachment] = []
     @State private var target: ComposerTarget = .session
     @State private var error: String?
+    /// The last message was delivered with a warning (a slash command that did not run): what it says, and, with a pane,
+    /// a way to type the same text there.
+    @State private var warning: SendWarning?
     @State private var dictation = DictationController()
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var showPhotos = false
@@ -58,6 +61,7 @@ struct ComposerView: View {
                 .accessibilityLabel("Send to")
             }
             if !attachments.isEmpty { chips }
+            if let warning { warningRow(warning) }
             if let message = error ?? dictation.errorMessage {
                 Text(message).font(.footnote).foregroundStyle(Theme.error)
             }
@@ -99,6 +103,29 @@ struct ComposerView: View {
     }
 
     // MARK: pieces
+
+    /// The daemon delivered the message with a warning: say it in full, and offer to type the same text into the pane.
+    private func warningRow(_ w: SendWarning) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.waiting).accessibilityHidden(true)
+                Text(w.text).font(.footnote).foregroundStyle(Theme.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 12) {
+                if w.canSendToPane {
+                    Button("Send to pane") { Task { await sendWarnedToPane(w) } }
+                        .buttonStyle(.bordered)
+                        .tint(Theme.waiting)
+                        .disabled(!canWrite || chat.sendInFlight)
+                        .accessibilityHint("Types the same message into the terminal pane, where it runs")
+                }
+                Button("Dismiss") { warning = nil }
+                    .font(.footnote).buttonStyle(.borderless)
+            }
+        }
+        .accessibilityElement(children: .contain)
+    }
 
     private var chips: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -244,10 +271,38 @@ struct ComposerView: View {
 
     // MARK: send
 
+    /// Types the warned message into the pane (`tmux.send`), where a slash command runs as one.
+    private func sendWarnedToPane(_ w: SendWarning) async {
+        guard let pane = w.pane, canWrite, !chat.sendInFlight else { return }
+        chat.sendInFlight = true
+        defer { chat.sendInFlight = false }
+        let api = model.api
+        do {
+            let r = try await api.sendToPane(host: ref.hostArg, target: pane, text: w.message, enter: true)
+            if r.refused == true {
+                error = "A dialog is on screen. Answer it with the keys first."
+                Haptics.warning()
+                A11y.announce("Not sent to the pane. A dialog is on screen.")
+                return
+            }
+            if r.ok == false { throw DroverError.server(r.error ?? r.reason ?? "The pane did not accept the text.") }
+            warning = nil
+            error = nil
+            Haptics.success()
+            A11y.announce("Message sent to the pane")
+            await screen.refresh(host: ref.hostArg, target: pane, api: api)
+        } catch {
+            self.error = error.localizedDescription
+            Haptics.failure()
+            A11y.announce("Not sent to the pane. \(error.localizedDescription)")
+        }
+    }
+
     private func send() async {
         guard canSend else { return }
         dictation.stop()
         error = nil
+        warning = nil
         chat.sendInFlight = true
         defer { chat.sendInFlight = false }
 
@@ -288,6 +343,11 @@ struct ComposerView: View {
                     if r.ok == false { throw DroverError.server(r.error ?? "The session did not accept the message.") }
                     chat.setPending(id, status: r.queuedBehindTurn == true ? .queued : .sent)
                     outcome = r.queuedBehindTurn == true ? "Message queued" : "Message sent"
+                    // Delivered, but maybe not as meant: a slash command through the inbox is plain text.
+                    if let w = ComposerText.warning(for: r, message: message, pane: sentPane) {
+                        warning = w
+                        outcome += ". " + w.text
+                    }
                 } catch {
                     chat.removePending(id)
                     throw error
