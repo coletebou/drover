@@ -394,20 +394,25 @@ function fakeHost(home) {
     if (has('automations', 'list')) {
       const busy = host.busyPolls > 0 ? [{ name: 'heartbeat-main', displayName: 'Heartbeat (main)', status: 'running' }] : [];
       if (host.busyPolls > 0) host.busyPolls--;
-      return ok(JSON.stringify({ jobs: [...busy, ...host.jobs.map((j) => ({ ...j, status: 'idle' }))] }));
+      const jobs = host.jobs.filter((j) => has('--all') || j.enabled);
+      return ok(JSON.stringify({ jobs: [...busy, ...jobs.map((j) => ({ ...j, status: 'idle' }))] }));
     }
     const flag = (f) => (a.includes(f) ? a[a.indexOf(f) + 1] : undefined);
     // The agent is still in startup inspection for the next N writes (the gateway already answers the list).
     if (has('automations', 'add') && host.addFails) return { code: 1, stdout: '', stderr: 'Error: invalid cron expression' };
     if (has('automations', 'add') && host.addStarting > 0) { host.addStarting--; host.clock += 1000; return { code: 1, stdout: '', stderr: 'Error: Agent main has not completed startup inspection and preparation. Inspection and writable admission continue after the Gateway listener binds.' }; }
-    if (has('automations', 'add')) { host.jobs.push({ id: `job-${host.jobs.length}`, name: flag('--name'), enabled: true, schedule: { kind: 'cron', expr: flag('--cron'), tz: flag('--tz') }, sessionTarget: flag('--session'), payload: { kind: 'agentTurn', message: flag('--message'), model: flag('--model'), thinking: flag('--thinking') } }); return ok('{}'); }
+    if (has('automations', 'add')) {
+      const job = { id: `job-${host.jobs.length}`, name: flag('--name'), enabled: !host.addConvergesDisabled, schedule: { kind: 'cron', expr: flag('--cron'), tz: flag('--tz') }, sessionTarget: flag('--session'), payload: { kind: 'agentTurn', message: flag('--message'), model: flag('--model'), thinking: flag('--thinking') } };
+      host.jobs.push(job);
+      return ok(JSON.stringify({ ...job, created: !host.addConvergesDisabled, job }));
+    }
     if (has('automations', 'edit')) {
       const j = host.jobs.find((x) => x.id === a[a.indexOf('edit') + 1]); if (!j) return { code: 1, stdout: '', stderr: 'no such job' };
       for (const [f, set] of Object.entries({ '--cron': (v) => { j.schedule.expr = v; }, '--tz': (v) => { j.schedule.tz = v; }, '--session': (v) => { j.sessionTarget = v; }, '--message': (v) => { j.payload.message = v; }, '--model': (v) => { j.payload.model = v; }, '--thinking': (v) => { j.payload.thinking = v; } })) if (a.includes(f)) set(flag(f));
       return ok('{}');
     }
     if (has('automations', 'disable') || has('automations', 'enable')) { const j = host.jobs.find((x) => x.id === a.at(-1)); if (!j) return { code: 1, stdout: '', stderr: 'no such job' }; j.enabled = has('automations', 'enable'); return ok('{}'); }
-    if (has('health')) return ok(JSON.stringify({ ok: true, plugins: { loaded: ['amazon-bedrock', 'exa'], errors: [] } }));
+    if (has('health')) return ok(JSON.stringify(host.health ?? { ok: true, plugins: { loaded: ['amazon-bedrock', 'exa'], errors: [] } }));
     if (has('plugins', 'list')) return ok(JSON.stringify({ plugins: host.plugins ?? [] }));
     if (has('plugins', 'install')) {
       const spec = a[a.indexOf('install') + 1]; const m = /^npm:@openclaw\/([a-z0-9-]+)@(.+)$/.exec(spec);
@@ -442,7 +447,7 @@ function fakeHost(home) {
     }
     // logind: linger on by default; a test turns it off and says whether this user (polkit) or sudo -n may enable it.
     if (file === 'loginctl' && argv[0] === 'show-user') return host.lingerUnknown ? { code: 1, stdout: '', stderr: `Failed to get user: User ${argv[1]} is not logged in or lingering` } : ok(host.linger ? 'yes\n' : 'no\n');
-    if (file === 'loginctl' && argv.join(' ') === `--no-ask-password enable-linger ${argv[2]}`) { if (!host.lingerSelf) return { code: 1, stdout: '', stderr: 'Could not enable linger: Access denied' }; host.linger = true; host.lingerUnknown = false; return ok(); }
+    if (file === 'loginctl' && argv.join(' ') === `--no-ask-password enable-linger ${argv[2]}`) { if (!host.lingerSelf) return { code: 1, stdout: '', stderr: 'Could not enable linger: Access denied' }; host.linger = true; host.lingerUnknown = Boolean(host.lingerReadFailsAfterEnable); return ok(); }
     if (file === 'sudo' && argv.join(' ') === `-n loginctl enable-linger ${argv[3]}`) { if (!host.lingerSudo) return { code: 1, stdout: '', stderr: 'sudo: a password is required' }; host.linger = true; host.lingerUnknown = false; return ok(); }
     if (file === 'plutil') return ok('OK');
     if (file === 'ps') { const t = Math.max(0, Math.round((host.clock - host.startedAt) / 1000)); return ok(`${String(Math.floor(t / 3600)).padStart(2, '0')}:${String(Math.floor(t / 60) % 60).padStart(2, '0')}:${String(t % 60).padStart(2, '0')}\n`); }
@@ -549,8 +554,8 @@ describe('setup in a sandbox', () => {
     assert.deepEqual([host.approvals.defaults.security, host.approvals.agents.main.security, host.approvals.agents.main.ask, host.approvals.agents.main.allowlist], ['full', 'full', 'off', undefined], 'full exec, no prompts');
     assert.equal(existsSync(L.approvalsFile), false, 'the import file is removed after doctor');
     assert.deepEqual(host.jobs.map((j) => j.name), ['sweep', 'fleet-digest'], 'the sweep (every install owns it) is created before the digest duty\'s automation');
-    assert.ok(host.calls.some((c) => c.includes('automations add --name sweep --declaration-key drover:manager:sweep --cron */5 * * * * --tz UTC --session isolated') && c.endsWith('--no-deliver')));
-    assert.ok(host.calls.some((c) => c.includes('automations add --name fleet-digest --declaration-key drover:manager:fleet-digest --cron 0 7 * * * --tz UTC --session isolated') && c.endsWith('--no-deliver')));
+    assert.ok(host.calls.some((c) => c.includes('automations add --name sweep --declaration-key drover:manager:sweep --cron */5 * * * * --tz UTC --session isolated') && c.endsWith('--no-deliver --json')));
+    assert.ok(host.calls.some((c) => c.includes('automations add --name fleet-digest --declaration-key drover:manager:fleet-digest --cron 0 7 * * * --tz UTC --session isolated') && c.endsWith('--no-deliver --json')));
     const m = install.readManifest(L);
     assert.deepEqual([m.role, m.profile, m.overlay, m.actor, m.openclaw.version, m.node.version, m.node.path], ['manager', 'default', null, 'manager', '2026.11.6', 'v24.21.0', nodePath]);
     assert.deepEqual(m.scope, { hosts: 'all', exclude: ['laptop'], digest: true });
@@ -905,6 +910,28 @@ describe('setup in a sandbox', () => {
       done();
     });
 
+    test('a successful enable with an unreadable linger state is reported as unverified', async () => {
+      host.linger = false; host.lingerSelf = true; host.lingerReadFailsAfterEnable = true;
+      const r = await install.setup(first);
+      assert.deepEqual(lingerStep(r), { step: 'linger', action: 'unverified', detail: 'loginctl did not report linger status; check: loginctl show-user deploy -p Linger' });
+      assert.deepEqual(enableCalls(), ['loginctl --no-ask-password enable-linger deploy']);
+      done();
+    });
+
+    test('re-enables startup for a disabled but running user unit without restarting it', async () => {
+      await install.setup(first);
+      host.enabled = false;
+      const from = restartCalls().length;
+      const dry = await install.setup({ dryRun: true });
+      assert.equal(dry.steps.find((x) => x.step === 'service startup').action, 'would enable');
+      assert.equal(host.enabled, false);
+      const refreshed = await install.setup({});
+      assert.equal(refreshed.steps.find((x) => x.step === 'service startup').action, 'enabled');
+      assert.equal(host.enabled, true);
+      assert.equal(restartCalls().length, from);
+      done();
+    });
+
     test('a dry run reads linger and reports would enable, enabling nothing', async () => {
       host.linger = false; host.lingerSelf = true;
       const r = await install.setup({ ...first, dryRun: true });
@@ -998,6 +1025,37 @@ describe('setup in a sandbox', () => {
     assert.equal(host.addStarting, 0, 'every refused add was retried');
     assert.deepEqual(r.steps.filter((x) => x.step.startsWith('automation ')).map((x) => [x.step, x.action]), [['automation sweep', 'created'], ['automation fleet-digest', 'created']]);
     assert.deepEqual(host.jobs.map((j) => j.name), ['sweep', 'fleet-digest'], 'each created once');
+    done();
+  });
+
+  test('a disabled sweep is found and enabled by id even when list hides disabled jobs by default', async () => {
+    await install.setup({ scope: 'local' });
+    const [sweep] = host.jobs;
+    sweep.enabled = false;
+    const from = host.calls.length;
+    const refreshed = await install.setup({});
+    assert.equal(refreshed.steps.find((x) => x.step === 'automation sweep').action, 'enabled');
+    assert.equal(sweep.enabled, true);
+    assert.equal(host.jobs.length, 1);
+    assert.ok(!host.calls.slice(from).some((c) => c.includes('automations add')));
+    done();
+  });
+
+  test('a declaration that converges on a disabled job enables it before reporting success', async () => {
+    host.addConvergesDisabled = true;
+    const r = await install.setup({ scope: 'local' });
+    assert.equal(r.steps.find((x) => x.step === 'automation sweep').action, 'enabled');
+    assert.deepEqual(host.jobs.map((j) => [j.name, j.enabled]), [['sweep', true]]);
+    done();
+  });
+
+  test('health reports startup inspection separately from a real health failure', async () => {
+    host.health = { status: 'starting', startupPhase: 'agent-database-inspection' };
+    let r = await install.setup({ scope: 'local' });
+    assert.deepEqual(r.steps.find((x) => x.step === 'health'), { step: 'health', action: 'starting', detail: 'agent-database-inspection' });
+    host.health = { ok: false, error: { message: 'gateway failed' } };
+    r = await install.setup({});
+    assert.deepEqual(r.steps.find((x) => x.step === 'health'), { step: 'health', action: 'not ok', detail: 'gateway failed' });
     done();
   });
 

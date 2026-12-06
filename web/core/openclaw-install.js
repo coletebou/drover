@@ -720,7 +720,7 @@ export async function lingerState(user = _deps.user()) {
 /**
  * Turn linger on when it is off: loginctl as this user first (logind allows it for a user with an active
  * session), then passwordless sudo. Never throws: a host where neither works gets a 'failed' step naming
- * the command for the owner, and setup carries on. Returns { action: on | enabled | would enable | failed, detail }.
+ * the command for the owner, and setup carries on. A successful command with no readable state is unverified.
  */
 export async function ensureLinger({ user = _deps.user(), dryRun = false } = {}) {
   if ((await lingerState(user)) === true) return { action: 'on', detail: user };
@@ -730,8 +730,11 @@ export async function ensureLinger({ user = _deps.user(), dryRun = false } = {})
   const why = [];
   for (const [file, argv] of tries) {
     const r = await _deps.tryRun(file, argv, { timeoutMs: 30_000 });
-    // A zero exit that loginctl still reads as off (or cannot read) is not success.
-    if (r.code === 0 && (await lingerState(user)) !== false) return { action: 'enabled', detail: [file, ...argv].join(' ') };
+    if (r.code === 0) {
+      const state = await lingerState(user);
+      if (state === true) return { action: 'enabled', detail: [file, ...argv].join(' ') };
+      if (state === null) return { action: 'unverified', detail: `loginctl did not report linger status; check: loginctl show-user ${user} -p Linger` };
+    }
     const err = String(r.stderr ?? '').trim().split('\n')[0].replace(new RegExp(`^${file}: `), '');
     why.push(`${file}: ${err || (r.code === 0 ? 'still off' : `exit ${r.code}`)}`);
   }
@@ -973,8 +976,15 @@ async function applyService(lay, { was, now, rewritten, restart, dryRun, step, r
   const links = peerLinks(lay, rt.mjs); const stale = links.filter((l) => !l.ok);
   const reasons = restartReasons({ was, now, active: st.active, since: st.since, rewritten, stalePlugins: stale.map((l) => l.plugin) });
   const why = restart === 'always' ? 'asked for' : reasons.join(', ') || null;
+  if (why && restart === 'never') { step('service', 'not restarted', `--restart never; due at the next run (${why})`); return false; }
+  if (svc.kind === 'systemd') {
+    const en = await _deps.tryRun('systemctl', ['--user', 'is-enabled', svc.name], { timeoutMs: 5000 });
+    if ((en.stdout ?? '').trim() !== 'enabled') {
+      if (!dryRun) await _deps.run('systemctl', ['--user', 'enable', svc.name], { timeoutMs: 30_000 });
+      step('service startup', dryRun ? 'would enable' : 'enabled', svc.name);
+    }
+  }
   if (!why) { step('service', 'unchanged', `${svc.name} ${st.active}`); return false; }
-  if (restart === 'never') { step('service', 'not restarted', `--restart never; due at the next run (${why})`); return false; }
   // A start on a new OpenClaw tree may need its database and config migrations first: 2026.11.6 refuses to start on
   // a 2026.10.1 agent database until `openclaw doctor --fix` runs. They run with the gateway stopped.
   const upgraded = Boolean(was?.tree && now.tree && was.tree !== now.tree);
@@ -1015,8 +1025,6 @@ async function applyService(lay, { was, now, rewritten, restart, dryRun, step, r
   } else {
     // Setup reloads when it writes the unit (above); this is for a changed unit an earlier run wrote but did not start.
     if (unitChanged && !rewritten?.includes('service file')) await _deps.run('systemctl', ['--user', 'daemon-reload'], { timeoutMs: 30_000 });
-    const en = await _deps.tryRun('systemctl', ['--user', 'is-enabled', svc.name], { timeoutMs: 5000 });
-    if ((en.stdout ?? '').trim() !== 'enabled') await _deps.run('systemctl', ['--user', 'enable', svc.name], { timeoutMs: 30_000 });
     if (stale.length || upgraded) { await _deps.run('systemctl', ['--user', 'stop', svc.name], { timeoutMs: 360_000 }); await swap(); await migrate(); await _deps.run('systemctl', ['--user', 'start', svc.name], { timeoutMs: 360_000 }); }
     else await _deps.run('systemctl', ['--user', 'restart', svc.name], { timeoutMs: 360_000 });
   }
@@ -1192,11 +1200,11 @@ export async function setup({ role: name = 'manager', profile: profileName, over
       await ensurePlugins(lay, rt, { profile, lock, dryRun, step });
       // Duties this manager owns get their automations (created, or re-enabled); a duty it does not own keeps
       // its automation disabled (not deleted), so moving the digest to another manager stops it here.
-      // The list decides what to create, enable and disable, so one that does not answer is retried, then
+      // Include disabled jobs so they can be re-enabled by id. A list that does not answer is retried, then
       // reported: taken for empty, it would leave a duty this manager gave up still running here.
       let list = null;
       for (let i = 0; i < 6 && !list; i++) {
-        const got = (await ocJson(lay, rt, ['automations', 'list', '--timeout', '60000']).catch(() => null))?.jobs;
+        const got = (await ocJson(lay, rt, ['automations', 'list', '--all', '--timeout', '60000']).catch(() => null))?.jobs;
         if (Array.isArray(got)) list = got; else await _deps.sleep(10_000);
       }
       if (!list) step('automations', 'not ok', 'the automation list did not answer; duties not reconciled, re-run drover manager setup');
@@ -1209,7 +1217,7 @@ export async function setup({ role: name = 'manager', profile: profileName, over
         const ocOk = async (args) => {
           for (let i = 0; ; i++) {
             const r = await oc(lay, rt, args);
-            if (r.code === 0) return;
+            if (r.code === 0) return r;
             const starting = /not completed startup inspection/i.test(`${r.stdout ?? ''}\n${r.stderr ?? ''}`);
             if (!starting || i >= 60) throw new Error(cliError(r, args.slice(0, 2)));
             await _deps.sleep(10_000);
@@ -1218,8 +1226,14 @@ export async function setup({ role: name = 'manager', profile: profileName, over
         for (const a of view.automations) {
           const j = jobs.get(a.name);
           if (!j) {
-            await ocOk(['automations', 'add', '--name', a.name, '--declaration-key', `drover:${name}:${a.name}`, '--cron', a.cron, '--tz', a.tz ?? 'UTC', '--session', a.session ?? 'isolated', '--message', a.message, '--model', a.model, '--thinking', a.thinking ?? 'low', '--no-deliver']);
-            step(`automation ${a.name}`, 'created', a.cron);
+            const r = await ocOk(['automations', 'add', '--name', a.name, '--declaration-key', `drover:${name}:${a.name}`, '--cron', a.cron, '--tz', a.tz ?? 'UTC', '--session', a.session ?? 'isolated', '--message', a.message, '--model', a.model, '--thinking', a.thinking ?? 'low', '--no-deliver', '--json']);
+            // A declaration can converge on a job created since the list was read, keeping its disabled state.
+            const added = parseCliJson(r.stdout);
+            const job = added?.job ?? added;
+            if (!job?.id || typeof job.enabled !== 'boolean') throw new Error(`automation ${a.name}: add returned no job id or enabled state`);
+            if (!job.enabled) await ocOk(['automations', 'enable', job.id]);
+            const action = !job.enabled ? 'enabled' : added.updated ? 'updated' : 'unchanged';
+            step(`automation ${a.name}`, added.created === false ? action : 'created', a.cron);
             continue;
           }
           // An existing job is brought to the role's definition in place: an older one may carry no declaration
@@ -1237,7 +1251,8 @@ export async function setup({ role: name = 'manager', profile: profileName, over
         }
       }
       const h = await ocJson(lay, rt, ['health', '--timeout', '60000']).catch((e) => ({ error: e.message }));
-      step('health', h?.ok ? 'ok' : 'not ok', h?.error ?? `plugins ${(h?.plugins?.loaded ?? []).join(', ')}${h?.plugins?.errors?.length ? `; errors ${JSON.stringify(h.plugins.errors).slice(0, 200)}` : ''}`);
+      if (h?.status === 'starting') step('health', 'starting', h.startupPhase);
+      else step('health', h?.ok ? 'ok' : 'not ok', h?.error?.message ?? h?.error ?? `plugins ${(h?.plugins?.loaded ?? []).join(', ')}${h?.plugins?.errors?.length ? `; errors ${JSON.stringify(h.plugins.errors).slice(0, 200)}` : ''}`);
     }
   } else if (view.automations.length) step('automations', 'would ensure', view.automations.map((a) => a.name).join(', '));
 
