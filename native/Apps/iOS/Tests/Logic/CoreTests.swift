@@ -62,6 +62,7 @@ extension Suites {
     static func deeplinks() {
         expect(DeepLink(url: URL(string: "drover://session/abc-1?host=demo-box")!) == .session(SessionRef(id: "abc-1", host: "demo-box")), "session link")
         expect(DeepLink(url: URL(string: "drover://session/abc")!) == .session(SessionRef(id: "abc", host: nil)), "session link no host")
+        expect(DeepLink(url: URL(string: "drover://session/a%20b%2Fc?host=demo-box")!) == .session(SessionRef(id: "a b/c", host: "demo-box")), "percent-encoded id keeps its slash")
         expect(DeepLink(url: URL(string: "drover://board")!) == .board, "board link")
         expect(DeepLink(url: URL(string: "drover://manager")!) == .manager, "manager link")
         expect(DeepLink(url: URL(string: "https://board")!) == nil, "wrong scheme")

@@ -495,7 +495,10 @@ enum DeepLink: Equatable {
     init?(url: URL) {
         guard url.scheme?.lowercased() == DroverIDs.urlScheme else { return nil }
         let host = url.host()?.lowercased() ?? ""
-        let parts = url.pathComponents.filter { $0 != "/" }
+        // Split the still-encoded path, then decode each part: `pathComponents` decodes first, so an id with an encoded
+        // slash (`a%2Fb`, as widget links encode any id) would be cut at it.
+        let encodedPath = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath ?? ""
+        let parts = encodedPath.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
         switch host {
         case "board", "": self = .board
         case "prompts": self = .prompts
