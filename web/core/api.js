@@ -414,9 +414,10 @@ async function answerTarget(id) {
   if (WINDOW_TARGET.test(id)) return id;
   const s = await claude.findSession(id);
   if (s) { if (!s.tmux) throw new Error(NO_PANE); return windowOf(s.tmux); }
-  // An Antigravity session draws its dialog in its tmux pane, like a Claude one; everything else is messaged.
+  // An Antigravity session draws its dialog in its tmux pane, like a Claude one — but answered only at the pane its
+  // own process holds (verified by pid), never the listing's cwd heuristic, which can name another session's window.
   const a = antigravity.configured() ? await antigravity.findSession(id).catch(() => null) : null;
-  if (a) { if (!a.tmux) throw new Error(NO_PANE); return windowOf(a.tmux); }
+  if (a) { const target = await antigravity.verifiedPane(a).catch(() => null); if (!target) throw new Error(NO_PANE); return target; }
   if (await sessionById(id)) throw new Error(NO_PANE);
   throw new Error('session not found');
 }

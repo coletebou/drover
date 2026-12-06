@@ -213,11 +213,19 @@ describe('state: listSessions, findSession, live locks, tmux match', () => {
     assert.equal(byId.get(A.bg).tmux, undefined);
   });
 
-  test('a single live session in a cwd with one antigravity pane is matched by cwd', async () => {
+  test('a single live session in a cwd with one antigravity pane is matched by cwd (batch listing cross-checks)', async () => {
     locks = new Map([[path.join(presenceDir(DIR), `${A.idle}.lock`), { pid: 7777 }]]);   // pid 7777 is no pane
     wins = [{ session: 'work', windowId: '@9', panePid: 4242, cmd: 'agy', cwd: '/work/b' }];
     const list = await antigravity.listSessions({ includeRecent: false });
     assert.equal(list.find((s) => s.id === A.idle).tmux, 'work:@9');
+  });
+
+  test('a single-session findSession never uses the cwd heuristic (it cannot cross-check)', async () => {
+    locks = new Map([[path.join(presenceDir(DIR), `${A.idle}.lock`), { pid: 7777 }]]);   // not a pane pid
+    wins = [{ session: 'work', windowId: '@9', panePid: 4242, cmd: 'agy', cwd: '/work/b' }];
+    const s = await antigravity.findSession(A.idle);
+    assert.equal(s.live, true);
+    assert.equal(s.tmux, undefined, 'no verified binding, and no cwd fallback for a single lookup');
   });
 
   test('paneAgents lists the live sessions that are in a tmux window, for tmux.windows', async () => {
@@ -391,6 +399,11 @@ describe('acting: message and answer reach the tmux pane', () => {
     assert.equal(sent.at(-1).text, 'via drover');
     assert.equal(sent.at(-1).target, '%11');
   });
+
+  test('sessions.answer refuses (NO_PANE) for an agy session whose pane is not verified — never a heuristic window', async () => {
+    wins = [{ session: 'work', windowId: '@9', paneId: '%99', panePid: 4242, cmd: 'agy', cwd: '/work/a' }];   // a pane in its cwd, but not its pid
+    await assert.rejects(api.dispatchRecorded('sessions.answer', { id: A.running, key: 'Enter', actor: 't' }), /no tmux pane/);
+  });
 });
 
 // ---------------------------------------------------------------- the op table
@@ -448,6 +461,7 @@ describe('ops: sessions.list/get/transcript/lastReply and paneAgents reach Antig
 describe('scan: reads lock state, not openers, in one bounded pass', () => {
   const scanDir = path.join(tmp, 'scan');
   const flockBin = spawnSync('flock', ['--version'], { stdio: 'ignore' }).status === 0;
+  const lsofAvailable = spawnSync('lsof', ['-h'], { stdio: 'ignore' }).error == null;
 
   test('32 open files with no lock are reported as held by nobody, in one bounded scan', { skip: process.platform !== 'linux' }, async () => {
     rmSync(scanDir, { recursive: true, force: true }); mkdirSync(scanDir, { recursive: true });
@@ -498,6 +512,62 @@ describe('scan: reads lock state, not openers, in one bounded pass', () => {
     const out = await antigravity.probeLocks([held, free], { file: bin, argvFor: (f) => ['-k', '-n', '-t', '0', f, '/usr/bin/true'], heldCode: 75 });
     assert.ok(out.has(held), 'the contended file is reported');
     assert.equal(out.has(free), false, 'the free file is not');
+  });
+
+  test('two openers of a held lock are ambiguous: no owner pid, so message routing must refuse', { skip: !lsofAvailable }, async () => {
+    const dir = path.join(tmp, 'ambig');
+    rmSync(dir, { recursive: true, force: true }); mkdirSync(dir, { recursive: true });
+    const f = path.join(dir, 'held.lock');
+    writeFileSync(f, '');
+    const bin = path.join(dir, 'lockf');
+    writeFileSync(bin, '#!/bin/sh\nexit 75\n', { mode: 0o755 });   // always contends, as a held lock would
+    const probe = { file: bin, argvFor: (x) => ['-k', '-n', '-t', '0', x, '/usr/bin/true'], heldCode: 75 };
+    // One ordinary opener is this test process; a second is a real child that holds the file open (exec'd, so the
+    // shell does not also inherit the fd).
+    const child = spawn('sh', ['-c', `exec sleep 3 <"${f}"`], { stdio: 'ignore' });
+    const fd = openSync(f, 'r');
+    try {
+      await new Promise((r) => setTimeout(r, 300));
+      const out = await antigravity.probeLocks([f], probe);
+      const entry = out.get(f);
+      assert.ok(entry, 'the file is reported held');
+      assert.equal(entry.ambiguous, true, 'more than one opener');
+      assert.equal(entry.pid, null, 'no single owner, so nothing is routed');
+      assert.equal(entry.pids.length, 2, 'both openers are kept, and a later one did not replace the holder');
+    } finally { closeSync(fd); child.kill('SIGKILL'); }
+  });
+
+  test('a single opener of a held lock gives its pid (unambiguous)', { skip: !lsofAvailable }, async () => {
+    const dir = path.join(tmp, 'single');
+    rmSync(dir, { recursive: true, force: true }); mkdirSync(dir, { recursive: true });
+    const f = path.join(dir, 'held.lock');
+    writeFileSync(f, '');
+    const bin = path.join(dir, 'lockf');
+    writeFileSync(bin, '#!/bin/sh\nexit 75\n', { mode: 0o755 });
+    const probe = { file: bin, argvFor: (x) => ['-k', '-n', '-t', '0', x, '/usr/bin/true'], heldCode: 75 };
+    const child = spawn('sh', ['-c', `exec sleep 3 <"${f}"`], { stdio: 'ignore' });
+    try {
+      await new Promise((r) => setTimeout(r, 300));
+      const out = await antigravity.probeLocks([f], probe);
+      assert.equal(out.get(f).ambiguous, false);
+      assert.equal(out.get(f).pid, child.pid);
+    } finally { child.kill('SIGKILL'); }
+  });
+
+  test('a second ordinary opener never replaces the real flock holder', { skip: process.platform !== 'linux' || !flockBin }, async () => {
+    // The Linux lock table names the true holder even while another process merely has the file open.
+    rmSync(scanDir, { recursive: true, force: true }); mkdirSync(scanDir, { recursive: true });
+    const f = path.join(scanDir, 'held.lock');
+    writeFileSync(f, '');
+    const holder = spawn('flock', ['-x', f, 'sleep', '3'], { stdio: 'ignore' });
+    const fd = openSync(f, 'r');
+    try {
+      await new Promise((r) => setTimeout(r, 300));
+      antigravity.clearCaches();
+      const held = await antigravity.defaultScanLocks([f]);
+      assert.equal(held.get(f).pid, holder.pid, 'the flock holder, not the ordinary opener');
+      assert.equal(held.get(f).ambiguous, false);
+    } finally { closeSync(fd); holder.kill('SIGKILL'); }
   });
 });
 

@@ -237,18 +237,23 @@ function procLockTable() {
   return map;
 }
 
-/** path -> pid of the processes with the file open, from one lsof over every path (best effort; empty when lsof is absent). */
+/** path -> every pid with the file open, from one lsof over every path (best effort; empty when lsof is absent). */
 async function lsofOpeners(files) {
   const out = new Map();
   const r = await tryRun('lsof', ['-F', 'pn', '--', ...files], { timeoutMs: 1_000 });
   if (r.code !== 0) return out;
   let pid = null;
   for (const line of r.stdout.split('\n')) {
-    if (line.startsWith('p')) pid = Number(line.slice(1));
-    else if (line.startsWith('n') && Number.isInteger(pid)) out.set(line.slice(1), pid);
+    if (line.startsWith('p')) { pid = Number(line.slice(1)); continue; }
+    if (!line.startsWith('n') || !Number.isInteger(pid) || pid <= 0) continue;
+    const p = line.slice(1);
+    out.set(p, [...new Set([...(out.get(p) ?? []), pid])]);   // every opener, never just the last one lsof printed
   }
   return out;
 }
+
+/** A file's holders as a live entry: one owner is a pid; more than one is ambiguous (routing must refuse). */
+const heldBy = (pids) => ({ pid: pids.length === 1 ? pids[0] : null, pids, ambiguous: pids.length > 1 });
 
 /**
  * The non-Linux lock probe: the command that fails with a known code when the file is already locked. Darwin ships
@@ -272,7 +277,7 @@ export async function probeLocks(files, probe = lockProbe()) {
       const f = files[next++];
       // runCapped keeps the real exit code (tryRun folds anything outside 0-10 and 255 to -1); a missing probe binary rejects, read as "not held".
       const r = await runCapped(probe.file, probe.argvFor(f), { timeoutMs: 1_000 }).catch(() => null);
-      if (r && r.code === probe.heldCode) out.set(f, { pid: openers.get(f) ?? null });   // the probe could not take it: the lock is held
+      if (r && r.code === probe.heldCode) out.set(f, heldBy(openers.get(f) ?? []));   // the probe could not take it: the lock is held
     }
   };
   await Promise.all(Array.from({ length: Math.min(LOCK_PROBE_CONCURRENCY, files.length) }, worker));
@@ -293,8 +298,8 @@ export async function defaultScanLocks(files) {
       let st;
       try { st = statSync(f, { bigint: true }); } catch { continue; }   // gone between readdir and stat
       const [maj, min] = devMajorMinor(st.dev);
-      const pids = table.get(`${maj}:${min}:${Number(st.ino)}`);
-      if (pids && pids.size) out.set(f, { pid: [...pids].sort((a, b) => a - b)[0] });
+      const pids = [...(table.get(`${maj}:${min}:${Number(st.ino)}`) ?? [])].sort((a, b) => a - b);
+      if (pids.length) out.set(f, heldBy(pids));
     }
     return out;
   }
@@ -323,7 +328,7 @@ export async function liveSessions(dir = appDataDir()) {
   const out = new Map();
   for (const [f, h] of held) {
     const id = byPath.get(f);
-    if (id) out.set(id, { pid: h?.pid ?? null, pids: h?.pid != null ? [h.pid] : [] });
+    if (id) out.set(id, { pid: h?.pid ?? null, pids: h?.pids ?? [], ambiguous: Boolean(h?.ambiguous) });
   }
   return out;
 }
@@ -383,9 +388,10 @@ const isAgyCmd = (cmd) => /\bagy\b/.test(String(cmd ?? '')) || /antigravity/i.te
 
 /**
  * id -> tmux window ("session:@id") for live sessions: the pane whose pid is the conversation's lock holder, else,
- * when one live conversation and one antigravity pane share a cwd, that pane. Pure enough to test through _deps.windows.
+ * when one live conversation and one antigravity pane share a cwd, that pane. cwdFallback is the batch callers'
+ * cross-checked heuristic; a single-session lookup (findSession) turns it off, since it cannot cross-check.
  */
-async function panesFor(items, winsIn) {
+async function panesFor(items, winsIn, { cwdFallback = true } = {}) {
   const out = new Map();
   if (!items.length) return out;
   let wins = winsIn;
@@ -396,10 +402,13 @@ async function panesFor(items, winsIn) {
   for (const w of wins) if (Number.isInteger(w.panePid)) byPid.set(w.panePid, w);
   const remaining = [];
   for (const s of items) {
+    // An ambiguous holder (more than one process on the lock file) is not pinned to a pane by pid: rely on the cwd check.
+    const pids = s.ambiguous ? [] : s.pids ?? (s.pid != null ? [s.pid] : []);
     let hit = null;
-    for (const pid of s.pids ?? (s.pid != null ? [s.pid] : [])) { const w = byPid.get(pid); if (w) { hit = w; break; } }
+    for (const pid of pids) { const w = byPid.get(pid); if (w) { hit = w; break; } }
     if (hit) out.set(s.id, target(hit)); else remaining.push(s);
   }
+  if (!cwdFallback) return out;
   const taken = new Set(out.values());
   const panesByCwd = new Map();
   for (const w of wins) { if (w.cwd && isAgyCmd(w.cmd)) panesByCwd.set(w.cwd, [...(panesByCwd.get(w.cwd) ?? []), w]); }
@@ -467,6 +476,8 @@ async function listSessionsUncached({ includeRecent = true, days = 4, limit = 20
     it.live = Boolean(l);
     it.status = statusFor(row ?? {}, Boolean(l));
     if (l?.pid != null) it.pid = l.pid;
+    if (l?.pids?.length) it.pids = l.pids;
+    if (l?.ambiguous) it.ambiguous = true;
     items.push(it);
   };
   for (const row of rows) add(row, String(row.conversation_id));
@@ -493,8 +504,8 @@ export async function findSession(idOrTitle) {
   if (!row) {
     if (!live.has(idOrTitle)) return null;
     const it = minimalItem(idOrTitle, dir);
-    const l = live.get(idOrTitle); it.pid = l.pid ?? null; it.pids = l.pids;
-    const wins = await panesFor([it]); if (wins.has(it.id)) it.tmux = wins.get(it.id);
+    const l = live.get(idOrTitle); it.pid = l.pid ?? null; it.pids = l.pids; if (l.ambiguous) it.ambiguous = true;
+    const wins = await panesFor([it], undefined, { cwdFallback: false }); if (wins.has(it.id)) it.tmux = wins.get(it.id);
     return it;
   }
   const it = rowToItem(row, dir);
@@ -502,8 +513,9 @@ export async function findSession(idOrTitle) {
   it.live = Boolean(l);
   it.status = statusFor(row, Boolean(l));
   if (l?.pid != null) it.pid = l.pid;
-  if (l?.pids) it.pids = l.pids;
-  if (it.live) { const wins = await panesFor([it]); if (wins.has(it.id)) it.tmux = wins.get(it.id); }
+  if (l?.pids?.length) it.pids = l.pids;
+  if (l?.ambiguous) it.ambiguous = true;
+  if (it.live) { const wins = await panesFor([it], undefined, { cwdFallback: false }); if (wins.has(it.id)) it.tmux = wins.get(it.id); }
   return it;
 }
 
@@ -584,9 +596,10 @@ export function recentTranscripts({ days = 4, limit = 200 } = {}) {
  * The pane a live session runs in, verified: the tmux pane whose process is the session's lock holder pid, as a pane
  * id ("%7") so focus or window-renumbering cannot redirect it, else null. Never falls back to cwd: a heuristic that is
  * fine for a listing (it cross-checks every live session) would let one stored session's message land in another agy.
+ * Ownership must be unambiguous — one process both holds the lock and owns the pane — or nothing is returned.
  */
-async function verifiedPane(s) {
-  if (!s?.live || !Number.isInteger(s.pid)) return null;
+export async function verifiedPane(s) {
+  if (!s?.live || s.ambiguous || !Number.isInteger(s.pid)) return null;
   let wins = [];
   try { wins = await _deps.windows(); } catch { return null; }
   const w = (wins ?? []).find((x) => Number.isInteger(x.panePid) && x.panePid === s.pid);
@@ -595,14 +608,16 @@ async function verifiedPane(s) {
 
 /**
  * Deliver a message into a live Antigravity session by pasting it into the tmux pane its process holds and pressing
- * Enter, guarded so an on-screen dialog is not answered by accident (tmux.send). Only a live session with a verified
- * pane binding is delivered to; a stored session, or one whose pane cannot be proven, is a clean error.
+ * Enter, guarded so an on-screen dialog is not answered by accident (tmux.send). Only a live session whose pane
+ * ownership is provable is delivered to; a stored session, or one whose holder is ambiguous, is a clean error.
  */
 export async function send(s, text) {
   if (typeof text !== 'string' || !text.trim()) throw new Error('empty message');
   if (!s?.live) throw new Error('this Antigravity session is not running, so nothing can be typed into it');
   const target = await verifiedPane(s);
-  if (!target) throw new Error('no tmux pane is running this Antigravity session; start it in a tmux window (launch.start engine antigravity) or type into its terminal');
+  if (!target) throw new Error(s?.ambiguous
+    ? 'more than one process is attached to this Antigravity session\'s lock file, so its pane owner is ambiguous and nothing was typed'
+    : 'no tmux pane is running this Antigravity session; start it in a tmux window (launch.start engine antigravity) or type into its terminal');
   const r = await _deps.sendText(target, text, { enter: true });
   if (r?.ok === false) return { ok: false, refused: Boolean(r.refused), via: 'tmux paste', target, screen: r.screen ?? null, preview: r.preview ?? null, error: r.refused ? 'a dialog is on screen; read the pane and answer it first' : 'the agent did not take the message' };
   return { ok: true, via: 'tmux paste', target };
