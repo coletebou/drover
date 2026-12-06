@@ -1,0 +1,6 @@
+{
+  "ok": true,
+  "ms": 6,
+  "cache": null,
+  "result": { "fid": "f-demo-0002", "state": "in-progress", "title": "needs-owner: pick the demo cache key", "repo": "demo-repo", "notes": "A or B; both pass the demo suite.\nPicked A on the phone.", "links": ["#12", "feat/demo-cache", "#13"], "created": "2026-12-05T10:00:00.000Z", "updated": "2026-12-06T10:01:00.000Z", "event": "ev-demo-0120" }
+}

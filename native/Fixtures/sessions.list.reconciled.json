@@ -1,0 +1,16 @@
+{
+  "ok": true,
+  "ms": 40,
+  "cache": null,
+  "result": {
+    "host": "local",
+    "sessions": [
+      { "id": "00000000-demo-4000-8000-000000000032", "engine": "claude", "kind": "interactive", "name": "demo-docs", "status": "busy", "live": true, "cwd": "/home/demo/code/demo", "tmux": "demo:@2.%2", "statusStale": true },
+      { "id": "00000000-demo-4000-8000-000000000033", "engine": "claude", "kind": "interactive", "name": "demo-lint", "status": "idle", "live": true, "cwd": "/home/demo/code/demo", "tmux": "demo:@5.%5",
+        "statusReconciled": { "from": "busy", "why": "the registry said busy with no status change or transcript write for 60 min, and the screen is idle" } },
+      { "id": "00000000-demo-4000-8000-000000000021", "engine": "hermes", "name": "demo-hermes", "status": "waiting", "live": true, "cwd": "/home/demo/code/demo" },
+      { "id": "00000000-demo-4000-8000-000000000031", "engine": "cursor", "name": "demo-cursor", "status": "busy", "live": true, "cwd": "/home/demo/code/demo" },
+      { "id": "grok:demo-alpha", "engine": "grok", "name": "Demo-alpha", "status": "idle", "live": true, "unread": 2 }
+    ]
+  }
+}

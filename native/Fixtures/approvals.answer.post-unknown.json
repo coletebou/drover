@@ -1,0 +1,13 @@
+{
+  "ok": true,
+  "result": {
+    "id": "ap_0000000000p3", "status": "decided", "kind": "post", "bot": "grok:demo-alpha", "botName": "Demo-alpha", "untrusted": true,
+    "question": "Post this to the demo team channel?", "options": [{ "n": 1, "label": "Post it" }, { "n": 2, "label": "Do not post" }],
+    "details": "The demo build is green again.",
+    "createdAt": "2026-12-06T09:40:00.000Z", "expiresAt": "2026-12-07T09:40:00.000Z",
+    "decision": { "n": 1, "label": "Post it", "at": "2026-12-06T09:41:00.000Z", "by": "owner", "via": "watch" }, "via": "watch",
+    "action": { "type": "post", "channel": "team" },
+    "outcome": { "ok": null, "at": "2026-12-06T09:41:15.000Z", "unknown": true, "error": "the channel's webhook did not answer in time" },
+    "delivery": { "ok": true, "via": "inbox" }
+  }
+}

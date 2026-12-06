@@ -1,0 +1,7 @@
+{
+  "ok": true,
+  "ms": 95,
+  "cache": null,
+  "result": { "ok": true, "via": "inbox socket", "queuedBehindTurn": false, "event": "ev-demo-0110", "session": { "id": "00000000-demo-4000-8000-000000000001", "name": "demo-build", "status": "idle" },
+    "warning": "/compact was delivered through the session's inbox as plain user text: Claude Code does not run a slash command that arrives this way. To run it, type it into the session's tmux pane with drover_tmux_send / tmux.send (its window is demo:@1)." }
+}

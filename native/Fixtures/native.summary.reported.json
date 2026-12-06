@@ -1,0 +1,32 @@
+{
+  "ok": true,
+  "ms": 5,
+  "cache": null,
+  "result": {
+    "generatedAt": "2026-12-06T10:00:00.000Z",
+    "hosts": [
+      { "name": "local", "up": true, "waiting": 3, "working": 2, "idle": 1 },
+      { "name": "demo-box", "up": true, "waiting": 1, "working": 0, "idle": 0 }
+    ],
+    "waiting": [
+      { "id": "00000000-demo-4000-8000-000000000021", "name": "demo-hermes", "host": "local", "engine": "hermes", "since": "2026-12-06T09:50:00.000Z", "kind": "decision", "headline": "Run the demo migration script?", "answer": "keys",
+        "dialog": { "question": "Run the demo migration script?", "options": [{ "n": 1, "label": "Allow once" }, { "n": 2, "label": "Allow this session" }, { "n": 3, "label": "Always allow" }, { "n": 4, "label": "Deny" }] },
+        "hash": "h-demo-hermes-01", "keys": ["1", "2", "3", "4"], "reported": true },
+      { "id": "00000000-demo-4000-8000-000000000022", "name": "demo-hermes-ask", "host": "local", "engine": "hermes", "since": "2026-12-06T09:52:00.000Z", "kind": "question", "headline": "Which demo branch should I rebase onto?", "answer": "reply",
+        "dialog": { "question": "Which demo branch should I rebase onto?", "options": [] }, "hash": "h-demo-hermes-02", "reported": true },
+      { "id": "00000000-demo-4000-8000-000000000023", "name": "demo-agy", "host": "local", "engine": "antigravity", "since": "2026-12-06T09:55:00.000Z", "kind": "decision", "headline": "Allow the demo command to run?", "answer": "keys",
+        "dialog": { "question": "Allow the demo command to run?", "options": [{ "n": 1, "label": "Yes", "selected": true }, { "n": 2, "label": "No" }] },
+        "hash": "h-demo-agy-01", "keys": ["1", "2", "y", "n"] },
+      { "id": "00000000-demo-4000-8000-000000000001", "name": "demo-build", "host": "demo-box", "engine": "claude", "since": "2026-12-06T09:58:00.000Z", "kind": "decision", "headline": "Do you want to proceed?", "answer": "keys",
+        "dialog": { "question": "Do you want to proceed?", "options": [{ "n": 1, "label": "Yes", "selected": true }, { "n": 2, "label": "Yes, and do not ask again" }, { "n": 3, "label": "No" }] },
+        "hash": "h-demo-claude-01", "keys": ["1", "2", "3"] }
+    ],
+    "working": [
+      { "id": "00000000-demo-4000-8000-000000000031", "name": "demo-cursor", "host": "local", "engine": "cursor", "headline": "Editing the demo parser" },
+      { "id": "grok:demo-alpha", "name": "Demo-alpha", "host": "local", "engine": "grok", "headline": "Looking up the demo plan" }
+    ],
+    "totals": { "waiting": 4, "working": 2, "idle": 1, "hosts": 2 },
+    "manager": { "up": true, "lastNoteAt": "2026-12-06T09:40:00.000Z" },
+    "owner": "owner"
+  }
+}

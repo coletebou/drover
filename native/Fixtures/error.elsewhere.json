@@ -1,0 +1,7 @@
+{
+  "ok": false,
+  "error": "session not found (asked local); the board last saw a live session \"demo-build\" (claude 00000000-demo-4000-8000-000000000001, idle) on demo-box as of 12s ago: resend with host \"demo-box\"",
+  "elsewhere": [
+    { "host": "demo-box", "route": "demo-box", "id": "00000000-demo-4000-8000-000000000001", "name": "demo-build", "engine": "claude", "status": "idle", "seenAgoS": 12 }
+  ]
+}

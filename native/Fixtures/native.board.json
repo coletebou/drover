@@ -1,0 +1,30 @@
+{
+  "ok": true,
+  "ms": 9,
+  "cache": null,
+  "result": {
+    "generatedAt": "2026-12-06T10:00:00.000Z",
+    "hosts": [
+      { "name": "local", "up": true, "waiting": 2, "working": 2, "idle": 1 },
+      { "name": "demo-box", "up": true, "waiting": 1, "working": 0, "idle": 0, "stale": true }
+    ],
+    "strips": [
+      { "key": "local|00000000-demo-4000-8000-000000000021", "id": "00000000-demo-4000-8000-000000000021", "name": "demo-hermes", "host": "local", "engine": "hermes", "lane": "wait", "status": "waiting", "kind": "session", "headline": "Run the demo migration script?", "since": "2026-12-06T09:50:00.000Z", "cwd": "~/code/demo",
+        "answer": "keys", "dialog": { "question": "Run the demo migration script?", "options": [{ "n": 1, "label": "Allow once" }, { "n": 2, "label": "Allow this session" }, { "n": 3, "label": "Always allow" }, { "n": 4, "label": "Deny" }] },
+        "hash": "h-demo-hermes-01", "keys": ["1", "2", "3", "4"], "reported": true },
+      { "key": "local|00000000-demo-4000-8000-000000000023", "id": "00000000-demo-4000-8000-000000000023", "name": "demo-agy", "host": "local", "engine": "antigravity", "lane": "wait", "status": "waiting", "kind": "session", "headline": "Allow the demo command to run?", "since": "2026-12-06T09:55:00.000Z", "screen": "dialog", "tmux": "demo:@4",
+        "answer": "keys", "dialog": { "question": "Allow the demo command to run?", "options": [{ "n": 1, "label": "Yes", "selected": true }, { "n": 2, "label": "No" }] },
+        "hash": "h-demo-agy-01", "keys": ["1", "2", "y", "n"] },
+      { "key": "demo-box|00000000-demo-4000-8000-000000000001", "id": "00000000-demo-4000-8000-000000000001", "name": "demo-build", "host": "demo-box", "engine": "claude", "lane": "wait", "status": "waiting", "kind": "session", "headline": "Do you want to proceed?", "since": "2026-12-06T09:58:00.000Z", "screen": "dialog", "tmux": "demo:@1",
+        "answer": "keys", "dialog": { "question": "Do you want to proceed?", "options": [{ "n": 1, "label": "Yes", "selected": true }, { "n": 2, "label": "Yes, and do not ask again" }, { "n": 3, "label": "No" }] },
+        "hash": "h-demo-claude-01", "keys": ["1", "2", "3"] },
+      { "key": "local|00000000-demo-4000-8000-000000000031", "id": "00000000-demo-4000-8000-000000000031", "name": "demo-cursor", "host": "local", "engine": "cursor", "lane": "work", "status": "busy", "kind": "session", "headline": "Editing the demo parser", "tail": ["Editing the demo parser"] },
+      { "key": "local|00000000-demo-4000-8000-000000000032", "id": "00000000-demo-4000-8000-000000000032", "name": "demo-docs", "host": "local", "engine": "claude", "lane": "work", "status": "busy", "kind": "session", "headline": "Running the demo suite", "tmux": "demo:@2", "statusStale": true },
+      { "key": "local|grok:demo-alpha", "id": "grok:demo-alpha", "name": "Demo-alpha", "host": "local", "engine": "grok", "lane": "idle", "status": "idle", "kind": "session", "headline": "", "unread": 2,
+        "statusReconciled": { "from": "busy", "why": "the registry said busy with no status change or transcript write for 60 min, and the screen is idle" } }
+    ],
+    "totals": { "waiting": 3, "working": 2, "idle": 1, "hosts": 2 },
+    "manager": { "up": true, "host": "local", "status": "idle", "lastNoteAt": "2026-12-06T09:40:00.000Z" },
+    "owner": "owner"
+  }
+}

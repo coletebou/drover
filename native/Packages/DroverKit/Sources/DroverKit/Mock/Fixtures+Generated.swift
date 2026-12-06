@@ -3,11 +3,95 @@ import Foundation
 
 public enum Fixtures {
     public static let all: [String: String] = [
+        "approvals.answer.post-failed.json": #"""
+{
+  "ok": true,
+  "result": {
+    "id": "ap_0000000000p2", "status": "decided", "kind": "post", "bot": "grok:demo-alpha", "botName": "Demo-alpha", "untrusted": true,
+    "question": "Post this to the demo team channel?", "options": [{ "n": 1, "label": "Post it" }, { "n": 2, "label": "Do not post" }],
+    "details": "The demo build is green again.",
+    "createdAt": "2026-12-06T09:40:00.000Z", "expiresAt": "2026-12-07T09:40:00.000Z",
+    "decision": { "n": 1, "label": "Post it", "at": "2026-12-06T09:41:00.000Z", "by": "owner", "via": "mac" }, "via": "mac",
+    "action": { "type": "post", "channel": "team" },
+    "outcome": { "ok": false, "at": "2026-12-06T09:41:01.000Z", "error": "the channel's webhook answered HTTP 404" },
+    "delivery": { "ok": true, "via": "inbox" }
+  }
+}
+"""#,
+        "approvals.answer.post-unknown.json": #"""
+{
+  "ok": true,
+  "result": {
+    "id": "ap_0000000000p3", "status": "decided", "kind": "post", "bot": "grok:demo-alpha", "botName": "Demo-alpha", "untrusted": true,
+    "question": "Post this to the demo team channel?", "options": [{ "n": 1, "label": "Post it" }, { "n": 2, "label": "Do not post" }],
+    "details": "The demo build is green again.",
+    "createdAt": "2026-12-06T09:40:00.000Z", "expiresAt": "2026-12-07T09:40:00.000Z",
+    "decision": { "n": 1, "label": "Post it", "at": "2026-12-06T09:41:00.000Z", "by": "owner", "via": "watch" }, "via": "watch",
+    "action": { "type": "post", "channel": "team" },
+    "outcome": { "ok": null, "at": "2026-12-06T09:41:15.000Z", "unknown": true, "error": "the channel's webhook did not answer in time" },
+    "delivery": { "ok": true, "via": "inbox" }
+  }
+}
+"""#,
+        "approvals.answer.post.json": #"""
+{
+  "ok": true,
+  "result": {
+    "id": "ap_0000000000p1", "status": "decided", "kind": "post", "bot": "grok:demo-alpha", "botName": "Demo-alpha", "untrusted": true,
+    "question": "Post this to the demo team channel?", "options": [{ "n": 1, "label": "Post it" }, { "n": 2, "label": "Do not post" }],
+    "details": "The demo build is green again. Release notes are in the demo wiki.",
+    "createdAt": "2026-12-06T09:40:00.000Z", "expiresAt": "2026-12-07T09:40:00.000Z",
+    "decision": { "n": 1, "label": "Post it", "at": "2026-12-06T09:41:00.000Z", "by": "owner", "via": "ios" }, "via": "ios",
+    "action": { "type": "post", "channel": "team" },
+    "outcome": { "ok": true, "at": "2026-12-06T09:41:02.000Z", "done": "posted to team" },
+    "delivery": { "ok": true, "via": "inbox" }
+  }
+}
+"""#,
+        "approvals.list.post-running.json": #"""
+{
+  "ok": true,
+  "result": {
+    "keepsBots": true,
+    "items": [
+      { "id": "ap_0000000000p4", "status": "decided", "kind": "post", "bot": "grok:demo-alpha", "botName": "Demo-alpha", "untrusted": true,
+        "question": "Post this to the demo team channel?", "options": [{ "n": 1, "label": "Post it" }, { "n": 2, "label": "Do not post" }],
+        "details": "The demo build is green again.",
+        "createdAt": "2026-12-06T09:40:00.000Z", "expiresAt": "2026-12-07T09:40:00.000Z",
+        "decision": { "n": 1, "label": "Post it", "at": "2026-12-06T09:59:58.000Z", "by": "owner", "via": "menubar" }, "via": "menubar",
+        "action": { "type": "post", "channel": "team" },
+        "outcome": { "ok": null, "running": true } }
+    ]
+  }
+}
+"""#,
+        "error.elsewhere.json": #"""
+{
+  "ok": false,
+  "error": "session not found (asked local); the board last saw a live session \"demo-build\" (claude 00000000-demo-4000-8000-000000000001, idle) on demo-box as of 12s ago: resend with host \"demo-box\"",
+  "elsewhere": [
+    { "host": "demo-box", "route": "demo-box", "id": "00000000-demo-4000-8000-000000000001", "name": "demo-build", "engine": "claude", "status": "idle", "seenAgoS": 12 }
+  ]
+}
+"""#,
         "error.op.json": #"""
 { "ok": false, "error": "session not found" }
 """#,
         "error.unauthorized.json": #"""
 { "error": "unauthorized" }
+"""#,
+        "events.board.sse.txt": #"""
+: ping
+
+event: board
+data: {"generatedAt":"2026-12-06T10:00:00.000Z","hosts":[{"name":"local","up":true,"waiting":0,"working":1,"idle":0}],"strips":[{"key":"local|00000000-demo-4000-8000-000000000031","id":"00000000-demo-4000-8000-000000000031","name":"demo-cursor","host":"local","engine":"cursor","lane":"work","status":"busy","kind":"session","headline":"Editing the demo parser"}],"totals":{"waiting":0,"working":1,"idle":0,"hosts":1},"manager":{"up":false,"host":null,"lastNoteAt":null}}
+
+event: summary
+data: {"generatedAt":"2026-12-06T10:00:00.000Z","hosts":[{"name":"local","up":true,"waiting":0,"working":1,"idle":0}],"waiting":[],"working":[{"id":"00000000-demo-4000-8000-000000000031","name":"demo-cursor","host":"local","engine":"cursor","headline":"Editing the demo parser"}],"totals":{"waiting":0,"working":1,"idle":0,"hosts":1},"manager":{"up":false,"lastNoteAt":null},"owner":"owner"}
+
+event: manager
+data: {"phase":"delta","text":"Two sessions wait","turnId":"t-demo-01","inReplyTo":"u-demo-01"}
+
 """#,
         "events.sse.txt": #"""
 event: hello
@@ -30,6 +114,29 @@ data: {"anything":true}
 data: {"multi":
 data: "line"}
 
+"""#,
+        "features.list.json": #"""
+{
+  "ok": true,
+  "ms": 4,
+  "cache": null,
+  "result": {
+    "features": [
+      { "fid": "f-demo-0002", "state": "in-progress", "title": "needs-owner: pick the demo cache key", "repo": "demo-repo", "notes": "A or B; both pass the demo suite.", "links": ["#12", "feat/demo-cache"], "created": "2026-12-05T10:00:00.000Z", "updated": "2026-12-06T09:30:00.000Z" },
+      { "fid": "f-demo-0001", "state": "shipped", "title": "Demo parser rewrite", "repo": "demo-repo", "notes": null, "links": ["!7"], "created": "2026-12-01T10:00:00.000Z", "updated": "2026-12-04T15:00:00.000Z" }
+    ],
+    "total": 9,
+    "matched": 2
+  }
+}
+"""#,
+        "features.upsert.json": #"""
+{
+  "ok": true,
+  "ms": 6,
+  "cache": null,
+  "result": { "fid": "f-demo-0002", "state": "in-progress", "title": "needs-owner: pick the demo cache key", "repo": "demo-repo", "notes": "A or B; both pass the demo suite.\nPicked A on the phone.", "links": ["#12", "feat/demo-cache", "#13"], "created": "2026-12-05T10:00:00.000Z", "updated": "2026-12-06T10:01:00.000Z", "event": "ev-demo-0120" }
+}
 """#,
         "host.list.json": #"""
 {
@@ -141,6 +248,38 @@ data: "line"}
   }
 }
 """#,
+        "native.board.json": #"""
+{
+  "ok": true,
+  "ms": 9,
+  "cache": null,
+  "result": {
+    "generatedAt": "2026-12-06T10:00:00.000Z",
+    "hosts": [
+      { "name": "local", "up": true, "waiting": 2, "working": 2, "idle": 1 },
+      { "name": "demo-box", "up": true, "waiting": 1, "working": 0, "idle": 0, "stale": true }
+    ],
+    "strips": [
+      { "key": "local|00000000-demo-4000-8000-000000000021", "id": "00000000-demo-4000-8000-000000000021", "name": "demo-hermes", "host": "local", "engine": "hermes", "lane": "wait", "status": "waiting", "kind": "session", "headline": "Run the demo migration script?", "since": "2026-12-06T09:50:00.000Z", "cwd": "~/code/demo",
+        "answer": "keys", "dialog": { "question": "Run the demo migration script?", "options": [{ "n": 1, "label": "Allow once" }, { "n": 2, "label": "Allow this session" }, { "n": 3, "label": "Always allow" }, { "n": 4, "label": "Deny" }] },
+        "hash": "h-demo-hermes-01", "keys": ["1", "2", "3", "4"], "reported": true },
+      { "key": "local|00000000-demo-4000-8000-000000000023", "id": "00000000-demo-4000-8000-000000000023", "name": "demo-agy", "host": "local", "engine": "antigravity", "lane": "wait", "status": "waiting", "kind": "session", "headline": "Allow the demo command to run?", "since": "2026-12-06T09:55:00.000Z", "screen": "dialog", "tmux": "demo:@4",
+        "answer": "keys", "dialog": { "question": "Allow the demo command to run?", "options": [{ "n": 1, "label": "Yes", "selected": true }, { "n": 2, "label": "No" }] },
+        "hash": "h-demo-agy-01", "keys": ["1", "2", "y", "n"] },
+      { "key": "demo-box|00000000-demo-4000-8000-000000000001", "id": "00000000-demo-4000-8000-000000000001", "name": "demo-build", "host": "demo-box", "engine": "claude", "lane": "wait", "status": "waiting", "kind": "session", "headline": "Do you want to proceed?", "since": "2026-12-06T09:58:00.000Z", "screen": "dialog", "tmux": "demo:@1",
+        "answer": "keys", "dialog": { "question": "Do you want to proceed?", "options": [{ "n": 1, "label": "Yes", "selected": true }, { "n": 2, "label": "Yes, and do not ask again" }, { "n": 3, "label": "No" }] },
+        "hash": "h-demo-claude-01", "keys": ["1", "2", "3"] },
+      { "key": "local|00000000-demo-4000-8000-000000000031", "id": "00000000-demo-4000-8000-000000000031", "name": "demo-cursor", "host": "local", "engine": "cursor", "lane": "work", "status": "busy", "kind": "session", "headline": "Editing the demo parser", "tail": ["Editing the demo parser"] },
+      { "key": "local|00000000-demo-4000-8000-000000000032", "id": "00000000-demo-4000-8000-000000000032", "name": "demo-docs", "host": "local", "engine": "claude", "lane": "work", "status": "busy", "kind": "session", "headline": "Running the demo suite", "tmux": "demo:@2", "statusStale": true },
+      { "key": "local|grok:demo-alpha", "id": "grok:demo-alpha", "name": "Demo-alpha", "host": "local", "engine": "grok", "lane": "idle", "status": "idle", "kind": "session", "headline": "", "unread": 2,
+        "statusReconciled": { "from": "busy", "why": "the registry said busy with no status change or transcript write for 60 min, and the screen is idle" } }
+    ],
+    "totals": { "waiting": 3, "working": 2, "idle": 1, "hosts": 2 },
+    "manager": { "up": true, "host": "local", "status": "idle", "lastNoteAt": "2026-12-06T09:40:00.000Z" },
+    "owner": "owner"
+  }
+}
+"""#,
         "native.notifications.approval.json": #"""
 {
   "ok": true,
@@ -168,6 +307,24 @@ data: "line"}
       { "id": "ev-demo-0002", "at": "2026-10-11T21:58:41.000Z", "kind": "question", "category": "needs-you", "title": "demo-review asked you a question", "body": "Push the branch now, or wait for the second review?", "sessionId": "00000000-demo-4000-8000-000000000002", "host": "local" },
       { "id": "ev-demo-0003", "at": "2026-10-11T21:59:30.000Z", "kind": "finished", "category": "finished", "title": "demo-docs finished", "body": "Done: 12 tests pass, README section written.", "sessionId": "00000000-demo-4000-8000-000000000004", "host": "demo-box" },
       { "id": "ev-demo-0004", "at": "2026-10-11T21:59:30.000Z", "kind": "error", "category": "error", "title": "demo-lab stopped answering", "body": "ssh rpc failed", "sessionId": null, "host": "demo-lab" }
+    ]
+  }
+}
+"""#,
+        "native.notifications.resource.json": #"""
+{
+  "ok": true,
+  "ms": 2,
+  "cache": null,
+  "result": {
+    "cursor": "c1.demo-cursor-0002",
+    "items": [
+      { "id": "ev-demo-0101", "at": "2026-12-06T09:50:00.000Z", "kind": "decision", "category": "needs-you", "title": "demo-hermes needs a decision", "body": "Run the demo migration script?", "sessionId": "00000000-demo-4000-8000-000000000021", "host": "local",
+        "answer": "keys", "dialog": { "question": "Run the demo migration script?", "options": [{ "n": 1, "label": "Allow once" }, { "n": 2, "label": "Allow this session" }, { "n": 3, "label": "Always allow" }, { "n": 4, "label": "Deny" }] },
+        "hash": "h-demo-hermes-01", "keys": ["1", "2", "3", "4"], "reported": true },
+      { "id": "ev-demo-0102", "at": "2026-12-06T09:52:00.000Z", "kind": "question", "category": "needs-you", "title": "demo-hermes-ask asked you a question", "body": "Which demo branch should I rebase onto?", "sessionId": "00000000-demo-4000-8000-000000000022", "host": "local",
+        "answer": "reply", "dialog": { "question": "Which demo branch should I rebase onto? The long form of the question keeps going past one line so a client that clips it at one line shows that it does.", "options": [] }, "hash": "h-demo-hermes-02", "reported": true },
+      { "id": "ev-demo-0103", "at": "2026-12-06T09:59:00.000Z", "kind": "resource", "category": "resource", "title": "demo-box is short of memory", "body": "1.2 GB free of 16 GB; swap 90% used", "sessionId": null, "host": "demo-box" }
     ]
   }
 }
@@ -232,6 +389,40 @@ data: "line"}
     ],
     "totals": { "waiting": 2, "working": 2, "idle": 3, "hosts": 3 },
     "manager": { "up": true, "lastNoteAt": "2026-10-11T21:40:00.000Z" }
+  }
+}
+"""#,
+        "native.summary.reported.json": #"""
+{
+  "ok": true,
+  "ms": 5,
+  "cache": null,
+  "result": {
+    "generatedAt": "2026-12-06T10:00:00.000Z",
+    "hosts": [
+      { "name": "local", "up": true, "waiting": 3, "working": 2, "idle": 1 },
+      { "name": "demo-box", "up": true, "waiting": 1, "working": 0, "idle": 0 }
+    ],
+    "waiting": [
+      { "id": "00000000-demo-4000-8000-000000000021", "name": "demo-hermes", "host": "local", "engine": "hermes", "since": "2026-12-06T09:50:00.000Z", "kind": "decision", "headline": "Run the demo migration script?", "answer": "keys",
+        "dialog": { "question": "Run the demo migration script?", "options": [{ "n": 1, "label": "Allow once" }, { "n": 2, "label": "Allow this session" }, { "n": 3, "label": "Always allow" }, { "n": 4, "label": "Deny" }] },
+        "hash": "h-demo-hermes-01", "keys": ["1", "2", "3", "4"], "reported": true },
+      { "id": "00000000-demo-4000-8000-000000000022", "name": "demo-hermes-ask", "host": "local", "engine": "hermes", "since": "2026-12-06T09:52:00.000Z", "kind": "question", "headline": "Which demo branch should I rebase onto?", "answer": "reply",
+        "dialog": { "question": "Which demo branch should I rebase onto?", "options": [] }, "hash": "h-demo-hermes-02", "reported": true },
+      { "id": "00000000-demo-4000-8000-000000000023", "name": "demo-agy", "host": "local", "engine": "antigravity", "since": "2026-12-06T09:55:00.000Z", "kind": "decision", "headline": "Allow the demo command to run?", "answer": "keys",
+        "dialog": { "question": "Allow the demo command to run?", "options": [{ "n": 1, "label": "Yes", "selected": true }, { "n": 2, "label": "No" }] },
+        "hash": "h-demo-agy-01", "keys": ["1", "2", "y", "n"] },
+      { "id": "00000000-demo-4000-8000-000000000001", "name": "demo-build", "host": "demo-box", "engine": "claude", "since": "2026-12-06T09:58:00.000Z", "kind": "decision", "headline": "Do you want to proceed?", "answer": "keys",
+        "dialog": { "question": "Do you want to proceed?", "options": [{ "n": 1, "label": "Yes", "selected": true }, { "n": 2, "label": "Yes, and do not ask again" }, { "n": 3, "label": "No" }] },
+        "hash": "h-demo-claude-01", "keys": ["1", "2", "3"] }
+    ],
+    "working": [
+      { "id": "00000000-demo-4000-8000-000000000031", "name": "demo-cursor", "host": "local", "engine": "cursor", "headline": "Editing the demo parser" },
+      { "id": "grok:demo-alpha", "name": "Demo-alpha", "host": "local", "engine": "grok", "headline": "Looking up the demo plan" }
+    ],
+    "totals": { "waiting": 4, "working": 2, "idle": 1, "hosts": 2 },
+    "manager": { "up": true, "lastNoteAt": "2026-12-06T09:40:00.000Z" },
+    "owner": "owner"
   }
 }
 """#,
@@ -319,6 +510,22 @@ data: "line"}
   }
 }
 """#,
+        "sessions.answer.json": #"""
+{
+  "ok": true,
+  "ms": 310,
+  "cache": null,
+  "result": { "ok": true, "key": "1", "screen": { "state": "dialog" }, "hash": "h-demo-claude-01", "dialog": { "question": "Do you want to proceed?", "options": [{ "n": 1, "label": "Yes", "selected": true }, { "n": 2, "label": "Yes, and do not ask again" }, { "n": 3, "label": "No" }] }, "target": "demo:@1" }
+}
+"""#,
+        "sessions.answer.refused.json": #"""
+{
+  "ok": true,
+  "ms": 120,
+  "cache": null,
+  "result": { "ok": false, "refused": true, "reason": "the screen changed since you read it; read it again", "screen": { "state": "dialog" }, "hash": "h-demo-claude-02", "target": "demo:@1" }
+}
+"""#,
         "sessions.list.json": #"""
 {
   "ok": true,
@@ -337,12 +544,39 @@ data: "line"}
   }
 }
 """#,
+        "sessions.list.reconciled.json": #"""
+{
+  "ok": true,
+  "ms": 40,
+  "cache": null,
+  "result": {
+    "host": "local",
+    "sessions": [
+      { "id": "00000000-demo-4000-8000-000000000032", "engine": "claude", "kind": "interactive", "name": "demo-docs", "status": "busy", "live": true, "cwd": "/home/demo/code/demo", "tmux": "demo:@2.%2", "statusStale": true },
+      { "id": "00000000-demo-4000-8000-000000000033", "engine": "claude", "kind": "interactive", "name": "demo-lint", "status": "idle", "live": true, "cwd": "/home/demo/code/demo", "tmux": "demo:@5.%5",
+        "statusReconciled": { "from": "busy", "why": "the registry said busy with no status change or transcript write for 60 min, and the screen is idle" } },
+      { "id": "00000000-demo-4000-8000-000000000021", "engine": "hermes", "name": "demo-hermes", "status": "waiting", "live": true, "cwd": "/home/demo/code/demo" },
+      { "id": "00000000-demo-4000-8000-000000000031", "engine": "cursor", "name": "demo-cursor", "status": "busy", "live": true, "cwd": "/home/demo/code/demo" },
+      { "id": "grok:demo-alpha", "engine": "grok", "name": "Demo-alpha", "status": "idle", "live": true, "unread": 2 }
+    ]
+  }
+}
+"""#,
         "sessions.message.json": #"""
 {
   "ok": true,
   "ms": 120,
   "cache": null,
   "result": { "ok": true, "via": "inbox socket", "queuedBehindTurn": false, "event": "ev-demo-0100", "session": { "id": "00000000-demo-4000-8000-000000000001", "name": "demo-build", "status": "idle" } }
+}
+"""#,
+        "sessions.message.warning.json": #"""
+{
+  "ok": true,
+  "ms": 95,
+  "cache": null,
+  "result": { "ok": true, "via": "inbox socket", "queuedBehindTurn": false, "event": "ev-demo-0110", "session": { "id": "00000000-demo-4000-8000-000000000001", "name": "demo-build", "status": "idle" },
+    "warning": "/compact was delivered through the session's inbox as plain user text: Claude Code does not run a slash command that arrives this way. To run it, type it into the session's tmux pane with drover_tmux_send / tmux.send (its window is demo:@1)." }
 }
 """#,
         "sessions.transcript.json": #"""
