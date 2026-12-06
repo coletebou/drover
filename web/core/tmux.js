@@ -352,7 +352,11 @@ export function typedInput(raw) {
 /** A short fingerprint of the bottom of a screen, so an answer is only sent to the dialog the human saw. */
 export function screenHash(text) {
   const lines = withoutSidePane(text).split('\n').map((l) => l.trimEnd()).filter((l) => l.trim()).slice(-20);
-  return createHash('sha1').update(lines.join('\n')).digest('hex').slice(0, 16);
+  // Only mask timers in Claude's status lines. Numbers in commands, prompts and options are part of the dialog.
+  const stable = lines.map((line) => line
+    .replace(/^(\s*(?:⚠\uFE0F? )?(?:Claude Code )?will automatically block this request in )(?:\d+:\d{2}|about \d+ (?:minutes?|seconds?))(?=(?:, to avoid holding up an unattended session)?[.!]?$)/i, '$1<timer>')
+    .replace(/^(\s*)[✢✳✶✻✽·]( [^()\n]+… \()(?:(?:\d+h )?\d+m )?\d+s(?=\s*(?:·|\)))/u, '$1✻$2<timer>'));
+  return createHash('sha1').update(stable.join('\n')).digest('hex').slice(0, 16);
 }
 
 // Space ticks an option of a multi-select AskUserQuestion (Enter then submits).
@@ -449,7 +453,8 @@ export async function newWindow({ session, name, cwd, argv, env }) {
   assertName(session);
   if (name) assertName(name);
   const envFlags = Object.entries(env ?? {}).flatMap(([k, v]) => { if (!/^[A-Z_][A-Z0-9_]*$/i.test(k)) throw new Error(`bad env name ${k}`); return ['-e', tmuxArg(`${k}=${v}`)]; });
-  const dirFlags = cwd ? ['-c', tmuxArg(cwd)] : [];
+  const dir = typeof cwd === 'string' && cwd.startsWith('~/') && process.env.HOME ? process.env.HOME + cwd.slice(1) : cwd;
+  const dirFlags = dir ? ['-c', tmuxArg(dir)] : [];
   const [bin, clientOpts] = env?.PATH ? [ownTmux(), { env: { ...process.env, PATH: env.PATH } }] : ['tmux', {}];
   const created = !(await hasSession(session));
   // When this starts the tmux server, the server's global environment comes from this client too. It prints the id of

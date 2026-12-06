@@ -58,6 +58,14 @@ after(async () => {
 });
 
 describe('reading', () => {
+  test('list and show give the actual CLI subprocess a 45-second deadline', async (t) => {
+    const setTimeout = globalThis.setTimeout;
+    const timeouts = t.mock.method(globalThis, 'setTimeout', (...args) => setTimeout(...args));
+    await memory.reflectionsList('webapp');
+    await memory.reflectionShow('abcd2345');
+    assert.deepEqual(timeouts.mock.calls.map(({ arguments: args }) => args[1]), [45_000, 45_000]);
+  });
+
   test('list: filters as --name=value flags, --all instead of a repo, --json last', async () => {
     const r = await memory.reflectionsList('webapp', { status: 'open,stale', kind: 'action', session: 's1', limit: 5 });
     assert.deepEqual(r.items, [{ id: 'abcd2345', status: 'open,stale' }]);
