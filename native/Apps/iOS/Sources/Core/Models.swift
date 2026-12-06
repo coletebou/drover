@@ -20,7 +20,7 @@ struct SessionRef: Hashable, Codable, Sendable, Identifiable {
 }
 
 enum Engine: String, Codable, Sendable, CaseIterable {
-    case claude, codex, headless, openclaw, grok, unknown
+    case claude, codex, headless, openclaw, grok, antigravity, unknown
 
     init(from decoder: Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
@@ -34,6 +34,7 @@ enum Engine: String, Codable, Sendable, CaseIterable {
         case .headless: "Headless"
         case .openclaw: "Manager"
         case .grok: "Grok bot"
+        case .antigravity: "Antigravity"
         case .unknown: "Agent"
         }
     }

@@ -146,7 +146,42 @@ export function openclawEntries(d) {
   return [];   // custom (cache, nested-tool bookkeeping, model snapshots)
 }
 
-export const PARSERS = { claude: claudeEntries, codex: codexEntries, openclaw: openclawEntries };
+// The text of an Antigravity record's content: a string, a block array (its text blocks joined) or an object.
+const agyText = (c) => (typeof c === 'string' ? c : Array.isArray(c) ? c.filter((b) => b?.type === 'text').map((b) => b.text ?? '').join('\n') : c && typeof c === 'object' ? (typeof c.text === 'string' ? c.text : JSON.stringify(c)) : c == null ? '' : String(c));
+// The tool calls of a PLANNER_RESPONSE record (core/antigravity.js toolCallsOf reads the same shape for the turns view).
+function agyToolCalls(raw) {
+  let calls;
+  try { calls = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch { return []; }
+  if (!Array.isArray(calls)) return [];
+  return calls.map((c) => {
+    const name = c?.function?.name ?? c?.name ?? c?.tool ?? 'tool';
+    let input = c?.function?.arguments ?? c?.arguments ?? c?.args ?? c?.input ?? null;
+    if (typeof input === 'string') { try { input = JSON.parse(input); } catch { /* the raw text */ } }
+    return { id: c?.id ?? c?.call_id ?? null, name, input };
+  });
+}
+
+/**
+ * One Antigravity transcript.jsonl record -> entries. USER_INPUT is what the person typed; PLANNER_RESPONSE is the
+ * model's reply, its tool_calls as tool entries. GENERIC and SYSTEM_MESSAGE carry injected context and tool chatter,
+ * not what was said, so they give none (they are left out of the turns view too, core/antigravity.js).
+ */
+export function antigravityEntries(d) {
+  if (!d || typeof d !== 'object') return [];
+  const ts = d.created_at ?? null;
+  const type = String(d.type ?? '');
+  if (type === 'USER_INPUT') { const t = agyText(d.content).trim(); return t ? [{ role: 'user', ts, text: t }] : []; }
+  if (type === 'PLANNER_RESPONSE') {
+    const out = [];
+    const t = agyText(d.content).trim();
+    if (t) out.push({ role: 'assistant', ts, text: t, ...(d.model ? { model: d.model } : {}) });
+    for (const c of agyToolCalls(d.tool_calls)) out.push({ role: 'tool', ts, id: c.id ?? null, name: c.name ?? 'tool', input: c.input ?? null });
+    return out;
+  }
+  return [];
+}
+
+export const PARSERS = { claude: claudeEntries, codex: codexEntries, openclaw: openclawEntries, antigravity: antigravityEntries };
 
 /**
  * One line for a call: toolSummary's (the command, the path, the pattern), else its arguments as compact JSON. Ids
@@ -244,6 +279,7 @@ export async function sniffEngine(file) {
   for await (const { line } of jsonlLines(file, 0)) {
     let d; try { d = JSON.parse(line); } catch { continue; }
     if (d.type === 'session_meta' || (d.type === 'response_item' && d.payload)) return 'codex';
+    if (d.type === 'PLANNER_RESPONSE' || d.type === 'USER_INPUT' || d.type === 'SYSTEM_MESSAGE') return 'antigravity';
     if (d.type === 'user' || d.type === 'assistant' || d.sessionId) return 'claude';
   }
   return 'claude';

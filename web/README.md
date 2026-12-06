@@ -213,8 +213,24 @@ Drover was called apx-web (CLI `apxw`) until 2026-10-15. The compatibility shim 
   `antigravity-plan` (`--mode=plan`) and `antigravity-yolo` (`--dangerously-skip-permissions`). It bills the Google
   login on that host, which agy keeps in the OS keyring; sign in once interactively with `agy`. `agy usage` there shows
   the plan's quota. Drover passes no API key and no credential-pool entry. A tmux launch first adds `cwd` to agy's
-  `trustedWorkspaces` (see the folder trust table). An Antigravity window is not a `sessions.list` engine; read and
-  type with `tmux.capture` and `tmux.send`.
+  `trustedWorkspaces` (see the folder trust table).
+- Antigravity sessions (`core/antigravity.js`) are a `sessions.list` engine (engine `antigravity`), read from agy's own
+  state. The app data dir is `$DROVER_ANTIGRAVITY_CLI_HOME`, else agy's own `$ANTIGRAVITY_CLI_HOME`, else
+  `~/.gemini/antigravity-cli`. Conversations come from `conversation_summaries.db` (the `conversation_summaries` table;
+  a subagent conversation, a non-empty `parent_conversation_id`, is not listed on its own). A conversation is **live**
+  while its `presence/<id>.lock` is held under an OS lock — read in one bounded, coalesced pass: the kernel's own lock
+  table on Linux (`/proc/locks`, a single read) or, elsewhere, parallel non-blocking `flock` probes under a deadline,
+  never one process per file and never "the file is open" (an open fd is not a lock). The holder's pid is used to match
+  the tmux window. A conversation is **busy** while its status is `CASCADE_RUN_STATUS_RUNNING` or `not_fully_idle` is set
+  (a background command can still be running inside an otherwise idle turn), **idle** while live and not busy, and
+  `stored` or `ended` once the process is gone. Its tmux window comes from that pid, or a lone `agy` pane in its cwd. Its
+  transcript is `brain/<id>/.system_generated/logs/transcript.jsonl`, read as turns, or as messages/calls/full/raw like
+  any other engine; `sessions.lastReply` reads it too. `sessions.message` pastes into the tmux pane the session's
+  process holds — a live session only, resolved by that process's pid to a pane id so a focus change cannot redirect it,
+  never by cwd — guarded so an on-screen dialog is not answered by accident; `sessions.answer` presses a key on the
+  pane's dialog. Both say so cleanly when the session is not running or in no pane. Everything fails soft: a missing or locked database, an unknown schema or a
+  missing presence dir lists nothing and never breaks the rest of the list. The binary is `agy` on the PATH, or
+  `DROVER_AGY_BIN`.
 - While a call is in flight, `drover rpc` writes a blank line every 30 s (`DROVER_RPC_BEAT_MS`); callers skip blank
   lines. It keeps an hour-long `files.wait` from looking idle, and when the write fails (the caller's ssh session is
   gone) the waits it left end at once instead of polling for nobody. Everything else in flight still runs to its end.
@@ -499,7 +515,7 @@ its argv uses `--session-id` (`headlessArgv`). Hermes keeps its own title
 
 `sessions.list` (and `drover_sessions`) takes optional filters, applied on the host that holds the sessions, so only
 what passes travels: `cwd` (that folder or inside it, on path boundaries; `~` is that host's home, a trailing slash
-is ignored), `name` (substring, any case), `engine` (`claude`, `codex`, `hermes`, `openclaw`, `grok`; comma-separated for
+is ignored), `name` (substring, any case), `engine` (`claude`, `codex`, `hermes`, `antigravity`, `openclaw`, `grok`; comma-separated for
 several; the filter matches the session's `engine` string, `core/session-filter.js`), `live` (true or false), and `limit` (that many, the most recently active first). Add `compact` for what a
 board reads (live sessions and dead Claude or headless ones, previews cut to 200 characters): a busy host's whole
 list ran to about 300 KB, mostly Codex first prompts, and overflowed the context of the agent that asked. With any
@@ -1221,7 +1237,8 @@ value already in the environment wins. The settings a fleet usually sets:
 `sessions.transcript` takes a `format`. `turns` (the default) is the compact view the web, iOS, Mac and Chrome
 clients poll. The other four read a whole transcript from its start, page by page (`offset` back as `since`
 while `more`), for Claude Code (interactive, `--bg`, `-p`, headless, subagents, reflection and dotsync runs),
-Codex (interactive and `exec`) and OpenClaw (the manager's chats, heartbeats and cron runs, from its SQLite store):
+Codex (interactive and `exec`), OpenClaw (the manager's chats, heartbeats and cron runs, from its SQLite store) and
+Antigravity (its `transcript.jsonl` step log):
 
 | format | holds | 6.3 MB Claude session |
 |---|---|---|
@@ -1820,7 +1837,7 @@ ops, so no MCP tool and no ssh rpc can approve a pairing.
 ```
 bin/drover      CLI: serve (alias up) | open | status | clients | widget-token | pair | bots | ask | rpc | mcp | op | ops | search | prompts | stacks | embed | import-survey | import-legacy
 bin/drover-embed-setup  builds llama-server (pinned) and installs EmbeddingGemma 2 for search
-core/           api.js (op table) and adapters: tmux, claude, codex, cursor (Cursor CLI, tmux only), hermes, hosts, events, memory (incl. the reflections CLI), launch, effort, trust (launch trust), credpool (credential routes), mailbox (messages for hosts with no inbound ssh), remote, terminals, filewait (files.wait), session-filter (sessions.list filters), lineage (handoff successors); plugins (the plugin loader), owner (DROVER_OWNER), env (settings and secrets files)
+core/           api.js (op table) and adapters: tmux, claude, codex, cursor (Cursor CLI, tmux only), hermes, antigravity (Antigravity CLI sessions and launch), hosts, events, memory (incl. the reflections CLI), launch, effort, trust (launch trust), credpool (credential routes), mailbox (messages for hosts with no inbound ssh), remote, terminals, filewait (files.wait), session-filter (sessions.list filters), lineage (handoff successors); plugins (the plugin loader), owner (DROVER_OWNER), env (settings and secrets files)
 core/search/    the search index: extract, chunk, store (node:sqlite), indexer, embed (llama-server), query
 core/prompts.js the prompt spool (collector, labels, prompts.* ops); core/prompt-sinks.js its git and command sinks
 core/ask/       asks (docs/ask.md): model (events, fold, codes, texts), parse (the reply grammar), policy (quiet hours, rate, pause), router (the hub), ops, caller (the asking session), channels/ (telegram, sms, imessage)

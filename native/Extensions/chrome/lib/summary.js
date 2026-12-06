@@ -13,7 +13,8 @@ import { dialogFields } from './answer.js';
 export const KINDS = Object.freeze(['decision', 'question']);
 // grok: the owner's Grok bots (grok:<name>), which the daemon lists as sessions on the host that runs the bot gateway.
 // hermes: Hermes Agent sessions, on a host with ~/.hermes.
-export const ENGINES = Object.freeze(['claude', 'codex', 'headless', 'openclaw', 'grok', 'hermes']);
+// antigravity: Antigravity CLI sessions, on a host with agy's app data dir.
+export const ENGINES = Object.freeze(['claude', 'codex', 'headless', 'openclaw', 'grok', 'hermes', 'antigravity']);
 
 const str = (v, max = 400) => (typeof v === 'string' ? v.slice(0, max) : v == null ? '' : String(v).slice(0, max));
 const count = (v) => (Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0);
