@@ -9,6 +9,7 @@
 # Each secret reaches only the step that needs it, never brew or setup-node.
 # Signing is manual: nothing here uses -allowProvisioningUpdates, so runs never create certificates. The ASC key
 # (Admin role) is used for profiles, notarization and the TestFlight upload. See native/script/ci-sign.sh.
+# Bump CURRENT_PROJECT_VERSION across native/project.yml and native/**/project.part.yml before each TestFlight upload.
 name: signed
 
 on:
