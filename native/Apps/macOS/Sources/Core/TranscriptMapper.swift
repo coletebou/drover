@@ -16,6 +16,13 @@ enum Owner {
         configured.withLock { $0 = name?.isEmpty == false ? name : nil }
     }
 
+    /// Keep the owner a `native.board` result (or `board` event) names. Unlike a summary, a board that says nothing leaves
+    /// the name as it is: an older daemon's board has no `owner`, and its summary fallback already settled the question.
+    static func remember(board: JSONValue) {
+        guard board["owner"] != nil else { return }
+        remember(summary: board)
+    }
+
     /// `owner`, or the name the latest summary gave (case-insensitive, as the daemon compares them).
     static func isOwner(_ actor: String) -> Bool {
         let a = actor.lowercased()
@@ -76,7 +83,8 @@ enum TranscriptMapper {
         return TranscriptTurn(
             id: id, role: role, text: text, ts: ts, tools: tools, meta: t["meta"]?.bool ?? false, results: results,
             actor: actor, pending: t["pending"]?.bool ?? false, inReplyTo: t["inReplyTo"]?.text,
-            thread: t["thread"]?.text ?? thread, failed: t["error"].map { $0.isPresent && $0.bool != false } ?? false)
+            thread: t["thread"]?.text ?? thread, failed: t["error"].map { $0.isPresent && $0.bool != false } ?? false,
+            queued: role == .user && BoardDecoder.flag(t["queued"]), via: role == .user ? t["via"]?.text : nil)
     }
 
     static func toolCall(_ v: JSONValue) -> ToolCall? {
@@ -165,8 +173,22 @@ enum ToolSummary {
         case "Read", "Edit", "MultiEdit", "Write", "NotebookEdit", "NotebookRead":
             s = field(input, ["file_path", "notebook_path", "path"])
         case "Grep", "Glob":
-            let pattern = field(input, ["pattern"]), path = field(input, ["path"])
-            s = pattern.isEmpty ? path : path.isEmpty ? "\"\(pattern)\"" : "\"\(pattern)\" in \(path)"
+            s = search(input, patterns: ["pattern"], paths: ["path"])
+        // Antigravity's tools (`agy`): the same one plain line, from its own input keys.
+        case "run_command":
+            s = field(input, ["CommandLine", "command", "cmd"])
+        case "read_file", "view_file":
+            s = field(input, ["AbsolutePath", "file_path", "path", "TargetFile"])
+        case "write_to_file", "replace_file_content", "multi_replace_file_content":
+            s = field(input, ["TargetFile", "file_path", "AbsolutePath", "path"])
+        case "grep_search":
+            s = search(input, patterns: ["Query", "pattern", "query"], paths: ["SearchPath", "SearchDirectory", "path"])
+        case "find_by_name":
+            s = search(input, patterns: ["Pattern", "pattern", "Query"], paths: ["SearchDirectory", "SearchPath", "path"])
+        case "list_dir":
+            s = field(input, ["DirectoryPath", "path", "AbsolutePath", "SearchPath"])
+        case "search_web":
+            s = field(input, ["query", "Query"])
         case "Task", "Agent":
             s = field(input, ["description", "prompt"])
         case "WebFetch":
@@ -182,6 +204,12 @@ enum ToolSummary {
             s = firstString(input)
         }
         return String(shortenHome(oneLine(s)).prefix(200))
+    }
+
+    /// `"pattern" in path`, or whichever of the two the call has.
+    private static func search(_ input: JSONValue, patterns: [String], paths: [String]) -> String {
+        let pattern = field(input, patterns), path = field(input, paths)
+        return pattern.isEmpty ? path : path.isEmpty ? "\"\(pattern)\"" : "\"\(pattern)\" in \(path)"
     }
 
     private static func command(_ input: JSONValue) -> String {

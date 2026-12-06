@@ -20,7 +20,7 @@ struct SessionRef: Hashable, Codable, Sendable, Identifiable {
 }
 
 enum Engine: String, Codable, Sendable, CaseIterable {
-    case claude, codex, headless, openclaw, grok, antigravity, unknown
+    case claude, codex, headless, openclaw, grok, antigravity, hermes, cursor, unknown
 
     init(from decoder: Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
@@ -35,6 +35,8 @@ enum Engine: String, Codable, Sendable, CaseIterable {
         case .openclaw: "Manager"
         case .grok: "Grok bot"
         case .antigravity: "Antigravity"
+        case .hermes: "Hermes"
+        case .cursor: "Cursor"
         case .unknown: "Agent"
         }
     }
@@ -114,6 +116,14 @@ struct NativeSummary: Codable, Sendable, Hashable {
         var approval: ApprovalRequest? = nil
         /// How many more requests from the same bot wait behind this one.
         var moreApprovals: Int? = nil
+        /// The dialog the session shows (`answer` is `keys` or `reply`): its question and options, the `hash` of the
+        /// screen it was read from (`expect` of `sessions.answer`), and the `keys` that answer it, in display order.
+        var dialog: SessionDialog? = nil
+        var hash: String? = nil
+        var keys: [String]? = nil
+        /// The session reports this dialog itself (a Hermes approval or question its gateway holds): answer it with
+        /// `sessions.answer` like any other, but never read or drive the pane for it.
+        var reported: Bool? = nil
         var ref: SessionRef { SessionRef(id: id, host: host) }
         var title: String { name?.isEmpty == false ? name! : id }
         /// The bot's name for "Asked by Alpha, a Grok bot".
@@ -158,6 +168,47 @@ extension NativeSummary.WaitingItem {
         answer = c.lenient(String.self, forKey: .answer)
         approval = c.lenient(ApprovalRequest.self, forKey: .approval)
         moreApprovals = c.lenient(Int.self, forKey: .moreApprovals)
+        dialog = c.lenient(SessionDialog.self, forKey: .dialog)
+        hash = c.lenient(String.self, forKey: .hash)
+        keys = c.lenient([String].self, forKey: .keys)
+        reported = c.lenient(Bool.self, forKey: .reported)
+    }
+}
+
+// MARK: dialogs (sessions.answer)
+
+/// The dialog a session shows or reports: `{question, options[{n, label, selected?}]}` (CONTRACT.md "Ops added
+/// 2026-10-20"). A reply-type question has no options. Tolerant: a malformed option is dropped.
+struct SessionDialog: Codable, Sendable, Hashable {
+    struct Option: Codable, Sendable, Hashable, Identifiable {
+        var n: Int
+        var label: String
+        var selected: Bool? = nil
+        var id: Int { n }
+
+        init(n: Int, label: String, selected: Bool? = nil) { self.n = n; self.label = label; self.selected = selected }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            if let i = c.lenient(Int.self, forKey: .n) { n = i }
+            else if let s = c.lenient(String.self, forKey: .n), let i = Int(s.trimmingCharacters(in: .whitespaces)) { n = i }
+            else { throw DecodingError.dataCorruptedError(forKey: .n, in: c, debugDescription: "dialog option number") }
+            label = c.lenient(String.self, forKey: .label) ?? ""
+            selected = c.lenient(Bool.self, forKey: .selected)
+        }
+    }
+
+    var question: String
+    var options: [Option]
+
+    init(question: String, options: [Option] = []) { self.question = question; self.options = options }
+
+    enum CodingKeys: String, CodingKey { case question, options }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        question = c.lenient(String.self, forKey: .question) ?? ""
+        options = (c.lenient([Lossy<Option>].self, forKey: .options) ?? []).compactMap(\.value)
     }
 }
 
@@ -183,6 +234,11 @@ struct NotificationFeed: Codable, Sendable, Hashable {
         /// `approval` for a Grok bot's approval request (answered by its id), as on waiting items.
         var answer: String? = nil
         var approval: ApprovalRequest? = nil
+        /// A session's dialog (`answer` `keys` or `reply`), as on waiting items; `reported` for one it reports itself.
+        var dialog: SessionDialog? = nil
+        var hash: String? = nil
+        var keys: [String]? = nil
+        var reported: Bool? = nil
         var ref: SessionRef? { sessionId.map { SessionRef(id: $0, host: host) } }
     }
 }
@@ -202,6 +258,10 @@ extension NotificationFeed.Item {
         host = try c.decodeIfPresent(String.self, forKey: .host)
         answer = c.lenient(String.self, forKey: .answer)
         approval = c.lenient(ApprovalRequest.self, forKey: .approval)
+        dialog = c.lenient(SessionDialog.self, forKey: .dialog)
+        hash = c.lenient(String.self, forKey: .hash)
+        keys = c.lenient([String].self, forKey: .keys)
+        reported = c.lenient(Bool.self, forKey: .reported)
     }
 }
 
@@ -221,20 +281,38 @@ struct SessionInfo: Codable, Sendable, Hashable, Identifiable {
     var updatedAt: LooseDate?
     /// Set by the client to the host it was listed from.
     var host: String?
+    /// The status comes from a registry that has not changed for a long while: it may be out of date.
+    var statusStale: Bool? = nil
+    /// The daemon corrected the status after reading the screen: it was `from`, for `why`.
+    var statusReconciled: StatusReconciled? = nil
+
+    struct StatusReconciled: Codable, Sendable, Hashable {
+        var from: String?
+        var why: String?
+
+        init(from: String? = nil, why: String? = nil) { self.from = from; self.why = why }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            from = c.lenient(String.self, forKey: .from)
+            why = c.lenient(String.self, forKey: .why)
+        }
+    }
 
     var ref: SessionRef { SessionRef(id: id, host: host) }
     var title: String { name?.isEmpty == false ? name! : String(id.prefix(8)) }
     var isLive: Bool { live ?? false }
 
     enum CodingKeys: String, CodingKey {
-        case id, engine, name, status, cwd, tmux, live, startedAt, updatedAt, host
+        case id, engine, name, status, cwd, tmux, live, startedAt, updatedAt, host, statusStale, statusReconciled
     }
 
     init(id: String, engine: Engine, name: String? = nil, status: String? = nil, cwd: String? = nil,
          tmux: String? = nil, live: Bool? = nil, startedAt: LooseDate? = nil, updatedAt: LooseDate? = nil,
-         host: String? = nil) {
+         host: String? = nil, statusStale: Bool? = nil, statusReconciled: StatusReconciled? = nil) {
         self.id = id; self.engine = engine; self.name = name; self.status = status; self.cwd = cwd
         self.tmux = tmux; self.live = live; self.startedAt = startedAt; self.updatedAt = updatedAt; self.host = host
+        self.statusStale = statusStale; self.statusReconciled = statusReconciled
     }
 
     init(from decoder: Decoder) throws {
@@ -249,6 +327,29 @@ struct SessionInfo: Codable, Sendable, Hashable, Identifiable {
         startedAt = c.lenient(LooseDate.self, forKey: .startedAt)
         updatedAt = c.lenient(LooseDate.self, forKey: .updatedAt)
         host = c.lenient(String.self, forKey: .host)
+        statusStale = c.lenient(Bool.self, forKey: .statusStale)
+        statusReconciled = c.lenient(StatusReconciled.self, forKey: .statusReconciled)
+    }
+}
+
+extension SessionInfo {
+    /// A few words beside the state badge when the status is not the registry's plain word: "stale" (it has not
+    /// changed for a long while) or "was busy" (the daemon corrected it from the screen). nil when it is plain.
+    var statusNote: String? {
+        if statusStale == true { return "stale" }
+        if let r = statusReconciled { return r.from?.isEmpty == false ? "was \(r.from!)" : "corrected" }
+        return nil
+    }
+
+    /// The full sentence for the detail screen.
+    var statusExplanation: String? {
+        if let r = statusReconciled {
+            let why = r.why?.trimmingCharacters(in: CharacterSet(charactersIn: " .\n")) ?? ""
+            let from = r.from?.isEmpty == false ? " from \(r.from!)" : ""
+            return "Drover corrected this status\(from) after reading the screen" + (why.isEmpty ? "." : ": \(why).")
+        }
+        if statusStale == true { return "This status has not changed for a long while and may be out of date." }
+        return nil
     }
 }
 
@@ -296,18 +397,58 @@ struct Turn: Codable, Sendable, Hashable, Identifiable {
     /// Tool calls on an assistant turn, loosely shaped; shown as a compact list of names.
     var tools: [JSONValue]?
     var meta: Bool?
+    /// The turn's own id (manager and Grok bot turns carry one; `uuid` is Claude's). Dedupe by it.
+    var turnID: String?
+    /// A tool_result turn's outputs: `[{toolUseId, isError, text, chars}]`.
+    var results: [ToolResult]?
+    /// A user turn relayed through an inbox: `drover` (with the `actor` who typed it), `peer` (with `from`), or, with
+    /// `queued`, `queued` (the owner typed it while a turn ran) or `coordinator`.
+    var via: String?
+    var actor: String?
+    var from: String?
+    /// A user turn that reached the session while a turn ran: show it as sent mid-turn, never hide it.
+    var queued: Bool?
+    /// The manager's reply in flight: a last turn whose text is so far.
+    var pending: Bool?
     /// Position in the page it came from (set by `TranscriptPage`, not by the server).
     var seq: Int?
 
-    /// Stable id: the server's uuid when present, else position, role, time and a content hash.
-    var id: String { uuid ?? "\(seq ?? -1)-\(role)-\(ts?.date.timeIntervalSince1970 ?? 0)-\(text?.hashValue ?? 0)" }
+    /// One tool output of a tool_result turn.
+    struct ToolResult: Codable, Sendable, Hashable {
+        var toolUseId: String?
+        var isError: Bool?
+        var text: String?
+        var chars: Int?
 
-    enum CodingKeys: String, CodingKey { case role, ts, uuid, text, model, tools, meta }
+        init(toolUseId: String? = nil, isError: Bool? = nil, text: String? = nil, chars: Int? = nil) {
+            self.toolUseId = toolUseId; self.isError = isError; self.text = text; self.chars = chars
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            toolUseId = c.lenient(String.self, forKey: .toolUseId)
+            isError = c.lenient(Bool.self, forKey: .isError)
+            text = c.lenient(String.self, forKey: .text)
+            chars = c.lenient(Int.self, forKey: .chars)
+        }
+    }
+
+    /// Stable id: the server's uuid or turn id when present, else position, role, time and a content hash.
+    var id: String {
+        uuid ?? turnID ?? "\(seq ?? -1)-\(role)-\(ts?.date.timeIntervalSince1970 ?? 0)-\(text?.hashValue ?? 0)"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case role, ts, uuid, text, model, tools, meta, results, via, actor, from, queued, pending
+        case turnID = "id"
+    }
 
     init(role: String, ts: LooseDate? = nil, uuid: String? = nil, text: String? = nil, model: String? = nil,
-         tools: [JSONValue]? = nil, meta: Bool? = nil) {
+         tools: [JSONValue]? = nil, meta: Bool? = nil, turnID: String? = nil, results: [ToolResult]? = nil,
+         via: String? = nil, actor: String? = nil, from: String? = nil, queued: Bool? = nil, pending: Bool? = nil) {
         self.role = role; self.ts = ts; self.uuid = uuid; self.text = text; self.model = model
-        self.tools = tools; self.meta = meta
+        self.tools = tools; self.meta = meta; self.turnID = turnID; self.results = results; self.via = via
+        self.actor = actor; self.from = from; self.queued = queued; self.pending = pending
     }
 
     init(from decoder: Decoder) throws {
@@ -319,10 +460,34 @@ struct Turn: Codable, Sendable, Hashable, Identifiable {
         model = c.lenient(String.self, forKey: .model)
         tools = c.lenient([JSONValue].self, forKey: .tools)
         meta = c.lenient(Bool.self, forKey: .meta)
+        turnID = c.lenient(LooseString.self, forKey: .turnID)?.value
+        results = c.lenient([Lossy<ToolResult>].self, forKey: .results).map { $0.compactMap(\.value) }
+        via = c.lenient(String.self, forKey: .via)
+        actor = c.lenient(String.self, forKey: .actor)
+        from = c.lenient(String.self, forKey: .from)
+        queued = c.lenient(Bool.self, forKey: .queued)
+        pending = c.lenient(Bool.self, forKey: .pending)
     }
 
     var toolNames: [String] {
         (tools ?? []).compactMap { $0["name"]?.string ?? $0.string }
+    }
+
+    /// One line per tool call: its name and the daemon's one-line `summary` of the input when it sent one.
+    var toolLines: [String] {
+        (tools ?? []).compactMap { t in
+            guard let name = t["name"]?.string ?? t.string, !name.isEmpty else { return nil }
+            let summary = (t["summary"]?.string ?? t["description"]?.string)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return summary.isEmpty ? name : "\(name): \(summary)"
+        }
+    }
+
+    /// What a tool_result turn shows: its `text`, else its results' outputs, in order.
+    var resultText: String {
+        let own = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !own.isEmpty { return own }
+        return (results ?? []).compactMap { $0.text?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            .joined(separator: "\n")
     }
 }
 
@@ -399,11 +564,14 @@ struct MessageResult: Decodable, Sendable, Hashable {
     /// The manager's reply when id is "manager".
     var reply: String?
     var error: String?
+    /// The message was delivered, but not the way it was meant: a slash command that arrives through the inbox is
+    /// plain user text and does not run. Shown to the sender, with a way to type it into the pane instead.
+    var warning: String?
 
-    enum CodingKeys: String, CodingKey { case ok, queuedBehindTurn, reply, error, delivery }
+    enum CodingKeys: String, CodingKey { case ok, queuedBehindTurn, reply, error, delivery, warning }
 
-    init(ok: Bool? = true, queuedBehindTurn: Bool? = nil, reply: String? = nil, error: String? = nil) {
-        self.ok = ok; self.queuedBehindTurn = queuedBehindTurn; self.reply = reply; self.error = error
+    init(ok: Bool? = true, queuedBehindTurn: Bool? = nil, reply: String? = nil, error: String? = nil, warning: String? = nil) {
+        self.ok = ok; self.queuedBehindTurn = queuedBehindTurn; self.reply = reply; self.error = error; self.warning = warning
     }
 
     init(from decoder: Decoder) throws {
@@ -413,6 +581,8 @@ struct MessageResult: Decodable, Sendable, Hashable {
         queuedBehindTurn = c.lenient(Bool.self, forKey: .queuedBehindTurn) ?? delivery?["queuedBehindTurn"]?.bool
         reply = c.lenient(String.self, forKey: .reply) ?? delivery?["reply"]?.string
         error = c.lenient(String.self, forKey: .error) ?? delivery?["error"]?.string
+        warning = (c.lenient(String.self, forKey: .warning) ?? delivery?["warning"]?.string)
+            .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
     }
 }
 

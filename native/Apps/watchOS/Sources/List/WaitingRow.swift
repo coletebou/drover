@@ -12,7 +12,7 @@ struct WaitingRow: View {
                 }
                 Text(item.headline).font(.footnote).foregroundStyle(Palette.ink2).lineLimit(3)
                 HStack {
-                    Text(item.host ?? "local").font(Palette.mono(.caption2)).foregroundStyle(Palette.ink3).lineLimit(1)
+                    Text("\(item.host ?? "local") · \(EngineLabel.human(item.engine))").font(Palette.mono(.caption2)).foregroundStyle(Palette.ink3).lineLimit(1)
                     Spacer(minLength: 4)
                     Text(ListFormatting.relative(item.since?.date, now: context.date))
                         .font(.caption2).foregroundStyle(Palette.ink3)

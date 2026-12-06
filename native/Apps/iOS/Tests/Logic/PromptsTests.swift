@@ -7,7 +7,8 @@ import Foundation
 extension Suites {
     static var promptsSuites: [(String, () async throws -> Void)] {
         [("prompts tabs", promptsTabs), ("prompts store", promptsStore), ("prompts session", promptsSession),
-         ("prompts format", promptsFormat), ("prompts http", promptsHTTP), ("prompts older daemon", promptsOlderDaemon)]
+         ("prompts format", promptsFormat), ("prompts http", promptsHTTP), ("prompts older daemon", promptsOlderDaemon),
+         ("prompts status survives a reload", promptsStatusSurvivesReload)]
     }
 
     @MainActor
@@ -41,7 +42,7 @@ extension Suites {
         let s = m.prompts
         s.debounce = .milliseconds(30)
         await s.appear()
-        expect(s.loaded && s.records.count == 4, "Mine: four of the five, the peer message left out (\(s.records.count))")
+        expect(s.loaded && s.records.count == 3, "Mine: three of the five, the peer message and the headless launch left out (\(s.records.count))")
         expect(s.status?.records == 412, "status read with the first page")
         expect(s.records.map(\.ts) == s.records.map(\.ts).sorted(by: >), "newest first")
         s.scope = .all
@@ -51,16 +52,16 @@ extension Suites {
         await until { s.records.isEmpty }
         expect(s.records.isEmpty, "manager: none of the fixture's vias")
         s.scope = .agents
-        await until { s.records.count == 1 }
-        expect(s.records.first?.via == .peer, "agents: via peer or agent")
+        await until { s.records.first?.via == .peer }
+        expect(s.records.count == 1 && s.records.first?.via == .peer, "agents: via peer or agent")
         s.scope = .programs
-        await until { s.records.count == 1 }
-        expect(s.records.first?.via == .headless, "programs: via headless or sdk")
+        await until { s.records.first?.via == .headless }
+        expect(s.records.count == 1 && s.records.first?.via == .headless, "programs: via headless or sdk")
         s.scope = .notMine
-        await until { s.records.count == 1 }
-        expect(s.records.first?.via == .peer, "not mine: the peer message (the headless launch is marked mine)")
+        await until { s.records.count == 2 }
+        expect(Set(s.records.map(\.via)) == [.headless, .peer], "not mine: the peer message and the headless launch (the daemon's via default)")
         s.scope = .mine
-        await until { s.records.count == 4 }
+        await until { s.records.count == 3 }
         let before = s.records.count
         await s.mark(try need(s.records.first), mine: false)
         expect(s.error == nil, "mark did not throw")
@@ -71,14 +72,14 @@ extension Suites {
         await until { s.records.count == 1 }
         expect(s.records.map(\.id) == ["p_mock000000000001"], "every word must match: \(s.records.map(\.id))")
         s.search = ""
-        await until { s.records.count == 4 }
+        await until { s.records.count == 3 }
         s.pageSize = 2
         await s.reload()
         expect(s.records.count == 2 && s.more, "a first page of two, more to come")
         await s.loadMore()
-        expect(s.records.count == 4 && !s.more, "the second page, and the end (\(s.records.count), \(s.more))")
+        expect(s.records.count == 3 && !s.more, "the second page, and the end (\(s.records.count), \(s.more))")
         await s.loadMore()
-        expect(s.records.count == 4, "nothing past the end")
+        expect(s.records.count == 3, "nothing past the end")
         await s.sync()
         expect(s.syncNote == "Scanned 30, added 1 prompt", "sync result: \(s.syncNote ?? "nil")")
         expect(!s.syncing, "not syncing after")
@@ -129,7 +130,8 @@ extension Suites {
         let mine = try HTTPDroverAPI.promptArgs(PromptsQuery())
         expect(mine == ["limit": .number(200)], "Mine sends no who")
         for (scope, who) in [(PromptsQuery.Scope.manager, "manager"), (.agents, "agents"), (.programs, "programs"), (.notMine, "not-mine")] {
-            expect(try HTTPDroverAPI.promptArgs(PromptsQuery(scope: scope))["who"] == .string(who), "\(scope)")
+            let sent = try HTTPDroverAPI.promptArgs(PromptsQuery(scope: scope))["who"]
+            expect(sent == .string(who), "\(scope)")
         }
         // The daemon's envelope decodes into DroverKit's models.
         let list: PromptsList = try HTTPDroverAPI.decodeResult(try need(Fixtures.data("prompts.list.json")), op: "prompts.list")
@@ -155,6 +157,7 @@ extension Suites {
         func message(_ ref: SessionRef, text: String) async throws -> MessageResult { try await base.message(ref, text: text) }
         func capture(host: String?, target: String, lines: Int) async throws -> ScreenCapture { try await base.capture(host: host, target: target, lines: lines) }
         func sendKeys(host: String?, target: String, keys: [PaneKey]) async throws -> PaneSendResult { try await base.sendKeys(host: host, target: target, keys: keys) }
+        func answer(id: String, host: String?, key: String, expect: String?) async throws -> SessionAnswerResult { try await base.answer(id: id, host: host, key: key, expect: expect) }
         func sendToPane(host: String?, target: String, text: String, enter: Bool) async throws -> PaneSendResult { try await base.sendToPane(host: host, target: target, text: text, enter: enter) }
         func upload(_ ref: SessionRef, name: String, mime: String, data: Data) async throws -> UploadResult { try await base.upload(ref, name: name, mime: mime, data: data) }
         func managerStatus(host: String?) async throws -> JSONValue { try await base.managerStatus(host: host) }
@@ -164,6 +167,50 @@ extension Suites {
         func approval(id: String) async throws -> ApprovalRequest? { try await base.approval(id: id) }
         func events() -> AsyncThrowingStream<ServerEvent, Error> { base.events() }
         func prompts(_ query: PromptsQuery) async throws -> PromptsList { throw DroverError.server("unknown op prompts.list") }
+    }
+    /// The status line answers slowly, after a list reload has started.
+    struct SlowStatus: DroverAPI {
+        let base = MockDroverAPI(delay: .zero)
+        func summary() async throws -> NativeSummary { try await base.summary() }
+        func notifications(since cursor: String?, wait: Int?) async throws -> NotificationFeed { try await base.notifications(since: cursor, wait: wait) }
+        func sessions(host: String?) async throws -> [SessionInfo] { try await base.sessions(host: host) }
+        func transcript(_ ref: SessionRef, since: Int?, limit: Int) async throws -> TranscriptPage { try await base.transcript(ref, since: since, limit: limit) }
+        func lastReply(_ ref: SessionRef) async throws -> LastReply { try await base.lastReply(ref) }
+        func message(_ ref: SessionRef, text: String) async throws -> MessageResult { try await base.message(ref, text: text) }
+        func capture(host: String?, target: String, lines: Int) async throws -> ScreenCapture { try await base.capture(host: host, target: target, lines: lines) }
+        func sendKeys(host: String?, target: String, keys: [PaneKey]) async throws -> PaneSendResult { try await base.sendKeys(host: host, target: target, keys: keys) }
+        func answer(id: String, host: String?, key: String, expect: String?) async throws -> SessionAnswerResult { try await base.answer(id: id, host: host, key: key, expect: expect) }
+        func sendToPane(host: String?, target: String, text: String, enter: Bool) async throws -> PaneSendResult { try await base.sendToPane(host: host, target: target, text: text, enter: enter) }
+        func upload(_ ref: SessionRef, name: String, mime: String, data: Data) async throws -> UploadResult { try await base.upload(ref, name: name, mime: mime, data: data) }
+        func managerStatus(host: String?) async throws -> JSONValue { try await base.managerStatus(host: host) }
+        func managerFeed(host: String?, limit: Int) async throws -> JSONValue { try await base.managerFeed(host: host, limit: limit) }
+        func managerSweep(host: String?) async throws -> JSONValue { try await base.managerSweep(host: host) }
+        func answerApproval(id: String, choice: Int, via: String) async throws -> ApprovalAnswerResult { try await base.answerApproval(id: id, choice: choice, via: via) }
+        func approval(id: String) async throws -> ApprovalRequest? { try await base.approval(id: id) }
+        func events() -> AsyncThrowingStream<ServerEvent, Error> { base.events() }
+        func prompts(_ query: PromptsQuery) async throws -> PromptsList { try await base.prompts(query) }
+        func promptsStatus() async throws -> PromptsStatus {
+            try await Task.sleep(for: .milliseconds(60))
+            return try await base.promptsStatus()
+        }
+    }
+
+    /// The status line does not depend on the query: a list reload while it is read must not drop it (appear() reads
+    /// both at once), and only another server (reset) does.
+    @MainActor
+    static func promptsStatusSurvivesReload() async throws {
+        let m = AppModel(api: SlowStatus())
+        let s = m.prompts
+        let status = Task { await s.refreshStatus() }
+        await Task.yield()
+        await s.reload()
+        await status.value
+        expect(s.status?.records == 412, "a reload during the status read keeps the status")
+        let late = Task { await s.refreshStatus() }
+        await Task.yield()
+        s.reset()
+        await late.value
+        expect(s.status == nil, "another server drops the old server's status")
     }
 
     @MainActor

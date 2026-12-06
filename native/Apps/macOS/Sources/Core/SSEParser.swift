@@ -78,6 +78,7 @@ enum ServerEventMapper {
             // The event carries the native.board result; a daemon that wraps it as { result } works too.
             let r = json["strips"] != nil ? json : (json["result"] ?? json)
             guard r["strips"] != nil else { return .unknown(name: m.event) }
+            Owner.remember(board: r)
             return .board(BoardDecoder.snapshot(r))
         case "manager":
             return managerEvent(json).map(ServerEvent.manager) ?? .unknown(name: m.event)
@@ -124,7 +125,8 @@ enum ServerEventMapper {
             keys: keys,
             answerMode: approval != nil ? .approval : answer ?? (keys.isEmpty ? nil : .keys),
             held: held,
-            approval: approval
+            approval: approval,
+            reported: BoardDecoder.flag(v["reported"])
         )
     }
 }

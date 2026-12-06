@@ -53,8 +53,9 @@ enum ApprovalFormat {
         case "pending": return nil
         case "decided":
             let via = a.via.flatMap { $0.isEmpty ? nil : " (\($0))" } ?? ""
-            if let label = a.decisionLabel, !label.isEmpty { return "Answered already: \"\(label)\"\(via)." }
-            return "Answered already\(via)."
+            let post = a.outcome.map { " " + outcomeText($0).text } ?? ""
+            if let label = a.decisionLabel, !label.isEmpty { return "Answered already: \"\(label)\"\(via).\(post)" }
+            return "Answered already\(via).\(post)"
         case "withdrawn": return "The bot withdrew this request."
         case "expired": return "This request expired."
         case let other: return "This request is \(other)."
@@ -77,7 +78,13 @@ enum ApprovalFormat {
         return "\(name), a Grok bot"
     }
 
-    static func heading(kind: String?) -> String { kind == "purchase" ? "Asks to buy" : "Asks for your approval" }
+    static func heading(kind: String?) -> String {
+        switch kind {
+        case "purchase": "Asks to buy"
+        case "post": "Asks to post"
+        default: "Asks for your approval"
+        }
+    }
 
     static func title(_ option: ApprovalOption) -> String {
         let l = option.label.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -130,18 +137,48 @@ enum ApprovalFormat {
         }
     }
 
+    /// What a decided `post` request's action came to, in Drover's words (CONTRACT.md "A request of kind post"). "Posted" only
+    /// when `ok` is true; a failure says it did not go out; an unknown outcome says it may have, so the owner checks the
+    /// channel before asking again (the post is never sent twice); a post still going out says so. `needsAttention` is
+    /// true for the two outcomes the owner may have to act on.
+    static func outcomeText(_ o: ApprovalOutcome) -> (text: String, needsAttention: Bool) {
+        switch o.state {
+        case .posted:
+            let done = o.done?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return (done.isEmpty ? "Posted." : sentence(done), false)
+        case .failed:
+            let why = o.error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return (why.isEmpty ? "Not posted." : "Not posted: \(trimmed(why)).", true)
+        case .running:
+            return ("Posting now.", false)
+        case .unknown:
+            let why = o.error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let detail = why.isEmpty ? "" : " (\(trimmed(why)))"
+            return ("It may have been posted, but Drover could not confirm it\(detail). Check the channel before you ask again.", true)
+        }
+    }
+
+    /// "posted to team" -> "Posted to team."
+    private static func sentence(_ s: String) -> String {
+        let t = trimmed(s)
+        return t.prefix(1).uppercased() + t.dropFirst() + "."
+    }
+
     /// What an answer came to, in one line.
     static func outcome(_ result: Result<ApprovalAnswerResult, Error>, botName: String?) -> (text: String, isError: Bool) {
         let bot = botName.flatMap { $0.isEmpty ? nil : $0 } ?? "The bot"
         switch result {
-        case .success(.decided(let label, let delivered, let queued, let error)):
+        case .success(.decided(let label, let delivered, let queued, let error, let post)):
             let answered = label.isEmpty ? "Answered." : "Answered \"\(label)\"."
+            let action = post.map { outcomeText($0) }
+            let said = action.map { "\(answered) \($0.text)" } ?? answered
+            let flagged = action?.needsAttention ?? false
             if !delivered {
                 let why = error.flatMap { $0.isEmpty ? nil : " (\($0))" } ?? ""
-                return ("\(answered) \(bot) was not reached\(why); it sees the answer when it checks again.", true)
+                return ("\(said) \(bot) was not reached\(why); it sees the answer when it checks again.", true)
             }
-            if queued { return ("\(answered) \(bot) sees it when it checks its inbox.", false) }
-            return ("\(answered) \(bot) is told now.", false)
+            if queued { return ("\(said) \(bot) sees it when it checks its inbox.", flagged) }
+            return ("\(said) \(bot) is told now.", flagged)
         case .success(.closed(let message)):
             return ("Not answered: \(trimmed(message)).", true)
         case .failure(let error):
@@ -149,11 +186,27 @@ enum ApprovalFormat {
         }
     }
 
-    /// What a settled request's card says until the board drops it: the answer, or why it was not answered.
+    /// The title of the local notification that reports an answer that needs attention (`outcome(...).isError`).
+    static func attentionTitle(_ result: Result<ApprovalAnswerResult, Error>) -> String {
+        guard case .success(.decided(_, let delivered, _, _, let post)) = result else { return "Not answered" }
+        if !delivered { return "Answered, not delivered" }
+        switch post?.state {
+        case .failed?: return "Answered, not posted"
+        case .unknown?: return "Answered, post not confirmed"
+        default: return "Answered"
+        }
+    }
+
+    /// What a settled request's card says until the board drops it: the answer (and, for a post, what came of it), or why it
+    /// was not answered.
     static func settledText(_ result: ApprovalAnswerResult) -> String {
         switch result {
-        case .decided(let label, _, _, _): label.isEmpty ? "Answered." : "Answered \"\(label)\"."
-        case .closed(let message): "Not answered: \(trimmed(message))."
+        case .decided(let label, _, _, _, let post):
+            var text = label.isEmpty ? "Answered." : "Answered \"\(label)\"."
+            if let post { text += " " + outcomeText(post).text }
+            return text
+        case .closed(let message):
+            return "Not answered: \(trimmed(message))."
         }
     }
 

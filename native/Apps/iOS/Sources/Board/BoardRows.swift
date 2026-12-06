@@ -62,11 +62,27 @@ struct BoardWaitingRow: View {
             }
             .frame(maxWidth: .infinity, minHeight: minHeight, alignment: .leading)
             .accessibilityElement(children: .contain)
+        } else if DialogAnswer.isAnswerable(item) {
+            // A dialog the daemon sent keys for: answered here with `sessions.answer`, one button per key. The header
+            // reads as one element and the buttons stay their own.
+            VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(item.title).font(Theme.title(.headline)).foregroundStyle(Theme.textPrimary)
+                    badges
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(spoken)
+                DialogAnswerCard(item: item)
+            }
+            .frame(maxWidth: .infinity, minHeight: minHeight, alignment: .leading)
+            .accessibilityElement(children: .contain)
         } else {
             VStack(alignment: .leading, spacing: 6) {
                 Text(item.title).font(Theme.title(.headline)).foregroundStyle(Theme.textPrimary)
-                if let h = item.headline, !h.isEmpty {
-                    Text(h).font(.subheadline).foregroundStyle(Theme.textPrimary).lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+                if let h = DialogAnswer.question(item), !h.isEmpty {
+                    // A question to reply to is read whole: its words are what the reply answers.
+                    Text(h).font(.subheadline).foregroundStyle(Theme.textPrimary)
+                        .lineLimit(typeSize.isAccessibilitySize || item.answer == "reply" ? nil : 2)
                 }
                 badges
             }

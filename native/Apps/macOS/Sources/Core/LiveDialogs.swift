@@ -49,6 +49,9 @@ struct LiveDialog: Equatable, Sendable {
     var at: Date
     /// The hash just answered: that screen stays hidden while the agent redraws.
     var pressed: String? = nil
+    /// A reported dialog (`SessionItem.reported`) was answered: there is no pane to read, so the board decides what comes
+    /// next. Only the answered dialog stays hidden, until the board shows another (or none).
+    var boardDecides = false
 }
 
 /// The card follows the screen (a 2026-10-20 report: "it is not putting away the card"). After a press the app reads the
@@ -58,7 +61,7 @@ enum DialogResolver {
     static let liveFor: TimeInterval = 20
 
     static func state(board s: SessionItem, live: LiveDialog?, now: Date = Date()) -> DialogState? {
-        if let live, now.timeIntervalSince(live.at) < liveFor {
+        if let live, !live.boardDecides, now.timeIntervalSince(live.at) < liveFor {
             guard let r = live.reading else { return nil }
             if let p = live.pressed, p == r.hash { return nil }
             return DialogState(dialog: r.dialog, hash: r.hash, keys: r.keys, held: r.held)
@@ -72,6 +75,7 @@ enum DialogResolver {
     static func keep(_ live: LiveDialog, board s: SessionItem?, now: Date = Date()) -> Bool {
         guard now.timeIntervalSince(live.at) < liveFor else { return false }
         let boardHash = s.flatMap { $0.answersWithKeys ? ($0.hash ?? "") : nil }
+        if live.boardDecides { return live.pressed != nil && live.pressed == boardHash }
         guard let r = live.reading else { return boardHash != nil }   // both say no dialog: the board has caught up
         if r.hash == boardHash && r.hash != live.pressed { return false }
         return true
@@ -84,6 +88,29 @@ enum DialogResolver {
     }
 }
 
+/// How a press on a dialog is addressed (`sessions.answer`'s `id`), and whether the daemon may fall back to pressing the key
+/// in the pane (`tmux.answer`). Pure, harness-tested.
+///
+/// A session whose dialog is drawn in a tmux pane can be answered by the pane's window. Claude, Hermes and Antigravity are
+/// answered by their session id: the daemon finds the window itself (Claude), asks the gateway (Hermes), or verifies the
+/// pid before pressing (Antigravity). A dialog the session `reported` itself is never in a pane: always by id, never by
+/// the pane, and never with the `tmux.answer` fallback for daemons that predate `sessions.answer`.
+enum AnswerRoute {
+    static let sessionEngines: Set<String> = ["claude", "hermes", "antigravity"]
+
+    struct Choice: Equatable, Sendable {
+        var id: String
+        var allowTmuxFallback: Bool
+    }
+
+    /// `id` is the session id (or, for an agent seen only as a window, its target); `engine` is nil when the board does
+    /// not know the session (a notification for a session that left the board).
+    static func choose(id: String, engine: String?, tmuxTarget: String?, reported: Bool) -> Choice {
+        let bySession = reported || tmuxTarget == nil || engine.map { sessionEngines.contains($0) } == true
+        return Choice(id: bySession ? id : (tmuxTarget ?? id), allowTmuxFallback: !reported)
+    }
+}
+
 extension AppModel {
     /// The card's dialog for `s`: the freshest of a direct screen reading and the board.
     func dialogState(_ s: SessionItem) -> DialogState? {
@@ -92,6 +119,8 @@ extension AppModel {
 
     /// A new reading of `s`'s screen (Screen's poll, the Chat watcher, after a press). A pending press stays marked.
     func note(reading: ScreenDialog.Reading?, for s: SessionItem, now: Date = Date()) {
+        // A dialog the session reports itself is not on its pane: a reading of the pane (nothing) would wipe the card.
+        guard !s.reported else { return }
         let old = liveDialogs[s.key]
         let pressed = old.flatMap { now.timeIntervalSince($0.at) < DialogResolver.liveFor ? $0.pressed : nil }
         let next = LiveDialog(reading: reading, at: now, pressed: pressed)
@@ -105,7 +134,7 @@ extension AppModel {
 
     /// Capture `s`'s pane and read the dialog on it the way the daemon does.
     func readScreen(_ s: SessionItem) async {
-        guard let target = s.tmuxTarget else { return }
+        guard let target = s.tmuxTarget, !s.reported else { return }
         guard let c = try? await service.capture(target: target, host: s.host, lines: 60) else { return }
         note(reading: ScreenDialog.read(capture: c), for: s)
     }
@@ -113,6 +142,8 @@ extension AppModel {
     /// After a press: read the screen again until it moved on (the next question, a review screen, nothing); if it
     /// never does, the press did not take and the card comes back.
     func followScreen(_ s: SessionItem, pressed: String?) async {
+        // A reported dialog is not on the pane: the next board shows what came next.
+        guard !s.reported else { return }
         for delay in [0.15, 0.4, 0.8, 1.5] {
             try? await Task.sleep(for: .seconds(delay))
             await readScreen(s)

@@ -1,0 +1,13 @@
+{
+  "ok": true,
+  "ms": 4,
+  "cache": null,
+  "result": {
+    "features": [
+      { "fid": "f-demo-0002", "state": "in-progress", "title": "needs-owner: pick the demo cache key", "repo": "demo-repo", "notes": "A or B; both pass the demo suite.", "links": ["#12", "feat/demo-cache"], "created": "2026-12-05T10:00:00.000Z", "updated": "2026-12-06T09:30:00.000Z" },
+      { "fid": "f-demo-0001", "state": "shipped", "title": "Demo parser rewrite", "repo": "demo-repo", "notes": null, "links": ["!7"], "created": "2026-12-01T10:00:00.000Z", "updated": "2026-12-04T15:00:00.000Z" }
+    ],
+    "total": 9,
+    "matched": 2
+  }
+}

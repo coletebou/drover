@@ -10,6 +10,11 @@ struct SessionRow: View {
     private var laneColor: Color { Theme.color(for: session.lane) }
     private var dotColor: Color { session.isManager ? Theme.lilac : laneColor }
 
+    private var spoken: String {
+        let base = "\(session.name), \(session.lane.title), \(session.headline ?? BoardFormat.statusText(session))"
+        return session.unread > 0 ? base + ", \(session.unread) unread" : base
+    }
+
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             StateDot(color: dotColor).padding(.top, 6)
@@ -30,8 +35,20 @@ struct SessionRow: View {
                 }
             }
             Spacer(minLength: 4)
-            Text(BoardFormat.relative(session.updatedAt))
-                .font(.caption).foregroundStyle(Theme.ink4).lineLimit(1)
+            VStack(alignment: .trailing, spacing: 3) {
+                Text(BoardFormat.relative(session.updatedAt))
+                    .font(.caption).foregroundStyle(Theme.ink4).lineLimit(1)
+                if session.unread > 0 {
+                    Text("\(session.unread) new").font(.caption2.weight(.medium)).foregroundStyle(Theme.ink)
+                        .padding(.horizontal, 6).padding(.vertical, 1)
+                        .background(Capsule().fill(Theme.wash(Theme.steel)))
+                        .help("Replies you have not read")
+                }
+                if let marker = BoardFormat.statusMarker(session) {
+                    Text(marker).font(.caption2).foregroundStyle(Theme.ink3)
+                        .help(BoardFormat.statusHelp(session) ?? "")
+                }
+            }
         }
         .padding(.horizontal, 10).padding(.vertical, 8)
         .background(
@@ -43,7 +60,7 @@ struct SessionRow: View {
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("\(session.name), \(session.lane.title), \(session.headline ?? session.status)")
+        .accessibilityLabel(spoken)
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
     }
 }

@@ -54,13 +54,13 @@ struct WaitingRow: View {
                         Text(age).font(.caption).foregroundStyle(Theme.secondaryText)
                     }
                 }
-                Text("\(item.host) \u{00B7} \(item.engine)")
+                Text("\(item.host) \u{00B7} \(item.engineLabel)")
                     .font(Theme.mono)
                     .foregroundStyle(Theme.secondaryText)
+                // In full: the dialog's own question, never clipped to a line or two (a reply is typed to it).
                 Text(question(plan))
                     .font(.callout)
                     .foregroundStyle(Theme.text)
-                    .lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .accessibilityElement(children: .combine)
@@ -120,13 +120,29 @@ struct WaitingRow: View {
             } else if let errorText {
                 Text(errorText).font(.caption).foregroundStyle(Theme.error)
             }
+
+            // The daemon's warning about the reply just sent (a slash command typed into the inbox does not run).
+            if let warning = store.messageWarning(for: item) {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(Theme.waiting)
+                        .accessibilityHidden(true)
+                    Text(warning)
+                        .font(.caption)
+                        .foregroundStyle(Theme.text)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("Warning: \(warning)")
+                .accessibilityAddTraits(.updatesFrequently)
+            }
         }
         .padding(.vertical, 6)
     }
 
     private func question(_ plan: AnswerPlan) -> String {
         if case .keys(let q?, _) = plan, !q.isEmpty { return q }
-        return item.headline
+        return item.displayQuestion
     }
 
     /// A dialog answers to keys; a question in text, or a row without keys (older daemon), takes a reply.

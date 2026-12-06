@@ -3,6 +3,8 @@ import Foundation
 /// Synthetic data for previews and tests. Invented names only (CONTRACT.md: no company data).
 struct MockDroverAPI: DroverAPI {
     var delay: Duration = .milliseconds(150)
+    /// What `summary()` answers; a test that needs another board sets it.
+    var summaryResult: NativeSummary = Self.summaryFixture
 
     /// Launch time: fixture times are relative to it, so ages read like a live fleet ("4 min. ago").
     static let now = Date()
@@ -29,7 +31,8 @@ struct MockDroverAPI: DroverAPI {
                   headline: approvalFixture.question, answer: "approval", approval: approvalFixture, moreApprovals: 1),
             .init(id: "11111111-aaaa-4bbb-8ccc-000000000001", name: "demo-build", host: "local", engine: .claude,
                   since: LooseDate(now.addingTimeInterval(-240)), kind: "decision",
-                  headline: "Allow running the test suite with network access?"),
+                  headline: "Allow running the test suite with network access?", answer: "keys",
+                  dialog: dialogFixture, hash: "h-demo-claude-01", keys: ["1", "2", "3"]),
             .init(id: "thread-demo-review", name: "demo-review", host: "demo-box", engine: .codex,
                   since: LooseDate(now.addingTimeInterval(-900)), kind: "question",
                   headline: "Should I also update the changelog?"),
@@ -41,6 +44,12 @@ struct MockDroverAPI: DroverAPI {
         totals: .init(waiting: 3, working: 1, idle: 3, hosts: 3),
         manager: .init(up: true, lastNoteAt: LooseDate(now.addingTimeInterval(-1800)))
     )
+
+    /// The dialog on demo-build's screen, as `native.summary` carries it.
+    static let dialogFixture = SessionDialog(question: "Allow running the test suite with network access?", options: [
+        .init(n: 1, label: "Yes", selected: true), .init(n: 2, label: "Yes, and do not ask again"),
+        .init(n: 3, label: "No, and tell Claude what to do differently"),
+    ])
 
     static let sessionsFixture: [SessionInfo] = [
         .init(id: "11111111-aaaa-4bbb-8ccc-000000000001", engine: .claude, name: "demo-build", status: "waiting",
@@ -76,7 +85,7 @@ struct MockDroverAPI: DroverAPI {
              text: "It stopped answering after its nightly restart. I will check it again on the next sweep."),
     ]
 
-    func summary() async throws -> NativeSummary { try await Task.sleep(for: delay); return Self.summaryFixture }
+    func summary() async throws -> NativeSummary { try await Task.sleep(for: delay); return summaryResult }
 
     func notifications(since cursor: String?, wait: Int?) async throws -> NotificationFeed {
         try await Task.sleep(for: delay)
@@ -129,6 +138,16 @@ struct MockDroverAPI: DroverAPI {
     }
 
     func sendKeys(host: String?, target: String, keys: [PaneKey]) async throws -> PaneSendResult { PaneSendResult(ok: true) }
+
+    /// A press on the fixture's dialog works when it carries the hash the board showed; any other `expect` means the
+    /// screen changed since (a refusal, the daemon's normal answer).
+    func answer(id: String, host: String?, key: String, expect: String?) async throws -> SessionAnswerResult {
+        try await Task.sleep(for: delay)
+        guard expect == nil || expect == "h-demo-claude-01" else {
+            return SessionAnswerResult(ok: false, refused: true, reason: "the screen changed since you read it; read it again")
+        }
+        return SessionAnswerResult(ok: true, key: key, screenState: "idle")
+    }
 
     func sendToPane(host: String?, target: String, text: String, enter: Bool) async throws -> PaneSendResult {
         PaneSendResult(ok: true)

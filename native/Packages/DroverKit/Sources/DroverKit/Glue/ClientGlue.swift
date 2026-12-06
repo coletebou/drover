@@ -8,10 +8,11 @@ import FoundationNetworking
 
 extension EventStream {
     /// SSE from the client's daemon. Needs the main token: the widget token is refused on /api/stream.
-    /// Streams through the client's URLSession, so a MockServer client gets the fixture stream.
-    public init(client: DroverClient, backoff: Backoff = .standard) {
+    /// Streams through the client's URLSession, so a MockServer client gets the fixture stream. `topics` asks the
+    /// daemon for only those events (`["summary"]` for a summary-only client); nil streams them all.
+    public init(client: DroverClient, topics: [String]? = nil, backoff: Backoff = .standard) {
         let session = client.session
-        self.init(request: { try await client.streamRequest() }, backoff: backoff,
+        self.init(request: { try await client.streamRequest(topics: topics) }, backoff: backoff,
                   connect: { req in try await EventStream.sessionConnect(session, req) })
     }
 }

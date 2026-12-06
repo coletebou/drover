@@ -48,7 +48,7 @@ final class ChatStore {
             pending = ChatPending.reconcile(pending, with: turns)
             error = nil
             hasLoaded = true
-        } catch is CancellationError {
+        } catch where HTTPDroverAPI.isCancellation(error) {
             return
         } catch {
             self.error = error.localizedDescription
@@ -96,7 +96,7 @@ final class ScreenStore {
             guard !Task.isCancelled else { return }
             capture = c
             error = nil
-        } catch is CancellationError {
+        } catch where HTTPDroverAPI.isCancellation(error) {
             return
         } catch {
             self.error = error.localizedDescription

@@ -37,13 +37,26 @@ struct UserBubble: View {
                 HStack(spacing: 6) {
                     if message.pending { Text("Sending").font(.caption2).foregroundStyle(Theme.ink4) }
                     Text(message.sender ?? "you").font(.caption2.weight(.medium)).foregroundStyle(Theme.ink3)
+                    ForEach(message.pills, id: \.self) { pill in
+                        Text(pill).font(.caption2).foregroundStyle(Theme.ink3)
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(Capsule().fill(Theme.bg3))
+                            .help(pill == "queued" ? "Sent while the session was working on a turn" : "How this message reached the session")
+                    }
                     if let ts = message.ts { Stamp(date: ts) }
                 }
             }
             .frame(maxWidth: 620, alignment: .trailing)
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(message.sender ?? "You"): \(message.text)")
+        .accessibilityLabel(spoken)
+    }
+
+    /// "You: text", or "You (queued): text" when the message carries pills.
+    private var spoken: String {
+        let who = message.sender ?? "You"
+        let pills = message.pills.joined(separator: ", ")
+        return pills.isEmpty ? "\(who): \(message.text)" : "\(who) (\(pills)): \(message.text)"
     }
 }
 

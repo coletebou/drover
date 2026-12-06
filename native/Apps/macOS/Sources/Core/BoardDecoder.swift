@@ -72,7 +72,33 @@ enum BoardDecoder {
             finished: finished,
             windowName: s["windowName"]?.text,
             approval: approval,
-            moreApprovals: max(0, s["moreApprovals"]?.int ?? 0))
+            moreApprovals: max(0, s["moreApprovals"]?.int ?? 0),
+            reported: flag(s["reported"]),
+            statusStale: flag(s["statusStale"]),
+            statusReconciled: statusReconciled(s["statusReconciled"]),
+            unread: max(0, s["unread"]?.int ?? 0))
+    }
+
+    /// A JSON boolean that is true. Anything else (absent, null, a string) reads as false, so an older daemon's strip is
+    /// unchanged.
+    static func flag(_ v: JSONValue?) -> Bool {
+        if case .bool(let b)? = v { return b }
+        return false
+    }
+
+    /// `statusReconciled {from, why}`: both are needed to say anything.
+    static func statusReconciled(_ v: JSONValue?) -> StatusReconciled? {
+        guard let v, v.object != nil, let from = v["from"]?.text, let why = v["why"]?.text else { return nil }
+        return StatusReconciled(from: from, why: why)
+    }
+
+    /// `outcome {ok, at, done?, error?, unknown?, running?}` of a decided `post` request. `ok` is a JSON boolean or null:
+    /// any other value reads as null, so it can never read as posted.
+    static func approvalOutcome(_ v: JSONValue?) -> ApprovalOutcome? {
+        guard let v, v.object != nil else { return nil }
+        func bool(_ k: String) -> Bool? { if case .bool(let b)? = v[k] { b } else { nil } }
+        return ApprovalOutcome(ok: bool("ok"), done: v["done"]?.text, error: v["error"]?.text, unknown: bool("unknown"),
+                               running: bool("running"), at: v["at"]?.date)
     }
 
     /// `approval {id, bot, kind, question, options[{n, label}], details?, createdAt, expiresAt}` on strips and alerts.
@@ -95,7 +121,8 @@ enum BoardDecoder {
         return ApprovalInfo(id: id, bot: v["bot"]?.text, kind: v["kind"]?.text, question: v["question"]?.string ?? "",
                             options: options, details: v["details"]?.text, createdAt: v["createdAt"]?.date,
                             expiresAt: v["expiresAt"]?.date, complete: complete, status: v["status"]?.text,
-                            decisionLabel: v["decision"]?["label"]?.text, via: v["via"]?.text)
+                            decisionLabel: v["decision"]?["label"]?.text, via: v["via"]?.text,
+                            outcome: approvalOutcome(v["outcome"]))
     }
 
     static func dialogInfo(_ v: JSONValue?) -> DialogInfo? {

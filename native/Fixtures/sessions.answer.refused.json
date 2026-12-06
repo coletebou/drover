@@ -1,0 +1,6 @@
+{
+  "ok": true,
+  "ms": 120,
+  "cache": null,
+  "result": { "ok": false, "refused": true, "reason": "the screen changed since you read it; read it again", "screen": { "state": "dialog" }, "hash": "h-demo-claude-02", "target": "demo:@1" }
+}

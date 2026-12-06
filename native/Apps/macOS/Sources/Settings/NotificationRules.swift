@@ -30,6 +30,8 @@ struct NotificationRules: Codable, Equatable, Sendable {
         NotifyCategory.needsYou.rawValue: .init(enabled: true, sound: "Glass"),
         NotifyCategory.finished.rawValue: .init(enabled: true, sound: "Pop"),
         NotifyCategory.error.rawValue: .init(enabled: true, sound: "Basso"),
+        // A machine short of memory, disk or CPU: worth knowing about, and a different sound from a failed task.
+        NotifyCategory.resource.rawValue: .init(enabled: true, sound: "Funk"),
         NotifyCategory.manager.rawValue: .init(enabled: true, sound: nil),
         NotifyCategory.held.rawValue: .init(enabled: true, sound: nil),
         NotifyCategory.mr.rawValue: .init(enabled: false, sound: nil),

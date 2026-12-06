@@ -26,6 +26,13 @@ struct UserMessage: Hashable, Sendable {
     var meta: Bool
     var pending: Bool
     var failed: Bool
+    /// Sent while a turn ran (the daemon's `queued: true`).
+    var queued = false
+    /// How it arrived (`drover`, `peer`, `coordinator`, ...), as the daemon says it.
+    var via: String? = nil
+
+    /// Small labels under the message: `queued` (sent mid-turn) and where it came from. Never a reason to hide the turn.
+    var pills: [String] { ChatLayout.pills(queued: queued, via: via) }
 }
 
 struct AssistantText: Hashable, Sendable {
@@ -118,7 +125,8 @@ enum ChatLayout {
                 close()
                 if let notice = commandNotice(t) { items.append(.notice(notice)); continue }
                 items.append(.user(UserMessage(id: t.id, text: t.text.trimmingCharacters(in: .newlines), sender: t.actor,
-                                               ts: t.ts, meta: t.meta, pending: t.pending, failed: t.failed)))
+                                               ts: t.ts, meta: t.meta, pending: t.pending, failed: t.failed,
+                                               queued: t.queued, via: t.via)))
             case .assistant:
                 if !blank || (t.pending && t.tools.isEmpty) {
                     close()
@@ -152,6 +160,20 @@ enum ChatLayout {
         return (items, newCache)
     }
 
+    /// "queued" for a message sent mid-turn, then where it came from: "via drover" (typed in Drover and delivered through
+    /// the inbox), "via peer" (another session), "via coordinator" (the session that started a subagent). `via: queued`
+    /// is the owner typing into a busy session: the "queued" pill already says so. Other values (`typed`, newer ones) add
+    /// nothing.
+    static func pills(queued: Bool, via: String?) -> [String] {
+        var out: [String] = []
+        if queued || via == "queued" { out.append("queued") }
+        switch via {
+        case "drover", "peer", "coordinator": out.append("via \(via ?? "")")
+        default: break
+        }
+        return out
+    }
+
     private static func callKey(_ call: ToolCall, _ t: TranscriptTurn, _ i: Int) -> String { call.id ?? "\(t.id)#\(i)" }
 
     /// Claude Code's slash-command echoes (`<command-name>/clear</command-name>`) read as notices, not as messages.
@@ -173,17 +195,19 @@ enum ChatLayout {
     // MARK: group titles
 
     enum Verb: Hashable {
-        case commands, reads, edits, searches, fetches, agents, todos
+        case commands, reads, edits, searches, lists, fetches, agents, todos
         case other(String)
     }
 
     static func verb(_ name: String) -> Verb {
         switch name {
-        case "Bash", "shell", "local_shell", "bash", "exec_command", "container.exec", "unified_exec": .commands
-        case "Read", "NotebookRead", "read_file", "view_image": .reads
-        case "Edit", "MultiEdit", "Write", "NotebookEdit", "apply_patch", "str_replace_based_edit_tool": .edits
-        case "Grep", "Glob", "grep", "glob", "search": .searches
-        case "WebFetch", "WebSearch", "web_search", "web_fetch": .fetches
+        case "Bash", "shell", "local_shell", "bash", "exec_command", "container.exec", "unified_exec", "run_command": .commands
+        case "Read", "NotebookRead", "read_file", "view_file", "view_image": .reads
+        case "Edit", "MultiEdit", "Write", "NotebookEdit", "apply_patch", "str_replace_based_edit_tool",
+             "write_to_file", "replace_file_content", "multi_replace_file_content": .edits
+        case "Grep", "Glob", "grep", "glob", "search", "grep_search", "find_by_name": .searches
+        case "list_dir": .lists
+        case "WebFetch", "WebSearch", "web_search", "web_fetch", "search_web": .fetches
         case "Task", "Agent": .agents
         case "TodoWrite", "update_plan": .todos
         default: .other(name)
@@ -206,6 +230,7 @@ enum ChatLayout {
             case .reads: return n == 1 ? "read 1 file" : "read \(n) files"
             case .edits: return n == 1 ? "edited 1 file" : "edited \(n) files"
             case .searches: return n == 1 ? "searched once" : "searched \(n) times"
+            case .lists: return n == 1 ? "listed 1 folder" : "listed \(n) folders"
             case .fetches: return n == 1 ? "fetched 1 page" : "fetched \(n) pages"
             case .agents: return n == 1 ? "ran 1 agent" : "ran \(n) agents"
             case .todos: return "updated the todo list"

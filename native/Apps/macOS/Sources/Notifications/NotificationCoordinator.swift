@@ -206,10 +206,10 @@ final class NotificationCoordinator: NSObject, UNUserNotificationCenterDelegate 
         let host = model.opHost(info.host, sessionId: info.sessionId)
         let session = model.board.sessions.first { ($0.id == id || $0.sessionId == id) && $0.host == host }
         let target = info.target ?? session?.tmuxTarget
-        // As the card does: a Claude session by id (the daemon finds its window), anything else by its window.
-        let answerId = session.map { $0.engine == "claude" || target == nil ? id : target ?? id } ?? id
+        let route = Self.answerRoute(id: id, session: session, target: target, reportedByAlert: info.reported)
         do {
-            let r = try await model.service.answer(id: answerId, host: host, target: target, key: key, expect: info.hash)
+            let r = try await model.service.answer(id: route.id, host: host, target: target, key: key, expect: info.hash,
+                                                   allowTmuxFallback: route.allowTmuxFallback)
             PerfLog.note("notification answer \(key): ok=\(r.ok) reason=\(r.reason ?? "-")")
             // The app's own card follows what the press did.
             if let session { Task { await model.readScreen(session) } }
@@ -224,6 +224,15 @@ final class NotificationCoordinator: NSObject, UNUserNotificationCenterDelegate 
         model.scheduleRefresh(after: 0.5)
     }
 
+    /// As the card does (AnswerRoute): by session for Claude, Hermes and Antigravity and for a dialog the session reports
+    /// itself (the board's strip, or the alert if the session left the board), anything else by its window. A session the
+    /// board no longer shows goes by the id the alert carried.
+    static func answerRoute(id: String, session: SessionItem?, target: String?, reportedByAlert: Bool) -> AnswerRoute.Choice {
+        let reported = reportedByAlert || session?.reported == true
+        guard let session else { return AnswerRoute.Choice(id: id, allowTmuxFallback: !reported) }
+        return AnswerRoute.choose(id: id, engine: session.engine, tmuxTarget: target, reported: reported)
+    }
+
     /// An approval action: the request answered by its id with that option (via mac); a refusal, or an answer the bot
     /// was not reached with, says so.
     private func approve(choice: Int, info: NotificationAction, requestId: String) async {
@@ -235,8 +244,7 @@ final class NotificationCoordinator: NSObject, UNUserNotificationCenterDelegate 
         let o = ApprovalFormat.outcome(result, botName: info.approvalBot)
         PerfLog.note("notification approval \(choice): \(o.text)")
         if o.isError {
-            let decided = if case .success(.decided) = result { true } else { false }
-            postLocal(title: decided ? "Answered, not delivered" : "Not answered", body: o.text)
+            postLocal(title: ApprovalFormat.attentionTitle(result), body: o.text)
         } else {
             UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [requestId])
         }
@@ -313,11 +321,13 @@ struct NotificationAction: Sendable, Equatable {
     /// The approval request an approval action answers, and its bot's name.
     var approvalId: String?
     var approvalBot: String?
+    /// The dialog is one the session reports itself (SessionItem.reported): answered by session, never on a pane.
+    var reported: Bool
 
     init(sessionId: String? = nil, host: String? = nil, target: String? = nil, hash: String? = nil, server: String? = nil,
-         approvalId: String? = nil, approvalBot: String? = nil) {
+         approvalId: String? = nil, approvalBot: String? = nil, reported: Bool = false) {
         self.sessionId = sessionId; self.host = host; self.target = target; self.hash = hash; self.server = server
-        self.approvalId = approvalId; self.approvalBot = approvalBot
+        self.approvalId = approvalId; self.approvalBot = approvalBot; self.reported = reported
     }
 
     init(_ info: [AnyHashable: Any]) {
@@ -328,5 +338,6 @@ struct NotificationAction: Sendable, Equatable {
         server = info["server"] as? String
         approvalId = info["approvalId"] as? String
         approvalBot = info["approvalBot"] as? String
+        reported = (info["reported"] as? String) == "1"
     }
 }

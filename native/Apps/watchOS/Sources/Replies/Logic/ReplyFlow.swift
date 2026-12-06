@@ -53,6 +53,9 @@ enum ReplyPhase: Equatable, Sendable {
 /// Pure state machine for the reply bar.
 struct ReplyFlow: Equatable, Sendable {
     private(set) var phase: ReplyPhase = .idle
+    /// The daemon's warning about the message just sent (a slash command typed into the inbox does not run), shown
+    /// beside "Sent". Cleared by the next send.
+    private(set) var warning: String?
 
     var isBusy: Bool {
         if case .sending = phase { return true }
@@ -71,6 +74,7 @@ struct ReplyFlow: Equatable, Sendable {
     mutating func dictated(_ raw: String) {
         let cleaned = Self.clean(raw)
         guard !cleaned.isEmpty, !isBusy else { return }
+        warning = nil
         phase = .confirming(cleaned)
     }
 
@@ -89,6 +93,7 @@ struct ReplyFlow: Equatable, Sendable {
 
     mutating func tap(_ reply: CannedReply) -> String? {
         if isBusy { return nil }
+        warning = nil
         phase = .sending(reply.text)
         return reply.text
     }
@@ -99,9 +104,10 @@ struct ReplyFlow: Equatable, Sendable {
         return t
     }
 
-    mutating func succeeded() {
+    mutating func succeeded(warning: String? = nil) {
         guard case .sending(let t) = phase else { return }
         phase = .sent(t)
+        self.warning = warning.flatMap { $0.isEmpty ? nil : $0 }
     }
 
     mutating func failed(_ message: String) {
@@ -109,5 +115,8 @@ struct ReplyFlow: Equatable, Sendable {
         phase = .failed(text: t, message: message)
     }
 
-    mutating func reset() { phase = .idle }
+    mutating func reset() {
+        phase = .idle
+        warning = nil
+    }
 }

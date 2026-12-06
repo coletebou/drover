@@ -34,7 +34,7 @@ enum PaletteCatalog {
         let selected = model.selectedSession
 
         for s in model.board.sessions {
-            var sub = "\(s.host) · \(s.engine) · \(s.lane.title)"
+            var sub = "\(s.host) · \(BoardFormat.engineLabel(s.engine)) · \(s.lane.title)"
             if let h = s.headline, !h.isEmpty {
                 sub += " · " + (h.count > 60 ? String(h.prefix(59)) + "…" : h)
             }

@@ -25,6 +25,14 @@ enum ComposerLogic {
         host.isEmpty || host == "local" ? "this machine" : host
     }
 
+    /// What the composer says after a delivered message the daemon warned about (`MessageResult.warning`): the warning
+    /// as shown, and the text to offer to type into the pane instead ("Send to pane": `tmux.send` of the same text),
+    /// only when the session has a pane. nil when there is no warning.
+    static func warningNotice(_ warning: String?, body: String, hasPane: Bool) -> (text: String, paneText: String?)? {
+        guard let warning = warning?.trimmingCharacters(in: .whitespacesAndNewlines), !warning.isEmpty else { return nil }
+        return (warning, hasPane ? body : nil)
+    }
+
     /// Same wording as the web UI: the text, then a pointer to the uploaded files.
     static func compose(text: String, attachmentPaths: [String], host: String) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)

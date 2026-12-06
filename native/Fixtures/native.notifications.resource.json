@@ -1,0 +1,16 @@
+{
+  "ok": true,
+  "ms": 2,
+  "cache": null,
+  "result": {
+    "cursor": "c1.demo-cursor-0002",
+    "items": [
+      { "id": "ev-demo-0101", "at": "2026-12-06T09:50:00.000Z", "kind": "decision", "category": "needs-you", "title": "demo-hermes needs a decision", "body": "Run the demo migration script?", "sessionId": "00000000-demo-4000-8000-000000000021", "host": "local",
+        "answer": "keys", "dialog": { "question": "Run the demo migration script?", "options": [{ "n": 1, "label": "Allow once" }, { "n": 2, "label": "Allow this session" }, { "n": 3, "label": "Always allow" }, { "n": 4, "label": "Deny" }] },
+        "hash": "h-demo-hermes-01", "keys": ["1", "2", "3", "4"], "reported": true },
+      { "id": "ev-demo-0102", "at": "2026-12-06T09:52:00.000Z", "kind": "question", "category": "needs-you", "title": "demo-hermes-ask asked you a question", "body": "Which demo branch should I rebase onto?", "sessionId": "00000000-demo-4000-8000-000000000022", "host": "local",
+        "answer": "reply", "dialog": { "question": "Which demo branch should I rebase onto? The long form of the question keeps going past one line so a client that clips it at one line shows that it does.", "options": [] }, "hash": "h-demo-hermes-02", "reported": true },
+      { "id": "ev-demo-0103", "at": "2026-12-06T09:59:00.000Z", "kind": "resource", "category": "resource", "title": "demo-box is short of memory", "body": "1.2 GB free of 16 GB; swap 90% used", "sessionId": null, "host": "demo-box" }
+    ]
+  }
+}

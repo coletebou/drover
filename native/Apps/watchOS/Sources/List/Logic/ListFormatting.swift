@@ -1,5 +1,25 @@
 import Foundation
 
+/// The human name of an agent engine (`engine` in `native.summary` is the daemon's lowercase id).
+enum EngineLabel {
+    static func human(_ engine: String?) -> String {
+        let e = (engine ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        switch e.lowercased() {
+        case "": return "Agent"
+        case "claude": return "Claude"
+        case "codex": return "Codex"
+        case "hermes": return "Hermes"
+        case "antigravity": return "Antigravity"
+        case "cursor": return "Cursor"
+        case "grok": return "Grok"
+        case "openclaw": return "OpenClaw"
+        case "headless": return "Headless"
+        case "shell": return "Shell"
+        default: return e.prefix(1).uppercased() + e.dropFirst()
+        }
+    }
+}
+
 /// Pure formatting for the waiting list. Foundation only so it compiles in the macOS logic tests.
 enum ListFormatting {
     /// Compact age: "now", "5m", "3h", "2d". Integer floor; future dates read "now".
@@ -33,6 +53,7 @@ enum ListFormatting {
         case .decision: return "decision"
         case .question: return "question"
         case .finished: return "finished"
+        case .resource: return "resource alert"
         case .other: return "waiting"
         }
     }

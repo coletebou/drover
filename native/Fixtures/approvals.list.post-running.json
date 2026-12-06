@@ -1,0 +1,15 @@
+{
+  "ok": true,
+  "result": {
+    "keepsBots": true,
+    "items": [
+      { "id": "ap_0000000000p4", "status": "decided", "kind": "post", "bot": "grok:demo-alpha", "botName": "Demo-alpha", "untrusted": true,
+        "question": "Post this to the demo team channel?", "options": [{ "n": 1, "label": "Post it" }, { "n": 2, "label": "Do not post" }],
+        "details": "The demo build is green again.",
+        "createdAt": "2026-12-06T09:40:00.000Z", "expiresAt": "2026-12-07T09:40:00.000Z",
+        "decision": { "n": 1, "label": "Post it", "at": "2026-12-06T09:59:58.000Z", "by": "owner", "via": "menubar" }, "via": "menubar",
+        "action": { "type": "post", "channel": "team" },
+        "outcome": { "ok": null, "running": true } }
+    ]
+  }
+}

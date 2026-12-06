@@ -168,7 +168,8 @@ extension Suites {
         expect(ApprovalFormat.botName(bot: nil, fallback: "Demo-gamma") == "Demo-gamma", "fallback to the item name")
         expect(ApprovalFormat.botName(bot: "  ", fallback: nil) == nil, "nothing to name")
         expect(ApprovalFormat.askedBy("Alpha") == "Alpha, a Grok bot" && ApprovalFormat.askedBy(nil) == "a Grok bot", "asked by")
-        expect(ApprovalFormat.heading(kind: "purchase") == "Asks to buy" && ApprovalFormat.heading(kind: "post") == "Asks for your approval", "heading")
+        expect(ApprovalFormat.heading(kind: "purchase") == "Asks to buy" && ApprovalFormat.heading(kind: "post") == "Asks to post"
+               && ApprovalFormat.heading(kind: "action") == "Asks for your approval" && ApprovalFormat.heading(kind: nil) == "Asks for your approval", "heading")
         expect(ApprovalFormat.title(.init(n: 3, label: "  ")) == "Option 3", "label fallback")
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         expect(ApprovalFormat.standsFor(now.addingTimeInterval(40 * 60), now: now) == "40 min", "minutes")
@@ -386,6 +387,8 @@ final class ApprovalStub: URLProtocol, @unchecked Sendable {
     struct Recorded: Sendable { let url: String; let method: String; let auth: String?; let body: Data }
     nonisolated(unsafe) static var reply: (Int, String) = (200, "{}")
     nonisolated(unsafe) static var recorded: [Recorded] = []
+    /// When set, the request fails with this URLError instead of getting a reply (what URLSession throws on cancel).
+    nonisolated(unsafe) static var failure: URLError.Code?
 
     static func session() -> URLSession {
         let c = URLSessionConfiguration.ephemeral
@@ -406,6 +409,7 @@ final class ApprovalStub: URLProtocol, @unchecked Sendable {
         }
         Self.recorded.append(Recorded(url: request.url?.absoluteString ?? "", method: request.httpMethod ?? "GET",
                                       auth: request.value(forHTTPHeaderField: "Authorization"), body: body))
+        if let code = Self.failure { client?.urlProtocol(self, didFailWithError: URLError(code)); return }
         let (status, json) = Self.reply
         let resp = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1",
                                    headerFields: ["Content-Type": "application/json"])!

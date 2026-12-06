@@ -15,14 +15,17 @@ speak the same HTTP+SSE API that the Drover browser UI uses. Server code lives i
 - `POST /api/op/<op>` with JSON body = args, or `GET /api/op/<op>?k=v` for read ops.
   Response: `{ ok: true, result, ms, cache }` or `{ ok: false, error }`.
 - `GET /api/stream` (alias `GET /api/events` once core's server change lands) is Server-Sent Events: event names
-  `hello`, `mutation`, `notify`, `alerts`, `snapshot`, `fleet`, `probe`, `settings`, `turn`, `headless`, `codex`, and
-  `: ping` comments every 20 s. Clients must tolerate reconnects and unknown events.
+  `hello`, `mutation`, `notify`, `alerts`, `snapshot`, `fleet`, `probe`, `settings`, `turn`, `headless`, `codex`,
+  `board`, `summary`, `manager`, and `: ping` comments every 20 s. Clients must tolerate reconnects and unknown events.
+- Reconnecting: a 401 or 403 on the stream stops it (the token is wrong; retrying cannot help, say so). Any other end
+  retries with backoff, and the backoff resets only after a connection stayed open at least 10 s (a daemon that sends
+  `hello` and drops at once still backs off). After a reconnect, refresh what the stream would have told you.
 
 ## Ops the clients use (existing)
 | op | use |
 |---|---|
 | `fleet.summary` | per-host counts, waiting/working/idle |
-| `sessions.list` `{host?}` | sessions (id, engine claude/codex/hermes/antigravity/headless/openclaw/grok, name, status, cwd, tmux) |
+| `sessions.list` `{host?, status?}` | sessions (id, engine claude/codex/hermes/antigravity/cursor/headless/openclaw/grok, name, status, cwd, tmux, statusStale?, statusReconciled?, unread?) |
 | `sessions.transcript` `{id, since?, limit?}` | chat turns, `offset` for incremental reads |
 | `sessions.message` `{id, text, actor}` | send a message into a session (`actor`: see "The owner" below) |
 | `tmux.capture` `{target, lines?}` / `tmux.send` | peek at / type into a pane |
@@ -47,7 +50,8 @@ Details as built by core (these refine the bullets above; DroverKit models and `
   own machine. `waiting[].kind` is `decision` or `question` (a finished session is idle, never waiting).
 - `native.notifications` `{since?, limit?, wait?}`: `items` oldest first, at most `limit` (default 50, max 200).
   `cursor` is opaque: pass it back as `since` to get only newer items. `wait` (seconds, max 25) holds the request
-  open on the daemon until an item arrives (long poll). Item `kind` is `decision|question|finished|error|mr|launch|manager`
+  open on the daemon until an item arrives (long poll): give such a request a client timeout of at least `wait` + 30 s,
+  or the client cuts its own long poll. Item `kind` is `decision|question|finished|error|resource|mr|launch|manager`
   (unknown values must be tolerated; `resource`, a machine short of memory, disk or CPU, arrives as its own kind) and
   items also carry `category` (the web UI's alert category:
   `needs-you|finished|error|resource|held|mr|launch|manager`, used for per-category sounds) and `test: true` for `notify.test`
@@ -71,6 +75,10 @@ Details as built by core (these refine the bullets above; DroverKit models and `
 - `sessions.answer {id, host?, key, expect?}` (main token): one key on the dialog a session shows; `id` is a session
   id or a tmux window target; pass the `hash` you showed as `expect`. A refusal (`ok:false, refused:true, reason`) is a
   normal answer: show the reason and refresh. Never answer with `sessions.message`: that types into the inbox.
+  Answer with `sessions.answer {id}` (not `tmux.answer {target}`) whenever the item is `reported`, its engine is
+  `claude`, `hermes` or `antigravity` (the daemon resolves those itself: a Hermes gateway prompt, an Antigravity pane
+  verified by its pid), or it has no `tmux` window. Render the daemon's `keys`/`dialog.options` as the buttons, on
+  every client (watch included); a `reply` item is answered with a message, with its whole `dialog.question` shown.
 - `native.summary` waiting items and `native.notifications` dialog items may carry `answer` (`keys`|`reply`), `dialog
   {question, options[{n,label,selected?}]}`, `hash` and `keys` (display order; y/n only where the prompt takes them).
 - `reported: true` on a strip or notification (added 2026-10-25): the dialog is one the session reports itself, not one
@@ -78,6 +86,7 @@ Details as built by core (these refine the bullets above; DroverKit models and `
   with `hash` as `expect` and one of `keys`, but never read the pane first or fall back to `tmux.answer`: the pane does
   not show it the way a Claude dialog does. A Hermes approval numbers its choices as the Hermes TUI does (1 allow once,
   then allow this session, always allow, deny last); Enter allows once, Escape denies.
+- Rows are identified by host and id together (a strip's `key` is `<host>|<id>`): two hosts can hold the same id.
 - `native.board {}` (main token): `{generatedAt, hosts[], strips[{key,id,name,host,engine,lane,status,screen?,tmux?,cwd?,
   since?,headline,tail?,ask?,dialog?,hash?,keys?,answer?,held?,finished?,reported?,kind}], totals, manager{up,host,status,lastNoteAt}}`.
 - `GET /api/stream?topics=a,b`: only those events. `board` and `summary` events carry the two ops' results; `turn` also
@@ -104,7 +113,7 @@ Details as built by core (these refine the bullets above; DroverKit models and `
   `agent` an agent's own `drover_send`; `headless` a headless launch's first prompt; `sdk` a program's own run
   (`claude -p`, the Agent SDK, `codex exec`) that no Drover launch started. `mine` is whether this record counts as
   the human's own after any mark (a mark decides it when `marked` is true, else the via default: `typed`, `queued`,
-  `drover`, `manager` or `headless`); `actor` is who set the mark, when `marked`. `who` picks what to show: `mine`
+  `drover` or `manager`; `headless` is a program's, listed under `programs`); `actor` is who set the mark, when `marked`. `who` picks what to show: `mine`
   (the default — what a person actually typed, into a session, tmux, Drover, or the manager), `manager` (via
   `manager` only), `agents` (via `peer` or `agent`), `programs` (via `headless` or `sdk`), `not-mine` (`!mine`), or
   `all` (no filter). `via` (a value or a list) is still accepted from older clients and filters on the raw field
@@ -126,6 +135,27 @@ Details as built by core (these refine the bullets above; DroverKit models and `
   screen; `hash`, `screen` and every `dialog` the daemon sends are read without a pane docked on the screen's right
   (Claude Code's fullscreen layout: `core/tmux.js` `withoutSidePane`), so a client that reads `text` itself cuts it
   the same way before it looks for a dialog or hashes it.
+
+## Ops and fields added 2026-12-06 (#98)
+- `sessions.message` results may carry `warning`: delivered, but not as meant. Text that starts with `/` sent to a
+  Claude Code session reaches its inbox as a plain user message, not a command. Show the warning (amber, not an error)
+  and, when the session has a `tmux` window, offer to type the same text into the pane (`tmux.send`). They may also
+  carry `queued` (waiting in an offline mailbox), and `resolvedFrom`, `resolvedTo`, `resolvedWhy` when a handoff
+  chain's newer generation got the message.
+- Errors: a "session not found" answer (404) may carry `elsewhere: [{host, route, id, name, engine, status,
+  seenAgoS}]`, where the board last saw a live session of that id or name; `route` is the `host` to resend with. The
+  `error` text names it too, so show the whole error, never cut to a line or 120 characters.
+- `statusStale: true` on a `sessions.list` row (and a board or summary strip once core forwards it): the status could
+  not be checked against the screen (busy, a dialog, or no pane); show it as not current, e.g. "(stale)".
+  `statusReconciled {from, why}`: the daemon corrected the status (a Claude session busy for an hour with an idle
+  screen is listed idle); show `why` where the status is explained.
+- `features.list {fid?, state?, repo?, titlePrefix?, q?, limit?, compact?}` -> `{features[{fid, state, title, repo,
+  notes, links, created, updated}], total, matched}`; `titlePrefix: "needs-owner:"` with `state: "in-progress"` lists
+  the decisions waiting on the owner. `features.get {fid}` (a unique start of one is enough). `features.upsert {fid?,
+  state?, title?, repo?, notes?, appendNotes?, links?, addLinks?, actor}` (a write): `appendNotes` adds a line under
+  the notes and `addLinks` joins the links already there, so neither needs a read first.
+- `resource` alerts (a machine short of memory, disk or CPU) are their own `kind` and `category`: list them in every
+  client's notification settings, on by default, and present them in the foreground like errors.
 
 ## Grok bot read receipts (added 2026-10-27)
 - A Grok bot's `sessions.transcript` (`id` `grok:<name>`) turns carry `id` (their event) and `receipt`: a user turn (a
@@ -155,7 +185,8 @@ Details as built by core (these refine the bullets above; DroverKit models and `
   action that loads it whole, `GET /api/approvals?id=<id>` (main token: `{keepsBots, items:[one request]}`), and
   answer there while its `status` is `pending`. The owner approves only what they saw.
 - Answer with `POST /api/approvals/answer {id, choice: n, via}` and the main token (the widget token gets 403; it is
-  not an op, so `/api/op/...` and ssh rpc cannot answer). `via` names the client: `ios`, `ios-notification`, `watch`,
+  not an op, so `/api/op/...` and ssh rpc cannot answer). Give the request a timeout of at least 75 s: a `post` runs its
+  action (a webhook gets 15 s, a command 30 s) before the daemon answers. `via` names the client: `ios`, `ios-notification`, `watch`,
   `mac`, `menubar`, `web`, `cli`. 200: `{ok:true, result:{id, status:"decided", decision{n,label,at,by,via},
   delivery{ok, via?, queued?, error?}, ...}}`. 409 `{ok:false, error, approval}`: answered already (another screen was
   quicker), withdrawn or expired: show the error and drop the card. 404: no such request on that daemon (requests live
@@ -173,7 +204,9 @@ Details as built by core (these refine the bullets above; DroverKit models and `
   `outcome {ok, at, done?, error?, unknown?}`: `ok: true` posted ("posted to team"), `ok: false` not posted (why, in
   Drover's words), `ok: null, unknown: true` it may have gone out (a timeout, a broken connection, a 202, 302, 303, 408 or 5xx
   answer, a command that ran and failed, or Drover stopped partway). A request read while Drover is still posting it says
-  `{ok: null, running: true}`. Never say "posted" unless `ok` is true. It is never posted twice.
+  `{ok: null, running: true}`. Never say "posted" unless `ok` is true. It is never posted twice. The card's heading for
+  a `post` reads "Asks to post" (`purchase` "Asks to buy", anything else "Asks for your approval"); show `ok: false`'s
+  `error` as an error and `unknown` as a warning that it may have gone out and will not be sent again.
 
 ## The owner (added 2026-10-23)
 - The daemon belongs to one person, its owner: `DROVER_OWNER` on the daemon (default `owner`; `web/core/owner.js`).

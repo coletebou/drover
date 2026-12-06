@@ -33,6 +33,9 @@ final class PromptsStore {
     @ObservationIgnored var debounce: Duration = .milliseconds(350)
     @ObservationIgnored var pageSize = PromptsQuery.pageSize
     @ObservationIgnored private var generation = 0
+    /// Bumped only by reset() (another server or token). The status line does not depend on the query, so a list
+    /// reload must not drop it: appear() reads both at once, and the reload bumps `generation` while the status is read.
+    @ObservationIgnored private var epoch = 0
     @ObservationIgnored private var debounceTask: Task<Void, Never>?
 
     var query: PromptsQuery {
@@ -60,6 +63,8 @@ final class PromptsStore {
         do { result = .success(try await api.prompts(q)) } catch { result = .failure(error) }
         guard gen == generation else { return }
         loading = false
+        // A request cancelled with its screen is no failure and no answer: keep what is shown.
+        if case .failure(let e) = result, HTTPDroverAPI.isCancellation(e) { return }
         loaded = true
         switch result {
         case .success(let page):
@@ -87,7 +92,7 @@ final class PromptsStore {
             records = PromptsMerge.merge(records, page.prompts)
             more = page.more && records.count > before
         } catch {
-            guard gen == generation else { return }
+            guard gen == generation, !HTTPDroverAPI.isCancellation(error) else { return }
             self.error = "Could not read older prompts: \(error.localizedDescription)"
             more = false
         }
@@ -95,8 +100,8 @@ final class PromptsStore {
 
     func refreshStatus() async {
         guard let api = app?.api else { return }
-        let gen = generation
-        if let s = try? await api.promptsStatus(), gen == generation { status = s }
+        let e = epoch
+        if let s = try? await api.promptsStatus(), e == epoch { status = s }
     }
 
     /// Sync now: scan the transcripts and push every sink, then read the list and the status again.
@@ -126,6 +131,7 @@ final class PromptsStore {
     /// Another server or token (AppModel.reconnect): start over.
     func reset() {
         generation &+= 1
+        epoch &+= 1
         debounceTask?.cancel(); debounceTask = nil
         records = []; more = false; loading = false; loadingMore = false; loaded = false
         error = nil; unsupported = false; downHosts = []; status = nil; syncNote = nil

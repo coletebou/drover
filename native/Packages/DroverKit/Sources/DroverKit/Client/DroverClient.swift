@@ -57,9 +57,15 @@ public struct DroverClient: Sendable {
         return try await perform(request, op: op, as: type)
     }
 
-    /// Authorized GET /api/stream request for EventStream. The server pings every 20 s.
-    public func streamRequest() async throws -> URLRequest {
-        var request = try await authorized(baseURL.appending(path: "api/stream"), timeout: 90)
+    /// Authorized GET /api/stream request for EventStream. The server pings every 20 s. `topics` asks for only those
+    /// events (`board`, `summary`, `turn`, `manager`, ...); nil streams every event.
+    public func streamRequest(topics: [String]? = nil) async throws -> URLRequest {
+        var url = baseURL.appending(path: "api/stream")
+        if let topics, !topics.isEmpty, var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            comps.queryItems = [URLQueryItem(name: "topics", value: topics.joined(separator: ","))]
+            if let u = comps.url { url = u }
+        }
+        var request = try await authorized(url, timeout: 90)
         request.httpMethod = "GET"
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
@@ -80,6 +86,12 @@ public struct DroverClient: Sendable {
         return try await call("native.notifications", args, as: NativeNotifications.self)
     }
 
+    /// `native.board` (main token): every live agent as a strip, with what answering it needs.
+    public func board() async throws -> NativeBoard {
+        try requireMain("native.board")
+        return try await call("native.board", as: NativeBoard.self)
+    }
+
     public func hosts() async throws -> [HostEntry] {
         try await call("host.list", as: [HostEntry].self)
     }
@@ -90,11 +102,13 @@ public struct DroverClient: Sendable {
         return try await call("sessions.list", args, as: SessionList.self)
     }
 
-    public func transcript(id: String, host: String? = nil, since: Int? = nil, limit: Int? = nil) async throws -> Transcript {
+    /// `seenBy` (the client's own actor, e.g. `mac`) when a Grok bot's thread is on screen: its replies count as read.
+    public func transcript(id: String, host: String? = nil, since: Int? = nil, limit: Int? = nil, seenBy: String? = nil) async throws -> Transcript {
         var args: [String: JSONValue] = ["id": .string(id)]
         Self.put(&args, host: host)
         if let since { args["since"] = .number(Double(since)) }
         if let limit { args["limit"] = .number(Double(limit)) }
+        if let seenBy, !seenBy.isEmpty { args["seenBy"] = .string(seenBy) }
         return try await call("sessions.transcript", args, as: Transcript.self)
     }
 
@@ -139,6 +153,18 @@ public struct DroverClient: Sendable {
         return try await call("tmux.answer", args, as: PaneSendResult.self)
     }
 
+    /// `sessions.answer`: one key on the dialog a session shows, resolved by session id (a Hermes gateway prompt, an
+    /// Antigravity pane verified by pid, a Claude window). Pass the `hash` you showed as `expect`. A refusal comes back
+    /// as `ok: false, refused: true` with a reason: show it and read the session again. Never answer with
+    /// `sendMessage`: that types into the inbox.
+    public func answer(id: String, key: String, expect: String? = nil, host: String? = nil) async throws -> AnswerResult {
+        try requireMain("sessions.answer")
+        var args: [String: JSONValue] = ["id": .string(id), "key": .string(key), "actor": .string(actor)]
+        Self.put(&args, host: host)
+        if let expect, !expect.isEmpty { args["expect"] = .string(expect) }
+        return try await call("sessions.answer", args, as: AnswerResult.self)
+    }
+
     public func fleetSummary() async throws -> JSONValue {
         try await call("fleet.summary", as: JSONValue.self)
     }
@@ -180,6 +206,66 @@ public struct DroverClient: Sendable {
         return try await call("prompts.sync", args, timeout: 150, as: PromptsSyncResult.self)
     }
 
+    // MARK: features (the truth file's features)
+
+    /// `features.list`: features that match, newest update first, without the rest of the state.
+    public func features(_ query: FeatureQuery = FeatureQuery(), host: String? = nil) async throws -> FeatureList {
+        try requireMain("features.list")
+        var args = query.arguments
+        Self.put(&args, host: host)
+        return try await call("features.list", args, as: FeatureList.self)
+    }
+
+    /// `features.get`: one feature by fid or a unique start of one.
+    public func feature(fid: String, host: String? = nil) async throws -> Feature {
+        try requireMain("features.get")
+        var args: [String: JSONValue] = ["fid": .string(fid)]
+        Self.put(&args, host: host)
+        return try await call("features.get", args, as: Feature.self)
+    }
+
+    /// `features.upsert` (a write): create (no fid) or update; `appendNotes` and `addLinks` need no read first.
+    public func upsertFeature(_ change: FeatureUpsert, host: String? = nil) async throws -> Feature {
+        try requireMain("features.upsert")
+        var args = change.arguments(actor: actor)
+        Self.put(&args, host: host)
+        return try await call("features.upsert", args, as: Feature.self)
+    }
+
+    // MARK: Grok bot approvals (off the op table: main token, /api/approvals)
+
+    /// How long an approval answer may take: a `post` runs its action (a webhook gets 15 s, a command 30 s) before the
+    /// daemon answers, so the request outlives the default op timeout.
+    public static let approvalAnswerTimeout: TimeInterval = 75
+
+    /// `GET /api/approvals?id=` (or by status): the whole request(s), with `outcome` once decided.
+    public func approvals(id: String? = nil, status: String? = nil) async throws -> ApprovalList {
+        try requireMain("approvals")
+        var url = baseURL.appending(path: "api/approvals")
+        var items: [URLQueryItem] = []
+        if let id, !id.isEmpty { items.append(URLQueryItem(name: "id", value: id)) }
+        if let status, !status.isEmpty { items.append(URLQueryItem(name: "status", value: status)) }
+        if !items.isEmpty, var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            comps.queryItems = items
+            if let u = comps.url { url = u }
+        }
+        var request = try await authorized(url, timeout: 30)
+        request.httpMethod = "GET"
+        return try await perform(request, op: "approvals", as: ApprovalList.self)
+    }
+
+    /// `POST /api/approvals/answer {id, choice, via}`. 409 (answered elsewhere, withdrawn or expired), 404 and 400
+    /// throw `.server` with the daemon's words. A `post`'s answer carries `outcome`: say "posted" only when it is ok.
+    public func answerApproval(id: String, choice: Int, via: String) async throws -> ApprovalAnswerResult {
+        try requireMain("approvals.answer")
+        var request = try await authorized(baseURL.appending(path: "api/approvals/answer"), timeout: Self.approvalAnswerTimeout)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: JSONValue] = ["id": .string(id), "choice": .number(Double(choice)), "via": .string(via)]
+        request.httpBody = try? JSONEncoder().encode(body)
+        return try await perform(request, op: "approvals.answer", as: ApprovalAnswerResult.self)
+    }
+
     /// The prompts ops need the main token; refuse here rather than send the widget token for them.
     private func requireMain(_ op: String) throws {
         guard scope == .main else { throw DroverError.forbidden("\(op) needs the main token") }
@@ -219,6 +305,15 @@ public struct DroverClient: Sendable {
     private struct ErrorProbe: Decodable {
         var ok: Bool?
         var error: String?
+        var elsewhere: [ElsewhereSession]?
+
+        private enum CodingKeys: String, CodingKey { case ok, error, elsewhere }
+        init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            ok = try? c.decodeIfPresent(Bool.self, forKey: .ok)
+            error = try? c.decodeIfPresent(String.self, forKey: .error)
+            elsewhere = try? c.decodeIfPresent([ElsewhereSession].self, forKey: .elsewhere)
+        }
     }
 
     private func perform<T: Decodable & Sendable>(_ request: URLRequest, op: String, as type: T.Type) async throws -> T {
@@ -239,10 +334,10 @@ public struct DroverClient: Sendable {
         case 200..<300: break
         case 401: throw DroverError.unauthorized
         case 403: throw DroverError.forbidden(probe?.error)
-        default: throw DroverError.server(status: status, message: probe?.error)
+        default: throw DroverError.server(status: status, message: probe?.error, elsewhere: probe?.elsewhere)
         }
         if let probe, probe.ok == false {
-            throw DroverError.server(status: status, message: probe.error)
+            throw DroverError.server(status: status, message: probe.error, elsewhere: probe.elsewhere)
         }
         do {
             let envelope = try JSONDecoder().decode(OpEnvelope<T>.self, from: data)

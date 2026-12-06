@@ -50,8 +50,11 @@ struct ScreenView: View {
                 do {
                     let c = try await service.capture(target: target, host: session.host, lines: 200)
                     if c != capture { capture = c }
-                    // The daemon's classification, the dialog read the way it reads it (same hash for a press).
-                    model.note(reading: ScreenDialog.read(capture: c), for: session)
+                    // The daemon's classification, the dialog read the way it reads it (same hash for a press). Not for a
+                    // dialog the session reports itself: the pane shows none, and a reading of it would wipe the card.
+                    // (The board's current strip: this task started with the session as it was then.)
+                    let current = model.session(forKey: session.key) ?? session
+                    if !current.reported { model.note(reading: ScreenDialog.read(capture: c), for: current) }
                     errorText = nil
                     PerfLog.log("screen capture", since: t0, "\(c.text.utf8.count / 1024) KB")
                 } catch is CancellationError {

@@ -1,0 +1,11 @@
+: ping
+
+event: board
+data: {"generatedAt":"2026-12-06T10:00:00.000Z","hosts":[{"name":"local","up":true,"waiting":0,"working":1,"idle":0}],"strips":[{"key":"local|00000000-demo-4000-8000-000000000031","id":"00000000-demo-4000-8000-000000000031","name":"demo-cursor","host":"local","engine":"cursor","lane":"work","status":"busy","kind":"session","headline":"Editing the demo parser"}],"totals":{"waiting":0,"working":1,"idle":0,"hosts":1},"manager":{"up":false,"host":null,"lastNoteAt":null}}
+
+event: summary
+data: {"generatedAt":"2026-12-06T10:00:00.000Z","hosts":[{"name":"local","up":true,"waiting":0,"working":1,"idle":0}],"waiting":[],"working":[{"id":"00000000-demo-4000-8000-000000000031","name":"demo-cursor","host":"local","engine":"cursor","headline":"Editing the demo parser"}],"totals":{"waiting":0,"working":1,"idle":0,"hosts":1},"manager":{"up":false,"lastNoteAt":null},"owner":"owner"}
+
+event: manager
+data: {"phase":"delta","text":"Two sessions wait","turnId":"t-demo-01","inReplyTo":"u-demo-01"}
+

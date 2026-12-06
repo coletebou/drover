@@ -41,7 +41,14 @@ struct NotificationPlan: Sendable, Hashable {
     static let maxBodyLength = 300
     /// The contract's most; a notification has room for four buttons.
     static let maxApprovalActions = 4
-    static let soundKinds: Set<String> = ["decision", "question", "error"]
+    /// Alerts that make a sound: those that need the owner now, an error, or a machine short of memory, disk or CPU.
+    static let soundKinds: Set<String> = ["decision", "question", "error", "resource"]
+    /// Alerts shown as a banner (with sound) even while the app is in the foreground; every other kind only lands in
+    /// the list. A resource alert is time-critical like a decision: a full disk does not wait for the owner to look.
+    static let bannerKinds: Set<String> = ["decision", "question", "resource"]
+
+    /// Whether the app presents an alert of `kind` as a banner while it is in the foreground.
+    static func presentsBanner(kind: String?) -> Bool { kind.map(bannerKinds.contains) ?? false }
 
     var notifications: [PlannedNotification]
     /// Cursor to store after posting (the old one when the response carried none).

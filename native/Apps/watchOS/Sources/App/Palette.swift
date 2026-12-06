@@ -32,6 +32,7 @@ extension WaitingKind {
         case .decision: return "Decision"
         case .question: return "Question"
         case .finished: return "Finished"
+        case .resource: return "Resource alert"
         case .other: return "Waiting"
         }
     }
@@ -41,6 +42,7 @@ extension WaitingKind {
         case .decision: return "arrow.triangle.branch"
         case .question: return "questionmark.bubble"
         case .finished: return "checkmark.circle"
+        case .resource: return "exclamationmark.triangle"
         case .other: return "hourglass"
         }
     }

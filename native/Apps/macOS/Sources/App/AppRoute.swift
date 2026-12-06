@@ -24,7 +24,10 @@ enum AppRoute: Equatable, Sendable {
         let query = Dictionary(
             (URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []).compactMap { q in q.value.map { (q.name, $0) } },
             uniquingKeysWith: { a, _ in a })
-        let first = url.pathComponents.dropFirst().first?.removingPercentEncoding
+        // Split the still-encoded path, then decode: `pathComponents` decodes first, so an id with an encoded slash
+        // (`a%2Fb`, which widget links send for any id) would be cut at it.
+        let encodedPath = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath ?? ""
+        let first = encodedPath.split(separator: "/", omittingEmptySubsequences: true).first.flatMap { String($0).removingPercentEncoding }
         switch url.host()?.lowercased() {
         case "session":
             guard let id = first, !id.isEmpty else { return nil }

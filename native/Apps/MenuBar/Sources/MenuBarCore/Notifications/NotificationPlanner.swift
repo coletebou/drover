@@ -98,7 +98,7 @@ enum NotificationPlanner {
         if let mutedUntil, mutedUntil > now { return [] }
 
         let fresh = items.filter { item in
-            (item.isNeedsYou || item.kind == "finished" || item.kind == "error")
+            (item.isNeedsYou || item.kind == "finished" || item.kind == "error" || item.isResource)
                 && !alreadyPosted.contains(item.id)
         }
         guard !fresh.isEmpty else { return [] }

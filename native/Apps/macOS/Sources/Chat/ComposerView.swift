@@ -14,6 +14,8 @@ struct ComposerView: View {
         var kind: Kind
         var text: String
         var offersForce = false
+        /// Offer "Send to pane": type this text into the session's pane (a daemon warning said the inbox cannot run it).
+        var paneText: String? = nil
     }
 
     @State private var text = ""
@@ -215,6 +217,10 @@ struct ComposerView: View {
             if n.offersForce {
                 Button("Send anyway") { send(force: true) }.controlSize(.small)
             }
+            if let paneText = n.paneText {
+                Button("Send to pane") { sendToPane(paneText) }.controlSize(.small)
+                    .help("Type the same text into the session's tmux pane")
+            }
             Button { notice = nil } label: { Image(systemName: "xmark") }
                 .buttonStyle(.plain).foregroundStyle(fg).help("Dismiss")
         }
@@ -271,6 +277,31 @@ struct ComposerView: View {
                     sent(submittedRevision, submittedIDs)
                     if r.queuedBehindTurn { notice = Notice(kind: .info, text: "Queued behind the current turn") }
                     if let reply = r.reply, !reply.isEmpty { notice = Notice(kind: .info, text: reply) }
+                    // Delivered, but the daemon says it may not do what was meant (a slash command is plain text in the inbox).
+                    if let w = ComposerLogic.warningNotice(r.warning, body: body, hasPane: session.tmuxTarget != nil) {
+                        notice = Notice(kind: .warning, text: w.text, paneText: w.paneText)
+                    }
+                }
+            } catch {
+                notice = Notice(kind: .error, text: error.localizedDescription)
+            }
+        }
+    }
+
+    /// "Send to pane" on a warning: the same text, typed into the pane (the dialog guard still applies).
+    private func sendToPane(_ paneText: String) {
+        guard let pane = session.tmuxTarget, !sending else { return }
+        let service = model.service, session = session
+        sending = true
+        notice = nil
+        Task {
+            defer { sending = false; model.scheduleRefresh() }
+            do {
+                let r = try await service.sendToPane(target: pane, host: session.host, text: paneText, enter: true, force: false)
+                if r.refused {
+                    notice = Notice(kind: .warning, text: "A dialog is on screen. Answer it with its buttons, then send again.")
+                } else {
+                    notice = Notice(kind: .info, text: "Sent to the pane")
                 }
             } catch {
                 notice = Notice(kind: .error, text: error.localizedDescription)

@@ -83,12 +83,19 @@ struct ChatTurnRow: View {
     var body: some View {
         switch turn.role {
         case "user":
-            ChatBubble(speaker: "You", text: text, time: time, alignsTrailing: true, tools: [], fill: Theme.surfaceRaised)
+            ChatBubble(speaker: "You", text: text, time: time, alignsTrailing: true, tools: [], fill: Theme.surfaceRaised,
+                       pill: ChatMerge.pill(for: turn))
         case "assistant":
-            ChatBubble(speaker: "Assistant", text: text, time: time, alignsTrailing: false, tools: turn.toolNames,
-                       fill: Theme.surface)
+            if text.isEmpty {
+                // A turn that only ran tools: one row listing them, not an empty bubble.
+                ChatToolRow(text: turn.toolLines.joined(separator: "\n"), tools: turn.toolNames, time: time)
+            } else {
+                ChatBubble(speaker: "Assistant", text: text, time: time, alignsTrailing: false, tools: turn.toolNames,
+                           fill: Theme.surface, pill: ChatMerge.pill(for: turn))
+            }
         case "tool_result", "tool":
-            ChatToolRow(text: text, tools: turn.toolNames, time: time)
+            ChatToolRow(text: turn.resultText.isEmpty ? turn.toolLines.joined(separator: "\n") : turn.resultText,
+                        tools: turn.toolNames, time: time)
         case "thinking":
             Text("Thinking")
                 .font(.caption).italic().foregroundStyle(Theme.textSecondary)
@@ -111,6 +118,8 @@ struct ChatBubble: View {
     let alignsTrailing: Bool
     let tools: [String]
     let fill: Color
+    /// A small label for a turn that reached the session another way ("Sent mid-turn"), or nil.
+    var pill: String? = nil
     @ScaledMetric(relativeTo: .body) private var pad: CGFloat = 12
 
     static func rendered(_ s: String) -> AttributedString {
@@ -124,6 +133,9 @@ struct ChatBubble: View {
                 Text(tools.joined(separator: ", "))
                     .font(Theme.mono(.caption2)).foregroundStyle(Theme.textSecondary)
             }
+            if let pill {
+                Text(pill).font(.caption2.weight(.semibold)).foregroundStyle(Theme.waiting)
+            }
             Text(Self.rendered(text))
                 .font(.body).foregroundStyle(Theme.textPrimary)
                 .textSelection(.enabled)
@@ -136,7 +148,7 @@ struct ChatBubble: View {
         }
         .frame(maxWidth: .infinity, alignment: alignsTrailing ? .trailing : .leading)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(speaker)\(time.map { ", \($0)" } ?? ""): \(text)\(tools.isEmpty ? "" : ". Tools: \(tools.joined(separator: ", "))")")
+        .accessibilityLabel("\(speaker)\(time.map { ", \($0)" } ?? "")\(pill.map { ", \($0.lowercased())" } ?? ""): \(text)\(tools.isEmpty ? "" : ". Tools: \(tools.joined(separator: ", "))")")
     }
 }
 

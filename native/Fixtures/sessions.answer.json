@@ -1,0 +1,6 @@
+{
+  "ok": true,
+  "ms": 310,
+  "cache": null,
+  "result": { "ok": true, "key": "1", "screen": { "state": "dialog" }, "hash": "h-demo-claude-01", "dialog": { "question": "Do you want to proceed?", "options": [{ "n": 1, "label": "Yes", "selected": true }, { "n": 2, "label": "Yes, and do not ask again" }, { "n": 3, "label": "No" }] }, "target": "demo:@1" }
+}

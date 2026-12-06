@@ -198,3 +198,102 @@ import Testing
         #expect(MockURLProtocol.lastRequest(in: s)?.timeout == 55)
     }
 }
+
+/// Client calls for the contract additions (macOS only: URLProtocol mocking).
+@Suite struct ClientContractUpdateTests {
+    private func make(scope: TokenScope = .main, overrides: [String: String] = [:]) -> (DroverClient, URLSession) {
+        let s = MockServer.session(overrides: overrides)
+        return (MockServer.client(scope: scope, session: s), s)
+    }
+
+    @Test func sessionsAnswerSendsIdKeyExpectHostActor() async throws {
+        let (c, s) = make()
+        let r = try await c.answer(id: "00000000-demo-4000-8000-000000000021", key: "1", expect: "h-demo-hermes-01", host: "demo-box")
+        #expect(r.ok)
+        let req = try #require(MockURLProtocol.lastRequest(in: s))
+        #expect(req.url.path == "/api/op/sessions.answer")
+        #expect(req.bodyJSON == ["id": "00000000-demo-4000-8000-000000000021", "key": "1", "expect": "h-demo-hermes-01", "host": "demo-box", "actor": "owner"])
+        _ = try await c.answer(id: "x", key: "2")
+        #expect(MockURLProtocol.lastRequest(in: s)?.bodyJSON == ["id": "x", "key": "2", "actor": "owner"])
+    }
+
+    @Test func sessionsAnswerRefusalIsAResult() async throws {
+        let (c, _) = make(overrides: ["sessions.answer": try #require(Fixtures.all["sessions.answer.refused.json"])])
+        let r = try await c.answer(id: "x", key: "1", expect: "old")
+        #expect(r.wasRefused && r.reason != nil)
+    }
+
+    @Test func widgetScopeNeverSendsMainOps() async throws {
+        let (c, s) = make(scope: .widget)
+        await #expect(throws: DroverError.self) { _ = try await c.answer(id: "x", key: "1") }
+        await #expect(throws: DroverError.self) { _ = try await c.board() }
+        await #expect(throws: DroverError.self) { _ = try await c.answerApproval(id: "a", choice: 1, via: "ios") }
+        await #expect(throws: DroverError.self) { _ = try await c.features() }
+        #expect(MockURLProtocol.lastRequest(in: s) == nil)
+    }
+
+    @Test func boardAndFeatures() async throws {
+        let (c, s) = make()
+        let b = try await c.board()
+        #expect(b.strips.contains { $0.isReported })
+        let l = try await c.features(.needsOwner)
+        #expect(l.features.first?.needsOwner == true)
+        #expect(MockURLProtocol.lastRequest(in: s)?.bodyJSON == ["state": "in-progress", "titlePrefix": "needs-owner:"])
+        let f = try await c.upsertFeature(FeatureUpsert(fid: "f-demo-0002", appendNotes: "Picked A", addLinks: ["#13"]))
+        #expect(f.fid == "f-demo-0002")
+        #expect(MockURLProtocol.lastRequest(in: s)?.bodyJSON == ["fid": "f-demo-0002", "appendNotes": "Picked A", "addLinks": ["#13"], "actor": "owner"])
+        _ = try await c.feature(fid: "f-demo")
+        #expect(MockURLProtocol.lastRequest(in: s)?.url.path == "/api/op/features.get")
+    }
+
+    @Test func approvalAnswerPathBodyAndOutcome() async throws {
+        let (c, s) = make()
+        let r = try await c.answerApproval(id: "ap_0000000000p1", choice: 1, via: "ios")
+        #expect(r.request.outcome?.state == .done)
+        let req = try #require(MockURLProtocol.lastRequest(in: s))
+        #expect(req.method == "POST")
+        #expect(req.url.path == "/api/approvals/answer")
+        #expect(req.bodyJSON == ["id": "ap_0000000000p1", "choice": 1, "via": "ios"])
+        #expect(DroverClient.approvalAnswerTimeout >= 75)
+        let list = try await c.approvals(id: "ap_0000000000p4")
+        #expect(list.items.first?.outcome?.state == .running)
+        let get = try #require(MockURLProtocol.lastRequest(in: s))
+        #expect(get.method == "GET" && get.url.path == "/api/approvals" && get.url.query == "id=ap_0000000000p4")
+    }
+
+    @Test func approvalAnsweredElsewhereIsAServerError() async throws {
+        let (c, _) = make(overrides: ["approvals.answer": #"{"ok":false,"error":"answered already"}"#, "approvals.answer#status": "409"])
+        await #expect(throws: DroverError.server(status: 409, message: "answered already")) {
+            _ = try await c.answerApproval(id: "a", choice: 1, via: "mac")
+        }
+    }
+
+    @Test func notFoundCarriesElsewhere() async throws {
+        let body = try #require(Fixtures.all["error.elsewhere.json"])
+        let (c, _) = make(overrides: ["sessions.message": body, "sessions.message#status": "404"])
+        do {
+            _ = try await c.sendMessage(id: "demo-build", text: "hi")
+            Issue.record("expected an error")
+        } catch let e as DroverError {
+            #expect(e.elsewhere.first?.route == "demo-box")
+            #expect(e.errorDescription?.contains("resend with host \"demo-box\"") == true, "the hint is not cut")
+        }
+    }
+
+    @Test func messageWarningAndSeenBy() async throws {
+        let (c, s) = make(overrides: ["sessions.message": try #require(Fixtures.all["sessions.message.warning.json"])])
+        let m = try await c.sendMessage(id: "x", text: "/compact")
+        #expect(m.warning != nil)
+        _ = try await c.transcript(id: "grok:demo-alpha", seenBy: "mac")
+        #expect(MockURLProtocol.lastRequest(in: s)?.bodyJSON == ["id": "grok:demo-alpha", "seenBy": "mac"])
+    }
+
+    @Test func streamTopics() async throws {
+        let (c, _) = make()
+        let all = try await c.streamRequest()
+        #expect(all.url?.query == nil)
+        let some = try await c.streamRequest(topics: ["board", "summary"])
+        #expect(some.url?.path == "/api/stream")
+        #expect(some.url?.query == "topics=board,summary")
+    }
+}

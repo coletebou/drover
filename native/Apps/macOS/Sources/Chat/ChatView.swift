@@ -83,7 +83,10 @@ struct ChatView: View {
         guard session.tmuxTarget != nil else { return }
         while !Task.isCancelled {
             let current = model.session(forKey: session.key) ?? session
-            if model.isMainWindowVisible, current.lane == .waiting || model.showsAnswerCard(current), model.answering[current.key] == nil {
+            // A dialog the session reports itself (a Hermes approval) is not on the pane: reading the pane would find none and
+            // wipe the card every 2 s. The board carries it.
+            if model.isMainWindowVisible, !current.reported, current.lane == .waiting || model.showsAnswerCard(current),
+               model.answering[current.key] == nil {
                 await model.readScreen(current)
             }
             try? await Task.sleep(for: .seconds(2))
@@ -97,10 +100,17 @@ struct ChatView: View {
         return chat.isLoading || !chat.loaded ? "Loading" : "No messages yet"
     }
 
+    /// What a session that asked a question shows: the whole question (a long one is never cut at a line), then Reply.
     private var replyHint: some View {
-        HStack(spacing: 8) {
+        HStack(alignment: .top, spacing: 8) {
             Image(systemName: "questionmark.bubble").foregroundStyle(Theme.amber).accessibilityHidden(true)
-            Text("\(session.name) asked a question. Reply below.").font(.callout).foregroundStyle(Theme.ink2)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("\(session.name) asked a question. Reply below.").font(.callout).foregroundStyle(Theme.ink2)
+                if let question = BoardFormat.replyQuestion(session) {
+                    Text(question).font(.callout).foregroundStyle(Theme.ink)
+                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                }
+            }
             Spacer()
             Button("Reply") { model.focusComposer() }.controlSize(.small)
         }

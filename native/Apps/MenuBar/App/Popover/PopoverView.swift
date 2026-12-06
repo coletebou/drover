@@ -188,13 +188,18 @@ struct PopoverView: View {
             if let notice = store.approvalNotice {
                 ApprovalNoticeLine(notice: notice) { store.dismissApprovalNotice() }
             }
+            // The daemon's warning on a message whose row has left the list (a reply moves the session on).
+            if let warning = store.detachedMessageWarning() {
+                ApprovalNoticeLine(notice: ApprovalNotice(text: warning, isError: true, at: Date())) { store.dismissMessageWarning() }
+            }
 
             if waitingItems.isEmpty {
                 Text("Nothing is waiting on you.")
                     .font(.callout)
                     .foregroundStyle(Theme.secondaryText)
             } else {
-                ForEach(Array(waitingItems.enumerated()), id: \.element.id) { index, item in
+                // By host and id: two machines can run a session with the same id.
+                ForEach(Array(waitingItems.enumerated()), id: \.element.answerKey) { index, item in
                     if index > 0 { Divider().overlay(Theme.separator) }
                     WaitingRow(item: item, store: store, actions: actions)
                 }
@@ -211,12 +216,12 @@ struct PopoverView: View {
         let count = max(0, (store.summary?.totals.working ?? all.count) - (all.count - items.count))
         return DisclosureGroup(isExpanded: $showWorking) {
             VStack(alignment: .leading, spacing: 2) {
-                ForEach(items.prefix(8)) { item in
+                ForEach(Array(items.prefix(8)), id: \.key) { item in
                     Button { actions.openWorking(item) } label: {
                         VStack(alignment: .leading, spacing: 1) {
                             HStack(spacing: 6) {
                                 Text(item.name).foregroundStyle(Theme.text)
-                                Text(item.host).font(Theme.mono).foregroundStyle(Theme.secondaryText)
+                                Text("\(item.host) \u{00B7} \(item.engineLabel)").font(Theme.mono).foregroundStyle(Theme.secondaryText)
                             }
                             Text(item.headline)
                                 .font(.caption)

@@ -17,7 +17,8 @@ LOGIC_FILES=(
 extra=(); for lst in "$here"/logic-files.d/*.txt; do [ -f "$lst" ] || continue
   while IFS= read -r l; do case "$l" in ''|'#'*) ;; *) extra+=("$l") ;; esac; done < "$lst"; done
 files=(); for f in "${LOGIC_FILES[@]}" ${extra[@]+"${extra[@]}"}; do files+=("$src/$f"); done
-SDK=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk
+# CI sets DROVER_MACOS_SDK to the selected Xcode's SDK so the SDK matches the compiler.
+SDK="${DROVER_MACOS_SDK:-/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk}"
 kit=(); while IFS= read -r f; do kit+=("$f"); done < <(find "$here/../../../Packages/DroverKit/Sources/DroverKit" -name '*.swift')
 env -u DEVELOPER_DIR swiftc -parse-as-library -swift-version 6 -module-name DroverKit -sdk "$SDK" -target arm64-apple-macos14.0 \
   -emit-module -emit-module-path "$out/DroverKit.swiftmodule" -emit-library -static -o "$out/libDroverKit.a" "${kit[@]}"

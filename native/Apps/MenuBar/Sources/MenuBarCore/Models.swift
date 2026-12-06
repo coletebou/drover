@@ -18,8 +18,24 @@ struct AnyResult: Decodable, Sendable {
     init() {}
 }
 
+/// `sessions.message` result: only the `warning` matters to the menu bar. Plain text, never markup; blank reads as none.
+struct MessageResult: Decodable, Sendable, Equatable {
+    var warning: String?
+
+    private enum CodingKeys: String, CodingKey { case warning }
+
+    init(warning: String? = nil) { self.warning = warning }
+
+    init(from decoder: Decoder) throws {
+        let c = try? decoder.container(keyedBy: CodingKeys.self)
+        let w = (try? c?.decodeIfPresent(String.self, forKey: .warning))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        warning = (w?.isEmpty == false) ? w : nil
+    }
+}
+
 enum WaitingKind: String, Codable, Sendable {
-    case decision, question, finished, unknown
+    /// `resource`: a machine short of memory, disk or CPU (CONTRACT.md: its own kind and category).
+    case decision, question, finished, resource, unknown
 
     init(from decoder: Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
@@ -98,6 +114,27 @@ enum AnswerMode: String, Codable, Sendable {
     }
 }
 
+/// The human name of an agent engine (`engine` on the wire is the daemon's lowercase id): "Claude", "OpenClaw",
+/// "Antigravity". An engine this app does not know is its id, capitalized.
+enum EngineLabel {
+    static func human(_ engine: String?) -> String {
+        let e = (engine ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        switch e.lowercased() {
+        case "": return "Agent"
+        case "claude": return "Claude"
+        case "codex": return "Codex"
+        case "hermes": return "Hermes"
+        case "antigravity": return "Antigravity"
+        case "cursor": return "Cursor"
+        case "grok": return "Grok"
+        case "openclaw": return "OpenClaw"
+        case "headless": return "Headless"
+        case "shell": return "Shell"
+        default: return e.prefix(1).uppercased() + e.dropFirst()
+        }
+    }
+}
+
 /// Decodes `T` or nothing, so one bad array element does not fail its container.
 struct Lossy<T: Decodable & Sendable>: Decodable, Sendable {
     let value: T?
@@ -125,8 +162,19 @@ struct WaitingItem: Codable, Sendable, Hashable, Identifiable {
     var approval: ApprovalInfo? = nil
     /// How many more requests from the same bot wait behind this one.
     var moreApprovals: Int? = nil
+    /// The dialog is one the session reports itself (a Hermes approval or question its gateway holds), not one drawn in
+    /// its pane. Answered the same way: `sessions.answer` with `hash` as `expect`.
+    var reported: Bool? = nil
 
     var sinceDate: Date? { since.flatMap(ISODate.parse) }
+    /// "Claude", "Hermes": the engine as a person reads it.
+    var engineLabel: String { EngineLabel.human(engine) }
+    /// What the row asks, in full: the dialog's own question when the daemon sent one (the headline is at most 140
+    /// characters), else the headline.
+    var displayQuestion: String {
+        let q = dialog?.question?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return q.isEmpty ? headline : q
+    }
     /// The bot's name, for "Asked by Alpha, a Grok bot".
     var botName: String? { ApprovalFormat.botName(bot: approval?.bot, fallback: name) }
 }
@@ -148,6 +196,7 @@ extension WaitingItem {
         answer = try? c.decodeIfPresent(AnswerMode.self, forKey: .answer)
         approval = try? c.decodeIfPresent(ApprovalInfo.self, forKey: .approval)
         moreApprovals = try? c.decodeIfPresent(Int.self, forKey: .moreApprovals)
+        reported = try? c.decodeIfPresent(Bool.self, forKey: .reported)
     }
 }
 
@@ -157,6 +206,13 @@ struct WorkingItem: Codable, Sendable, Hashable, Identifiable {
     var host: String
     var engine: String
     var headline: String
+
+    var engineLabel: String { EngineLabel.human(engine) }
+}
+
+extension WorkingItem {
+    /// Stable across summaries and distinct across hosts: the same session id can run on two machines.
+    var key: String { "\(host)\u{0}\(id)" }
 }
 
 struct SummaryTotals: Codable, Sendable, Hashable {
@@ -198,13 +254,13 @@ struct Summary: Codable, Sendable, Hashable {
 struct NotificationItem: Codable, Sendable, Hashable, Identifiable {
     var id: String
     var at: String
-    /// `decision|question|finished|error|mr|launch|manager`; kept as a string so new kinds decode.
+    /// `decision|question|finished|error|mr|launch|manager|resource`; kept as a string so new kinds decode.
     var kind: String
     var title: String
     var body: String?
     var sessionId: String?
     var host: String?
-    /// The web UI's alert category (`needs-you|finished|error|held|mr|launch|manager`).
+    /// The web UI's alert category (`needs-you|finished|error|resource|held|mr|launch|manager`).
     var category: String?
     /// True for `notify.test` alerts.
     var test: Bool?
@@ -217,9 +273,13 @@ struct NotificationItem: Codable, Sendable, Hashable, Identifiable {
     var target: String? = nil
     /// A Grok bot's approval request, answered by its id (as on waiting items).
     var approval: ApprovalInfo? = nil
+    /// The dialog is one the session reports itself (as on waiting items).
+    var reported: Bool? = nil
 
     var isNeedsYou: Bool { category == "needs-you" || kind == "decision" || kind == "question" }
     var isHeld: Bool { category == "held" }
+    /// A machine short of memory, disk or CPU (`resource`: no session, nothing to answer).
+    var isResource: Bool { category == "resource" || kind == "resource" }
     /// The `id` for `sessions.answer`: the session, else the window.
     var answerID: String? { sessionId ?? target }
 }
@@ -242,6 +302,7 @@ extension NotificationItem {
         answer = try? c.decodeIfPresent(AnswerMode.self, forKey: .answer)
         target = try? c.decodeIfPresent(String.self, forKey: .target)
         approval = try? c.decodeIfPresent(ApprovalInfo.self, forKey: .approval)
+        reported = try? c.decodeIfPresent(Bool.self, forKey: .reported)
     }
 }
 

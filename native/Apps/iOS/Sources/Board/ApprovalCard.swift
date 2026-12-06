@@ -164,8 +164,8 @@ struct ApprovalNoticeView: View {
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: notice.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                .foregroundStyle(notice.isError ? Theme.error : Theme.idle)
+            Image(systemName: notice.isError || notice.isWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                .foregroundStyle(notice.isError ? Theme.error : notice.isWarning ? Theme.waiting : Theme.idle)
                 .accessibilityHidden(true)
             Text(notice.text).font(.footnote).foregroundStyle(Theme.textPrimary)
                 .fixedSize(horizontal: false, vertical: true)

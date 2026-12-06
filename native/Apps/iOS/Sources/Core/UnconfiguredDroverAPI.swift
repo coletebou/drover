@@ -11,6 +11,9 @@ struct UnconfiguredDroverAPI: DroverAPI {
     func message(_ ref: SessionRef, text: String) async throws -> MessageResult { throw DroverError.notConfigured }
     func capture(host: String?, target: String, lines: Int) async throws -> ScreenCapture { throw DroverError.notConfigured }
     func sendKeys(host: String?, target: String, keys: [PaneKey]) async throws -> PaneSendResult { throw DroverError.notConfigured }
+    func answer(id: String, host: String?, key: String, expect: String?) async throws -> SessionAnswerResult {
+        throw DroverError.notConfigured
+    }
     func sendToPane(host: String?, target: String, text: String, enter: Bool) async throws -> PaneSendResult {
         throw DroverError.notConfigured
     }

@@ -76,6 +76,7 @@ final class AppModel {
         phase = .idle
         pendingDeepLink = nil
         path = []
+        settledApprovals = [:]
     }
 
     /// Pick up a summary.json written by the background download while this model was alive.
@@ -149,14 +150,28 @@ final class AppModel {
         return try await client.lastReply(id: item.id, host: item.host, token: token)
     }
 
-    /// Send a reply into the session (main token), then refresh so the item leaves the list.
-    func send(_ text: String, to item: WaitingItem) async throws {
+    /// Send a reply into the session (main token), then refresh so the item leaves the list. Returns the daemon's
+    /// `warning` about how the message was delivered (a slash command typed into the inbox), nil when there is none.
+    @discardableResult
+    func send(_ text: String, to item: WaitingItem) async throws -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        if offline { return }
+        guard !trimmed.isEmpty else { return nil }
+        if offline { return nil }
         let (client, token) = try mainClient()
-        try await client.sendMessage(id: item.id, host: item.host, text: trimmed, token: token)
+        let warning = try await client.sendMessage(id: item.id, host: item.host, text: trimmed, token: token)
         await refresh()
+        return warning
+    }
+
+    /// Press one key on the dialog `item` shows (`sessions.answer`, main token), for the screen it was read from
+    /// (`hash` as `expect`). Then refresh: an answered session leaves the list, a refused one brings the new screen
+    /// and its new hash.
+    func answer(_ item: WaitingItem, key: String) async throws -> SessionAnswerResult {
+        if offline { return .answered(key: key) }
+        let (client, token) = try mainClient()
+        let result = try await client.answer(id: item.id, host: item.host, key: key, expect: item.hash, token: token)
+        await refresh()
+        return result
     }
 
     /// Answer a Grok bot's approval request with option `choice` (main token, via watch), then refresh: the item

@@ -9,6 +9,7 @@ let suites: [(String, [TestCase])] = [
     ("sync", syncTests),
     ("background", backgroundTests),
     ("approvals", approvalTests),
+    ("reported", reportedTests),
     ("live", approvalLiveTests),
 ]
 

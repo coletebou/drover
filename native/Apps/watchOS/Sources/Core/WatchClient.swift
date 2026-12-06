@@ -11,6 +11,10 @@ enum WatchClientError: Error, Equatable, Sendable {
     /// The server or token changed while the request was in flight; the response was dropped.
     case superseded
 
+    /// The longest daemon or transport text shown. Generous on purpose: an error can end in a hint such as
+    /// `resend with host "demo-box"` (the daemon's `elsewhere` advice), which a short cut would drop.
+    static let maxMessage = 600
+
     /// Short, user-facing, sentence case, never contains a token.
     var message: String {
         switch self {
@@ -19,9 +23,9 @@ enum WatchClientError: Error, Equatable, Sendable {
         case .missingToken(.widget): return "Pair with iPhone to see updates"
         case .unauthorized: return "Token rejected, pair again"
         case .http(let code): return "Server error \(code)"
-        case .server(let m): return m.isEmpty ? "Server error" : String(m.prefix(120))
+        case .server(let m): return m.isEmpty ? "Server error" : String(m.prefix(Self.maxMessage))
         case .decoding: return "Unexpected reply from server"
-        case .transport(let m): return m.isEmpty ? "Server unreachable" : String(m.prefix(120))
+        case .transport(let m): return m.isEmpty ? "Server unreachable" : String(m.prefix(Self.maxMessage))
         case .superseded: return ""
         }
     }
@@ -34,6 +38,8 @@ struct WatchClient: Sendable {
     let baseURL: URL
     var session: URLSession = .shared
     var timeout: TimeInterval = 15
+    /// `POST /api/approvals/answer` may wait on the daemon while it sends a bot's post to a channel: longer than a read.
+    var answerTimeout: TimeInterval = 90
 
     /// Sends an op and returns the raw JSON bytes of `result` (exactly as the server sent it).
     func opData(_ op: String, args: [String: String] = [:], token: String) async throws -> Data {
@@ -115,12 +121,41 @@ struct WatchClient: Sendable {
         try await op("sessions.lastReply", args: WatchClient.args(id: id, host: host), token: token, as: LastReply?.self)
     }
 
-    /// `sessions.message` (main token). `actor` is recorded in the WAL.
-    func sendMessage(id: String, host: String?, text: String, token: String) async throws {
+    /// `sessions.message` (main token). `actor` is recorded in the WAL. Returns the daemon's `warning` when the
+    /// message was delivered in a way that may not do what the sender meant (a slash command typed into the inbox).
+    @discardableResult
+    func sendMessage(id: String, host: String?, text: String, token: String) async throws -> String? {
         var a = WatchClient.args(id: id, host: host)
         a["text"] = text
         a["actor"] = "watch"
-        _ = try await op("sessions.message", args: a, token: token, as: IgnoredResult.self)
+        let data = try await opData("sessions.message", args: a, token: token)
+        return WatchClient.messageWarning(data)
+    }
+
+    /// The `warning` of a `sessions.message` result: plain text, nil when absent or empty.
+    static func messageWarning(_ result: Data) -> String? {
+        let r = (try? JSONSerialization.jsonObject(with: result, options: [.fragmentsAllowed])) as? [String: Any]
+        guard let w = (r?["warning"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !w.isEmpty else { return nil }
+        return w
+    }
+
+    /// `sessions.answer` (main token): one key on the dialog a session shows. `expect` is the `hash` the dialog was
+    /// shown with; a refusal (the screen changed, no dialog) is a normal answer, never an error. Never answer with
+    /// `sessions.message`: that types into the inbox.
+    func answer(id: String, host: String?, key: String, expect: String?, token: String) async throws -> SessionAnswerResult {
+        var a = WatchClient.args(id: id, host: host)
+        a["key"] = key
+        if let expect, !expect.isEmpty { a["expect"] = expect }
+        a["actor"] = "watch"
+        return WatchClient.answerResult(try await opData("sessions.answer", args: a, token: token), key: key)
+    }
+
+    /// `{ok:true, key, ...}` answered; `{ok:false, refused:true, reason}` (or any other `ok:false`) refused.
+    static func answerResult(_ result: Data, key: String) -> SessionAnswerResult {
+        let r = (try? JSONSerialization.jsonObject(with: result, options: [.fragmentsAllowed])) as? [String: Any]
+        if (r?["ok"] as? Bool) == true { return .answered(key: (r?["key"] as? String) ?? key) }
+        let why = ((r?["reason"] as? String) ?? (r?["error"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return .refused(reason: (why?.isEmpty == false ? why : nil) ?? "The dialog did not take that answer")
     }
 
     static func args(id: String, host: String?) -> [String: String] {
@@ -140,7 +175,8 @@ struct WatchClient: Sendable {
         do {
             (data, resp) = try await session.data(for: req)
         } catch let e as URLError {
-            throw WatchClientError.transport(e.code == .timedOut ? "Server timed out" : "Server unreachable")
+            // A timeout after the request left says nothing about whether the daemon took the answer.
+            throw WatchClientError.transport(e.code == .timedOut ? "Server timed out. The answer may have gone through: refresh to check" : "Server unreachable")
         } catch {
             throw WatchClientError.transport("Server unreachable")
         }
@@ -186,7 +222,7 @@ struct WatchClient: Sendable {
     }
 
     func approvalRequest(id: String, choice: Int, token: String) throws -> URLRequest {
-        var req = URLRequest(url: baseURL.appending(path: "api/approvals/answer"), timeoutInterval: timeout)
+        var req = URLRequest(url: baseURL.appending(path: "api/approvals/answer"), timeoutInterval: answerTimeout)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -210,6 +246,6 @@ struct WatchClient: Sendable {
         let decision = r?["decision"] as? [String: Any]
         let delivery = r?["delivery"] as? [String: Any]
         return .decided(label: decision?["label"] as? String ?? "", told: (delivery?["ok"] as? Bool) != false,
-                        queued: (delivery?["queued"] as? Bool) == true)
+                        queued: (delivery?["queued"] as? Bool) == true, outcome: ApprovalOutcome(json: r?["outcome"]))
     }
 }

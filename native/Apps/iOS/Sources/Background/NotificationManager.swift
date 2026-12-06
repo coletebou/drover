@@ -135,7 +135,8 @@ final class NotificationManager: NSObject {
             if result.ok == false {
                 await postStatus("Reply failed: \(result.error ?? "not delivered")")
             } else {
-                await postStatus("Reply sent")
+                // Delivered, but a warning says it may not do what was meant (a slash command is plain text here).
+                await postStatus(result.warning.map { "Reply sent. \($0)" } ?? "Reply sent")
             }
         } catch {
             await postStatus("Reply failed: \(error.localizedDescription)")
@@ -200,7 +201,7 @@ extension NotificationManager: UNUserNotificationCenterDelegate {
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
                                             willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
         let kind = notification.request.content.userInfo["kind"] as? String
-        if kind == "decision" || kind == "question" { return [.banner, .list, .sound] }
+        if NotificationPlan.presentsBanner(kind: kind) { return [.banner, .list, .sound] }
         return [.list]
     }
 }

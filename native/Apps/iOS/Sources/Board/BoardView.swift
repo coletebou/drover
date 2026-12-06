@@ -78,11 +78,15 @@ struct BoardView: View {
     private func waitingSection(_ summary: NativeSummary) -> some View {
         Section("Waiting on you") {
             if let notice = model.approvalNotice { approvalNoticeRow(notice) }
+            ForEach(model.dialogNotices.keys.sorted(), id: \.self) { key in
+                if let notice = model.dialogNotices[key] { dialogNoticeRow(notice, key: key) }
+            }
             if summary.waiting.isEmpty {
                 Text("Nothing is waiting on you").font(.subheadline).foregroundStyle(Theme.textSecondary)
                     .frame(minHeight: rowMin, alignment: .leading)
             }
-            ForEach(summary.waiting) { item in
+            // Keyed by host and id: two hosts can wait on sessions with the same id.
+            ForEach(summary.waiting, id: \.ref.key) { item in
                 BoardWaitingRow(item: item)
                     .tag(item.ref)
                     .listRowBackground(Theme.surface)
@@ -107,9 +111,16 @@ struct BoardView: View {
             .listRowBackground(Theme.surface)
     }
 
+    /// What the last answer to a session's dialog came to; its row left the board with the answer.
+    private func dialogNoticeRow(_ notice: ApprovalNotice, key: String) -> some View {
+        ApprovalNoticeView(notice: notice) { model.dismissDialogNotice(forKey: key) }
+            .frame(minHeight: rowMin, alignment: .leading)
+            .listRowBackground(Theme.surface)
+    }
+
     private func workingSection(_ summary: NativeSummary) -> some View {
         Section("Working") {
-            ForEach(summary.working) { item in
+            ForEach(summary.working, id: \.ref.key) { item in
                 BoardWorkingRow(item: item)
                     .tag(item.ref)
                     .listRowBackground(Theme.surface)

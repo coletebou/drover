@@ -13,6 +13,10 @@ protocol DroverAPI: PromptsAPI {
     func message(_ ref: SessionRef, text: String) async throws -> MessageResult
     func capture(host: String?, target: String, lines: Int) async throws -> ScreenCapture
     func sendKeys(host: String?, target: String, keys: [PaneKey]) async throws -> PaneSendResult
+    /// Presses one `key` on the dialog a session shows (`sessions.answer`, main token). `id` is the session id; `expect`
+    /// is the `hash` of the dialog the owner saw, so a screen that changed meanwhile is refused (`refused`, `reason`),
+    /// which is a normal answer. Never answer a dialog with `message`: that types into the inbox.
+    func answer(id: String, host: String?, key: String, expect: String?) async throws -> SessionAnswerResult
     func sendToPane(host: String?, target: String, text: String, enter: Bool) async throws -> PaneSendResult
     /// Writes `data` into the session's upload inbox on its host and returns the absolute path.
     func upload(_ ref: SessionRef, name: String, mime: String, data: Data) async throws -> UploadResult
@@ -27,6 +31,99 @@ protocol DroverAPI: PromptsAPI {
     func approval(id: String) async throws -> ApprovalRequest?
     /// Live server events (SSE). The stream ends on disconnect; callers reconnect with backoff.
     func events() -> AsyncThrowingStream<ServerEvent, Error>
+}
+
+/// A session the daemon could not find on the host asked, but its board last saw elsewhere: `elsewhere` on an op's error
+/// body (`{host, route, id, name?, engine?, status?, seenAgoS?}`).
+struct ElsewhereHint: Codable, Sendable, Hashable {
+    var host: String?
+    /// The `host` to resend with.
+    var route: String?
+    var id: String?
+    var name: String?
+    var engine: String?
+    var status: String?
+    var seenAgoS: Double?
+
+    init(host: String? = nil, route: String? = nil, id: String? = nil, name: String? = nil, engine: String? = nil,
+         status: String? = nil, seenAgoS: Double? = nil) {
+        self.host = host; self.route = route; self.id = id; self.name = name; self.engine = engine
+        self.status = status; self.seenAgoS = seenAgoS
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        host = c.lenient(String.self, forKey: .host)
+        route = c.lenient(String.self, forKey: .route)
+        id = c.lenient(LooseString.self, forKey: .id)?.value
+        name = c.lenient(String.self, forKey: .name)
+        engine = c.lenient(String.self, forKey: .engine)
+        status = c.lenient(String.self, forKey: .status)
+        seenAgoS = c.lenient(Double.self, forKey: .seenAgoS)
+    }
+
+    /// `Seen on demo-box as "demo-build" (claude, idle) 12 s ago: resend with host "demo-box".` The daemon's own
+    /// message says the same in its words; this one is built from the structured fields, so it survives a message that
+    /// was shortened on the way.
+    var sentence: String? {
+        let where_ = [route, host].compactMap { $0 }.first { !$0.isEmpty }
+        guard let where_ else { return nil }
+        var s = "Seen on \(where_)"
+        if let name, !name.isEmpty { s += " as \"\(name)\"" }
+        let facts = [engine, status].compactMap { $0 }.filter { !$0.isEmpty }
+        if !facts.isEmpty { s += " (\(facts.joined(separator: ", ")))" }
+        if let a = seenAgoS, a >= 0 { s += a < 90 ? " \(Int(a.rounded())) s ago" : " \(Int((a / 60).rounded())) min ago" }
+        if let route, !route.isEmpty { s += ": resend with host \"\(route)\"" }
+        return s + "."
+    }
+
+    /// An error message with the hints added in full: the daemon's words first, then each hint it does not already
+    /// name. Never shortened.
+    static func message(_ error: String, elsewhere hints: [ElsewhereHint]?) -> String {
+        var out = error
+        for h in hints ?? [] {
+            guard let sentence = h.sentence else { continue }
+            // The daemon's message already names this route and session when it was not shortened.
+            let named = [h.route, h.id].compactMap { $0 }.filter { !$0.isEmpty }
+            if !named.isEmpty, named.allSatisfy({ error.contains($0) }) { continue }
+            out += (out.hasSuffix(".") ? " " : ". ") + sentence
+        }
+        return out
+    }
+}
+
+/// What `sessions.answer` answered: `{ok, key, screen{state}, hash, dialog, target}`, or a refusal
+/// `{ok: false, refused: true, reason, screen, hash}` (the screen changed, or nothing is waiting).
+struct SessionAnswerResult: Decodable, Sendable, Hashable {
+    var ok: Bool?
+    var refused: Bool?
+    var reason: String?
+    var error: String?
+    var key: String?
+    /// The state of the screen after the key (`dialog` when another dialog follows), the new hash and dialog.
+    var screenState: String?
+    var hash: String?
+    var dialog: SessionDialog?
+
+    enum CodingKeys: String, CodingKey { case ok, refused, reason, error, key, screen, hash, dialog }
+
+    init(ok: Bool? = true, refused: Bool? = nil, reason: String? = nil, error: String? = nil, key: String? = nil,
+         screenState: String? = nil, hash: String? = nil, dialog: SessionDialog? = nil) {
+        self.ok = ok; self.refused = refused; self.reason = reason; self.error = error; self.key = key
+        self.screenState = screenState; self.hash = hash; self.dialog = dialog
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = c.lenient(Bool.self, forKey: .ok)
+        refused = c.lenient(Bool.self, forKey: .refused)
+        reason = c.lenient(String.self, forKey: .reason)
+        error = c.lenient(String.self, forKey: .error)
+        key = c.lenient(String.self, forKey: .key)
+        screenState = c.lenient(JSONValue.self, forKey: .screen)?["state"]?.string
+        hash = c.lenient(String.self, forKey: .hash)
+        dialog = c.lenient(SessionDialog.self, forKey: .dialog)
+    }
 }
 
 enum DroverError: LocalizedError, Equatable, Sendable {
@@ -71,10 +168,48 @@ struct HTTPDroverAPI: DroverAPI {
         var ok: Bool?
         var result: R?
         var error: String?
+        var elsewhere: [ElsewhereHint]?
+
+        enum CodingKeys: String, CodingKey { case ok, result, error, elsewhere }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            ok = c.lenient(Bool.self, forKey: .ok)
+            // A failure's `result`, if any, is not the shape the caller asked for: read it only when the op worked.
+            result = ok == false ? (try? c.decodeIfPresent(R.self, forKey: .result)) ?? nil : try c.decodeIfPresent(R.self, forKey: .result)
+            error = c.lenient(String.self, forKey: .error)
+            elsewhere = c.lenient([Lossy<ElsewhereHint>].self, forKey: .elsewhere)?.compactMap(\.value)
+        }
     }
 
     // Not private: PromptsAPI.swift's HTTPDroverAPI extension (prompts.mark) decodes it from its own request too.
-    struct ErrorEnvelope: Decodable { var error: String? }
+    // `elsewhere` (an op that did not find its session on the host asked) is folded into `message`, whole.
+    struct ErrorEnvelope: Decodable {
+        var error: String?
+        var elsewhere: [ElsewhereHint]?
+
+        enum CodingKeys: String, CodingKey { case error, elsewhere }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            error = c.lenient(String.self, forKey: .error)
+            elsewhere = c.lenient([Lossy<ElsewhereHint>].self, forKey: .elsewhere)?.compactMap(\.value)
+        }
+
+        /// The error with every `elsewhere` hint added in full; nil when the body carried no error.
+        var message: String? { error.map { ElsewhereHint.message($0, elsewhere: elsewhere) } }
+    }
+
+    /// A failed request: cancellation passes through untouched (a screen that went away, a task that was cancelled:
+    /// not a server problem, and callers check for it), everything else is a transport error.
+    static func transportError(_ error: Error) -> Error {
+        isCancellation(error) ? error : DroverError.transport(error.localizedDescription)
+    }
+
+    /// True for `CancellationError` and for the `URLError.cancelled` URLSession throws when its task is cancelled.
+    static func isCancellation(_ error: Error) -> Bool {
+        error is CancellationError || (error as? URLError)?.code == .cancelled
+    }
 
     func op<R: Decodable & Sendable>(_ name: String, _ args: [String: JSONValue] = [:], as _: R.Type = R.self,
                                      timeout: TimeInterval = 30) async throws -> R {
@@ -89,13 +224,13 @@ struct HTTPDroverAPI: DroverAPI {
         let data: Data
         let response: URLResponse
         do { (data, response) = try await session.data(for: req) }
-        catch { throw DroverError.transport(error.localizedDescription) }
+        catch { throw Self.transportError(error) }
 
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         if code == 401 { throw DroverError.unauthorized }
         if code == 403 { throw DroverError.forbidden }
         guard (200..<300).contains(code) else {
-            if let msg = try? JSONDecoder().decode(ErrorEnvelope.self, from: data).error { throw DroverError.server(msg) }
+            if let msg = try? JSONDecoder().decode(ErrorEnvelope.self, from: data).message { throw DroverError.server(msg) }
             throw DroverError.http(code)
         }
         return try Self.decodeResult(data, op: name)
@@ -106,7 +241,7 @@ struct HTTPDroverAPI: DroverAPI {
         let env: Envelope<R>
         do { env = try JSONDecoder().decode(Envelope<R>.self, from: data) }
         catch { throw DroverError.decoding("\(name): \(error)") }
-        if env.ok == false { throw DroverError.server(env.error ?? "\(name) failed") }
+        if env.ok == false { throw DroverError.server(ElsewhereHint.message(env.error ?? "\(name) failed", elsewhere: env.elsewhere)) }
         guard let result = env.result else { throw DroverError.decoding("\(name): no result") }
         return result
     }
@@ -174,6 +309,18 @@ struct HTTPDroverAPI: DroverAPI {
                                 ["target": .string(target), "keys": .array(keys.map { .string($0.rawValue) })]))
     }
 
+    /// What `sessions.answer` is sent: the session id, `host` when it is not local, the key, and `expect` (the dialog's
+    /// hash) when the owner saw one. An empty `expect` is left out, not sent as a wildcard.
+    static func answerArgs(id: String, host: String?, key: String, expect: String?) -> [String: JSONValue] {
+        var args = merge(hostArgs(host), ["id": .string(id), "key": .string(key)])
+        if let expect, !expect.isEmpty { args["expect"] = .string(expect) }
+        return args
+    }
+
+    func answer(id: String, host: String?, key: String, expect: String?) async throws -> SessionAnswerResult {
+        try await op("sessions.answer", Self.answerArgs(id: id, host: host, key: key, expect: expect))
+    }
+
     func sendToPane(host: String?, target: String, text: String, enter: Bool) async throws -> PaneSendResult {
         try await op("tmux.send",
                      Self.merge(Self.hostArgs(host),
@@ -207,7 +354,7 @@ struct HTTPDroverAPI: DroverAPI {
         let data: Data
         let response: URLResponse
         do { (data, response) = try await session.data(for: req) }
-        catch { throw DroverError.transport(error.localizedDescription) }
+        catch { throw Self.transportError(error) }
         return try Self.approvalAnswerResult(data, status: (response as? HTTPURLResponse)?.statusCode ?? 0)
     }
 
@@ -217,12 +364,12 @@ struct HTTPDroverAPI: DroverAPI {
         let data: Data
         let response: URLResponse
         do { (data, response) = try await session.data(for: req) }
-        catch { throw DroverError.transport(error.localizedDescription) }
+        catch { throw Self.transportError(error) }
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         if code == 401 { throw DroverError.unauthorized }
         if code == 403 { throw DroverError.forbidden }
         guard (200..<300).contains(code) else {
-            if let msg = try? JSONDecoder().decode(ErrorEnvelope.self, from: data).error { throw DroverError.server(msg) }
+            if let msg = try? JSONDecoder().decode(ErrorEnvelope.self, from: data).message { throw DroverError.server(msg) }
             throw DroverError.http(code)
         }
         let lookup: ApprovalLookup = try Self.decodeResult(data, op: "approvals")
@@ -247,7 +394,8 @@ struct HTTPDroverAPI: DroverAPI {
     static func approvalAnswerRequest(baseURL: URL, token: String, id: String, choice: Int, via: String) throws -> URLRequest {
         var req = URLRequest(url: baseURL.appending(path: "api/approvals/answer"))
         req.httpMethod = "POST"
-        req.timeoutInterval = 30
+        // A `post` request answers once Drover has tried to send the post, which can take a while.
+        req.timeoutInterval = ApprovalFormat.answerTimeout
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -260,14 +408,14 @@ struct HTTPDroverAPI: DroverAPI {
     static func approvalAnswerResult(_ data: Data, status code: Int) throws -> ApprovalAnswerResult {
         if code == 401 { throw DroverError.unauthorized }
         if code == 403 { throw DroverError.forbidden }
-        let message = (try? JSONDecoder().decode(ErrorEnvelope.self, from: data))?.error
+        let message = (try? JSONDecoder().decode(ErrorEnvelope.self, from: data))?.message
         if code == 409 { return .closed(message: message ?? "This request is no longer waiting for an answer.") }
         guard (200..<300).contains(code) else {
             if let message { throw DroverError.server(message) }
             throw DroverError.http(code)
         }
         let r: ApprovalAnswerPayload = try decodeResult(data, op: "approvals.answer")
-        return .decided(label: r.decision?.label ?? "", delivery: r.delivery ?? ApprovalDelivery())
+        return .decided(label: r.decision?.label ?? "", delivery: r.delivery ?? ApprovalDelivery(), outcome: r.outcome)
     }
 
     // MARK: SSE
