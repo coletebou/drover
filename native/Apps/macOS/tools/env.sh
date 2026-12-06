@@ -2,7 +2,8 @@
 # /Applications/Xcode.app), and DroverKit compiled as a static module, so the swiftc-only builds can
 # `import DroverKit` like the Xcode target does (project.part.yml depends on the package).
 # usage: source "$here/tools/env.sh"; droverkit_build "$here/.build/droverkit"; swiftc ... "${DROVERKIT_FLAGS[@]}"
-SDK=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk
+# CI sets DROVER_MACOS_SDK to the selected Xcode's SDK so the SDK matches the compiler.
+SDK="${DROVER_MACOS_SDK:-/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk}"
 TARGET=arm64-apple-macos14.0
 _dev="$(xcode-select -p 2>/dev/null || true)"
 case "$_dev" in *.app/Contents/Developer) ;; *) _dev=/Applications/Xcode.app/Contents/Developer ;; esac

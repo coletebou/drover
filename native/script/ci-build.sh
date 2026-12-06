@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# CI entry point for the macOS runner: DroverKit tests, project generation, one unsigned build per scheme,
-# chrome extension tests. Keeps going after a failure and exits non-zero at the end if anything failed.
+# CI entry point for the macOS runner: DroverKit tests, the apps' logic suites (menu bar, macOS, iOS, watchOS),
+# project generation, one unsigned build per scheme, chrome extension tests. Keeps going after a failure and exits non-zero at the end if anything failed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -20,6 +20,20 @@ if [ -f Apps/MenuBar/Package.swift ]; then
 else
   record "MenuBar tests" skipped
 fi
+
+# The apps' logic suites are swiftc-built executables (no XCTest, no Xcode license): Foundation-only logic plus, for
+# macOS, every source but the @main entry. They compile against the selected Xcode's macOS SDK, so the SDK always
+# matches the compiler (the Command Line Tools SDK can be built by another compiler version than the newest Xcode's).
+DROVER_MACOS_SDK="$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"
+[ -n "$DROVER_MACOS_SDK" ] && export DROVER_MACOS_SDK
+logic_suite() { # name script
+  echo "== $1"
+  if [ ! -x "$2" ] && [ ! -f "$2" ]; then record "$1" skipped; return; fi
+  if bash "$2"; then record "$1" ok; else record "$1" FAIL; fi
+}
+logic_suite "macOS logic tests" Apps/macOS/tools/test.sh
+logic_suite "iOS logic tests" Apps/iOS/Tests/run-logic-tests.sh
+logic_suite "watchOS logic tests" Apps/watchOS/Tests/run-logic-tests.sh
 
 echo "== generate project"
 script/generate.sh
