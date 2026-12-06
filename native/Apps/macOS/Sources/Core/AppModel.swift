@@ -425,16 +425,23 @@ final class AppModel {
         answering[s.key] = key
         answerNotice[s.key] = nil
         let service = self.service
-        // The daemon finds a Claude session's window itself; anything else is answered on its window.
-        let id = s.engine == "claude" || s.tmuxTarget == nil ? s.id : s.tmuxTarget ?? s.id
+        // By session for Claude, Hermes and Antigravity, a reported dialog and a session with no pane (AnswerRoute); anything
+        // else is answered on its window.
+        let route = AnswerRoute.choose(id: s.id, engine: s.engine, tmuxTarget: s.tmuxTarget, reported: s.reported)
         do {
-            let r = try await service.answer(id: id, host: s.host, target: s.tmuxTarget, key: key, expect: hash)
+            let r = try await service.answer(id: route.id, host: s.host, target: s.tmuxTarget, key: key, expect: hash,
+                                             allowTmuxFallback: route.allowTmuxFallback)
             answering[s.key] = nil
             if r.ok {
                 if let field { typingAnswer[s.key] = field }
-                // The screen just answered stays hidden until a reading shows what came next.
-                let pressed = state.flatMap { st in st.hash.map { ScreenDialog.Reading(dialog: st.dialog ?? DialogInfo(question: nil, options: []), hash: $0, keys: st.keys, held: st.held) } }
-                liveDialogs[s.key] = LiveDialog(reading: pressed, at: Date(), pressed: hash)
+                if s.reported {
+                    // No pane to read: the dialog just answered stays hidden until the board shows what came next.
+                    liveDialogs[s.key] = LiveDialog(reading: nil, at: Date(), pressed: hash, boardDecides: true)
+                } else {
+                    // The screen just answered stays hidden until a reading shows what came next.
+                    let pressed = state.flatMap { st in st.hash.map { ScreenDialog.Reading(dialog: st.dialog ?? DialogInfo(question: nil, options: []), hash: $0, keys: st.keys, held: st.held) } }
+                    liveDialogs[s.key] = LiveDialog(reading: pressed, at: Date(), pressed: hash)
+                }
                 show(Toast(text: "\(s.name): \(DialogKeys.pastTense(key, held: state?.held ?? s.held))", kind: .info))
                 screenPoke &+= 1
                 await followScreen(s, pressed: hash)

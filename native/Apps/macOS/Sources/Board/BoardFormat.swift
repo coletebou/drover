@@ -49,9 +49,61 @@ enum BoardFormat {
         return out
     }
 
+    /// The engine as a person names it: Claude, Codex, Hermes, Antigravity, Cursor, Grok, OpenClaw, Headless, Shell. An
+    /// engine this app does not know shows as the daemon sent it, capitalized; none at all reads "Unknown".
+    static func engineLabel(_ engine: String) -> String {
+        let e = engine.trimmingCharacters(in: .whitespaces)
+        switch e.lowercased() {
+        case "": return "Unknown"
+        case "claude": return "Claude"
+        case "codex": return "Codex"
+        case "hermes": return "Hermes"
+        case "antigravity", "agy": return "Antigravity"
+        case "cursor": return "Cursor"
+        case "grok": return "Grok"
+        case "openclaw": return "OpenClaw"
+        case "headless": return "Headless"
+        case "shell": return "Shell"
+        default: return e.prefix(1).uppercased() + e.dropFirst()
+        }
+    }
+
+    /// The status with its caveat: "busy (stale)" when the daemon has not seen the session change for a long while,
+    /// "idle (was busy)" when it corrected the status after reading the screen.
+    static func statusText(_ s: SessionItem) -> String {
+        if s.statusStale { return "\(s.status) (stale)" }
+        if let r = s.statusReconciled { return "\(s.status) (was \(r.from))" }
+        return s.status
+    }
+
+    /// One word for a row: "stale" or "corrected"; nil when the status is as reported.
+    static func statusMarker(_ s: SessionItem) -> String? {
+        if s.statusStale { return "stale" }
+        return s.statusReconciled == nil ? nil : "corrected"
+    }
+
+    /// What the marker means, for a tooltip; nil when there is none.
+    static func statusHelp(_ s: SessionItem) -> String? {
+        var parts: [String] = []
+        if s.statusStale {
+            parts.append("Drover has not seen this session change or write for a long while, so this status may be out of date.")
+        }
+        if let r = s.statusReconciled { parts.append("Drover corrected this status from \(r.from): \(r.why).") }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
+    }
+
+    /// The whole question a session asked, for the reply hint: the dialog's own question (never cut), else what the strip
+    /// says it asked, else its headline.
+    static func replyQuestion(_ s: SessionItem) -> String? {
+        for c in [s.dialog?.question, s.askText, s.headline] {
+            if let c, !c.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return c }
+        }
+        return nil
+    }
+
     /// "host · engine" plus " · target" when the session has a pane.
     static func subtitle(_ s: SessionItem) -> String {
-        var t = "\(s.host) · \(s.engine)"
+        var t = "\(s.host) · \(engineLabel(s.engine))"
         if let target = s.tmuxTarget, !target.isEmpty { t += " · \(target)" }
         return t
     }

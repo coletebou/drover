@@ -202,21 +202,21 @@ struct PromptRow: View {
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(record.engine.rawValue) on \(record.host), \(PromptsModel.time(record.ts.date)): \(record.firstLine(max: 200))")
+        .accessibilityLabel("\(BoardFormat.engineLabel(record.engine.rawValue)) on \(record.host), \(PromptsModel.time(record.ts.date)): \(record.firstLine(max: 200))")
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
     }
 }
 
-/// The engine as a small monospaced capsule (claude, codex, hermes, ...).
+/// The engine as a small monospaced capsule (Claude, Codex, Hermes, ...).
 struct EngineBadge: View {
     let engine: String
     var body: some View {
-        Text(engine)
+        Text(BoardFormat.engineLabel(engine))
             .font(Theme.monoSmall)
             .foregroundStyle(Theme.ink2)
             .padding(.horizontal, 5).padding(.vertical, 1)
             .background(Capsule().fill(Theme.bg4))
-            .accessibilityLabel(engine)
+            .accessibilityLabel(BoardFormat.engineLabel(engine))
     }
 }
 
@@ -272,7 +272,7 @@ struct PromptDetailView: View {
         let rows: [(String, String?)] = [
             ("When", "\(r.ts.date.formatted(date: .abbreviated, time: .standard)) (\(PromptsStatus.ago(r.ts.date)) ago)"),
             ("Host", r.host + (r.route.map { $0 == r.host ? "" : " (\($0))" } ?? "")),
-            ("Engine", r.engine.rawValue),
+            ("Engine", BoardFormat.engineLabel(r.engine.rawValue)),
             ("Folder", r.cwd),
             ("Label", r.label),
             ("Came", r.via.map { $0.label.isEmpty ? "typed" : $0.label } .map { v in r.from.map { "\(v), from \($0)" } ?? v }),

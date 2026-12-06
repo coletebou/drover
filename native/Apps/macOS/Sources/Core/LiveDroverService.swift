@@ -50,6 +50,14 @@ final class LiveDroverService: DroverService, @unchecked Sendable {
         return r
     }
 
+    /// This client's name for read receipts (`seenBy`; `mac`, as `via` of approvals).
+    static let seenByActor = "mac"
+
+    /// Only a Grok bot's transcript (`grok:<name>`) has replies to mark read.
+    static func seenBy(for sessionId: String) -> String? {
+        sessionId.hasPrefix("grok:") ? seenByActor : nil
+    }
+
     static func unwrap(data: Data, response: URLResponse) throws -> JSONValue {
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         let json = try? JSONValue.parse(data)
@@ -58,7 +66,7 @@ final class LiveDroverService: DroverService, @unchecked Sendable {
         if json["ok"]?.bool == false || !(200..<300).contains(code) {
             let msg = json["error"]?.text
             if code >= 300 && msg == nil { throw DroverError.http(code, nil) }
-            throw DroverError.server(msg ?? "request failed")
+            throw DroverError.server(ErrorHints.message(msg ?? "request failed", elsewhere: json["elsewhere"]))
         }
         return json["result"] ?? .null
     }
@@ -93,6 +101,7 @@ final class LiveDroverService: DroverService, @unchecked Sendable {
             do {
                 let r = try await call("native.board")
                 await caps.set(boardOp: true)
+                Owner.remember(board: r)
                 let snap = BoardDecoder.snapshot(r)
                 PerfLog.log("board native.board", since: t0, "\(snap.sessions.count) strips, main thread: \(pthread_main_np() != 0)")
                 return snap
@@ -134,6 +143,8 @@ final class LiveDroverService: DroverService, @unchecked Sendable {
         let limit = limit ?? (session.engine == "claude" ? Self.claudePage : 500)
         var args: [String: JSONValue] = ["id": .string(session.transcriptId), "limit": .number(Double(limit))]
         if let since { args["since"] = .number(Double(since)) }
+        // A Grok bot's thread on screen: its replies to the owner count as read (CONTRACT.md "read receipts").
+        if let seenBy = Self.seenBy(for: session.transcriptId) { args["seenBy"] = .string(seenBy) }
         hostArg(session.host, into: &args)
         let t0 = PerfLog.now()
         let page = TranscriptMapper.page(try await call("sessions.transcript", args))
@@ -165,8 +176,13 @@ final class LiveDroverService: DroverService, @unchecked Sendable {
         if session.isManager { return try await messageManager(text: text, thread: "main", host: session.host) }
         var args: [String: JSONValue] = ["id": .string(session.transcriptId), "text": .string(text), "actor": .string(Owner.alias)]
         hostArg(session.host, into: &args)
-        let r = try await call("sessions.message", args)
-        return MessageResult(queuedBehindTurn: r["queuedBehindTurn"]?.bool ?? false, reply: r["reply"]?.text)
+        return Self.messageResult(try await call("sessions.message", args))
+    }
+
+    /// `sessions.message` result: queued behind a turn, an inline reply, and the daemon's `warning` (delivered, but maybe
+    /// not as meant).
+    static func messageResult(_ r: JSONValue) -> MessageResult {
+        MessageResult(queuedBehindTurn: r["queuedBehindTurn"]?.bool ?? false, reply: r["reply"]?.text, warning: r["warning"]?.text)
     }
 
     func sendToPane(target: String, host: String, text: String, enter: Bool, force: Bool) async throws -> PaneSendResult {
@@ -183,7 +199,7 @@ final class LiveDroverService: DroverService, @unchecked Sendable {
         _ = try await call("tmux.keys", args)
     }
 
-    func answer(id: String, host: String, target: String?, key: String, expect: String?) async throws -> AnswerResult {
+    func answer(id: String, host: String, target: String?, key: String, expect: String?, allowTmuxFallback: Bool) async throws -> AnswerResult {
         var args: [String: JSONValue] = ["id": .string(id), "key": .string(key), "actor": .string(Owner.alias)]
         if let expect { args["expect"] = .string(expect) }
         hostArg(host, into: &args)
@@ -194,9 +210,13 @@ final class LiveDroverService: DroverService, @unchecked Sendable {
                 return Self.answerResult(r)
             } catch let e as DroverError where e.isUnknownOp {
                 await caps.set(answerOp: false)
-            } catch DroverError.server(let m) where target != nil && m.localizedCaseInsensitiveContains("session not found") {
+            } catch DroverError.server(let m) where Self.fallsBackToTmux(allowed: allowTmuxFallback, target: target, error: m) {
                 // A session the daemon cannot map to a window (not Claude's registry): the window itself.
             }
+        }
+        // A dialog the session reports itself is on no pane: pressing a key there answers nothing, or the wrong thing.
+        guard allowTmuxFallback else {
+            throw DroverError.server("This dialog is held by the session, not drawn in a pane. Update the Drover daemon to answer it from here.")
         }
         // A daemon from before sessions.answer: tmux.answer on the window, with the same screen check.
         guard let target else { throw DroverError.server("This session has no tmux pane. Reply with a message instead.") }
@@ -206,7 +226,17 @@ final class LiveDroverService: DroverService, @unchecked Sendable {
         return Self.answerResult(try await call("tmux.answer", legacy))
     }
 
+    /// `sessions.answer` could not map the session to a window: press the key on the window itself, but never for a
+    /// reported dialog (`allowed` false) and never without a window.
+    static func fallsBackToTmux(allowed: Bool, target: String?, error: String) -> Bool {
+        allowed && target != nil && error.localizedCaseInsensitiveContains("session not found")
+    }
+
     // MARK: approvals
+
+    /// An answer that posts waits for the post, which can take a while (the daemon waits on the channel before it calls the
+    /// outcome unknown): the 40 s default would cut the call and leave the card guessing whether the post went out.
+    static let approvalAnswerTimeout: TimeInterval = 90
 
     /// `via` of every approval this app answers (its board, its chat card, its notification actions).
     static let approvalVia = "mac"
@@ -221,7 +251,8 @@ final class LiveDroverService: DroverService, @unchecked Sendable {
         }
         #endif
         let body = JSONValue.object(["id": .string(id), "choice": .number(Double(choice)), "via": .string(Self.approvalVia)])
-        let req = try request(path: "api/approvals/answer", method: "POST", body: try JSONEncoder().encode(body))
+        var req = try request(path: "api/approvals/answer", method: "POST", body: try JSONEncoder().encode(body))
+        req.timeoutInterval = Self.approvalAnswerTimeout
         let (data, resp) = try await session.data(for: req)
         return try Self.approvalResult(data: data, status: (resp as? HTTPURLResponse)?.statusCode ?? 0)
     }
@@ -249,7 +280,8 @@ final class LiveDroverService: DroverService, @unchecked Sendable {
         let r = json["result"] ?? .null
         let delivery = r["delivery"]
         return .decided(label: r["decision"]?["label"]?.string ?? "", delivered: delivery?["ok"]?.bool != false,
-                        queued: delivery?["queued"]?.bool == true, error: delivery?["error"]?.text)
+                        queued: delivery?["queued"]?.bool == true, error: delivery?["error"]?.text,
+                        outcome: BoardDecoder.approvalOutcome(r["outcome"]))
     }
 
     static func answerResult(_ r: JSONValue) -> AnswerResult {
@@ -398,7 +430,7 @@ final class LiveDroverService: DroverService, @unchecked Sendable {
                 // The daemon serves GET /api/stream (CONTRACT.md "SSE path"); /api/events is the documented fallback.
                 var paths = ["api/stream", "api/events"]
                 while !Task.isCancelled, let self {
-                    let opened = OSAllocatedUnfairLock(initialState: false)
+                    let opened = OSAllocatedUnfairLock<Date?>(initialState: nil)
                     do {
                         var req = try self.request(path: paths[0], method: "GET",
                                                    query: [URLQueryItem(name: "topics", value: ServerEventMapper.topics.joined(separator: ","))])
@@ -407,7 +439,7 @@ final class LiveDroverService: DroverService, @unchecked Sendable {
                         onState(attempt == 0 ? .connecting : .reconnecting(attempt: attempt))
                         let connection = SSEConnection(
                             skipData: ServerEventMapper.skipData,
-                            onOpen: { opened.withLock { $0 = true }; onState(.live) },
+                            onOpen: { opened.withLock { $0 = Date() }; onState(.live) },
                             onMessage: { continuation.yield(ServerEventMapper.map($0)) })
                         // The daemon pings every 20 s; 75 s of silence is a dead connection.
                         try await connection.run(req, idleTimeout: 75)
@@ -422,13 +454,18 @@ final class LiveDroverService: DroverService, @unchecked Sendable {
                         continue
                     } catch {
                         if Task.isCancelled { break }
+                        // A rejected or refused token stays so: retrying would only hammer the daemon. Say why and stop;
+                        // saving a token in Settings restarts the stream (AppModel.reconfigure).
+                        if let why = SSEReconnect.authFailure(error) {
+                            onState(.failed(why))
+                            break
+                        }
                         onState(.failed(error.localizedDescription))
                     }
-                    if opened.withLock({ $0 }) { attempt = 0 }
-                    attempt += 1
-                    // 1, 2, 4, 8, 16, 30, 30 ... seconds, with jitter.
-                    let delay = min(30.0, pow(2.0, Double(min(attempt - 1, 5)))) * Double.random(in: 0.8...1.2)
-                    try? await Task.sleep(for: .seconds(delay))
+                    // Back to the first retry only after a stream that stayed up (SSEReconnect.stableAfter).
+                    let openFor = opened.withLock { $0 }.map { Date().timeIntervalSince($0) }
+                    attempt = SSEReconnect.attempt(after: attempt, openFor: openFor)
+                    try? await Task.sleep(for: .seconds(SSEReconnect.delay(attempt: attempt, jitter: Double.random(in: 0.8...1.2))))
                 }
                 continuation.finish()
             }

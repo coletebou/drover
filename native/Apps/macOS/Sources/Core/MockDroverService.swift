@@ -159,8 +159,8 @@ final class MockDroverService: DroverService, @unchecked Sendable {
     /// The dialog a refusal brings when the screen moved on (`expect: "moved"`): the next question.
     static let nextQuestion = DialogInfo(question: "Which fixtures?", options: [DialogOption(n: 1, label: "All", selected: true), DialogOption(n: 2, label: "New ones")])
 
-    func answer(id: String, host: String, target: String?, key: String, expect: String?) async throws -> AnswerResult {
-        lock.withLock { sent.append("answer \(id) \(key) expect \(expect ?? "-")") }
+    func answer(id: String, host: String, target: String?, key: String, expect: String?, allowTmuxFallback: Bool) async throws -> AnswerResult {
+        lock.withLock { sent.append("answer \(id) \(key) expect \(expect ?? "-")" + (allowTmuxFallback ? "" : " no-tmux")) }
         if expect == "moved" {
             return AnswerResult(ok: false, refused: true, reason: "the screen changed since you read it; read it again",
                                 hash: "next-hash", dialog: Self.nextQuestion)

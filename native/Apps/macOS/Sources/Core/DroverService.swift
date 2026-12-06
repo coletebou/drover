@@ -19,8 +19,9 @@ protocol DroverService: Sendable {
     /// Press raw keys in a pane (`tmux.keys`; no dialog guard, so not for answering dialogs).
     func sendKeys(target: String, host: String, keys: [PaneKey]) async throws
     /// Press one key on the dialog a session shows, only if the screen still hashes to `expect`
-    /// (`sessions.answer`, falling back to `tmux.answer` on the window `target` for daemons that predate it).
-    func answer(id: String, host: String, target: String?, key: String, expect: String?) async throws -> AnswerResult
+    /// (`sessions.answer`, falling back to `tmux.answer` on the window `target` for daemons that predate it, unless
+    /// `allowTmuxFallback` is false: a dialog the session reports itself is not on any pane).
+    func answer(id: String, host: String, target: String?, key: String, expect: String?, allowTmuxFallback: Bool) async throws -> AnswerResult
     /// Answer a Grok bot's approval request with option `choice` (its `n`): `POST /api/approvals/answer {id, choice,
     /// via: "mac"}`. Not an op. A request no longer pending (409) is a result, not an error.
     func answerApproval(id: String, choice: Int) async throws -> ApprovalAnswerResult
@@ -65,8 +66,12 @@ extension DroverService {
     func transcript(of session: SessionItem, since: Int?) async throws -> TranscriptPage {
         try await transcript(of: session, since: since, limit: nil)
     }
-    func answer(id: String, host: String, target: String?, key: String, expect: String?) async throws -> AnswerResult {
+    func answer(id: String, host: String, target: String?, key: String, expect: String?, allowTmuxFallback: Bool) async throws -> AnswerResult {
         throw DroverError.unsupported("Answering dialogs")
+    }
+    /// A dialog drawn in a pane: the `tmux.answer` fallback is allowed.
+    func answer(id: String, host: String, target: String?, key: String, expect: String?) async throws -> AnswerResult {
+        try await answer(id: id, host: host, target: target, key: key, expect: expect, allowTmuxFallback: true)
     }
     func answerApproval(id: String, choice: Int) async throws -> ApprovalAnswerResult {
         throw DroverError.unsupported("Answering approval requests")

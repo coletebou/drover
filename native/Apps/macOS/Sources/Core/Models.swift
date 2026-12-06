@@ -76,8 +76,34 @@ struct ApprovalInfo: Hashable, Sendable {
     var status: String? = nil
     var decisionLabel: String? = nil
     var via: String? = nil
+    /// What came of a decided request of kind `post` (CONTRACT.md "A request of kind post"); nil for every other request
+    /// and for a post not answered yet.
+    var outcome: ApprovalOutcome? = nil
 
     var isComplete: Bool { complete == true }
+}
+
+/// What a decided `post` request came to: `ok: true` it went out, `ok: false` it did not (`error`, in Drover's words),
+/// `ok: null` with `unknown: true` it may have (a timeout, a broken connection...), or `running: true` Drover is still
+/// posting it. Never say "posted" unless `ok` is true.
+struct ApprovalOutcome: Hashable, Sendable {
+    var ok: Bool?
+    var done: String?
+    var error: String?
+    var unknown: Bool?
+    var running: Bool?
+    var at: Date?
+
+    enum State: Equatable, Sendable { case posted, failed, unknown, running }
+
+    /// `ok` decides: true posted, false failed. Without it, `running` is still posting; anything else (`unknown: true`, or an
+    /// outcome that says nothing) may have gone out.
+    var state: State {
+        if ok == true { return .posted }
+        if ok == false { return .failed }
+        if running == true { return .running }
+        return .unknown
+    }
 }
 
 /// What a card offers for an approval request (ApprovalFormat.cardMode, harness-tested).
@@ -104,7 +130,8 @@ enum ApprovalReview: Equatable, Sendable {
 enum ApprovalAnswerResult: Sendable, Equatable {
     /// 200: decided with `label`; `delivered` is false when the bot was not reached yet, `queued` when it waits in
     /// the bot's inbox; `error` says why it was not reached.
-    case decided(label: String, delivered: Bool, queued: Bool, error: String?)
+    /// `outcome` is what a `post` request's action came to (the 200 answer carries it); nil for any other request.
+    case decided(label: String, delivered: Bool, queued: Bool, error: String?, outcome: ApprovalOutcome? = nil)
     /// 409: answered already (another screen was quicker), withdrawn or expired.
     case closed(message: String)
 }
@@ -159,6 +186,16 @@ struct SessionItem: Identifiable, Hashable, Sendable {
     var approval: ApprovalInfo? = nil
     /// How many more requests from the same bot wait behind this one.
     var moreApprovals = 0
+    /// The dialog is one the session reports itself (a Hermes approval or question its gateway holds), not one drawn in its
+    /// pane: answer it with `sessions.answer`, never read the pane for it and never fall back to `tmux.answer`.
+    var reported = false
+    /// The status was not confirmed lately (`statusStale`): the daemon has not seen the session change or write for a long
+    /// while, so `busy` may be out of date.
+    var statusStale = false
+    /// The daemon corrected the status after reading the screen (`statusReconciled`): it was `from`, and `why`.
+    var statusReconciled: StatusReconciled? = nil
+    /// Replies from a Grok bot the owner has not read (`unread`).
+    var unread = 0
 
     /// Stable key across hosts (ids can collide between machines).
     var key: String { "\(host)|\(id)" }
@@ -173,6 +210,12 @@ struct SessionItem: Identifiable, Hashable, Sendable {
     }
     /// Working right now (the chat's "working" line).
     var isWorking: Bool { lane == .working || status == "busy" }
+}
+
+/// `statusReconciled {from, why}`: the registry said `from`, the screen said otherwise.
+struct StatusReconciled: Hashable, Sendable {
+    var from: String
+    var why: String
 }
 
 struct HostItem: Identifiable, Hashable, Sendable {
@@ -273,6 +316,10 @@ struct TranscriptTurn: Identifiable, Hashable, Sendable {
     var thread: String? = nil
     /// The turn failed (a manager reply that errored, a message that was not delivered).
     var failed = false
+    /// A user turn that reached a Claude session while a turn ran (`queued: true`): sent mid-turn, never hidden.
+    var queued = false
+    /// How a user turn arrived (`drover`, `peer`, `coordinator`, `queued`, ...), as the daemon says it.
+    var via: String? = nil
 }
 
 struct TranscriptPage: Sendable {
@@ -351,6 +398,9 @@ struct MessageResult: Sendable, Equatable {
     /// The reply's turn id while it streams.
     var turnId: String? = nil
     var thread: String? = nil
+    /// The daemon delivered the message but says it may not do what was meant (a slash command that arrives through the
+    /// inbox is plain text to Claude Code). Show it next to the send.
+    var warning: String? = nil
 }
 
 /// `sessions.answer` / `tmux.answer` result. A refusal is a normal answer: show `reason`, or the dialog it carries.
@@ -403,13 +453,14 @@ struct TurnEvent: Sendable {
 
 /// Notification categories the daemon emits (core/notify.js CATEGORY_IDS plus `other` for anything new).
 enum NotifyCategory: String, CaseIterable, Identifiable, Codable, Sendable {
-    case needsYou = "needs-you", finished, error, manager, held, mr, launch, other
+    case needsYou = "needs-you", finished, error, resource, manager, held, mr, launch, other
     var id: String { rawValue }
     var title: String {
         switch self {
         case .needsYou: "Needs you"
         case .finished: "Finished"
         case .error: "Errors"
+        case .resource: "Resources"
         case .manager: "Manager"
         case .held: "Held messages"
         case .mr: "Merge requests"
@@ -441,6 +492,8 @@ struct NotifyItem: Identifiable, Hashable, Sendable {
     var held = false
     /// A Grok bot's approval request: one action per option, answered by its id.
     var approval: ApprovalInfo? = nil
+    /// The dialog is one the session reports itself (see `SessionItem.reported`).
+    var reported = false
 }
 
 struct NotificationPage: Sendable {

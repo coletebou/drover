@@ -39,8 +39,8 @@ enum BoardTests {
             T.eq(c[.waiting] ?? 0, 2)
             T.eq(c[.working] ?? 0, 2)
             T.eq(c[.idle] ?? 0, 2)
-            T.eq(BoardFormat.subtitle(snap.sessions[0]), "studio · claude · work:1")
-            T.eq(BoardFormat.subtitle(snap.sessions[3]), "devbox · headless")
+            T.eq(BoardFormat.subtitle(snap.sessions[0]), "studio · Claude · work:1")
+            T.eq(BoardFormat.subtitle(snap.sessions[3]), "devbox · Headless")
             T.eq(BoardFormat.summaryLine(snap.sessions[4]), "idle")
             T.eq(BoardFormat.shortId("11111111-demo-build"), "11111111")
         }

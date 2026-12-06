@@ -43,6 +43,8 @@ enum NotificationContentBuilder {
         if !actions.isEmpty, let hash = item.hash {
             info["hash"] = hash
             if item.held { info["held"] = "1" }
+            // Pressed later, possibly after the session left the board: it must still go by id, never by a pane.
+            if item.reported { info["reported"] = "1" }
         }
         let category = actions.isEmpty ? (item.sessionId != nil && !isApproval ? "drover.session" : "drover.info") : dialogCategory(actions)
         return Content(

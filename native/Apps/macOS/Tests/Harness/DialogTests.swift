@@ -269,7 +269,7 @@ final class AskService: DroverService, @unchecked Sendable {
         return ScreenCapture(target: target, text: text, state: ScreenDialog.read(text) != nil ? .dialog : .idle, reason: nil)
     }
 
-    func answer(id: String, host: String, target: String?, key: String, expect: String?) async throws -> AnswerResult {
+    func answer(id: String, host: String, target: String?, key: String, expect: String?, allowTmuxFallback: Bool) async throws -> AnswerResult {
         guard let now = ScreenDialog.read(screen) else { return AnswerResult(ok: false, refused: true, reason: "no dialog is on screen any more") }
         if let expect, expect != now.hash {
             return AnswerResult(ok: false, refused: true, reason: "the screen changed since you read it; read it again", hash: now.hash, dialog: now.dialog)

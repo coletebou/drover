@@ -16,8 +16,9 @@ struct SessionInfoView: View {
                     }
                 }
                 row("Host") { Text(session.host).font(Theme.mono) }
-                row("Engine") { Text(session.engine) }
-                row("Status") { Text(session.status) }
+                row("Engine") { Text(BoardFormat.engineLabel(session.engine)) }
+                row("Status") { Text(BoardFormat.statusText(session)).help(BoardFormat.statusHelp(session) ?? "") }
+                if let why = BoardFormat.statusHelp(session) { row("Status note") { Text(why) } }
                 row("Lane") { Text(session.lane.title) }
                 if let k = session.waitKind { row("Waiting reason") { Text(k.label) } }
                 if let h = session.headline, !h.isEmpty { row("Headline") { Text(h) } }
