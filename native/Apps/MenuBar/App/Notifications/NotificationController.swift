@@ -187,8 +187,14 @@ final class NotificationController: NSObject, UNUserNotificationCenterDelegate {
             catch { result = .failure(error) }
             let o = ApprovalFormat.outcome(result, botName: r.approvalBot)
             if o.isError {
-                let decided = if case .success(.decided) = result { true } else { false }
-                postFailure(decided ? "Answered, not delivered" : "Not answered", o.text, sessionId: r.sessionId, host: r.host)
+                let title: String
+                switch result {
+                // A post that did not go out, or may not have: the answer was taken, the words may not be sent.
+                case .success(.decided(_, _, let outcome?)) where outcome.state != .posted: title = "Answered, post not confirmed"
+                case .success(.decided): title = "Answered, not delivered"
+                default: title = "Not answered"
+                }
+                postFailure(title, o.text, sessionId: r.sessionId, host: r.host)
             }
             return nil
         }
@@ -212,7 +218,10 @@ final class NotificationController: NSObject, UNUserNotificationCenterDelegate {
                 id: sessionId, name: sessionId, host: r.host ?? "local", engine: "", since: nil,
                 kind: .unknown, headline: "")
             do {
-                try await store.reply(to: item, text: text)
+                // Sent, but the daemon may say it will not do what the sender meant (a slash command).
+                if let warning = try await store.reply(to: item, text: text) {
+                    postFailure("Sent, with a warning", warning, sessionId: sessionId, host: r.host)
+                }
             } catch {
                 postFailure("Reply not sent", (error as? DroverError)?.userMessage ?? "Could not send.")
             }

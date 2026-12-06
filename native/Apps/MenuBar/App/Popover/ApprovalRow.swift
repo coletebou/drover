@@ -37,7 +37,7 @@ struct ApprovalRow: View {
                         Text(age).font(.caption).foregroundStyle(Theme.secondaryText)
                     }
                 }
-                Text("\(item.host) \u{00B7} \(item.engine)")
+                Text("\(item.host) \u{00B7} \(item.engineLabel)")
                     .font(Theme.mono)
                     .foregroundStyle(Theme.secondaryText)
                 Text(ApprovalFormat.heading(kind: shown.kind))

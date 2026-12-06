@@ -109,7 +109,7 @@ struct DroverClient: Sendable {
         }
         guard envelope.ok else { throw DroverError.server(envelope.error ?? "Request failed.") }
         if let result = envelope.result { return result }
-        if let empty = AnyResult() as? T { return empty }
+        if let empty = (AnyResult() as? T) ?? (MessageResult() as? T) { return empty }
         throw DroverError.decoding("The response had no result.")
     }
 
@@ -124,13 +124,18 @@ struct DroverClient: Sendable {
         if let since { args["since"] = .string(since) }
         if let wait { args["wait"] = .int(wait) }
         if let limit { args["limit"] = .int(limit) }
-        return try await call("native.notifications", args: args, token: token, as: NotificationsPage.self)
+        // A long poll holds the request open for `wait` seconds: the transport's default timeout must outlast it.
+        return try await call("native.notifications", args: args, token: token, timeout: wait.map { TimeInterval($0 + 30) },
+                              as: NotificationsPage.self)
     }
 
-    func sendMessage(id: String, host: String, text: String) async throws {
+    /// Returns the daemon's `warning` when the message was delivered in a way that may not do what the sender meant (a
+    /// slash command typed into the inbox does not run); nil when there is none.
+    @discardableResult
+    func sendMessage(id: String, host: String, text: String) async throws -> String? {
         var args: [String: JSONValue] = ["id": .string(id), "text": .string(text), "actor": .string(AppIdentifiers.actor)]
         if !host.isEmpty { args["host"] = .string(host) }
-        _ = try await call("sessions.message", args: args, token: .main, as: AnyResult.self)
+        return try await call("sessions.message", args: args, token: .main, as: MessageResult.self).warning
     }
 
     func sweep(host: String? = nil) async throws {
@@ -151,12 +156,17 @@ struct DroverClient: Sendable {
     /// `via` of every approval this app answers (its rows and its notification actions).
     static let approvalVia = "menubar"
 
+    /// How long an approval answer may take: the daemon sends a bot's post to its channel before it answers. Above
+    /// 60 s, so the transport's long-request session carries it.
+    static let approvalAnswerTimeout: TimeInterval = 90
+
     /// `POST /api/approvals/answer {id, choice, via}` with the main token: a Grok bot's approval request, answered by
     /// its id. Not an op (`/api/op/...` cannot answer it). 409 (answered already, withdrawn, expired) is a result.
     func answerApproval(id: String, choice: Int) async throws -> ApprovalAnswerResult {
         guard let token = tokens.token(.main), !token.isEmpty else { throw DroverError.missingToken(.main) }
         var request = URLRequest(url: baseURL.appendingPathComponent("api/approvals/answer"))
         request.httpMethod = "POST"
+        request.timeoutInterval = Self.approvalAnswerTimeout
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -237,7 +247,8 @@ struct DroverClient: Sendable {
             throw DroverError.decoding(String(describing: error))
         }
         guard envelope.ok else { throw DroverError.server(envelope.error ?? "Request failed.") }
-        return .decided(label: envelope.result?.decision?.label ?? "", delivery: envelope.result?.delivery ?? ApprovalDelivery())
+        return .decided(label: envelope.result?.decision?.label ?? "", delivery: envelope.result?.delivery ?? ApprovalDelivery(),
+                        outcome: envelope.result?.outcome)
     }
 
     /// `sessions.message {id: "manager", text, wait: false}`. A daemon from before `wait: false` holds the call

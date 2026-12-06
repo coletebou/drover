@@ -13,6 +13,15 @@ struct RowAnswerState: Sendable, Equatable {
     var at: Date
 }
 
+/// The daemon's `warning` on a message just sent (a slash command typed into the inbox does not run), kept for the row
+/// it was sent from and, once that row has left the list, shown above it.
+struct MessageWarning: Sendable, Equatable {
+    /// The session's `answerKey` (host and id).
+    var key: String
+    var text: String
+    var at: Date
+}
+
 /// The menu bar's single source of truth: polls `native.summary` with the widget token and, when the main
 /// token is present, holds SSE (`/api/stream?topics=summary,alerts,manager,turn`). A `summary` event is the
 /// board itself, applied as is (no re-fetch); the poll stays as the fallback while the stream is down or
@@ -49,6 +58,8 @@ final class MenuBarStore {
     /// Requests answered here or closed elsewhere (id -> what the row says instead of its buttons), until the summary
     /// drops them: the daemon's board can lag an answer by seconds, and must not invite a second one meanwhile.
     private(set) var settledApprovals: [String: String] = [:]
+    /// The warning the daemon gave on the last message sent from a row (see `messageWarning(for:)`).
+    private(set) var lastMessageWarning: MessageWarning?
 
     /// Waiting items that were not in the previous summary. Never fires for the first summary after
     /// `start()` or `reconfigure()` (that is a baseline, not news).
@@ -87,6 +98,8 @@ final class MenuBarStore {
     @ObservationIgnored var answerMessageSeconds: Double = 8
     /// How long the outcome of an approval answer stays above the waiting list.
     @ObservationIgnored var approvalNoticeSeconds: Double = 10
+    /// How long the daemon's warning about a message stays on show: it says what to do instead, so it outlasts a toast.
+    @ObservationIgnored var messageWarningSeconds: Double = 30
     /// How often a reply in flight is read from the transcript while no stream delivers it.
     @ObservationIgnored var managerCatchUpInterval: Duration = .seconds(2)
 
@@ -141,6 +154,7 @@ final class MenuBarStore {
             approvalNotice = nil
             approvalReviews = [:]
             settledApprovals = [:]
+            lastMessageWarning = nil
             answersSupported = true
             managerHistoryLoaded = false
             boardManagerHost = nil
@@ -201,14 +215,49 @@ final class MenuBarStore {
         }
     }
 
-    /// `sessions.message {id, text, actor, host}` with the main token, then refresh.
-    func reply(to item: WaitingItem, text: String) async throws {
+    /// `sessions.message {id, text, actor, host}` with the main token, then refresh. Returns the daemon's `warning`
+    /// about how the message was delivered (nil: none), which the row shows too (`messageWarning(for:)`).
+    @discardableResult
+    func reply(to item: WaitingItem, text: String) async throws -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else { return nil }
         let client = try mainClient()
-        try await client.sendMessage(id: item.id, host: item.host, text: trimmed)
+        let gen = generation
+        let warning = try await client.sendMessage(id: item.id, host: item.host, text: trimmed)
+        if gen == generation { setMessageWarning(warning, for: item) }
         await refresh()
+        return warning
     }
+
+    private func setMessageWarning(_ text: String?, for item: WaitingItem) {
+        guard let text else {
+            if lastMessageWarning?.key == item.answerKey { lastMessageWarning = nil }
+            return
+        }
+        let at = Date()
+        lastMessageWarning = MessageWarning(key: item.answerKey, text: text, at: at)
+        let seconds = messageWarningSeconds
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            guard let self, self.lastMessageWarning?.at == at else { return }
+            self.lastMessageWarning = nil
+        }
+    }
+
+    /// The warning to show under `item`'s row: what the daemon said about the last message sent from it.
+    func messageWarning(for item: WaitingItem, now: Date = Date()) -> String? {
+        guard let w = lastMessageWarning, w.key == item.answerKey, now.timeIntervalSince(w.at) < messageWarningSeconds else { return nil }
+        return w.text
+    }
+
+    /// The warning of a message whose row has left the list (a reply moves the session on), shown above the list instead.
+    func detachedMessageWarning(now: Date = Date()) -> String? {
+        guard let w = lastMessageWarning, now.timeIntervalSince(w.at) < messageWarningSeconds else { return nil }
+        let listed = Set((summary?.waiting ?? []).map(\.answerKey))
+        return listed.contains(w.key) ? nil : w.text
+    }
+
+    func dismissMessageWarning() { lastMessageWarning = nil }
 
     /// `openclaw.sweep {}` with the main token, on the manager's host.
     func sweepManager() async throws {
@@ -507,8 +556,9 @@ final class MenuBarStore {
         }
         var fresh: [WaitingItem] = []
         if hasBaseline {
-            let known = Set(previous?.waiting.map(\.id) ?? [])
-            fresh = s.waiting.filter { !known.contains($0.id) }
+            // By host and id: the same session id on two machines is two sessions.
+            let known = Set(previous?.waiting.map(\.answerKey) ?? [])
+            fresh = s.waiting.filter { !known.contains($0.answerKey) }
         }
         hasBaseline = true
         summary = s
@@ -669,7 +719,7 @@ final class MenuBarStore {
     }
 
     /// The daemon's alert categories (ops-meta.js `notify.mute`).
-    static let alertCategories = ["needs-you", "error", "held", "manager", "mr", "finished", "launch"]
+    static let alertCategories = ["needs-you", "error", "resource", "held", "manager", "mr", "finished", "launch"]
 
     /// A store that never touches the network, for SwiftUI previews and tests.
     static func preview(
