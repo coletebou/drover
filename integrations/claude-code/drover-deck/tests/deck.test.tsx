@@ -8,14 +8,18 @@ import { isLocal } from '../hooks/lib/daemon'
 import {
   ago,
   clean,
+  engineLabel,
+  featureQuery,
   featuresOf,
   fleetOf,
   jumpArgv,
   resolve,
   rosterOf,
   signature,
+  sendOutcome,
   spark,
   stallsOf,
+  statusLabel,
 } from '../hooks/lib/model'
 
 // Invented, and spelled so that no secret scanner takes it for a real one.
@@ -641,4 +645,183 @@ test('the daemon’s words are made safe and names are matched carefully', () =>
   expect(isLocal('http://100.101.102.103:7337/')).toBe(true)
   expect(isLocal('http://100.example.com:7337/')).toBe(false)
   expect(isLocal('https://drover.example.com/')).toBe(false)
+})
+
+test('a name the held board lacks is read again fresh, all the way down, before nobody is said', async ($, on) => {
+  const fresh = { ...BOARD, strips: [...BOARD.strips, { id: 's-9', name: 'fresh-agent', host: 'local', engine: 'claude', lane: 'work', status: 'busy' }] }
+  // The daemon's own cached board lacks the new agent; only a forced read finds it.
+  const daemon = world(on, { routes: { 'op/native.board': body => ok(body.fresh === true ? fresh : BOARD) } })
+
+  await $.session.start(START)
+  const sent = await $.command.run({ command: 'tell', args: 'fresh-agent hello', ...TYPED })
+
+  expect(sent.text).toBe('Sent to fresh-agent.')
+  expect(daemon.calls.filter(call => call.path === 'op/native.board').map(call => call.body)).toEqual([{}, { fresh: true }])
+})
+
+test('what a send came to is said as it is: a caveat, a newer generation, a mailbox, another host', async ($, on) => {
+  let answer: unknown = ok({ ok: true, warning: '/compact was delivered as plain user text: type it into the pane.' })
+  const daemon = world(on, { routes: { 'op/sessions.message': () => answer } })
+  const tell = async (args: string): Promise<string | undefined> => (await $.command.run({ command: 'tell', args, ...TYPED })).text
+
+  await $.session.start(START)
+  expect(await tell('demo-build /compact')).toBe('Sent to demo-build. /compact was delivered as plain user text: type it into the pane.')
+
+  answer = ok({ ok: true, resolvedTo: { id: 's-22', name: 'demo-build-2', gen: 2, chain: 'c1' } })
+  expect(await tell('demo-build hi')).toBe('Sent to demo-build, delivered to its newest generation demo-build-2.')
+
+  answer = ok({ ok: true, queuedBehindTurn: true })
+  expect(await tell('deploy hi')).toBe('Sent to deploy-api on box-a, queued behind its running turn.')
+
+  // A host ssh cannot reach: the message waits in the mailbox, and is never called sent.
+  answer = ok({ ok: false, queued: true, mailbox: 'm1', host: 'box-a', why: 'box-a is not reachable from here (ssh timed out)' })
+  expect(await tell('deploy hi')).toBe('Queued for deploy-api, not delivered yet: box-a is not reachable from here (ssh timed out)')
+
+  // Not on the host the board named: the structured hint says where, and how to resend.
+  answer = {
+    ok: false,
+    error: 'session not found (asked box-a); the board last saw a live session "deploy-api" on box-b: resend with host "box-b"',
+    elsewhere: [{ host: 'box-b', route: 'box-b', id: 's-1', name: 'deploy-api' }],
+  }
+  expect(await tell('deploy hi')).toBe('Not sent to deploy-api: it is not on box-a; Drover last saw deploy-api live on box-b. Resend with /tell deploy-api@box-b.')
+  // A daemon that says it only in words gets the same hint.
+  answer = { ok: false, error: 'session not found (asked box-a); the board last saw a live session "deploy-api" on box-c: resend with host "box-c"' }
+  expect(await tell('deploy hi')).toBe('Not sent to deploy-api: it is not on box-a; Drover last saw deploy-api live on box-c. Resend with /tell deploy-api@box-c.')
+  answer = { ok: false, error: 'delivery failed' }
+  expect(await tell('deploy hi')).toBe('Not sent to deploy-api: delivery failed')
+
+  // A /tell opens nothing, so nobody reads the reply it may bring.
+  await daemon.clock.advance(25_000)
+  expect(daemon.ops()).not.toContain('op/sessions.lastReply')
+})
+
+test('a reply sent from the pane reads the last reply again only while its row is open', async ($, on) => {
+  const daemon = world(on)
+  const lastReplies = (): number => daemon.ops().filter(op => op === 'op/sessions.lastReply').length
+
+  await $.session.start(START)
+  await $.command.run({ command: 'fleet', args: 'working', ...TYPED })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  await ui.press({ key: 'row-local_s-2' })
+  const opened = lastReplies()
+
+  await ui.input({ key: 'reply-0', text: 'one' })
+  await daemon.clock.advance(5000)
+  expect(lastReplies()).toBe(opened + 1)
+  // Back to the board: the later read is not made.
+  await ui.press({ key: 'back' })
+  await daemon.clock.advance(20_000)
+  expect(lastReplies()).toBe(opened + 1)
+  await ui.unmount()
+})
+
+test('/peek on a Grok bot reads it as the owner, so its unread count goes down', async ($, on) => {
+  const daemon = world(on)
+
+  await $.session.start(START)
+  await $.command.run({ command: 'peek', args: 'grok:scout', ...TYPED })
+  expect(daemon.calls.find(call => call.path === 'op/sessions.lastReply')?.body).toEqual({ id: 'grok:scout', seenBy: 'owner' })
+  await $.command.run({ command: 'peek', args: 'demo-build', ...TYPED })
+  expect(daemon.calls.filter(call => call.path === 'op/sessions.lastReply')[1]?.body).toEqual({ id: 's-2' })
+})
+
+test('the open pane asks for stalls and decisions in small answers', async ($, on) => {
+  const STALLED = {
+    ...SUMMARY,
+    stalled: [
+      { kind: 'owner-ask', id: 's-3', name: 'web-a', host: 'local', engine: 'claude', since: '2026-01-01T00:01:00.000Z', minutes: 9, headline: 'Say go and I merge it.' },
+      { kind: 'owner-ask', id: 's-1', name: 'deploy-api', host: 'box-a', engine: 'claude', headline: 'dup' },
+    ],
+  }
+  const daemon = world(on, {
+    routes: {
+      'op/native.summary': body => ok(body.stalled === true ? STALLED : SUMMARY),
+      'op/events.state': () => ok({ features: FEATURES.features.slice(0, 1), featuresTotal: 3, featuresMatched: 7 }),
+    },
+  })
+
+  await $.session.start(START)
+  await $.command.run({ command: 'fleet', args: 'needs', ...TYPED })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  expect(daemon.calls.find(call => call.path === 'op/native.summary' && call.body.stalled === true)).toBeDefined()
+  expect(daemon.ops()).not.toContain('op/fleet.summary')
+  expect(daemon.calls.find(call => call.path === 'op/events.state')?.body).toEqual({
+    keys: ['features'],
+    state: 'in-progress',
+    titlePrefix: 'needs-owner:',
+    compact: true,
+    limit: 30,
+  })
+  expect(await ui.find({ type: 'Text', text: /^web-a$/ })).toBeDefined()
+  expect(await ui.findAll({ type: 'Text', text: /^deploy-api$/ })).toHaveLength(1)
+  expect(await ui.find({ type: 'Text', text: /pick A or B for the cache key/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('engines are named plainly, and a busy status Drover could not confirm says so', async ($, on) => {
+  const board = {
+    ...BOARD,
+    strips: [
+      ...BOARD.strips,
+      { id: 'w-1', name: 'agy-run', host: 'local', engine: 'antigravity', lane: 'work', status: 'busy', statusStale: true },
+      { id: 'w-2', name: 'old-busy', host: 'local', engine: 'claude', lane: 'idle', status: 'idle', statusReconciled: { from: 'busy', why: 'no write for 180 min and the screen is idle' } },
+    ],
+  }
+  world(on, {
+    routes: {
+      'op/native.board': () => ok(board),
+      'op/native.summary': () => ok({ ...SUMMARY, working: [...SUMMARY.working, { id: 'w-1', name: 'agy-run', host: 'local', engine: 'antigravity', headline: 'x', statusStale: true }] }),
+    },
+  })
+
+  await $.session.start(START)
+  await $.command.run({ command: 'fleet', args: 'all', ...TYPED })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  expect(await ui.find({ type: 'Text', text: /local · antigravity · busy, maybe stale/ })).toBeDefined()
+  await ui.press({ key: 'row-local_w-2' })
+  expect(await ui.find({ type: 'Text', text: /Drover reads it as idle: no write for 180 min and the screen is idle/ })).toBeDefined()
+  await ui.unmount()
+
+  const { rows } = rosterOf(board, NOW)
+
+  expect(rows.find(row => row.id === 'w-1')).toMatchObject({ statusStale: true })
+  expect(fleetOf({ working: [{ id: 'w-1', host: 'local', engine: 'antigravity', statusStale: true }] }, NOW).working[0]).toMatchObject({ statusStale: true })
+  expect(['claude', 'codex', 'antigravity', 'cursor', 'hermes', 'grok', 'openclaw', 'brand-new'].map(engineLabel)).toEqual([
+    'claude',
+    'codex',
+    'antigravity',
+    'cursor',
+    'hermes',
+    'grok bot',
+    'manager',
+    'brand-new',
+  ])
+  expect(statusLabel({ status: 'busy', statusStale: true })).toBe('busy, maybe stale')
+  expect(statusLabel({ status: 'idle' })).toBe('idle')
+})
+
+test('stalls, features and send outcomes read the daemon as it answers', () => {
+  const fleet = fleetOf(SUMMARY, NOW)
+  const roster = rosterOf(BOARD, NOW)
+  // Path-free stalls take their window from the roster.
+  const stalls = stallsOf({ stalled: [{ kind: 'owner-ask', id: 's-4', name: 'web-b', host: 'box-a', headline: 'go?' }] }, fleet.waiting, roster)
+
+  expect(stalls).toEqual([{ key: 'box-a|s-4', id: 's-4', name: 'web-b', host: 'box-a', engine: 'claude', source: 'stall', kind: 'owner-ask', headline: 'go?', answer: 'reply' }])
+  expect(stallsOf({ stalled: [{ id: 's-2', host: 'local', name: 'demo-build' }] }, [], roster)[0]?.tmux).toBe('work:1')
+  // A daemon that filtered says how many matched; one that did not sent them all and is narrowed here.
+  expect(featureQuery(' needs-owner: ')).toEqual({ keys: ['features'], state: 'in-progress', titlePrefix: 'needs-owner:', compact: true, limit: 30 })
+  expect(featuresOf({ features: FEATURES.features.slice(0, 1), featuresMatched: 41 }, 'needs-owner:').total).toBe(41)
+  expect(featuresOf(FEATURES, 'needs-owner:').total).toBe(1)
+
+  const target = { key: 'box-a|s-1', id: 's-1', name: 'deploy-api', host: 'box-a', engine: 'claude', source: 'session' } as const
+
+  expect(sendOutcome(target, { ok: true, result: { delivered: true } })).toEqual({ ok: true, tone: 'ok', text: 'Sent to deploy-api.' })
+  expect(sendOutcome(target, { ok: true, result: { delivered: true } }, { withHost: true }).text).toBe('Sent to deploy-api on box-a.')
+  expect(sendOutcome(target, { ok: true, result: { resolvedTo: { id: 's-77' } } }).text).toBe('Sent to deploy-api, delivered to its newest generation s-77.')
+  expect(sendOutcome(target, { ok: true, result: { warning: 'careful' } }).tone).toBe('warn')
+  expect(sendOutcome(target, { ok: true, result: { ok: false, queued: true, why: 'x' } })).toMatchObject({ ok: false, tone: 'warn' })
+  expect(sendOutcome(target, { ok: false, failure: { kind: 'offline', message: 'down' } })).toEqual({ ok: false, tone: 'error', text: 'Not sent to deploy-api: down' })
 })

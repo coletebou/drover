@@ -1,6 +1,7 @@
 // Pure functions: the daemon's JSON in, the mod's own shapes out, and the
 // small formatters the views share. Nothing here calls the engine.
 
+import type { Answer } from './daemon'
 import type {
   Approval,
   Choice,
@@ -181,6 +182,7 @@ function workerOf(value: unknown): Worker | undefined {
     host,
     engine: oneLine(item.engine, 40) || 'claude',
     headline: oneLine(item.headline, 300),
+    ...(item.statusStale === true ? { statusStale: true } : {}),
   }
 }
 
@@ -249,6 +251,7 @@ export function rosterOf(result: unknown, at: number): Roster {
     const tmux = text(strip.tmux, 120)
     const cwd = text(strip.cwd, 200)
     const unread = num(strip.unread)
+    const reconciled = text(rec(strip.statusReconciled).why, 200)
 
     rows.push({
       key: keyOf(host, id),
@@ -262,6 +265,8 @@ export function rosterOf(result: unknown, at: number): Roster {
       ...(tmux === undefined ? {} : { tmux }),
       ...(cwd === undefined ? {} : { cwd }),
       ...(unread > 0 ? { unread } : {}),
+      ...(strip.statusStale === true ? { statusStale: true } : {}),
+      ...(reconciled === undefined ? {} : { reconciled }),
     })
   }
   const managerHost = text(manager.host, 120)
@@ -278,10 +283,47 @@ export function rosterOf(result: unknown, at: number): Roster {
 const newestFirst = (a: Need, b: Need): number =>
   (b.since ?? '').localeCompare(a.since ?? '')
 
-/** The stalls of `fleet.summary`: work that waits without showing as waiting. */
-export function stallsOf(result: unknown, known: readonly Need[]): Need[] {
+/**
+ * Stalls, work that waits without showing as waiting: the `stalled` list of `native.summary({ stalled: true })`
+ * (path-free, so a row's tmux window comes from the roster when it is held), or the per-host `stalls` of
+ * `fleet.summary` from a daemon older than that.
+ */
+export function stallsOf(result: unknown, known: readonly Need[], roster?: Roster | null): Need[] {
   const seen = new Set(known.map(need => need.key))
   const stalls: Need[] = []
+  const flat = rec(result).stalled
+
+  if (Array.isArray(flat)) {
+    const windows = new Map((roster?.rows ?? []).map(row => [row.key, row.tmux]))
+
+    for (const entry of flat) {
+      const stall = rec(entry)
+      const id = oneLine(stall.id, 200)
+      const host = oneLine(stall.host, 120) || 'local'
+      const key = keyOf(host, id)
+
+      if (id === '' || seen.has(key)) continue
+      seen.add(key)
+      const since = text(stall.since, 40)
+      const tmux = windows.get(key)
+
+      stalls.push({
+        key,
+        id,
+        name: oneLine(stall.name, 120) || id,
+        host,
+        engine: oneLine(stall.engine, 40) || 'claude',
+        source: 'stall',
+        kind: oneLine(stall.kind, 40) || 'stalled',
+        headline: oneLine(stall.headline, 600),
+        answer: 'reply',
+        ...(since === undefined ? {} : { since }),
+        ...(tmux === undefined ? {} : { tmux }),
+      })
+    }
+
+    return stalls.sort(newestFirst).slice(0, 40)
+  }
 
   for (const value of list(rec(result).hosts)) {
     const row = rec(value)
@@ -316,6 +358,19 @@ export function stallsOf(result: unknown, known: readonly Need[]): Need[] {
 
   return stalls.sort(newestFirst).slice(0, 40)
 }
+
+/**
+ * The `events.state` arguments that ask the daemon for just the decision features: in progress, titled with the
+ * prefix, the newest 30, notes cut. A daemon from before those filters ignores them and sends every feature, which
+ * `featuresOf` then narrows itself.
+ */
+export const featureQuery = (prefix: string): Record<string, unknown> => ({
+  keys: ['features'],
+  state: 'in-progress',
+  titlePrefix: prefix.trim(),
+  compact: true,
+  limit: 30,
+})
 
 /** In-progress features whose title starts with `prefix`, newest first. */
 export function featuresOf(
@@ -358,9 +413,13 @@ export function featuresOf(
     })
   }
   features.sort(newestFirst)
+  // A daemon that filtered says how many matched before its limit; one that did not sent them all.
+  const matched = rec(result).featuresMatched
+  const total =
+    typeof matched === 'number' && Number.isInteger(matched) && matched >= features.length ? matched : features.length
 
   // The pane redraws from this value: it holds the newest, and counts the rest.
-  return { features: features.slice(0, 30), total: features.length }
+  return { features: features.slice(0, 30), total }
 }
 
 /** One approval request read whole (`GET /api/approvals?id=`). */
@@ -369,6 +428,80 @@ export function approvalIn(body: unknown): Approval | undefined {
   const [first] = list(rec(outer.result).items ?? outer.items)
 
   return first === undefined ? undefined : approvalOf({ ...rec(first), complete: true })
+}
+
+// How each engine is named in a row: the daemon's own id, except where that reads as something else.
+const ENGINES: Readonly<Record<string, string>> = {
+  claude: 'claude',
+  codex: 'codex',
+  antigravity: 'antigravity',
+  cursor: 'cursor',
+  hermes: 'hermes',
+  grok: 'grok bot',
+  openclaw: 'manager',
+  shell: 'shell',
+}
+
+/** The engine as a row names it. */
+export const engineLabel = (engine: string): string => ENGINES[engine] ?? (oneLine(engine, 24) || 'agent')
+
+/** A session's status as a row shows it: a busy one Drover could not confirm reads as maybe stale. */
+export const statusLabel = (row: { status: string; statusStale?: boolean }): string =>
+  row.statusStale === true ? `${row.status}, maybe stale` : row.status
+
+/** What a send came to, in words and a tone: delivered, delivered with a caveat, waiting, or not sent and why. */
+export function sendOutcome(
+  target: Target,
+  answer: Answer,
+  { withHost = false }: { withHost?: boolean } = {},
+): { ok: boolean; text: string; tone: 'ok' | 'warn' | 'error' } {
+  if (!answer.ok) {
+    const { failure } = answer
+    const [first] = failure.elsewhere ?? []
+    // An older daemon says it only in words: "... resend with host "box-b"".
+    const said = /resend with host "([A-Za-z0-9_.@-]{1,120})"/.exec(failure.message)?.[1]
+    const route = first?.route ?? said
+
+    if (route !== undefined) {
+      const name = oneLine(first?.name, 120) || target.name
+      const hosts = (failure.elsewhere ?? []).map(where => oneLine(where.host, 80)).filter(host => host !== '')
+      const seen = hosts.length > 0 ? hosts.join(', ') : oneLine(route, 80)
+
+      return {
+        ok: false,
+        tone: 'warn',
+        text: `Not sent to ${target.name}: it is not on ${target.host === 'local' ? 'this machine' : target.host}; Drover last saw ${name} live on ${seen}. Resend with /tell ${name}@${oneLine(route, 80)}.`,
+      }
+    }
+
+    return { ok: false, tone: 'error', text: `Not sent to ${target.name}: ${failure.message}` }
+  }
+  const result = rec(answer.result)
+
+  // A host ssh cannot reach takes the message into this daemon's mailbox: it waits there, it is not delivered.
+  if (result.ok === false) {
+    const why = oneLine(result.why ?? result.error, 300)
+
+    return result.queued === true
+      ? { ok: false, tone: 'warn', text: `Queued for ${target.name}, not delivered yet${why === '' ? '.' : `: ${why}`}` }
+      : { ok: false, tone: 'error', text: `Not sent to ${target.name}${why === '' ? '.' : `: ${why}`}` }
+  }
+  const where = withHost && target.host !== 'local' && target.host !== '' ? ` on ${target.host}` : ''
+  const to = rec(result.resolvedTo)
+  const newer = oneLine(to.name, 120) || oneLine(to.id, 12)
+  const note =
+    result.queuedBehindTurn === true
+      ? ', queued behind its running turn'
+      : newer !== ''
+        ? `, delivered to its newest generation ${newer}`
+        : Object.keys(to).length > 0
+          ? ', delivered to its newest generation'
+          : ''
+  const warning = oneLine(result.warning, 300)
+
+  return warning === ''
+    ? { ok: true, tone: 'ok', text: `Sent to ${target.name}${where}${note}.` }
+    : { ok: true, tone: 'warn', text: `Sent to ${target.name}${where}${note}. ${warning}` }
 }
 
 /** How long ago `iso` was at `now`, in one or two characters and a unit. */

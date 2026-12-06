@@ -80,7 +80,8 @@ Each is a row in `/config` once the mod is installed.
 Little, by design, because a fleet has many sessions and each loads the mod.
 
 - A session asks only while somebody could be looking: its terminal has focus, and it was used in the last ten minutes or its pane is open. A parked session asks nothing.
-- The periodic read is `native.summary` (about 1 KB, cached by the daemon) and `native.notifications`. Stalls (`fleet.summary`), decision features (`events.state`) and the full roster (`native.board`) are read only while the pane is open, at most once a minute.
+- The periodic read is `native.summary` (about 1 KB, cached by the daemon) and `native.notifications`. Stalls (`native.summary` with `stalled: true`, path-free; `fleet.summary` only from a daemon too old to list them), decision features (`events.state`, filtered by the daemon to the newest 30 in-progress ones with the prefix) and the full roster (`native.board`) are read only while the pane is open, at most once a minute.
+- `/tell` and `/peek` read the roster the pane holds; a name it lacks is read once more with `fresh: true`, which makes the daemon read the fleet anew under its own cached board, so an agent started seconds ago is found.
 - A daemon that does not answer is asked again after 40 seconds, then less often, up to five minutes.
 - A headless run (`claude -p`, the SDK) keeps the commands and never asks by itself.
 

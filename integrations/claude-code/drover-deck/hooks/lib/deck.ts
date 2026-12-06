@@ -16,6 +16,7 @@ import {
   attachLine,
   clean,
   clip,
+  featureQuery,
   featuresOf,
   fleetOf,
   jumpArgv,
@@ -23,6 +24,7 @@ import {
   oneLine,
   rosterOf,
   seconds,
+  sendOutcome,
   signature,
   stallsOf,
 } from './model'
@@ -91,6 +93,9 @@ const patch = (io: Io, change: (core: Core) => Partial<Core>): Promise<Core> =>
   io.setCore(core => ({ ...core, ...change(core) }))
 
 export type Deck = ReturnType<typeof createDeck>
+
+/** What a send came to: the daemon's answer, and the words and tone that say so. */
+export type Sent = { ok: boolean; text: string; tone: Flash['tone']; answer: Answer }
 
 export function createDeck(options: Options) {
   let endpoint: Endpoint | undefined
@@ -177,7 +182,9 @@ export function createDeck(options: Options) {
     const held = (await io.lists()).roster
 
     if (!isForced && held !== null && now - rosterAt < ROSTER_MS) return held
-    const answer = await op(io, 'native.board', {}, 20_000)
+    // Forced: the daemon's own board and the fleet summary under it are read anew too, or an agent started seconds
+    // ago is missing from both of the copies the daemon holds.
+    const answer = await op(io, 'native.board', isForced ? { fresh: true } : {}, 20_000)
 
     if (!answer.ok) {
       if (held !== null) return held
@@ -201,11 +208,18 @@ export function createDeck(options: Options) {
     if (!isForced && now - extrasAt < EXTRAS_MS) return
     extrasAt = now
     const wantsFeatures = options.featurePrefix.trim() !== ''
-    const [stalled, featured] = await Promise.all([
-      op(io, 'fleet.summary', {}, 25_000),
-      wantsFeatures ? op(io, 'events.state', { keys: ['features'] }, 25_000) : undefined,
+    // The stalls come path-free and small from native.summary; the decision features filtered by the daemon.
+    const [summarized, featured] = await Promise.all([
+      op(io, 'native.summary', { stalled: true }, 25_000),
+      wantsFeatures ? op(io, 'events.state', featureQuery(options.featurePrefix), 25_000) : undefined,
     ])
+    // A daemon from before the stalled list answers without it: read the stalls off fleet.summary as before.
+    const stalled =
+      summarized.ok && !Array.isArray(part(summarized.result).stalled)
+        ? await op(io, 'fleet.summary', {}, 25_000)
+        : summarized
     const waiting = (await io.core()).fleet?.waiting ?? []
+    const roster = (await io.lists()).roster
     const failure = !stalled.ok ? stalled.failure : featured?.ok === false ? featured.failure : undefined
 
     await io.setLists(lists => {
@@ -216,7 +230,7 @@ export function createDeck(options: Options) {
           : { features: held?.features ?? [], total: held?.featureTotal ?? 0 }
       const next: Extras = {
         at: now,
-        stalls: stalled.ok ? stallsOf(stalled.result, waiting) : (held?.stalls ?? []),
+        stalls: stalled.ok ? stallsOf(stalled.result, waiting, roster) : (held?.stalls ?? []),
         features,
         featureTotal: total,
         ...(failure === undefined ? {} : { error: failure.message }),
@@ -424,11 +438,16 @@ export function createDeck(options: Options) {
     else await loadRoster(io)
   }
 
-  /** Delivers a message to a session, a Grok bot or the manager, as if typed. */
-  async function send(io: Io, target: Target, text: string): Promise<Answer> {
+  /**
+   * Delivers a message to a session, a Grok bot or the manager, as if typed. The pane's flash says what it came to;
+   * `withHost` names the target's host in those words (the /tell answer).
+   */
+  async function send(io: Io, target: Target, text: string, { withHost = false } = {}): Promise<Sent> {
     const message = text.trim()
 
-    if (message === '') return { ok: false, failure: { kind: 'error', message: 'Nothing to send.' } }
+    if (message === '') {
+      return { ok: false, text: 'Nothing to send.', tone: 'error', answer: { ok: false, failure: { kind: 'error', message: 'Nothing to send.' } } }
+    }
     const isManager = target.source === 'manager' || target.id === 'manager'
     let host = target.host
 
@@ -446,33 +465,32 @@ export function createDeck(options: Options) {
       60_000,
     )
 
-    if (!answer.ok) {
-      await say(io, `Not sent to ${target.name}: ${answer.failure.message}`, 'error')
+    const outcome = sendOutcome(target, answer, { withHost })
+    const sent: Sent = { ...outcome, answer }
 
-      return answer
+    if (!outcome.ok) {
+      await say(io, outcome.text, outcome.tone)
+
+      return sent
     }
-    const result = (answer.result ?? {}) as { queuedBehindTurn?: unknown; resolvedTo?: unknown }
-    const note =
-      result.queuedBehindTurn === true
-        ? ' (queued behind its running turn)'
-        : typeof result.resolvedTo === 'string'
-          ? ' (delivered to its newest generation)'
-          : ''
     const at = await io.now()
 
     // A new draft number draws the reply field anew, and so empty.
     await patch(io, core => ({
-      flash: { text: `Sent to ${target.name}${note}.`, tone: 'ok', at },
+      flash: { text: outcome.text, tone: outcome.tone, at },
       view: { ...core.view, draft: core.view.draft + 1 },
     }))
-    // The answer comes later: read the last reply again once it could be there.
+    // The answer comes later: read the last reply again once it could be there, if the pane still shows this row
+    // (a /tell from the prompt opens nothing, and a read nobody sees is wasted).
     for (const wait of [5000, 20_000]) {
       io.after(wait, () => {
-        loadPeek(io, target).catch(() => undefined)
+        void (async () => {
+          if ((await io.core()).view.target?.key === target.key) await loadPeek(io, target)
+        })().catch(() => undefined)
       })
     }
 
-    return answer
+    return sent
   }
 
   /** Presses one key on the dialog a session shows, for the screen it showed. */

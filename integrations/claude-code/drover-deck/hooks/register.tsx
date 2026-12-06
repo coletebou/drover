@@ -20,14 +20,14 @@ import type { Target } from '../types'
 import { createDeck, readOptions } from './lib/deck'
 import type { Deck } from './lib/deck'
 import type { Io } from './lib/io'
-import { ago, clean, headline, oneLine, resolve, targetOfNeed, targetOfSession } from './lib/model'
+import { ago, clean, engineLabel, headline, oneLine, resolve, targetOfNeed, targetOfSession } from './lib/model'
 import { CORE, LISTS, PANE } from './lib/state'
 import { bandTree, boardText, meterTree, paneTree } from './lib/views'
 
 // A shape tag changes when a value's fields do: a reload then reads what
 // older code stored as absent, and starts from the initial.
-const coreState = atom({ plugin: 'drover-deck', key: 'core' } as const, CORE, { shape: 'core-1' })
-const listsState = atom({ plugin: 'drover-deck', key: 'lists' } as const, LISTS, { shape: 'lists-1' })
+const coreState = atom({ plugin: 'drover-deck', key: 'core' } as const, CORE, { shape: 'core-2' })
+const listsState = atom({ plugin: 'drover-deck', key: 'lists' } as const, LISTS, { shape: 'lists-2' })
 
 const TITLE = 'Drover'
 // What the pane asks for: columns where it docks, rows where it sits inline.
@@ -74,7 +74,6 @@ async function find(io: Io, deck: Deck, who: string): Promise<Found> {
       target: { key: `local|${wanted}`, id: wanted, name: wanted, host: 'local', engine: 'grok', source: 'session' },
     }
   }
-  const asked = await io.now()
   let roster = await deck.loadRoster(io)
 
   if (roster === null || (roster.rows.length === 0 && roster.error !== undefined)) {
@@ -82,9 +81,9 @@ async function find(io: Io, deck: Deck, who: string): Promise<Found> {
   }
   let found = resolve(roster.rows, wanted)
 
-  // The board is held for half a minute, and an agent started since is not in the copy held: before saying
-  // nobody has that name, read the board once more.
-  if (found.kind === 'none' && roster.at < asked) {
+  // The mod holds the board for half a minute and the daemon holds its own copies under it, and an agent started
+  // since is in none of them: before saying nobody has that name, read the board once more, fresh all the way down.
+  if (found.kind === 'none') {
     roster = (await deck.loadRoster(io, true)) ?? roster
     found = resolve(roster.rows, wanted)
   }
@@ -114,15 +113,9 @@ async function tell(io: Io, deck: Deck, args: string): Promise<CommandRunResult>
   const found = await find(io, deck, who)
 
   if ('text' in found) return shown(found.text)
-  const sent = await deck.send(io, found.target, message)
+  const sent = await deck.send(io, found.target, message, { withHost: true })
 
-  if (!sent.ok) return shown(`Not sent to ${found.target.name}: ${sent.failure.message}`)
-  const result = (sent.result ?? {}) as { queuedBehindTurn?: unknown }
-  const where = found.target.host === 'local' ? '' : ` on ${found.target.host}`
-
-  return shown(
-    `Sent to ${found.target.name}${where}${result.queuedBehindTurn === true ? ', queued behind its running turn' : ''}.`,
-  )
+  return shown(sent.text)
 }
 
 async function peek(io: Io, deck: Deck, args: string): Promise<CommandRunResult> {
@@ -132,10 +125,11 @@ async function peek(io: Io, deck: Deck, args: string): Promise<CommandRunResult>
   const { target } = found
   const roster = target.source === 'manager' ? await deck.loadRoster(io) : null
   const host = target.source === 'manager' ? (roster?.managerHost ?? 'local') : target.host
+  // A Grok bot's reply read here is read by the owner: its unread count goes down (read receipts).
   const answer = await deck.op(
     io,
     'sessions.lastReply',
-    { id: target.id, ...(host === 'local' ? {} : { host }) },
+    { id: target.id, ...(host === 'local' ? {} : { host }), ...(target.id.startsWith('grok:') ? { seenBy: 'owner' } : {}) },
     25_000,
   )
 
@@ -143,7 +137,7 @@ async function peek(io: Io, deck: Deck, args: string): Promise<CommandRunResult>
   const reply = (answer.result ?? {}) as { text?: unknown; line?: unknown; ts?: unknown }
   const text = clean(reply.text ?? reply.line, 4000).trim()
   const when = ago(oneLine(reply.ts, 40), await io.now())
-  const title = [`Drover session ${target.name}`, target.engine, host === 'local' ? 'this machine' : host]
+  const title = [`Drover session ${target.name}`, engineLabel(target.engine), host === 'local' ? 'this machine' : host]
     .concat(when === '' ? [] : [when === 'now' ? 'spoke just now' : `last spoke ${when} ago`])
     .join(' · ')
 
