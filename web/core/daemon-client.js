@@ -6,6 +6,7 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { stateDir } from './paths.js';
+import { META, isMutating } from './ops-meta.js';
 
 export const _deps = { fetch: (...a) => fetch(...a), stateDir: () => stateDir(), pid: () => process.pid, retryMs: 30_000 };
 
@@ -69,6 +70,15 @@ export function forgetEndpoint() { probe = null; }
  * op, with the main token. MCP's drover_op passes model-chosen names here.
  */
 export const OP_NAME = /^[a-zA-Z]+(?:\.[a-zA-Z]+)*$/;
+const RESET_CODES = new Set(['ECONNRESET', 'UND_ERR_SOCKET', 'EPIPE']);
+
+function retryableRead(op, args) {
+  if (typeof META[op]?.m !== 'boolean' || isMutating(op)) return false;
+  // These ops are described as reads, but these arguments can record reservations or read receipts.
+  if (op === 'fleet.place' && (args?.reserve === true || args?.reserve === 'true')) return false;
+  if ((op === 'sessions.transcript' || op === 'sessions.lastReply') && args?.seenBy) return false;
+  return true;
+}
 
 function opUrl(ep, op) {
   const refuse = () => Object.assign(new Error(`refused: ${JSON.stringify(String(op)).slice(0, 80)} is not an op name`), { badOp: true });
@@ -91,13 +101,19 @@ function opUrl(ep, op) {
  */
 export async function callDaemon(ep, op, args, { timeoutMs = 45_000, fetchFn = _deps.fetch } = {}) {
   const url = opUrl(ep, op);
+  const request = { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${ep.token}` }, body: JSON.stringify(args ?? {}), signal: AbortSignal.timeout(timeoutMs) };
   let res;
   try {
-    res = await fetchFn(url, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${ep.token}` }, body: JSON.stringify(args ?? {}), signal: AbortSignal.timeout(timeoutMs) });
+    try { res = await fetchFn(url, request); }
+    catch (e) {
+      // Only a known read may be repeated: even without response headers, a write may already have run.
+      if (!RESET_CODES.has(e?.cause?.code ?? e?.code) || !retryableRead(op, args) || request.signal.aborted) throw e;
+      res = await fetchFn(url, request);
+    }
   } catch (e) {
     if (e?.name === 'TimeoutError' || e?.name === 'AbortError') throw Object.assign(new Error(`daemon did not answer ${op} within ${timeoutMs} ms`), { timedOut: true });
     forgetEndpoint();
-    throw Object.assign(new Error(`daemon not reachable: ${e?.cause?.code ?? e?.message ?? e}`), { unreachable: true });
+    throw Object.assign(new Error(`daemon not reachable: ${e?.cause?.code ?? e?.code ?? e?.message ?? e}`), { unreachable: true });
   }
   // 401 is the token check; a 403 is an op that refused (files.write outside the roots) and stays fromDaemon.
   if (res.status === 401) {

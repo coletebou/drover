@@ -45,7 +45,8 @@ const srv = createServer(async (req, res) => {
   let raw = ''; for await (const c of req) raw += c;
   seen.push({ method: req.method, url: req.url, body: raw });
   if (req.headers.authorization !== 'Bearer tok-1') { res.writeHead(401, { 'content-type': 'application/json' }); return res.end('{"error":"unauthorized"}'); }
-  const { status, body, raw: rawBody } = req.url === '/api/op/host.identity' ? { status: 200, body: { ok: true, result: { host: 'testbox' } } } : await answer(req, raw);
+  const { status, body, raw: rawBody, reset } = req.url === '/api/op/host.identity' ? { status: 200, body: { ok: true, result: { host: 'testbox' } } } : await answer(req, raw);
+  if (reset) return req.socket.destroy();
   res.writeHead(status, { 'content-type': 'application/json' }); res.end(rawBody ?? JSON.stringify(body));
 });
 await new Promise((r) => srv.listen(0, '127.0.0.1', r));
@@ -124,6 +125,47 @@ test('callDaemon says why a call failed', async () => {
   await assert.rejects(client.callDaemon({ url: dead, token: 'tok-1' }, 'x.op', {}), (e) => e.unreachable);
   await client.daemonEndpoint();
   assert.equal(probes() - before, 1, 'the next daemonEndpoint probes again');
+});
+
+test('a socket closed before headers retries a known read on the real HTTP transport', async () => {
+  const prior = answer;
+  await daemonUp();
+  const ep = await client.daemonEndpoint();
+  let calls = 0;
+  answer = async () => (++calls === 1 ? { reset: true } : { status: 200, body: { ok: true, result: 'recovered' } });
+  try {
+    assert.equal(await client.callDaemon(ep, 'host.list', {}), 'recovered');
+    assert.equal(calls, 2);
+    assert.equal(await client.daemonEndpoint(), ep, 'a successful retry keeps the endpoint');
+  } finally { answer = prior; }
+});
+
+test('only known reads retry pre-response reset codes, once and under the original deadline', async () => {
+  const ep = await client.daemonEndpoint();
+  for (const code of ['ECONNRESET', 'UND_ERR_SOCKET', 'EPIPE', 'ECONNREFUSED']) {
+    for (const [op, args] of [['host.list', {}], ['files.write', {}], ['plugin.unknown', {}], ['fleet.place', { reserve: true }], ['sessions.lastReply', { seenBy: 'cli' }]]) {
+      const requests = [];
+      const fault = Object.assign(new Error('socket fault'), { code });
+      const fetchFn = async (url, opts) => {
+        requests.push(opts);
+        throw code === 'EPIPE' ? fault : new TypeError('fetch failed', { cause: fault });
+      };
+      await assert.rejects(client.callDaemon(ep, op, args, { fetchFn }), (e) => e.unreachable && e.message.endsWith(code));
+      assert.equal(requests.length, op === 'host.list' && code !== 'ECONNREFUSED' ? 2 : 1, `${op}: ${code}`);
+      assert.equal(requests.at(-1).signal, requests[0].signal);
+    }
+  }
+  assert.notEqual(await client.daemonEndpoint(), ep, 'exhaustion forgets the endpoint');
+});
+
+test('a read with response headers and a reset body is not retried', async () => {
+  let calls = 0;
+  const fetchFn = async () => {
+    calls++;
+    return new Response(new ReadableStream({ start(c) { c.error(Object.assign(new Error('socket closed'), { code: 'UND_ERR_SOCKET' })); } }));
+  };
+  await assert.rejects(client.callDaemon({ url, token: 'tok-1' }, 'host.list', {}, { fetchFn }), (e) => e.incomplete && !e.unreachable);
+  assert.equal(calls, 1);
 });
 
 test('callDaemon refuses a name that is not an op, so it can never reach another route', async () => {

@@ -435,6 +435,10 @@ export async function startServer({ port = 7337, bind = '127.0.0.1' } = {}) {
     }
   });
 
+  // Keep idle sockets available past clients' pool deadlines and leave room for the next request's headers.
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 70_000;
+
   // Headless-session events -> SSE
   const seen = new Set();
   setInterval(() => {

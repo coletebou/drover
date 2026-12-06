@@ -47,11 +47,12 @@ profile that reads it from another name), never a generated token and never a li
 `openclaw config validate`; on a first install imports `exec-approvals.json` through `openclaw doctor
 --fix`, later keeps the stored policy at that file's; (re)starts the service; on Linux, every run,
 turns systemd linger on for the user (`loginctl --no-ask-password enable-linger`, else `sudo -n loginctl enable-linger`;
-step `linger`: `on`, `enabled`, `would enable` or `failed`), because without it the user's systemd only
+step `linger`: `on`, `enabled`, `unverified`, `would enable` or `failed`), because without it the user's systemd only
 starts at a login, so after a reboot the manager stays down until someone logs in (a failure does not fail
 setup: the step names the command for the owner, and `drover manager status` keeps flagging it);
 writes the manifest `~/.openclaw-manager/drover-install.json`; then, once the gateway answers, creates the
-role's missing automations, edits the existing ones in place to the role's definition, and reads `openclaw health`.
+role's missing automations, edits and enables existing jobs in place, and reads `openclaw health`.
+While the gateway is still inspecting its databases, setup reports `health: starting` with the startup phase.
 
 ## What lives where
 
@@ -141,6 +142,12 @@ turns it off.
 - Each run reports the files the overlay supplied (the `overlay` step, names only). A named overlay that is
   not a directory fails the run; an install whose profile is only in the overlay fails closed when the
   overlay is turned off (`no profile <p>`), and its console checks say the profile is not found.
+
+For a manager using a separately supervised local embedding server, set `memory.search` in the profile's
+config template so setup reapplies it on refresh. For an OpenAI-compatible llama-server, use
+`provider: "openai-compatible"`, set `remote.baseUrl` to the server's loopback `/v1` URL, set `model` to
+its model alias, and set `fallback: "none"` if embeddings should stay local. The Drover search embedder
+starts on demand on a private, dynamic port. Give the manager a stable endpoint through your local supervisor.
 
 To start one: copy `profiles/default.json` to `<overlay>/profiles/<name>.json`, change what differs (the
 port, `OTEL_ENDPOINT`, where each secret comes from, the egress allowlist), and add `workspace/<name>/USER.md`

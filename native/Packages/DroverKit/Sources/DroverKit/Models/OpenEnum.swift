@@ -17,6 +17,8 @@ public struct Engine: RawRepresentable, Sendable, Hashable, Codable, CustomStrin
     public static let openclaw = Engine("openclaw")
     /// A Hermes Agent session (Nous Research), read and answered through its gateway.
     public static let hermes = Engine("hermes")
+    /// An Antigravity CLI session (Google), read from agy's state and typed into at its tmux pane.
+    public static let antigravity = Engine("antigravity")
     public static let shell = Engine("shell")
 }
 

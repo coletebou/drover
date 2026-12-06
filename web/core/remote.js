@@ -142,7 +142,10 @@ class RemotePeer {
 const peers = new Map();
 
 export async function peer(host) {
-  const h = await assertKnownHost(host);
+  return peerFor(await assertKnownHost(host));
+}
+
+async function peerFor(h) {
   if (h === LOCAL) return null;
   if (!peers.has(h)) {
     // A provider's host has no ssh alias: its provider gives the argv of a child that runs `drover rpc` there (core/plugins.js
@@ -155,7 +158,7 @@ export async function peer(host) {
 }
 
 /**
- * Call an op on a host; local when host is empty/'local'. `local` is the local dispatcher.
+ * Call an op on a host. Empty names and aliases of this machine go to the `local` dispatcher.
  *
  * A peer started before that host pulled new Drover code keeps running the old op table, and the board's
  * warmers use it every 20 s, so it never idles out: after a rollout, new ops answer "unknown op"
@@ -166,8 +169,9 @@ export async function peer(host) {
 const RESTART_GAP_MS = 10 * 60_000;
 const lastSkewRestart = new Map();
 export async function callOn(host, op, args, local, opts) {
-  const p = await peer(host);
-  if (!p) return local(op, args);
+  const h = await assertKnownHost(host);
+  if (h === LOCAL) return local(op, args);
+  const p = await peerFor(h);
   try { return await p.call(op, args, opts); }
   catch (e) {
     const now = _deps.now();

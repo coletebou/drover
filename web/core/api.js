@@ -30,6 +30,7 @@ import * as tx from './transcript-export.js';
 import { openclawDirs as openclawSearchDirs, storesOf as openclawStoresOf } from './search/openclaw-source.js';
 import * as grok from './bots/grok.js';
 import * as hermes from './hermes.js';
+import * as antigravity from './antigravity.js';
 import * as approvals from './bots/approvals.js';
 import * as botAuth from './bots/oauth.js';
 import * as native from './native.js';
@@ -109,9 +110,9 @@ async function preferDaemon(op, args, local) {
 const readCodexThreads = (opts) => preferDaemon('codex.threads', opts, () => codex.listThreads(opts));
 const readCodexThread = (threadId) => preferDaemon('codex.thread', { threadId }, () => codex.readThread(threadId));
 
-/** Merge Claude registry, Codex threads, headless sessions, the OpenClaw manager, the Grok bots and Hermes sessions into one list. */
+/** Merge Claude registry, Codex threads, headless sessions, the OpenClaw manager, the Grok bots, Hermes and Antigravity sessions into one list. */
 async function listSessionsLocal({ includeRecent = true } = {}) {
-  const [cl, cx, recent, rollouts, manager, bots, hermesSessions] = await Promise.all([
+  const [cl, cx, recent, rollouts, manager, bots, hermesSessions, agySessions] = await Promise.all([
     // A Claude session stuck "busy" in its registry for an hour with an idle screen is listed idle (claude.reconcileStaleBusy).
     claude.listSessions().then((list) => claude.reconcileStaleBusy(list)),
     readCodexThreads({ limit: 60 }).catch((e) => ({ error: e.message })),
@@ -120,6 +121,7 @@ async function listSessionsLocal({ includeRecent = true } = {}) {
     openclaw.listSessions().catch(() => []),
     grok.configured() ? grok.listSessions({ host: hosts.localShortName() }).catch(() => []) : [],
     hermes.configured() ? hermes.listSessions({ includeRecent }).catch((e) => { process.stderr.write(`[hermes] listing failed: ${e.message}\n`); return []; }) : [],
+    antigravity.configured() ? antigravity.listSessions({ includeRecent }).catch((e) => { process.stderr.write(`[antigravity] listing failed: ${e.message}\n`); return []; }) : [],
   ]);
   const live = new Set(cl.map((s) => s.sessionId));
   const codexThreads = Array.isArray(cx) ? cx : [];
@@ -151,6 +153,7 @@ async function listSessionsLocal({ includeRecent = true } = {}) {
     ...manager,
     ...bots,
     ...hermesSessions.filter((s) => !headlessHermes.has(s.id)),
+    ...agySessions,
   ].map((s) => (s.live && endedStatus(s.status) ? { ...s, live: false } : s));
   for (const r of recent) if (!live.has(r.sessionId)) out.push({ ...r, id: r.sessionId, engine: 'claude', live: false, status: 'transcript', cwd: null });
   for (const r of rollouts) if (!codexIds.has(r.threadId)) out.push({ ...r, id: r.threadId, engine: 'codex', live: false, status: 'rollout', cwd: null });
@@ -184,6 +187,8 @@ async function sessionById(id) {
   if (manager) return manager;
   // A Hermes conversation (by id, or its exact title), live or stored, on a host that keeps Hermes state.
   if (hermes.configured()) { const h = await hermes.findSession(id).catch(() => null); if (h) return h; }
+  // An Antigravity CLI conversation (by id, or its exact title), on a host that keeps agy's state.
+  if (antigravity.configured()) { const a = await antigravity.findSession(id).catch(() => null); if (a) return a; }
   // Not live: maybe a transcript or rollout on disk.
   const recent = await claude.recentTranscripts({ days: 365, limit: 5000 });
   const r = recent.find((x) => x.sessionId === id);
@@ -241,6 +246,7 @@ async function transcriptSource(id, { thread } = {}) {
   }
   if (s?.engine === 'claude') return { engine: 'claude', kind: 'session', id: s.sessionId ?? ref, path: s.transcript ?? null };
   if (s?.engine === 'codex') return { engine: 'codex', kind: 'thread', id: s.threadId ?? ref, path: s.file ?? (await rolloutFile(s.threadId)) };
+  if (s?.engine === antigravity.ENGINE) return { engine: antigravity.ENGINE, kind: 'session', id: s.id, path: antigravity.transcriptPath(s) };
   const file = await claude.transcriptById(ref);
   if (file) return { engine: 'claude', kind: 'session', id: ref, path: file };
   return tx.findSubagent(claude.PROJECTS_DIR, ref);
@@ -320,6 +326,7 @@ async function sessionTranscript({ id, since = 0, limit, thread, seenBy, format 
     return page;
   }
   if (s.engine === hermes.ENGINE) return hermes.transcript(s, { since, limit });
+  if (s.engine === antigravity.ENGINE) return antigravity.transcript(s, { since, limit });
   if (s.engine === 'claude') { const r = await claude.readTranscript(s.transcript, { since, limit }); return { engine: 'claude', ...r, summary: since ? undefined : await claude.transcriptSummary(s.transcript).catch(() => null) }; }
   // codex: read the rollout file first. thread/read materializes every turn inside the
   // app-server, and on a long session it reached 19 GB in 8 minutes (2026-10-15) and
@@ -357,6 +364,7 @@ async function listTranscripts({ engine, kind, days = 4, limit = 50, parent } = 
   if (!parent) {
     if (want('codex')) for (const r of await codex.recentRollouts({ days: d, limit: 5000 })) out.push({ engine: 'codex', kind: 'thread', id: r.threadId, path: r.file, mtime: r.mtime, bytes: r.bytes, head: 'codex' });
     if (want('openclaw')) for (const st of await tx.openclawStores(openclaw.stateDir())) for (const w of await tx.openclawWindows(st.file, { agent: st.agent })) if (w.mtime && Date.parse(w.mtime) >= cutoff) { const { store, ...rest } = w; out.push(rest); }
+    if (want(antigravity.ENGINE)) out.push(...antigravity.recentTranscripts({ days: d, limit: 5000 }));
     for (const h of launchMod.headlessList()) if (want(h.engine)) out.push({ engine: h.engine, kind: 'headless', id: h.id, name: h.name ?? null, status: h.status, sessionId: h.sessionId ?? null, threadId: h.threadId ?? null, cwd: h.cwd ?? null, mtime: h.startedAt ? new Date(h.startedAt).toISOString() : null });
   }
   out.sort((a, b) => ((a.mtime ?? '') < (b.mtime ?? '') ? 1 : -1));
@@ -465,9 +473,13 @@ const NO_PANE = 'this session has no tmux pane; reply with a message instead';
 async function answerTarget(id) {
   if (WINDOW_TARGET.test(id)) return id;
   const s = await claude.findSession(id);
-  if (!s) { if (await sessionById(id)) throw new Error(NO_PANE); throw new Error('session not found'); }
-  if (!s.tmux) throw new Error(NO_PANE);
-  return windowOf(s.tmux);
+  if (s) { if (!s.tmux) throw new Error(NO_PANE); return windowOf(s.tmux); }
+  // An Antigravity session draws its dialog in its tmux pane, like a Claude one — but answered only at the pane its
+  // own process holds (verified by pid), never the listing's cwd heuristic, which can name another session's window.
+  const a = antigravity.configured() ? await antigravity.findSession(id).catch(() => null) : null;
+  if (a) { const target = await antigravity.verifiedPane(a).catch(() => null); if (!target) throw new Error(NO_PANE); return target; }
+  if (await sessionById(id)) throw new Error(NO_PANE);
+  throw new Error('session not found');
 }
 
 /**
@@ -535,12 +547,20 @@ export const local = {
   // ---- tmux
   async 'tmux.windows'({ classify = true, compact, ...filters } = {}) {
     const [wins, reg] = await Promise.all([tmux.listWindows(), claude.listRegistry()]);
+    // paneAgents reuses the window list just read (never a second tmux call), so it goes after the await, not inside it.
+    const agy = antigravity.configured() ? await antigravity.paneAgents(wins).catch(() => []) : [];
     // Agent match: registry tmux field is "session:@win.%pane"; match on window id.
     const byWin = new Map();
     for (const r of reg) { const m = r.tmux?.match(/^(.+?):(@\d+)\.(%\d+)$/); if (m) byWin.set(`${m[1]}|${m[2]}`, r); }
+    // An Antigravity session is matched by the pid holding its presence lock, else a lone antigravity pane in its cwd.
+    const agyByWin = new Map();
+    for (const a of agy) { const m = String(a.target).match(/^(.+?):(@\d+)$/); if (m) agyByWin.set(`${m[1]}|${m[2]}`, a); }
     const all = wins.map((w) => {
       const r = byWin.get(`${w.session}|${w.windowId}`);
-      return { ...w, agent: r ? { engine: 'claude', sessionId: r.sessionId, name: r.name, status: r.status, pid: r.pid } : (/codex/i.test(w.cmd) ? { engine: 'codex', status: 'unknown' } : null) };
+      if (r) return { ...w, agent: { engine: 'claude', sessionId: r.sessionId, name: r.name, status: r.status, pid: r.pid } };
+      const a = agyByWin.get(`${w.session}|${w.windowId}`);
+      if (a) return { ...w, agent: { engine: antigravity.ENGINE, sessionId: a.sessionId, name: a.name, status: a.status, pid: a.pid } };
+      return { ...w, agent: /codex/i.test(w.cmd) ? { engine: 'codex', status: 'unknown' } : null };
     });
     // session, name, agentOnly and limit (core/session-filter.js) narrow the list before any pane is captured.
     const out = windowFiltersGiven(filters) ? filterWindows(all, filters) : all;
@@ -661,6 +681,7 @@ export const local = {
       if (r && seenBy && afterSeen(await grok.markSeen(s.id, { by: seenBy, upTo: r.event, via: 'last reply' }).catch(() => 0))) r = await grok.lastReply(s.id);
     }
     else if (s.engine === hermes.ENGINE) r = hermes.lastReply(s);
+    else if (s.engine === antigravity.ENGINE) r = antigravity.lastReply(s);
     else if (s.engine === 'codex') {
       const file = s.file ?? (await codex.recentRollouts({ days: 30, limit: 2000 })).find((x) => x.threadId === s.threadId)?.file;
       if (file) { const t = (await codex.readRollout(file, { limit: 40 })).turns?.filter((x) => x.role === 'assistant' && x.text?.trim()).at(-1); if (t) r = { text: t.text, ts: t.ts ?? null }; }
@@ -705,6 +726,7 @@ export const local = {
       else if (s.engine === grok.ENGINE) delivery = await grok.send(s.id, text, { actor });
       else if (s.engine === 'claude') delivery = await claude.sendToSession(s, text, { fromName: `drover (${actor})` });
       else if (s.engine === hermes.ENGINE) delivery = await hermes.send(s, text);
+      else if (s.engine === antigravity.ENGINE) delivery = await antigravity.send(s, text);
       else delivery = await codex.sendTurn(s.threadId, text, { cwd: s.cwd });
     } catch (e) { delivery = { ok: false, error: resolved ? `${e.message} (sent on: ${resolved.resolvedWhy})` : withNote(e.message, handoff) }; }
     const to = { kind: s.engine, host: hosts.localShortName(), id: s.id ?? s.sessionId ?? s.threadId, name: s.name ?? null };

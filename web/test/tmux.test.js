@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { classifyScreen, dialogSummary, heldMessage, assertTarget, assertName, keyFitsDialog, tmuxArg, listWindows, listPanes, listSessions, SEP, screenHash, capture, captureMany, stripAnsi, CAPTURE_MANY_MAX } from '../core/tmux.js';
 import { hasTmux, startPrivateTmux } from './private-tmux.js';
-import { withoutSidePane, inputBox as boxOf, answer as answerDialog } from '../core/tmux.js';
+import { withoutSidePane, inputBox as boxOf, answer as answerDialog, newWindow } from '../core/tmux.js';
 import { WIDTH, PANE, PANE_LATER, DIALOG, dialogScreen, dialogAlone, idleScreen } from './docked-screen.js';
 
 test('assertTarget accepts tmux target forms and rejects shell-ish input', () => {
@@ -51,6 +51,21 @@ test('classifyScreen: y/n prompt and numbered selector with Esc hint are dialogs
   assert.equal(classifyScreen('Overwrite file? (y/n) ').state, 'dialog');
   assert.equal(classifyScreen('Choose a model\n❯ 1. Opus\n  2. Sonnet\n\nEsc to cancel').state, 'dialog');
   assert.equal(classifyScreen('Run a dynamic workflow?\n❯ 1. Yes\n  2. No').state, 'dialog');
+});
+
+const timedDialog = (clock, elapsed = '59s') => [
+  `✻ Running… (${elapsed} · esc to interrupt)`,
+  ' Bash command', '   sleep 91', ' Do you want to proceed?', ' ❯ 1. Yes', '   2. No', ' Esc to cancel',
+  ` ⚠ Claude Code will automatically block this request in ${clock}, to avoid holding up an unattended session`,
+].join('\n');
+
+test('screenHash masks live timers while keeping the dialog text and selection', () => {
+  const screen = timedDialog('1:31');
+  assert.equal(screenHash(screen), screenHash(timedDialog('0:09', '1m 1s').replace('✻', '✶')));
+  assert.equal(screenHash(screen), screenHash(timedDialog('about 9 seconds')));
+  for (const [from, to] of [['sleep 91', 'sleep 90'], ['proceed?', 'allow?'], ['2. No', '2. Go back'], [' ❯ 1. Yes\n   2. No', '   1. Yes\n ❯ 2. No']]) {
+    assert.notEqual(screenHash(screen), screenHash(screen.replace(from, to)), from);
+  }
 });
 
 test('pane text costs linear time: a long blank line (wrapped lines are joined), thousands of blank lines, other line breaks', () => {
@@ -337,4 +352,34 @@ describe('real tmux: a dialog beside a docked pane is read and answered as that 
     assert.equal(refused.refused, true);
     assert.ok(!refused.preview.includes('BOARD'), 'the screen a refusal carries is the transcript\'s side');
   });
+});
+
+test('real tmux: a new window expands ~/ and a dialog stays answerable as the countdown changes', { skip: !hasTmux }, async (t) => {
+  const server = await startPrivateTmux({ session: 'initial', restoreEnv: true });
+  t.after(() => server.stop());
+  const prevHome = process.env.HOME;
+  process.env.HOME = server.dir;
+  t.after(() => { if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome; });
+  const cwd = path.join(server.dir, 'new window cwd');
+  await mkdir(cwd);
+  const { target } = await newWindow({ session: 'timer', cwd: '~/new window cwd', argv: [process.execPath, '-e', `
+    console.log(process.cwd());
+    console.log(${JSON.stringify(timedDialog('1:30'))});
+    process.stdin.setRawMode(true);
+    process.stdin.once('data', (key) => { console.log('received ' + key); process.stdin.pause(); });
+    setInterval(() => {}, 60000);
+  `] });
+  const shows = async (needle) => {
+    for (let i = 0; i < 100; i++) {
+      const screen = await capture(target, { lines: 60 });
+      if (screen.includes(needle)) return screen;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.fail(`pane did not show ${needle}`);
+  };
+  const latest = await shows('automatically block this request in 1:30');
+  assert.ok(latest.includes(realpathSync(cwd)), latest);
+  const before = latest.replace('in 1:30', 'in 1:31');
+  assert.equal((await answerDialog(target, '1', { expect: screenHash(before) })).ok, true);
+  await shows('received 1');
 });

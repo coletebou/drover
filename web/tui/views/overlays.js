@@ -144,7 +144,7 @@ export class Prompt {
  * and Shift-Tab pick the host, Ctrl-E the engine; Enter launches with { text, host, engine, cwd }, Esc cancels.
  */
 export class LaunchPrompt extends Prompt {
-  constructor(app, { title = 'Launch an agent with this prompt', initial = '', hosts = ['local'], host = 'local', engine = 'claude', engines = ['claude', 'codex', 'hermes'], cwd = null, onLaunch }) {
+  constructor(app, { title = 'Launch an agent with this prompt', initial = '', hosts = ['local'], host = 'local', engine = 'claude', engines = ['claude', 'codex', 'hermes', 'cursor', 'antigravity'], cwd = null, onLaunch }) {
     super(app, { title, initial, placeholder: 'the first prompt', onSubmit: (text) => onLaunch({ text, host: this.host, engine: this.engine, cwd: this.cwd }) });
     this.hosts = hosts.length ? hosts : ['local']; this.host = this.hosts.includes(host) ? host : this.hosts[0];
     this.engines = engines; this.engine = engines.includes(engine) ? engine : engines[0]; this.cwd = cwd;

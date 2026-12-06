@@ -1,8 +1,7 @@
 // Codex adapter: JSON-RPC client over `codex app-server proxy` (stdio to the
 // running daemon), thread listing/reading, sending turns, plus rollout JSONL
 // reading and interactive spawn argv.
-import { readdir, readFile, stat } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { open, readdir, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { startLines, run } from './proc.js';
 import { checkEffort } from './effort.js';
@@ -283,15 +282,21 @@ export async function listThreads(opts = {}) {
 /** One thread/list per key at a time; concurrent callers share it. */
 function loadList(entry, opts) {
   if (!entry.loading) {
-    entry.loading = listThreadsUncached(opts)
+    entry.loading = listThreadsUncached(opts, { refresh: entry.value !== undefined })
       .then((value) => { entry.at = Date.now(); entry.value = value; entry.failedAt = 0; return value; })
       .finally(() => { entry.loading = null; });
   }
   return entry.loading;
 }
-async function listThreadsUncached({ limit = 50, cwd, includeArchived = false } = {}) {
+async function listThreadsUncached({ limit = 50, cwd, includeArchived = false }, { refresh }) {
   const c = readClient(); await c.init();
-  const res = await c.request('thread/list', { limit, ...(cwd ? { cwd } : {}), ...(includeArchived ? { archived: true } : {}), sortKey: 'updated_at', sortDirection: 'desc' }, { timeoutMs: 30_000 });
+  const params = { limit, ...(cwd ? { cwd } : {}), ...(includeArchived ? { archived: true } : {}), sortKey: 'updated_at', sortDirection: 'desc' };
+  const list = (p) => c.request('thread/list', p, { timeoutMs: 30_000 });
+  // The initial list can repair missing history metadata. Polls use the index so Codex does not reopen old JSONL files.
+  const res = refresh ? await list({ ...params, useStateDbOnly: true }).catch((e) => {
+    if (e.rpc?.code !== -32603) throw e;
+    return list(params); // Codex reports -32603 when its state DB cannot serve the query.
+  }) : await list(params);
   const items = res?.data ?? res?.threads ?? res?.items ?? [];
   // Headless threads live on the shared server; ask it too, without starting one.
   const loadedSet = new Set();
@@ -471,9 +476,8 @@ export function interactiveArgv(profile, { model, effort, cwd, prompt, resume, e
   return argv;
 }
 
-/** Rollout files (transcripts) modified recently. */
+/** Recent rollout files, using metadata only so even large transcripts are cheap to list. */
 export async function recentRollouts({ days = 4, limit = 200 } = {}) {
-  if (!existsSync(SESSIONS_DIR)) return [];
   const cutoff = Date.now() - days * 86400_000;
   const out = [];
   const walk = async (dir, depth) => {
@@ -493,10 +497,60 @@ export async function recentRollouts({ days = 4, limit = 200 } = {}) {
   return out.slice(0, limit);
 }
 
-/** Parse a rollout JSONL into chat turns + meta. */
+const ROLLOUT_MAX_BYTES = 8 * 1024 * 1024;
+const ROLLOUT_HEAD_BYTES = 1024 * 1024;
+const ROLLOUT_CACHE_SIZE = 8;
+const rolloutCache = new Map();
+
+/** Read the latest chat turns and metadata, sharing a bounded parse across callers and limits. */
 export async function readRollout(file, { limit = 200 } = {}) {
-  if (!existsSync(file)) return { turns: [], meta: null };
-  const text = await readFile(file, 'utf8');
+  if (!file) return { turns: [], meta: null };
+  try {
+    const s = await stat(file);
+    let entry = rolloutCache.get(file);
+    rolloutCache.delete(file);
+    if (!entry || entry.mtimeMs !== s.mtimeMs || entry.size !== s.size || entry.ino !== s.ino || entry.dev !== s.dev) {
+      entry = { mtimeMs: s.mtimeMs, size: s.size, ino: s.ino, dev: s.dev, parsed: parseRolloutFile(file, s.size) };
+    }
+    rolloutCache.set(file, entry);
+    if (rolloutCache.size > ROLLOUT_CACHE_SIZE) rolloutCache.delete(rolloutCache.keys().next().value);
+    try {
+      const { turns, meta } = await entry.parsed;
+      return structuredClone({ turns: turns.slice(-limit), meta });
+    } catch (e) {
+      if (rolloutCache.get(file) === entry) rolloutCache.delete(file);
+      throw e;
+    }
+  } catch (e) {
+    if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return { turns: [], meta: null };
+    throw e;
+  }
+}
+
+async function parseRolloutFile(file, size) {
+  const fh = await open(file, 'r');
+  try {
+    const read = async (position, length) => {
+      const buffer = Buffer.alloc(length);
+      let offset = 0;
+      while (offset < length) {
+        const { bytesRead } = await fh.read(buffer, offset, length - offset, position + offset);
+        if (!bytesRead) break;
+        offset += bytesRead;
+      }
+      return buffer.toString('utf8', 0, offset);
+    };
+    if (size <= ROLLOUT_MAX_BYTES) return parseRollout(await read(0, size));
+    // Keep metadata at the start and the newest whole records, skipping the large middle of the file.
+    const tailBytes = ROLLOUT_MAX_BYTES - ROLLOUT_HEAD_BYTES;
+    const [head, tail] = await Promise.all([read(0, ROLLOUT_HEAD_BYTES), read(size - tailBytes - 1, tailBytes + 1)]);
+    const metadata = head.slice(0, Math.max(0, head.lastIndexOf('\n'))).split('\n').filter((line) => line.includes('"session_meta"'));
+    const firstLineEnd = tail.indexOf('\n');
+    return parseRollout([...metadata, firstLineEnd < 0 ? '' : tail.slice(firstLineEnd + 1)].join('\n'));
+  } finally { await fh.close(); }
+}
+
+function parseRollout(text) {
   const turns = []; let meta = null;
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
@@ -512,7 +566,7 @@ export async function readRollout(file, { limit = 200 } = {}) {
     else if (p.type === 'function_call' || p.type === 'custom_tool_call' || p.type === 'local_shell_call') turns.push(codexCallTurn(p, d.timestamp));
     else if (p.type === 'function_call_output' || p.type === 'custom_tool_call_output' || p.type === 'local_shell_call_output') turns.push(codexOutputTurn(p, d.timestamp));
   }
-  return { turns: turns.slice(-limit), meta };
+  return { turns, meta };
 }
 
 /** A Codex tool call as a Claude-shaped assistant turn: tools [{ id, name, input, summary }], no text. */

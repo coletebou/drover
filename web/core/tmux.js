@@ -197,6 +197,9 @@ const CLAUDE_IDLE = /\? for shortcuts|bypass permissions on|accept edits on|plan
 // What a working or waiting-for-input agent shows at the bottom: Claude's footer, its spinner, an empty prompt.
 // Claude Code 2.1.3xx draws its input as a bare ❯ between two rules; older ones as a │ > │ box.
 const LIVE_PROMPT = (l) => CLAUDE_IDLE.test(l) || /esc to interrupt/i.test(l) || /^[›>❯]\s*$/.test(l.trim()) || /^│\s*[>❯]\s/.test(l.trim());
+// Antigravity CLI (agy 1.5.22) lists a command it is still running under the prompt as "● [HH:MM:SS] <what> running"
+// (a spinner glyph while it thinks); its idle prompt is a bare ">", which LIVE_PROMPT already reads as idle.
+const AGY_TASK_LINE = /^\s*[●•⏺◐◓◑◒]\s*\[\d{1,2}:\d{2}:\d{2}\]/;
 // An option line as OPTION_LIST reads it, blanks after the marker only with a marker: a long blank line took 6.5 s.
 const DIALOG_LINE = (l) => DIALOG_PATTERNS.some((re) => re.test(l)) || /^\s*(?:[❯>›]\s*)?\d\.\s+\S/.test(l) || /Esc to cancel|Enter to (select|confirm)/i.test(l);
 
@@ -212,6 +215,8 @@ export function classifyScreen(text) {
   const options = OPTION_LIST.test(tail) && /❯|Esc to cancel|Enter to (select|confirm)/i.test(tail);
   if (yn || (question && options) || (options && /Esc to cancel/i.test(tail))) return { state: 'dialog', reason: 'a selector or permission prompt is on screen' };
   if (/esc to interrupt/i.test(tail)) return { state: 'busy', reason: 'agent is working (esc to interrupt visible)' };
+  // An Antigravity background command still running sits under its prompt even when the turn itself is idle.
+  if (tail.split('\n').some((l) => AGY_TASK_LINE.test(l) && /\brunning\b/i.test(l))) return { state: 'busy', reason: 'an Antigravity background task is still running' };
   if (CLAUDE_IDLE.test(tail)) return { state: 'idle', reason: 'claude prompt footer visible' };
   // The empty input line: › or > (Codex, shells), or Claude Code 2.1.3xx's ❯ between rules with a status line under it.
   // Its leading blanks stay on their line, as OPTION_LIST's do: across a run of \r or U+2028 it was quadratic.
@@ -352,7 +357,11 @@ export function typedInput(raw) {
 /** A short fingerprint of the bottom of a screen, so an answer is only sent to the dialog the human saw. */
 export function screenHash(text) {
   const lines = withoutSidePane(text).split('\n').map((l) => l.trimEnd()).filter((l) => l.trim()).slice(-20);
-  return createHash('sha1').update(lines.join('\n')).digest('hex').slice(0, 16);
+  // Only mask timers in Claude's status lines. Numbers in commands, prompts and options are part of the dialog.
+  const stable = lines.map((line) => line
+    .replace(/^(\s*(?:⚠\uFE0F? )?(?:Claude Code )?will automatically block this request in )(?:\d+:\d{2}|about \d+ (?:minutes?|seconds?))(?=(?:, to avoid holding up an unattended session)?[.!]?$)/i, '$1<timer>')
+    .replace(/^(\s*)[✢✳✶✻✽·]( [^()\n]+… \()(?:(?:\d+h )?\d+m )?\d+s(?=\s*(?:·|\)))/u, '$1✻$2<timer>'));
+  return createHash('sha1').update(stable.join('\n')).digest('hex').slice(0, 16);
 }
 
 // Space ticks an option of a multi-select AskUserQuestion (Enter then submits).
@@ -449,7 +458,8 @@ export async function newWindow({ session, name, cwd, argv, env }) {
   assertName(session);
   if (name) assertName(name);
   const envFlags = Object.entries(env ?? {}).flatMap(([k, v]) => { if (!/^[A-Z_][A-Z0-9_]*$/i.test(k)) throw new Error(`bad env name ${k}`); return ['-e', tmuxArg(`${k}=${v}`)]; });
-  const dirFlags = cwd ? ['-c', tmuxArg(cwd)] : [];
+  const dir = typeof cwd === 'string' && cwd.startsWith('~/') && process.env.HOME ? process.env.HOME + cwd.slice(1) : cwd;
+  const dirFlags = dir ? ['-c', tmuxArg(dir)] : [];
   const [bin, clientOpts] = env?.PATH ? [ownTmux(), { env: { ...process.env, PATH: env.PATH } }] : ['tmux', {}];
   const created = !(await hasSession(session));
   // When this starts the tmux server, the server's global environment comes from this client too. It prints the id of

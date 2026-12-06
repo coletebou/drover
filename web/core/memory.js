@@ -106,7 +106,7 @@ export const REFLECTION_KINDS = ['action', 'question', 'handoff', 'learning', 'd
 export const REFLECTION_STATUSES = ['open', 'stale', 'done', 'dropped', 'note'];
 const SEARCH_KINDS = [...REFLECTION_KINDS, 'memory', 'analysis', 'feature'];   // search also covers the memories the CLI mirrors
 const SOURCES = ['reflection', 'memory', 'codex', 'feature', 'analysis'];
-const TIMEOUT_MS = 20_000;
+const TIMEOUT_MS = 45_000;
 
 function text(v, name, { max = 20_000, allowEmpty = false } = {}) {
   if (typeof v !== 'string' || (!allowEmpty && !v.trim())) throw new Error(`${name} must be a ${allowEmpty ? '' : 'non-empty '}string`);
