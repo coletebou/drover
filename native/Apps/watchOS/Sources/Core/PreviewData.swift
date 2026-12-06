@@ -19,6 +19,16 @@ enum PreviewData {
             complete: false),
         moreApprovals: 1)
 
+    /// A Claude dialog the daemon read from a pane: answered with its keys, for the screen it showed.
+    static let dialogItem = WaitingItem(
+        id: "s-demo-dialog", name: "demo-deploy", host: "demo-mac", engine: "claude",
+        since: FlexibleDate(now.addingTimeInterval(-180)), kind: .decision,
+        headline: "Do you want to proceed?", answer: "keys",
+        dialog: SessionDialog(question: "Do you want to proceed?", options: [
+            .init(n: 1, label: "Yes", selected: true), .init(n: 2, label: "Yes, and do not ask again"), .init(n: 3, label: "No"),
+        ]),
+        hash: "h-demo-preview-01", keys: ["1", "2", "3"])
+
     static let summary = NativeSummary(
         generatedAt: FlexibleDate(now),
         hosts: [
@@ -35,13 +45,14 @@ enum PreviewData {
             WaitingItem(id: "s-demo-docs", name: "demo-docs", host: "demo-box", engine: "claude",
                         since: FlexibleDate(now.addingTimeInterval(-3600)), kind: .finished,
                         headline: "Finished: README updated and tests pass."),
+            dialogItem,
             approvalItem,
         ],
         working: [
             WorkingItem(id: "s-demo-lint", name: "demo-lint", host: "demo-mac", engine: "claude", headline: "Fixing lint warnings"),
             WorkingItem(id: "s-demo-sync", name: "demo-sync", host: "demo-box", engine: "codex", headline: "Syncing fixtures"),
         ],
-        totals: Totals(waiting: 4, working: 2, idle: 3, hosts: 2),
+        totals: Totals(waiting: 5, working: 2, idle: 3, hosts: 2),
         manager: ManagerStatus(up: true, lastNoteAt: FlexibleDate(now.addingTimeInterval(-600)))
     )
 

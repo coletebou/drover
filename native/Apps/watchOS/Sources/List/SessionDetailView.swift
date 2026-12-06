@@ -4,6 +4,9 @@ struct SessionDetailView: View {
     let item: WaitingItem
     @Environment(AppModel.self) private var model
 
+    /// The latest summary's copy of the item (a refused answer refreshes it), else the one the list opened.
+    private var current: WaitingItem { model.item(id: item.id, host: item.host) ?? item }
+
     private enum Load { case loading, loaded(LastReply?), failed(String) }
     @State private var load: Load = .loading
 
@@ -16,19 +19,21 @@ struct SessionDetailView: View {
                     .foregroundStyle(item.kind.tint)
                     .padding(.horizontal, 8).padding(.vertical, 2)
                     .background(item.kind.tint.opacity(0.18), in: Capsule())
-                Text("\(item.host ?? "local") · \(item.engine)")
+                Text("\(item.host ?? "local") · \(EngineLabel.human(item.engine))")
                     .font(Palette.mono(.caption2)).foregroundStyle(Palette.ink3)
                 if let approval = item.approval {
                     // A Grok bot's approval request: answered with its options, not with a reply to the bot.
                     // One view per request: the bot's next request starts afresh, and a press on the last one's buttons ends with it.
                     ApprovalBar(item: item, approval: approval).id(approval.id).padding(.top, 4)
                 } else {
-                    Text(item.headline).font(.body).foregroundStyle(Palette.ink)
+                    // The dialog's own question, whole, when the daemon sent one: the buttons answer it.
+                    Text(AnswerFormat.question(of: current)).font(.body).foregroundStyle(Palette.ink)
 
                     Text("Last message").font(.caption).foregroundStyle(Palette.ink3).padding(.top, 6)
                     lastMessage
 
-                    ReplyBar(item: item).padding(.top, 6)
+                    // A dialog is answered with its keys (sessions.answer); a question with a reply.
+                    AnswerBar(item: item).padding(.top, 6)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

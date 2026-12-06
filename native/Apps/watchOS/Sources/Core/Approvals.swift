@@ -1,5 +1,57 @@
 import Foundation
 
+/// What became of a decided `post` request (CONTRACT.md "Grok bot approvals"): `ok: true` posted, `ok: false` not
+/// posted (`error` says why, in Drover's words), `ok: nil, unknown: true` it may have gone out, `ok: nil, running:
+/// true` Drover is still posting it. Never say "posted" unless `ok` is true. Only `post` requests carry one.
+struct ApprovalOutcome: Codable, Sendable, Equatable, Hashable {
+    var ok: Bool?
+    /// What was done, in Drover's words ("posted to team"), when `ok` is true.
+    var done: String?
+    var error: String?
+    var unknown: Bool?
+    var running: Bool?
+    var at: FlexibleDate?
+
+    init(ok: Bool? = nil, done: String? = nil, error: String? = nil, unknown: Bool? = nil, running: Bool? = nil,
+         at: FlexibleDate? = nil) {
+        self.ok = ok
+        self.done = done
+        self.error = error
+        self.unknown = unknown
+        self.running = running
+        self.at = at
+    }
+
+    /// Tolerant: every field is optional and a malformed one reads as absent.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try? c.decodeIfPresent(Bool.self, forKey: .ok)
+        done = (try? c.decodeIfPresent(String.self, forKey: .done)).flatMap { $0.isEmpty ? nil : $0 }
+        error = (try? c.decodeIfPresent(String.self, forKey: .error)).flatMap { $0.isEmpty ? nil : $0 }
+        unknown = try? c.decodeIfPresent(Bool.self, forKey: .unknown)
+        running = try? c.decodeIfPresent(Bool.self, forKey: .running)
+        at = try? c.decodeIfPresent(FlexibleDate.self, forKey: .at)
+    }
+
+    /// From a parsed JSON value (the answer's `result.outcome`); nil unless it is an object.
+    init?(json: Any?) {
+        guard let o = json as? [String: Any], let data = try? JSONSerialization.data(withJSONObject: o),
+              let v = try? JSONDecoder().decode(ApprovalOutcome.self, from: data) else { return nil }
+        self = v
+    }
+
+    enum State: Equatable, Sendable { case posted, notPosted, unknown, running }
+
+    /// Posted only when `ok` is true; `ok: false` is a failure; `unknown` (or `ok` absent) may have gone out; `running`
+    /// is on its way.
+    var state: State {
+        if ok == true { return .posted }
+        if ok == false { return .notPosted }
+        if running == true { return .running }
+        return .unknown
+    }
+}
+
 /// A Grok bot's approval request (CONTRACT.md "Grok bot approvals"): the bot asks before it acts, with two to four
 /// options, and the request is answered by `id` with `POST /api/approvals/answer` (main token, via watch). The words
 /// are the bot's (a third-party model wrote them): shown as plain text, never acted on.
@@ -42,10 +94,12 @@ struct ApprovalRequest: Codable, Sendable, Equatable, Hashable {
     var status: String?
     var decisionLabel: String?
     var via: String?
+    /// A decided `post` request: whether it went out.
+    var outcome: ApprovalOutcome?
 
     init(id: String, bot: String? = nil, kind: String? = nil, question: String, options: [Option], details: String? = nil,
          createdAt: FlexibleDate? = nil, expiresAt: FlexibleDate? = nil, complete: Bool? = nil, status: String? = nil,
-         decisionLabel: String? = nil, via: String? = nil) {
+         decisionLabel: String? = nil, via: String? = nil, outcome: ApprovalOutcome? = nil) {
         self.id = id
         self.bot = bot
         self.kind = kind
@@ -58,12 +112,13 @@ struct ApprovalRequest: Codable, Sendable, Equatable, Hashable {
         self.status = status
         self.decisionLabel = decisionLabel
         self.via = via
+        self.outcome = outcome
     }
 
     var isComplete: Bool { complete == true }
 
     private enum CodingKeys: String, CodingKey {
-        case id, bot, kind, question, options, details, createdAt, expiresAt, complete, status, decision, via
+        case id, bot, kind, question, options, details, createdAt, expiresAt, complete, status, decision, via, outcome
     }
 
     private struct Decision: Codable { var label: String? }
@@ -82,6 +137,7 @@ struct ApprovalRequest: Codable, Sendable, Equatable, Hashable {
         try c.encodeIfPresent(status, forKey: .status)
         try c.encodeIfPresent(decisionLabel.map { Decision(label: $0) }, forKey: .decision)
         try c.encodeIfPresent(via, forKey: .via)
+        try c.encodeIfPresent(outcome, forKey: .outcome)
     }
 
     /// Tolerant: an id is all it needs; a malformed or repeated option is dropped, other malformed fields read as absent.
@@ -102,6 +158,7 @@ struct ApprovalRequest: Codable, Sendable, Equatable, Hashable {
         status = try? c.decodeIfPresent(String.self, forKey: .status)
         decisionLabel = (try? c.decodeIfPresent(Decision.self, forKey: .decision))?.label
         via = try? c.decodeIfPresent(String.self, forKey: .via)
+        outcome = try? c.decodeIfPresent(ApprovalOutcome.self, forKey: .outcome)
     }
 
     private struct LossyOption: Decodable {
@@ -113,7 +170,8 @@ struct ApprovalRequest: Codable, Sendable, Equatable, Hashable {
 /// What `POST /api/approvals/answer` came to.
 enum ApprovalAnswerResult: Sendable, Equatable {
     /// 200: decided with `label`; `told` is false when the bot was not reached yet, `queued` when it waits in its inbox.
-    case decided(label: String, told: Bool, queued: Bool)
+    /// `outcome` is a `post` request's result (whether it went out); nil for every other kind.
+    case decided(label: String, told: Bool, queued: Bool, outcome: ApprovalOutcome? = nil)
     /// 409: answered already (another screen was quicker), withdrawn or expired.
     case closed(message: String)
 }
@@ -175,7 +233,34 @@ enum ApprovalFormat {
         return "Asked by \(name), a Grok bot"
     }
 
-    static func heading(kind: String?) -> String { kind == "purchase" ? "Asks to buy" : "Asks for your approval" }
+    static func heading(kind: String?) -> String {
+        switch kind {
+        case "purchase": return "Asks to buy"
+        case "post": return "Asks to post"
+        default: return "Asks for your approval"
+        }
+    }
+
+    /// What became of a decided `post` request, in words that never claim a post that may not have gone out.
+    static func outcomeText(_ o: ApprovalOutcome) -> String {
+        switch o.state {
+        case .posted:
+            guard let done = clean(o.done) else { return "Posted." }
+            return done.prefix(1).uppercased() + done.dropFirst() + "."
+        case .notPosted:
+            return "Not sent: \(clean(o.error) ?? "the post failed")."
+        case .running:
+            return "Posting now."
+        case .unknown:
+            let why = clean(o.error).map { ": \($0)" } ?? ""
+            return "It may have gone out\(why). Check the channel before you try again."
+        }
+    }
+
+    private static func clean(_ s: String?) -> String? {
+        guard let t = s?.trimmingCharacters(in: CharacterSet(charactersIn: " .\n")), !t.isEmpty else { return nil }
+        return t
+    }
 
     static func title(_ option: ApprovalRequest.Option) -> String {
         let l = option.label.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -214,8 +299,9 @@ enum ApprovalFormat {
         case "pending": return nil
         case "decided":
             let via = a.via.flatMap { $0.isEmpty ? nil : " (\($0))" } ?? ""
-            if let label = a.decisionLabel, !label.isEmpty { return "Answered already: \"\(label)\"\(via)." }
-            return "Answered already\(via)."
+            let outcome = a.outcome.map { " " + outcomeText($0) } ?? ""
+            if let label = a.decisionLabel, !label.isEmpty { return "Answered already: \"\(label)\"\(via).\(outcome)" }
+            return "Answered already\(via).\(outcome)"
         case "withdrawn": return "The bot withdrew this request."
         case "expired": return "This request expired."
         case let other: return "This request is \(other)."
@@ -231,8 +317,13 @@ enum ApprovalFormat {
     static func outcome(_ result: Result<ApprovalAnswerResult, Error>, botName: String?) -> (text: String, isError: Bool) {
         let bot = botName.flatMap { $0.isEmpty ? nil : $0 } ?? "The bot"
         switch result {
-        case .success(.decided(let label, let told, let queued)):
+        case .success(.decided(let label, let told, let queued, let outcome)):
             let answered = label.isEmpty ? "Answered." : "Answered \"\(label)\"."
+            if let outcome {
+                // A post's own result leads: it says whether the words went out, which the delivery to the bot does not.
+                let o = "\(answered) \(outcomeText(outcome))"
+                return (o, outcome.state != .posted && outcome.state != .running)
+            }
             if !told { return ("\(answered) \(bot) was not reached; it sees the answer when it checks again.", true) }
             if queued { return ("\(answered) \(bot) sees it when it checks its inbox.", false) }
             return ("\(answered) \(bot) is told now.", false)
@@ -247,7 +338,8 @@ enum ApprovalFormat {
     /// What a settled request's card says until the summary drops it: the answer, or why it was not answered.
     static func settledText(_ result: ApprovalAnswerResult) -> String {
         switch result {
-        case .decided(let label, _, _): label.isEmpty ? "Answered." : "Answered \"\(label)\"."
+        case .decided(let label, _, _, let outcome):
+            (label.isEmpty ? "Answered." : "Answered \"\(label)\".") + (outcome.map { " " + outcomeText($0) } ?? "")
         case .closed(let message): "Not answered: \(trimmed(message))."
         }
     }

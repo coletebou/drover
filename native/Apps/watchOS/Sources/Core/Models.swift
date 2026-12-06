@@ -61,13 +61,64 @@ struct HostSummary: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
-/// Why a session is waiting on you. Unknown server values decode as `.other`.
+/// Why a session is waiting on you. Unknown server values decode as `.other`. `resource` is a machine short of
+/// memory, disk or CPU (CONTRACT.md: it arrives as its own kind and category).
 enum WaitingKind: String, Codable, Sendable, Equatable {
-    case decision, question, finished, other
+    case decision, question, finished, resource, other
 
     init(from decoder: Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
         self = WaitingKind(rawValue: raw) ?? .other
+    }
+}
+
+/// The dialog a session shows, as the daemon read it (`native.summary` waiting items with `answer: keys` or `reply`).
+/// Words are the session's own: shown as plain text.
+struct SessionDialog: Codable, Sendable, Equatable, Hashable {
+    struct Option: Codable, Sendable, Equatable, Hashable, Identifiable {
+        var n: Int
+        var label: String
+        var selected: Bool?
+        var id: Int { n }
+
+        init(n: Int, label: String, selected: Bool? = nil) {
+            self.n = n
+            self.label = label
+            self.selected = selected
+        }
+
+        /// `n` as a number or a numeric string, at least 1.
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            if let i = try? c.decode(Int.self, forKey: .n) { n = i }
+            else if let s = try? c.decode(String.self, forKey: .n), let i = Int(s.trimmingCharacters(in: .whitespaces)) { n = i }
+            else { throw DecodingError.dataCorruptedError(forKey: .n, in: c, debugDescription: "option number") }
+            guard n >= 1 else { throw DecodingError.dataCorruptedError(forKey: .n, in: c, debugDescription: "option number below 1") }
+            label = (try? c.decodeIfPresent(String.self, forKey: .label)) ?? ""
+            selected = try? c.decodeIfPresent(Bool.self, forKey: .selected)
+        }
+    }
+
+    var question: String
+    var options: [Option]
+
+    init(question: String = "", options: [Option] = []) {
+        self.question = question
+        self.options = options
+    }
+
+    /// Tolerant: a malformed or repeated option is dropped, a missing question reads as empty.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        question = (try? c.decodeIfPresent(String.self, forKey: .question)) ?? ""
+        var seen = Set<Int>()
+        options = ((try? c.decodeIfPresent([LossyOption].self, forKey: .options)) ?? [])
+            .compactMap(\.value).filter { seen.insert($0.n).inserted }
+    }
+
+    private struct LossyOption: Decodable {
+        let value: Option?
+        init(from decoder: Decoder) throws { value = try? Option(from: decoder) }
     }
 }
 
@@ -85,10 +136,19 @@ struct WaitingItem: Codable, Sendable, Equatable, Identifiable, Hashable {
     var approval: ApprovalRequest?
     /// How many more requests from the same bot wait behind this one.
     var moreApprovals: Int?
+    /// The dialog the session shows (`answer` is `keys` or `reply`).
+    var dialog: SessionDialog?
+    /// The screen the dialog was read from: pass it as `expect` to `sessions.answer` so only that dialog is answered.
+    var hash: String?
+    /// The keys that dialog takes, in display order (y and n only where the prompt takes them).
+    var keys: [String]?
+    /// The dialog is one the session reports itself (a Hermes approval or question), not one drawn in its pane.
+    var reported: Bool?
 
     init(id: String, name: String, host: String? = nil, engine: String = "claude",
          since: FlexibleDate? = nil, kind: WaitingKind = .question, headline: String = "",
-         answer: String? = nil, approval: ApprovalRequest? = nil, moreApprovals: Int? = nil) {
+         answer: String? = nil, approval: ApprovalRequest? = nil, moreApprovals: Int? = nil,
+         dialog: SessionDialog? = nil, hash: String? = nil, keys: [String]? = nil, reported: Bool? = nil) {
         self.id = id
         self.name = name
         self.host = host
@@ -99,6 +159,10 @@ struct WaitingItem: Codable, Sendable, Equatable, Identifiable, Hashable {
         self.answer = answer
         self.approval = approval
         self.moreApprovals = moreApprovals
+        self.dialog = dialog
+        self.hash = hash
+        self.keys = keys
+        self.reported = reported
     }
 
     init(from decoder: Decoder) throws {
@@ -114,6 +178,10 @@ struct WaitingItem: Codable, Sendable, Equatable, Identifiable, Hashable {
         answer = try? c.decodeIfPresent(String.self, forKey: .answer)
         approval = try? c.decodeIfPresent(ApprovalRequest.self, forKey: .approval)
         moreApprovals = try? c.decodeIfPresent(Int.self, forKey: .moreApprovals)
+        dialog = try? c.decodeIfPresent(SessionDialog.self, forKey: .dialog)
+        hash = (try? c.decodeIfPresent(String.self, forKey: .hash)).flatMap { $0.isEmpty ? nil : $0 }
+        keys = (try? c.decodeIfPresent([String].self, forKey: .keys)).map { list in list.filter { !$0.isEmpty } }
+        reported = try? c.decodeIfPresent(Bool.self, forKey: .reported)
     }
 
     /// Stable identity across hosts: the same session id can exist on two machines.

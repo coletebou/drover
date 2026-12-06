@@ -79,12 +79,23 @@ struct ReplyBar: View {
                 Text("Sending").font(.footnote).foregroundStyle(Palette.ink3)
             }
         case .sent(let t):
-            HStack(alignment: .top, spacing: 6) {
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(Palette.moss)
-                Text("Sent: \(t)")
-                    .font(.footnote)
-                    .foregroundStyle(Palette.ink)
-                    .lineLimit(2)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(Palette.moss)
+                    Text("Sent: \(t)")
+                        .font(.footnote)
+                        .foregroundStyle(Palette.ink)
+                        .lineLimit(2)
+                }
+                // The daemon's own warning about how it was delivered, shown whole: it says what to do instead.
+                if let warning = flow.warning {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Palette.amber)
+                        Text(warning).font(.footnote).foregroundStyle(Palette.ink2)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("Warning: \(warning)")
+                }
             }
         case .failed(_, let message):
             VStack(spacing: 6) {
@@ -105,8 +116,8 @@ struct ReplyBar: View {
     private func send(_ text: String) {
         Task {
             do {
-                try await model.send(text, to: item)
-                flow.succeeded()
+                let warning = try await model.send(text, to: item)
+                flow.succeeded(warning: warning)
                 Haptics.success()
             } catch {
                 flow.failed((error as? WatchClientError)?.message ?? "Send failed")
