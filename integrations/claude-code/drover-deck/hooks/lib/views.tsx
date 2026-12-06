@@ -29,10 +29,12 @@ import {
   ago,
   attachLine,
   clip,
+  engineLabel,
   headline,
   jumpArgv,
   signature,
   spark,
+  statusLabel,
   targetOfNeed,
   targetOfSession,
 } from './model'
@@ -201,7 +203,7 @@ function needRow(m: PaneModel, need: Need, now: number): RenderElement {
   const { Box, Button, Text } = m.kit
   const mark = need.source === 'waiting' ? MARK.wait : need.source === 'stall' ? MARK.stall : MARK.feature
   const meta = dots([
-    need.source === 'feature' ? need.repo : need.engine,
+    need.source === 'feature' ? need.repo : engineLabel(need.engine),
     need.source === 'feature' ? undefined : need.host,
     KIND[need.kind] ?? need.kind,
     ago(need.since, now),
@@ -314,8 +316,9 @@ function workingTab(m: PaneModel, fleet: Fleet): RenderElement {
             <Box flexDirection="column" paddingLeft={2}>
               <Text dimColor wrap="truncate-end">
                 {dots([
-                  worker.engine,
+                  engineLabel(worker.engine),
                   worker.host,
+                  worker.statusStale === true && 'maybe stale',
                   row?.tmux === undefined ? undefined : `tmux ${row.tmux}`,
                   folder(row?.cwd),
                   ago(row?.since, fleet.at),
@@ -339,7 +342,7 @@ function fleetTab(m: PaneModel, fleet: Fleet): RenderElement {
     .filter(
       row =>
         wanted === '' ||
-        `${row.name} ${row.host} ${row.engine} ${row.status}`.toLowerCase().includes(wanted),
+        `${row.name} ${row.host} ${row.engine} ${engineLabel(row.engine)} ${statusLabel(row)}`.toLowerCase().includes(wanted),
     )
     .sort(
       (a, b) =>
@@ -392,7 +395,13 @@ function fleetTab(m: PaneModel, fleet: Fleet): RenderElement {
           </Text>{' '}
           <Text bold={row.lane !== 'idle'}>{clip(row.name, 28)}</Text>{' '}
           <Text dimColor>
-            {dots([row.host, row.status, ago(row.since, fleet.at), row.id === m.self.id && 'this session'])}
+            {dots([
+              row.host,
+              engineLabel(row.engine),
+              statusLabel(row),
+              ago(row.since, fleet.at),
+              row.id === m.self.id && 'this session',
+            ])}
           </Text>
         </Button>
       ))}
@@ -610,13 +619,18 @@ function detail(m: PaneModel, target: Target, now: number): RenderElement {
       </Box>
       <Text dimColor wrap="wrap">
         {dots([
-          target.source === 'feature' ? need?.repo : target.engine,
+          target.source === 'feature' ? need?.repo : engineLabel(target.engine),
           target.source === 'feature' ? target.id : target.host,
-          session?.status,
+          session === undefined ? undefined : statusLabel(session),
           need === undefined ? undefined : (KIND[need.kind] ?? need.kind),
           ago(need?.since ?? session?.since, now),
         ])}
       </Text>
+      {session?.reconciled !== undefined && (
+        <Text dimColor wrap="wrap" maxLines={2}>
+          {`Drover reads it as idle: ${session.reconciled}`}
+        </Text>
+      )}
       {(whole.tmux !== undefined || whole.cwd !== undefined) && (
         <Text dimColor wrap="truncate-end">
           {dots([whole.tmux === undefined ? undefined : `tmux ${whole.tmux}`, whole.cwd])}
@@ -816,11 +830,11 @@ export function boardText(fleet: Fleet, self: Self): string {
 
   if (waiting.length > 0) lines.push('', 'Needs you')
   for (const need of waiting) {
-    lines.push(`  ${MARK.wait} ${need.name} (${dots([need.engine, need.host, ago(need.since, fleet.at)])}): ${clip(need.headline, 200)}`)
+    lines.push(`  ${MARK.wait} ${need.name} (${dots([engineLabel(need.engine), need.host, ago(need.since, fleet.at)])}): ${clip(need.headline, 200)}`)
   }
   if (fleet.working.length > 0) lines.push('', 'Working')
   for (const worker of fleet.working.slice(0, 20)) {
-    lines.push(`  ${MARK.work} ${worker.name} (${dots([worker.engine, worker.host])})`)
+    lines.push(`  ${MARK.work} ${worker.name} (${dots([engineLabel(worker.engine), worker.host, worker.statusStale === true && 'maybe stale'])})`)
   }
 
   return lines.join('\n')

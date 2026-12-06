@@ -1674,9 +1674,9 @@ export const CACHE_POLICY = {
   'docker.stacks': 30_000, 'hermes.status': 10_000,
 };
 const INVALIDATES = {
-  'tmux.send': ['tmux.'], 'tmux.keys': ['tmux.'], 'tmux.new': ['tmux.', 'fleet.'], 'tmux.kill': ['tmux.', 'fleet.'], 'tmux.rename': ['tmux.', 'fleet.'],
-  'sessions.message': ['events.', 'openclaw.threads'], 'launch.start': ['sessions.', 'tmux.', 'fleet.', 'events.', 'headless.', 'credentials.'],
-  'headless.send': ['headless.', 'events.'], 'headless.stop': ['headless.', 'sessions.', 'fleet.'],
+  'tmux.send': ['tmux.'], 'tmux.keys': ['tmux.'], 'tmux.new': ['tmux.', 'fleet.', 'native.'], 'tmux.kill': ['tmux.', 'fleet.', 'native.'], 'tmux.rename': ['tmux.', 'fleet.'],
+  'sessions.message': ['events.', 'openclaw.threads'], 'launch.start': ['sessions.', 'tmux.', 'fleet.', 'events.', 'headless.', 'credentials.', 'native.'],
+  'headless.send': ['headless.', 'events.'], 'headless.stop': ['headless.', 'sessions.', 'fleet.', 'native.'],
   'events.append': ['events.', 'features.'], 'events.importLegacy': ['events.', 'features.'], 'features.upsert': ['events.', 'features.'],
   'memory.handoff.write': ['memory.', 'events.'], 'reflections.add': ['reflections.', 'memory.'], 'reflections.mark': ['reflections.', 'memory.'],
   'reflections.edit': ['reflections.', 'memory.'], 'reflections.apply': ['reflections.', 'memory.'],
@@ -1784,7 +1784,10 @@ export async function dispatchCached(op, args = {}) {
   // An uncached op that keeps its own cache (fleet.summary, or a plugin's) still has to hear fresh.
   if (!ttl) return { result: await dispatchRecorded(op, force ? { ...rest, fresh: true } : rest), cache: null };
   const key = cache.keyFor(op, rest, { host: rest.host });
-  let r = await cache.get(key, () => dispatch(op, rest), { ttl, fresh: force });
+  // native.board and native.summary are built from fleet.summary's own cache: a forced read refreshes that one too,
+  // or a session started seconds ago would stay missing until fleet.summary turned over. The key leaves fresh out.
+  const load = force && FRESH_THROUGH.has(op) ? () => dispatch(op, { ...rest, fresh: true }) : () => dispatch(op, rest);
+  let r = await cache.get(key, load, { ttl, fresh: force });
   // A cached miss is not an answer: a session started since (seconds ago) would stay "not found" until the cache
   // turned over, so a lookup that found nothing is read again before it is believed.
   if (MISS_RELOAD.has(op) && r.meta.hit && (r.value === null || r.value === undefined)) r = await cache.get(key, () => dispatch(op, rest), { ttl, fresh: true });
@@ -1792,6 +1795,8 @@ export async function dispatchCached(op, args = {}) {
 }
 // Lookups whose cached "nothing" (null) is loaded again instead of served (dispatchCached).
 const MISS_RELOAD = new Set(['sessions.get']);
+// Cached ops that keep an inner cache of their own, which a forced read passes fresh on to (dispatchCached).
+const FRESH_THROUGH = new Set(['native.board', 'native.summary']);
 
 Object.assign(local, survey.ops, credentialOps, settingsOps, notifyOps, uploadOps, fileOps, fileWaitOps, openclaw.consoleOps, native.ops, searchOps, docker.ops, askOps, prs.ops, prompts.ops);
 // The mailbox for hosts that take no inbound ssh (core/mailbox.js): the puller on such a host calls these over rpc.

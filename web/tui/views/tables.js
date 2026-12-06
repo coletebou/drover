@@ -56,6 +56,10 @@ const updatedOf = (s) => s.statusUpdatedAt ?? s.updatedAt ?? s.mtime ?? s.starte
 // The strip a Sessions or Tmux row is, so the agent selected there is the one selected in Lanes, Wall and Space.
 const agentOfSession = (s, v) => stripKey(stripFor(v.app.board?.strips, { host: v.host, sessionId: s.sessionId ?? s.threadId ?? s.id, tmux: s.tmux }, v.app.frontHost));
 const agentOfWindow = (w, v) => stripKey(stripFor(v.app.board?.strips, { host: v.host, sessionId: w.agent?.sessionId, tmux: w.target }, v.app.frontHost));
+// A search hit's kind that is also the engine its session is opened as (an openclaw hit opens the manager's view).
+const SEARCH_ENGINES = new Set(['claude', 'codex', 'openclaw', 'antigravity', 'hermes', 'cursor']);
+/** The host a search hit is opened on: its route (the alias the front reached it by), else its host; here is 'local'. */
+export function searchHost(r, app) { const h = r?.route ?? r?.host; return !h || h === 'local' || h === app.frontHost ? 'local' : h; }
 
 // A plugin's tables (core/plugins.js tui.tables) join a workspace in tui/workspaces.js (placePlugin).
 export const TABLES = [
@@ -67,12 +71,13 @@ export const TABLES = [
     columns: [
       { title: 'engine', w: 8, get: (s) => [s.kind === 'headless' ? 'headless' : s.engine, 'dim'] },
       { title: 'name', flex: 2, get: (s) => nameOf(s) },
-      { title: 'state', w: 9, get: (s) => [s.live ? s.status : 'on disk', s.live ? stateStyle(s.status) : 'dim'] },
+      // (stale): a busy the daemon could not confirm on screen; (fixed): a stale busy it corrected to idle.
+      { title: 'state', w: 13, get: (s) => [s.live ? `${s.status}${s.statusStale ? ' (stale)' : s.statusReconciled ? ' (fixed)' : ''}` : 'on disk', s.live ? (s.statusStale ? 'dim' : stateStyle(s.status)) : 'dim'] },
       { title: 'directory', flex: 1, get: (s) => [tilde(s.cwd), 'dim'] },
       { title: 'tmux', w: 14, get: (s) => [s.tmux ?? '', 'dim'] },
       { title: 'updated', w: 7, align: 'right', get: (s) => [ago(updatedOf(s)), 'dim'] },
     ],
-    detail: (s, w) => [title(nameOf(s), `${s.engine ?? s.kind}${s.model ? ` · ${s.model}` : ''}`), [], ...kv([['status', s.status], ['live', s.live ? 'yes' : 'no'], ['session id', s.sessionId ?? s.threadId ?? s.id], ['tmux', s.tmux], ['cwd', tilde(s.cwd)], ['pid', s.pid], ['started', s.startedAt ? new Date(ms(s.startedAt)).toLocaleString() : null], ['version', s.version], ['entrypoint', s.entrypoint], ['kind', s.sessionKind ?? s.kind], ['transcript', tilde(s.transcript)]], w), ...(s.preview ? [[], ...para(s.preview, w, 8)] : [])],
+    detail: (s, w) => [title(nameOf(s), `${s.engine ?? s.kind}${s.model ? ` · ${s.model}` : ''}`), [], ...kv([['status', s.statusStale ? `${s.status} (stale: not confirmed on screen)` : s.status], ['reconciled', s.statusReconciled ? `${s.statusReconciled.from ?? 'busy'} → idle: ${s.statusReconciled.why ?? ''}` : null], ['live', s.live ? 'yes' : 'no'], ['session id', s.sessionId ?? s.threadId ?? s.id], ['tmux', s.tmux], ['cwd', tilde(s.cwd)], ['pid', s.pid], ['started', s.startedAt ? new Date(ms(s.startedAt)).toLocaleString() : null], ['version', s.version], ['entrypoint', s.entrypoint], ['kind', s.sessionKind ?? s.kind], ['transcript', tilde(s.transcript)]], w), ...(s.preview ? [[], ...para(s.preview, w, 8)] : [])],
     enter: (s, app, v) => app.openSession(sessionTarget(s, v.host)), enterHint: 'open',
     keys: { a: (_, app, v) => { v.state.all = !v.state.all; v.refresh(); } }, hintKeys: [['a', 'live/all']],
     text: (s) => [nameOf(s), s.engine, s.status, s.cwd, s.tmux, s.id, s.model].join(' '),
@@ -156,7 +161,8 @@ export const TABLES = [
   },
   {
     id: 'features', title: 'Features', ttl: 60_000,
-    load: (app) => app.client.call('events.state', {}, { timeoutMs: 60_000 }),
+    // Only what the table and its detail read: the whole state is tens of MB on a busy fleet.
+    load: (app) => app.client.call('events.state', { keys: ['features', 'notes', 'pins'] }, { timeoutMs: 60_000 }),
     rows: (d) => { const order = { 'in-progress': 0, 'not-started': 1, shipped: 2, abandoned: 3 }; const pins = new Set(d?.pins ?? []); return (d?.features ?? []).slice().sort((a, b) => (order[a.state] ?? 4) - (order[b.state] ?? 4) || Number(pins.has(b.fid)) - Number(pins.has(a.fid)) || ms(b.updated) - ms(a.updated)); },
     meta: (d, v) => `${v.visible().length} features, ${(d?.features ?? []).filter((f) => f.state === 'in-progress').length} in progress`,
     columns: [
@@ -202,7 +208,7 @@ export const TABLES = [
   },
   {
     id: 'search', title: 'Search', query: true, ttl: Infinity,
-    load: (app, v) => app.client.call('search.fleet', { query: v.query.trim(), limit: 40 }, { timeoutMs: 90_000 }),
+    load: (app, v) => app.client.call('search.fleet', { query: v.query.trim(), limit: 40, compact: true }, { timeoutMs: 90_000 }),
     rows: (d) => d?.results ?? [],
     meta: (d, v) => (v.query ? `${(d?.results ?? []).length} hits for "${v.query}"${d?.coverage?.notCovered?.length ? ` · not searched: ${d.coverage.notCovered.map((x) => x.host).join(', ')}` : ''}${d?.ms ? ` · ${(d.ms / 1000).toFixed(1)} s` : ''}` : 'every session on every machine, by meaning and exact words'),
     columns: [
@@ -214,7 +220,7 @@ export const TABLES = [
     ],
     detail: (r, w) => [title(r.title ?? r.kind, `${r.kind} · ${r.role ?? ''} · ${r.host ?? ''}`), [], ...kv([['when', r.ts ? new Date(r.ts).toLocaleString() : null], ['session', r.sessionId], ['project', r.project], ['cwd', tilde(r.cwd)], ['score', r.score != null ? Number(r.score).toFixed(4) : null], ['path', tilde(r.path)]], w), [], ...wrap(oneLine(r.snippet ?? ''), w - 2).map((l) => [[' ', null], [l, null]])],
     preview: (r) => oneLine(r.snippet ?? r.title ?? ''),
-    enter: (r, app) => { if (!r.sessionId) { app.toast('this hit has no session to open'); return; } app.openSession({ kind: 'session', id: r.sessionId, host: r.host && r.host !== app.frontHost ? r.host : 'local', name: r.title ?? r.sessionId.slice(0, 8), engine: r.kind === 'codex' ? 'codex' : 'claude' }); }, enterHint: 'open the session',
+    enter: (r, app) => { if (!r.sessionId) { app.toast('this hit has no session to open'); return; } const host = searchHost(r, app); if (r.kind === 'openclaw') app.toast('an OpenClaw conversation: opening the fleet manager', 'dim', 3000); app.openSession({ kind: 'session', id: r.sessionId, host, name: r.title ?? r.sessionId.slice(0, 8), engine: SEARCH_ENGINES.has(r.kind) ? r.kind : 'claude' }); }, enterHint: 'open the session',
   },
   {
     id: 'memory', title: 'Memory', state: { all: false, status: 'open' },

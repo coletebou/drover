@@ -207,6 +207,9 @@ describe('drover tui against a daemon from before the UX overhaul', { skip: hasT
     await c.until((x) => x.includes('still here') && count(x, 'still here') === 2, 'the blocking reply');
     c.tmux.keys('t', 'Escape'); c.tmux.keys('t', '2');
     await c.until((x) => x.includes('fleet.summary: this daemon has no native.board') && x.includes('demo-build'), 'the fallback board');
+    // The alerts the fallback board needs are read alone, not with the whole truth file.
+    const st = await waitFor(() => c.daemon.callsOf('events.state').at(0), { what: 'events.state for the alerts' });
+    assert.deepEqual(st.args, { keys: ['notifies'] });
     c.tmux.keys('t', 'j');
     await c.until((x) => x.includes('1-2 pick'), 'keys derived from the dialog');
     c.tmux.keys('t', '2');

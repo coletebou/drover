@@ -10,7 +10,7 @@ import path from 'node:path';
 import { createSseParser } from './sse.js';
 
 export class OpError extends Error {
-  constructor(message, { status, op } = {}) { super(message); this.name = 'OpError'; this.status = status ?? null; this.op = op ?? null; this.unknownOp = /unknown op/i.test(message); }
+  constructor(message, { status, op, elsewhere } = {}) { super(message); this.name = 'OpError'; this.status = status ?? null; this.op = op ?? null; this.unknownOp = /unknown op/i.test(message); if (Array.isArray(elsewhere) && elsewhere.length) this.elsewhere = elsewhere; }
 }
 
 // Op names are dot-separated words, as the daemon's routes take them (core/daemon-client.js OP_NAME).
@@ -65,7 +65,8 @@ export class Client {
     const r = await this.request(`api/op/${op}`, { method: 'POST', body: JSON.stringify(args ?? {}), timeoutMs });
     let j = null; try { j = JSON.parse(r.body); } catch { /* not JSON */ }
     if (r.status === 401) throw new OpError('the daemon rejected the token (401)', { status: 401, op });
-    if (r.status >= 400 || !j || j.ok === false) throw new OpError(j?.error ?? `HTTP ${r.status}`, { status: r.status, op });
+    // elsewhere: the hosts the daemon's board saw the session live on (sessions.message), to resend there.
+    if (r.status >= 400 || !j || j.ok === false) throw new OpError(j?.error ?? `HTTP ${r.status}`, { status: r.status, op, elsewhere: j?.elsewhere });
     return j.result;
   }
 

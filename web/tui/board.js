@@ -3,6 +3,7 @@
 // which keys its dialog takes, what each means, and the op that presses one (sessions.answer with the screen hash
 // the owner saw, tmux.answer on a daemon without it). Pure; tests in test/tui-board.test.js.
 import { stripsFor } from '../ui/lanes.js';
+import { oneLine } from './width.js';
 
 export const LANES = [['wait', 'Waiting on you'], ['work', 'Working'], ['idle', 'Idle']];
 const ORDER = { wait: 0, work: 1, idle: 2 };
@@ -156,6 +157,33 @@ export async function pressKey(client, strip, key, caps = {}) {
 }
 
 /** The message target of a strip for `r` (reply): the session inbox, or the pane of an agent seen as a window. */
+/**
+ * What a sessions.message result came to, as a toast [text, style]: sent, sent with a caveat (a slash command the
+ * inbox takes as plain text: warning), sent to the newest generation of a handed-off session (resolvedTo { id, name,
+ * gen, chain }), queued behind a running turn, or waiting in this daemon's mailbox for a host ssh cannot reach (ok:
+ * false, queued: true, why), which is not delivered. name: what the toast calls the session. Pure.
+ */
+export function messageToast(r, name) {
+  const who = oneLine(name ?? 'the session');
+  if (r?.ok === false) return r.queued ? [`queued for ${who}, not delivered yet: ${oneLine(r.why ?? 'its host is not reachable')}`, 'wait'] : [`not sent to ${who}: ${oneLine(r.error ?? r.why ?? 'not delivered')}`, 'err'];
+  const to = r?.resolvedTo && typeof r.resolvedTo === 'object' ? r.resolvedTo : null;
+  const newer = to ? oneLine(to.name ?? String(to.id ?? '').slice(0, 8)) : '';
+  const base = to ? `sent to ${newer || 'the newest generation'} (${who} handed off to it)` : r?.queuedBehindTurn ? `queued for ${who}: it takes it after this turn` : `sent to ${who}${r?.via ? ` via ${r.via}` : ''}`;
+  return r?.warning ? [`${base}. ${oneLine(r.warning)}`, 'wait'] : [base, 'ok'];
+}
+
+/**
+ * A send's error as a toast's words: where the daemon's board saw the session live instead (the error's structured
+ * elsewhere, or the older "resend with host" text) and the host to resend with, else the error itself. Pure.
+ */
+export function notSentText(e) {
+  const where = Array.isArray(e?.elsewhere) && e.elsewhere.length ? e.elsewhere : null;
+  const route = where ? (where[0].route ?? where[0].host) : /resend with host "([^"]+)"/.exec(e?.message ?? '')?.[1];
+  if (!route) return oneLine(e?.message ?? String(e));
+  const hosts = where ? where.map((x) => x.host ?? x.route).filter(Boolean).join(', ') : route;
+  return `not on that host: the board last saw it live on ${hosts}; resend with host ${route}`;
+}
+
 export function replyPlan(strip, text) {
   if (strip.kind === 'window' || !(strip.sessionId ?? strip.id)) return strip.tmux ? { op: 'tmux.send', args: { target: strip.tmux, text, ...hostArg(strip.host) } } : null;
   return { op: 'sessions.message', args: { id: strip.sessionId ?? strip.id, text, ...hostArg(strip.host) } };

@@ -70,6 +70,8 @@ export type Worker = {
   host: string
   engine: string
   headline: string
+  /** Its registry says busy, but nothing has moved for a long while and its screen could not confirm it. */
+  statusStale?: boolean
 }
 
 /** The fleet as `native.summary` reports it, read at `at`. */
@@ -106,6 +108,10 @@ export type Session = {
   tmux?: string
   cwd?: string
   unread?: number
+  /** Its busy status may be stale (Drover could not confirm it on screen). */
+  statusStale?: boolean
+  /** Why Drover corrected a stale busy status to idle. */
+  reconciled?: string
 }
 
 /** Every session on every host, read at `at`. */

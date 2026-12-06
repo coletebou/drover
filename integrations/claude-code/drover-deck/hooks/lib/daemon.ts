@@ -11,9 +11,14 @@ type Wire = Pick<Io, 'fetch' | 'file' | 'env'>
 
 export type Endpoint = { base: string; token: string; where: string }
 
+/** A host the daemon's board last saw a session live on, when it was not found where it was asked for. */
+export type Elsewhere = { host: string; route: string; id: string; name: string }
+
 export type Failure = {
   kind: 'offline' | 'unauthorized' | 'missing' | 'refused' | 'error'
   message: string
+  /** Where the session lives instead (`sessions.message`'s error payload since Drover #98's wire). */
+  elsewhere?: Elsewhere[]
 }
 
 export type Answer<T = unknown> =
@@ -153,6 +158,7 @@ export async function request(
     error?: unknown
     refused?: unknown
     reason?: unknown
+    elsewhere?: unknown
   }
   const inner = (envelope.result ?? {}) as { refused?: unknown; reason?: unknown }
 
@@ -163,11 +169,33 @@ export async function request(
   }
   if (envelope.ok !== true) {
     const error = typeof envelope.error === 'string' ? envelope.error : `status ${status}`
+    const elsewhere = elsewhereOf(envelope.elsewhere)
 
-    return fail('error', error.slice(0, 400))
+    return elsewhere.length === 0
+      ? fail('error', error.slice(0, 400))
+      : { ok: false, failure: { kind: 'error', message: error.slice(0, 400), elsewhere } }
   }
 
   return { ok: true, result: envelope.result }
+}
+
+const word = (value: unknown, max: number): string => (typeof value === 'string' ? value.slice(0, max) : '')
+
+/** The structured `elsewhere` of an error payload: at most four hosts, each with a host to resend to. */
+function elsewhereOf(value: unknown): Elsewhere[] {
+  if (!Array.isArray(value)) return []
+  const out: Elsewhere[] = []
+
+  for (const entry of value.slice(0, 4)) {
+    const item = (entry ?? {}) as Record<string, unknown>
+    const host = word(item.host, 120)
+    const route = word(item.route, 120) || host
+
+    if (route === '') continue
+    out.push({ host: host || route, route, id: word(item.id, 200), name: word(item.name, 120) })
+  }
+
+  return out
 }
 
 /** Runs one op: `POST /api/op/<op>` with the arguments as its JSON body. */

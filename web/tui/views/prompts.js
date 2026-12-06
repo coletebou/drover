@@ -23,8 +23,11 @@ export const PAGE = 200;
 export const LIVE_MS = 5000;
 const VIA_STYLE = { typed: null, queued: 'work', peer: 'mgr', agent: 'mgr', manager: 'accent', drover: 'accent', headless: 'dim', sdk: 'dim' };
 
-/** The host a record names, as the TUI addresses it: this machine is 'local'. */
-const hostOf = (r, app) => (!r?.host || r.host === 'local' || r.host === app.frontHost ? 'local' : r.host);
+/**
+ * The host a record names, as the TUI addresses it: its route (the alias the front reached that host by, which ops
+ * take), else its own name; this machine is 'local'.
+ */
+export const hostOf = (r, app) => { const h = r?.route ?? r?.host; return !h || h === 'local' || h === app.frontHost ? 'local' : h; };
 
 export const PROMPTS = {
   id: 'prompts', title: 'Prompts', ttl: 60_000,
@@ -101,7 +104,8 @@ export class PromptsView extends TableView {
       if (more) rows = mergeById(this.rowsAll, got);
       else if (live && this.asked === (args.q ?? '')) rows = mergeById(got, this.rowsAll);
       else rows = got;
-      if (!live) this.more = got.length >= PAGE;
+      // The daemon says whether more is there (a host's spool, a sink clone); an older one only fills a page.
+      if (!live) this.more = typeof r?.more === 'boolean' ? r.more : got.length >= PAGE;
       this.data = { ...r, prompts: rows }; this.rowsAll = rows; this.at = Date.now(); this.asked = args.q ?? '';
       if (keep) { const i = this.visible().findIndex((x) => x.id === keep); if (i >= 0) this.sel = i; }
     } catch (e) { this.error = e.unknownOp ? 'this daemon does not know prompts.list (it predates the prompt spool)' : e.message; }
@@ -110,6 +114,13 @@ export class PromptsView extends TableView {
   }
   refresh() { this.load(); }
   rederive() { this.sel = 0; this.top = 0; }
+  /** Ctrl-C clears the words; the rows were read with them (the daemon's q), so read them again without. */
+  clearInput() {
+    const was = this.filter.trim();
+    const done = super.clearInput();
+    if (done && was && !this.filter.trim()) { clearTimeout(this.typeTimer); this.load(); }
+    return done;
+  }
 
   /** A turn or a truth-file change may be a new prompt: read the newest page again, at most every 5 s, only while shown. */
   onEvent(type) {
@@ -200,7 +211,9 @@ export class PromptsView extends TableView {
         try {
           const out = await this.app.client.call('launch.start', args, { timeoutMs: 120_000 });
           if (out?.ok === false) { this.app.toast(`not launched: ${out.error ?? out.reason ?? 'unknown'}`, 'err', 8000); return; }
-          this.app.toast(`launched ${engine} on ${this.app.hostLabel(host)}${out?.target ? ` in ${out.target}` : ''}`, 'ok', 5000);
+          // Where it landed: the load gate moves a launch off a busy machine, and auto is placed by Drover.
+          const landed = out?.gate?.movedTo ?? out?.placement?.host ?? host;
+          this.app.toast(`launched ${engine} on ${this.app.hostLabel(landed)}${out?.target ? ` in ${out.target}` : ''}${out?.gate?.movedTo ? ` (moved off ${this.app.hostLabel(host)}: busy)` : ''}`, 'ok', 5000);
           this.app.refreshBoardSoon(1500);
         } catch (e) { this.app.toast(`launch: ${e.message}`, 'err', 10_000); }
       },
