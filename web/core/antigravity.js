@@ -21,7 +21,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { tryRun } from './proc.js';
+import { tryRun, runCapped } from './proc.js';
 import { envvar } from './envvars.js';
 import { toolSummary } from './toolcalls.js';
 import * as tmux from './tmux.js';
@@ -250,8 +250,19 @@ async function lsofOpeners(files) {
   return out;
 }
 
-/** Not Linux, or no /proc/locks: a non-blocking flock probe per file, run in parallel under the deadline (the pid, when known, from one lsof). */
-async function probeLocks(files) {
+/**
+ * The non-Linux lock probe: the command that fails with a known code when the file is already locked. Darwin ships
+ * lockf (Apple documents it takes flock(2)), which exits EX_TEMPFAIL (75) on contention; `-k` keeps the file and `-n`
+ * refuses to create it, so an existing presence file is neither removed nor made. Other Unixes ship util-linux flock,
+ * whose non-blocking `-n` exits 1 on contention. Pure.
+ */
+export function lockProbe(platform = process.platform) {
+  if (platform === 'darwin') return { file: '/usr/bin/lockf', argvFor: (f) => ['-k', '-n', '-t', '0', f, '/usr/bin/true'], heldCode: 75 };
+  return { file: 'flock', argvFor: (f) => ['-n', f, '-c', 'true'], heldCode: 1 };
+}
+
+/** Not Linux, or no /proc/locks: a non-blocking lock probe per file, run in parallel under the deadline (the pid, when known, from one lsof). */
+export async function probeLocks(files, probe = lockProbe()) {
   const out = new Map();
   const openers = await lsofOpeners(files).catch(() => new Map());
   const deadline = _deps.now() + LOCK_SCAN_MS;
@@ -259,8 +270,9 @@ async function probeLocks(files) {
   const worker = async () => {
     while (next < files.length && _deps.now() < deadline) {
       const f = files[next++];
-      const r = await tryRun('flock', ['-n', f, '-c', 'true'], { timeoutMs: 1_000 });
-      if (r.code === 1) out.set(f, { pid: openers.get(f) ?? null });   // exit 1: flock could not take it, so it is held
+      // runCapped keeps the real exit code (tryRun folds anything outside 0-10 and 255 to -1); a missing probe binary rejects, read as "not held".
+      const r = await runCapped(probe.file, probe.argvFor(f), { timeoutMs: 1_000 }).catch(() => null);
+      if (r && r.code === probe.heldCode) out.set(f, { pid: openers.get(f) ?? null });   // the probe could not take it: the lock is held
     }
   };
   await Promise.all(Array.from({ length: Math.min(LOCK_PROBE_CONCURRENCY, files.length) }, worker));

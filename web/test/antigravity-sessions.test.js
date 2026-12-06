@@ -475,6 +475,30 @@ describe('scan: reads lock state, not openers, in one bounded pass', () => {
       assert.equal(held.get(f).pid, child.pid, 'with the holder pid');
     } finally { child.kill('SIGKILL'); }
   });
+
+  test('Darwin probes with lockf (flock(2)) and reads EX_TEMPFAIL as contention; other Unixes use util-linux flock', () => {
+    const d = antigravity.lockProbe('darwin');
+    assert.equal(d.file, '/usr/bin/lockf');
+    assert.equal(d.heldCode, 75, 'EX_TEMPFAIL');
+    assert.deepEqual(d.argvFor('/p/x.lock'), ['-k', '-n', '-t', '0', '/p/x.lock', '/usr/bin/true']);
+    const l = antigravity.lockProbe('linux');
+    assert.equal(l.file, 'flock');
+    assert.equal(l.heldCode, 1);
+    assert.deepEqual(l.argvFor('/p/x.lock'), ['-n', '/p/x.lock', '-c', 'true']);
+  });
+
+  test('probeLocks reports a file as held exactly when its probe exits with the contention code', async () => {
+    // The Darwin shape (exit 75 = held), run through a stand-in probe so it is exercised on any platform.
+    const dir = path.join(tmp, 'probe');
+    rmSync(dir, { recursive: true, force: true }); mkdirSync(dir, { recursive: true });
+    const held = path.join(dir, 'held.lock'), free = path.join(dir, 'free.lock');
+    writeFileSync(held, ''); writeFileSync(free, '');
+    const bin = path.join(dir, 'lockf');
+    writeFileSync(bin, '#!/bin/sh\ncase "$*" in *held.lock*) exit 75;; esac\nexit 0\n', { mode: 0o755 });
+    const out = await antigravity.probeLocks([held, free], { file: bin, argvFor: (f) => ['-k', '-n', '-t', '0', f, '/usr/bin/true'], heldCode: 75 });
+    assert.ok(out.has(held), 'the contended file is reported');
+    assert.equal(out.has(free), false, 'the free file is not');
+  });
 });
 
 // ---------------------------------------------------------------- the Antigravity TUI
