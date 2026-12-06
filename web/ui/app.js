@@ -601,6 +601,9 @@ document.addEventListener('keydown', (e) => {
   if (e.key === '[' || e.key === ']' || e.key === '<' || e.key === '>') { e.preventDefault(); stepView(e.key === ']' || e.key === '>' ? 1 : -1); return; }
   if (e.key === 'r' && drawer.isOpen) { e.preventDefault(); drawer.focusComposer(); return; }
   if (e.key === 'p' && drawer.isOpen && !SOLO) { e.preventDefault(); drawer.popOut(); return; }
+  // A focused control keeps its own Enter and Space (Read on a zoomed Wall tile, Back, Open): the view's shortcuts, where Enter opens
+  // the drawer, are for the selected tile or strip, not for a button that has the focus.
+  if ((e.key === 'Enter' || e.key === ' ') && e.target?.closest?.('button, a[href], [role="button"], summary')) return;
   current?.ctrl?.key?.(e);
 });
 document.addEventListener('keyup', (e) => { if (holdTalk && (e.code === 'Space' || e.key === 'Alt')) { holdTalk = false; drawer.dictateStop(); } });
@@ -608,6 +611,8 @@ window.addEventListener('blur', () => { if (holdTalk) { holdTalk = false; drawer
 qInput.addEventListener('input', () => current?.ctrl?.search?.(qInput.value));
 qInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); palette.open(qInput.value); } });
 $('cmd').addEventListener('click', (e) => { if (e.target !== qInput) qInput.focus(); });
+// It is a button to the keyboard too: Enter or Space on it goes to the search field, as a click does.
+$('cmd').addEventListener('keydown', (e) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); qInput.focus(); } });
 window.addEventListener('hashchange', route);
 window.addEventListener('error', (e) => console.error('uncaught', e.error ?? e.message));
 
