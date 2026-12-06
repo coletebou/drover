@@ -448,6 +448,7 @@ select { padding-right: 24px; }
 .pair-req .pair-code { font-size: 1.25em; letter-spacing: .08em; padding: 2px 8px; border-radius: var(--r); background: var(--amber-bg); color: var(--amber); white-space: nowrap; }
 .toast { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border: 1px solid var(--line-2); border-left: 3px solid var(--steel); border-radius: var(--r); background: var(--bg-2); font-size: var(--fs-1); box-shadow: 0 10px 30px rgba(0,0,0,.35); }
 .toast.error { border-left-color: var(--brick); }
+.toast.warning { border-left-color: var(--amber); }
 .toast.ok { border-left-color: var(--moss); }
 .toast .msg { flex: 1; white-space: pre-wrap; word-break: break-word; }
 .gate { max-width: 520px; margin: 10vh auto; padding: 24px 28px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--bg-2); display: grid; gap: 12px; }

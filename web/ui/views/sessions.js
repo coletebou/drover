@@ -2,7 +2,7 @@
 // One table, filters, the drawer for details. The survey (survey-item rows in the truth file) folds in below as a
 // panel the Survey button shows (#/agents/list/survey, where the old #/survey lands). The selected agent
 // (ctx.selected(), shared with Lanes, Windows, Wall and Space) is marked when it is a session on this host.
-import { h, clear, engine, dot, ago, chip, seg, matchQ, empty, loading, shortPath, toMs, plural } from '../dom.js';
+import { h, clear, engine, dot, statusNote, ago, chip, seg, matchQ, empty, loading, shortPath, toMs, plural } from '../dom.js';
 import survey from './survey.js';
 
 const SURVEY_KEY = 'drover.list.survey';
@@ -14,7 +14,7 @@ export default {
   id: 'sessions', label: 'List', key: 's', topics: ['snapshot'],
   mount(root, ctx, params) {
     const surveyWanted = params[0] === 'survey';
-    let sessions = []; let q = ''; let alive = true; let selectedId = surveyWanted ? null : params[0] ?? null;
+    let sessions = []; let q = ''; let alive = true; let selectedId = surveyWanted ? null : params[0] ?? null; let seq = 0;
     // The shared selection, when it is a session on this host (and no session was asked for by the address).
     if (!selectedId) { const st = ctx.board().find((x) => x.key === ctx.selected()); if (st && (st.host ?? 'local') === ctx.host()) selectedId = st.sessionId ?? st.id; }
     const filt = { scope: 'live', engine: '' };
@@ -39,7 +39,11 @@ export default {
 
     function drawBar() {
       clear(bar);
-      bar.append(seg([['live', 'Live'], ['all', 'All, incl. recent transcripts']], filt.scope, (v) => { filt.scope = v; render(); }));
+      bar.append(seg([['live', 'Live'], ['all', 'All, incl. recent transcripts']], filt.scope, (v) => {
+        if (v === filt.scope) return;
+        filt.scope = v; seq++; render();
+        if (v === 'all') load();
+      }));
       bar.append(h('span', { class: 'chips' }, ...['claude', 'codex', 'hermes', 'antigravity', 'headless', 'openclaw', 'grok'].map((e) => chip(e, filt.engine === e, () => { filt.engine = filt.engine === e ? '' : e; render(); }))));
     }
     function visible() {
@@ -61,10 +65,10 @@ export default {
         const open = () => { selectedId = s.id; render(); ctx.open({ kind: 'session', id: s.id, host: ctx.host(), engine: eng, name: s.name, tmux: s.tmux }); };
         const strip = s.live ? ctx.stripFor({ kind: 'session', id: s.id, host: ctx.host() }) : null;
         const last = strip?.tail?.filter(Boolean).at(-1);
-        tb.append(h('tr', { tabindex: 0, 'aria-selected': s.id === selectedId || (selectedId && s.sessionId === selectedId) ? 'true' : 'false', 'data-peek': [nameOf(s), last ?? (s.cwd ? shortPath(s.cwd, 80) : null)].filter(Boolean).join(': '), onclick: open, onkeydown: (e) => { if (e.key === 'Enter') open(); } },
+        tb.append(h('tr', { tabindex: 0, 'data-id': s.id, 'aria-selected': s.id === selectedId || (selectedId && s.sessionId === selectedId) ? 'true' : 'false', 'data-peek': [nameOf(s), last ?? (s.cwd ? shortPath(s.cwd, 80) : null)].filter(Boolean).join(': '), onclick: open, onkeydown: (e) => { if (e.key === 'Enter') open(); } },
           h('td', null, engine(eng)),
           h('td', null, h('span', { title: s.id }, nameOf(s)), s.model ? h('span', { class: 'muted small' }, '  ', s.model) : null),
-          h('td', null, h('span', { class: 'mark' }, dot(s.live ? s.status : ''), s.live ? s.status : h('span', { class: 'faint' }, s.status === 'transcript' || s.status === 'rollout' ? 'on disk' : s.status))),
+          h('td', null, h('span', { class: 'mark' }, dot(s.live ? s.status : ''), s.live ? s.status : h('span', { class: 'faint' }, s.status === 'transcript' || s.status === 'rollout' ? 'on disk' : s.status)), statusNote(s)),
           h('td', { class: 'opt path', title: s.cwd ?? '' }, shortPath(s.cwd)),
           h('td', { class: 'opt target' }, s.tmux ?? ''),
           h('td', { class: 'num opt' }, updatedOf(s) ? ago(updatedOf(s)) : '')));
@@ -72,15 +76,16 @@ export default {
       wrap.append(h('table', { class: 'tbl' }, h('thead', null, h('tr', null, h('th', null, ''), h('th', null, 'Name'), h('th', null, 'State'), h('th', { class: 'opt' }, 'Directory'), h('th', { class: 'opt' }, 'tmux'), h('th', { class: 'num opt' }, 'Updated'))), tb));
     }
     async function load(quiet = false) {
+      const mine = ++seq;
       if (!quiet && !sessions.length) { clear(wrap); wrap.append(loading('Listing sessions')); }
       try {
-        await ctx.swr('sessions.list', {}, (r) => {
-          if (!alive) return;
+        await ctx.swr('sessions.list', { includeRecent: filt.scope === 'all' }, (r) => {
+          if (!alive || mine !== seq) return;
           sessions = r?.sessions ?? [];
           notice.hidden = !r?.codexError; notice.textContent = r?.codexError ? `Codex threads unavailable: ${r.codexError}` : '';
           render();
         });
-      } catch (e) { if (!quiet && !sessions.length) { clear(wrap); wrap.append(empty('Could not list sessions', e.message)); } }
+      } catch (e) { if (alive && mine === seq && !quiet && !sessions.length) { clear(wrap); wrap.append(empty('Could not list sessions', e.message)); } }
     }
     load();
     // A session named in the address opens; one carried in as the shared selection is only marked.
@@ -98,13 +103,24 @@ export default {
         if (type !== 'snapshot' || ctx.host() !== 'local' || !data?.sessions) return;
         const byId = new Map(data.sessions.map((s) => [s.id, s]));
         let changed = false;
-        for (const s of sessions) { const n = byId.get(s.id); if (n && n.status !== s.status) { s.status = n.status; s.statusUpdatedAt = n.statusUpdatedAt ?? s.statusUpdatedAt; changed = true; } }
+        for (const s of sessions) {
+          const n = byId.get(s.id); if (!n) continue;
+          if (n.status === s.status && n.statusStale === s.statusStale && n.statusReconciled?.from === s.statusReconciled?.from && n.statusReconciled?.why === s.statusReconciled?.why) continue;
+          Object.assign(s, { status: n.status, statusUpdatedAt: n.statusUpdatedAt ?? s.statusUpdatedAt, statusStale: n.statusStale, statusReconciled: n.statusReconciled });
+          changed = true;
+        }
         if (changed) render();
       },
       key(e) {
-        const rows = [...root.querySelectorAll('tr[tabindex]')]; if (!rows.length) return;
+        const rows = [...wrap.querySelectorAll('tr[tabindex]')]; if (!rows.length) return;
         const idx = rows.findIndex((r) => r.getAttribute('aria-selected') === 'true');
-        if (e.key === 'j' || e.key === 'k') { e.preventDefault(); rows[Math.max(0, Math.min(rows.length - 1, idx + (e.key === 'j' ? 1 : -1)))]?.click(); }
+        if (e.key === 'j' || e.key === 'k') {
+          e.preventDefault();
+          const n = rows[Math.max(0, Math.min(rows.length - 1, idx + (e.key === 'j' ? 1 : -1)))];
+          selectedId = n.dataset.id;
+          rows[idx]?.setAttribute('aria-selected', 'false'); n.setAttribute('aria-selected', 'true');
+          n.focus({ preventScroll: true }); n.scrollIntoView({ block: 'nearest' });
+        }
         if (e.key === 'Enter' && idx >= 0 && e.target.tagName !== 'TR') { e.preventDefault(); rows[idx].click(); }
       },
     };

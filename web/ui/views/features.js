@@ -106,17 +106,26 @@ export default {
       const title = h('input', { value: f.title ?? '', 'aria-label': 'Title' });
       const repo = h('input', { value: f.repo ?? '', 'aria-label': 'Repo' });
       const notes = h('textarea', { rows: 4, 'aria-label': 'Notes' }, f.notes ?? '');
-      const links = h('textarea', { rows: 2, 'aria-label': 'Links', placeholder: 'one per line; links are only ever added' }, (f.links ?? []).join('\n'));
+      const appendNotes = h('textarea', { rows: 2, 'aria-label': 'Append to notes' });
+      const links = h('textarea', { rows: 2, 'aria-label': 'Add links', placeholder: 'one per line' });
       const save = h('button', { class: 'btn primary sm', type: 'submit' }, 'Save');
       ed = h('form', { class: 'form', style: { marginTop: '10px' }, onsubmit: async (e) => {
         e.preventDefault(); save.disabled = true;
         try {
-          await ctx.call('features.upsert', { fid: f.fid, title: title.value.trim(), repo: repo.value.trim(), notes: notes.value, links: links.value.split('\n').map((s) => s.trim()).filter(Boolean) }, LOCAL);
+          const edit = { fid: f.fid };
+          if (title.value.trim() !== (f.title ?? '')) edit.title = title.value.trim();
+          if (repo.value.trim() !== (f.repo ?? '')) edit.repo = repo.value.trim();
+          if (notes.value !== (f.notes ?? '')) edit.notes = notes.value;
+          if (appendNotes.value.trim()) edit.appendNotes = appendNotes.value.trim();
+          const addLinks = links.value.split('\n').map((s) => s.trim()).filter(Boolean);
+          if (addLinks.length) edit.addLinks = addLinks;
+          await ctx.call('features.upsert', edit, LOCAL);
           editors.delete(f.fid); editing = null; ctx.toast('Feature saved', 'ok');
           await load(true);
         } catch { /* toasted */ } finally { save.disabled = false; }
       } },
-      field('Title', title, { wide: true }), field('Repo', repo, { wide: true }), field('Notes', notes, { wide: true }), field('Links', links, { wide: true }),
+      field('Title', title, { wide: true }), field('Repo', repo, { wide: true }), field('Notes', notes, { wide: true }),
+      field('Append to notes', appendNotes, { wide: true }), field('Add links', links, { wide: true }),
       h('div', { class: 'toolbar wide', style: { margin: 0 } }, save, btn('Cancel', () => { editors.delete(f.fid); editing = null; render(); }, { cls: 'sm quiet' })));
       editors.set(f.fid, ed);
       return ed;
@@ -152,7 +161,7 @@ export default {
     }
     async function load(quiet = false) {
       try {
-        const st = await (quiet ? ctx.callQuiet : ctx.call)('events.state', {}, LOCAL);
+        const st = await (quiet ? ctx.callQuiet : ctx.call)('events.state', { keys: ['features', 'notes', 'pins'] }, LOCAL);
         if (!alive) return;
         state = st; render();
       } catch (e) { if (!quiet) { clear(wrap); wrap.append(empty('Could not load the truth file', e.message)); } }

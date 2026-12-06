@@ -200,9 +200,12 @@ export default {
     }
     function mark() { for (const map of Object.values(nodes)) for (const [k, n] of map) n.el.setAttribute('aria-selected', k === selected ? 'true' : 'false'); }
     const offSel = ctx.onSelect((k) => { selected = k; mark(); });
-    function open(s) {
-      selected = s.key; ctx.select(s.key);
+    function select(key) {
+      selected = key; ctx.select(key);
       mark();
+    }
+    function open(s) {
+      select(s.key);
       ctx.open({ kind: s.kind, id: s.id, host: s.host, engine: s.engine, name: s.name, tmux: s.tmux, sessionId: s.sessionId });
     }
 
@@ -214,20 +217,19 @@ export default {
           return;
         }
         // A daemon without the compact board: the fleet summary, and the Notification-hook asks from the truth file.
-        ctx.callQuiet('events.state', {}, { host: 'local' }).then((st) => { ctx.state.notifies = { ...(st?.notifies ?? {}), ...(ctx.state.notifies ?? {}) }; render(); }).catch(() => {});
+        ctx.callQuiet('events.state', { keys: ['notifies'] }, { host: 'local' }).then((st) => { ctx.state.notifies = { ...(st?.notifies ?? {}), ...(ctx.state.notifies ?? {}) }; render(); }).catch(() => {});
         await ctx.swr('fleet.summary', {}, (r, m) => { if (!alive || !r?.hosts) return; ctx.setFleet?.(r); render(m); }, { host: 'local' });
       } catch (e) { if (!quiet && !ctx.strips().length) { lanesEl.querySelector('.pending')?.remove(); lanesEl.append(empty('Could not read the fleet', e.message)); } }
     }
     let soon = null;
     function refreshSoon(delay) { clearTimeout(soon); soon = setTimeout(() => load(true), delay); }
-    // The foot: recent launches come from the truth file's fold (events.state, megabytes on a busy fleet: read on
-    // mount and after a launch only), recent events from its tail (small: read after any change).
+    // The foot: read the launches section of the fold on mount and after a launch, and the tail after any change.
     const launchesEl = h('section', { class: 'card' }, h('h3', null, 'Recent launches'));
     const eventsEl = h('section', { class: 'card' }, h('h3', null, 'Recent events'));
     foot.append(launchesEl, eventsEl);
     async function renderLaunches() {
       try {
-        const st = await ctx.callQuiet('events.state', {}, { host: 'local' });
+        const st = await ctx.callQuiet('events.state', { keys: ['launches'] }, { host: 'local' });
         if (!alive) return;
         const L = (st.launches ?? []).slice(0, 8);
         launchesEl.replaceChildren(h('h3', null, 'Recent launches'), ...(L.length ? L.map((l) => h('div', { class: 'row', onclick: () => l.result?.tmux ? ctx.open({ kind: 'window', id: l.result.tmux, host: l.host === ctx.state.frontHost ? 'local' : l.host }) : l.result?.headlessId ? ctx.open({ kind: 'session', id: l.result.headlessId, engine: l.engine }) : null },
@@ -305,7 +307,11 @@ export default {
       key(e) {
         const all = [...root.querySelectorAll('.strip')]; if (!all.length) return;
         const idx = all.findIndex((x) => x.getAttribute('aria-selected') === 'true');
-        if (e.key === 'j' || e.key === 'k') { e.preventDefault(); const n = all[Math.max(0, Math.min(all.length - 1, idx + (e.key === 'j' ? 1 : -1)))]; const s = ctx.strips().find((x) => x.key === n.dataset.key); if (s) { open(s); n.scrollIntoView({ block: 'nearest' }); } }
+        if (e.key === 'j' || e.key === 'k') {
+          e.preventDefault();
+          const n = all[Math.max(0, Math.min(all.length - 1, idx + (e.key === 'j' ? 1 : -1)))];
+          select(n.dataset.key); n.focus({ preventScroll: true }); n.scrollIntoView({ block: 'nearest' });
+        }
         // Enter opens the selected strip's drawer (on a focused strip its own handler does).
         if (e.key === 'Enter' && idx >= 0 && !e.target.closest?.('.strip')) { e.preventDefault(); const s = ctx.strips().find((x) => x.key === all[idx].dataset.key); if (s) open(s); }
       },

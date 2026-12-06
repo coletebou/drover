@@ -44,7 +44,7 @@ export default {
         for (const w of wins) {
           const st = w.screen?.state ?? (w.agent?.status);
           const open = () => { selected = w.target; render(); ctx.open({ kind: 'window', id: w.target, host: ctx.host(), name: w.agent?.name ?? w.name, engine: w.agent?.engine, sessionId: w.agent?.sessionId, tmux: w.target }); };
-          g.append(h('div', { class: 'row', tabindex: 0, 'aria-selected': isWindow(w, selected) ? 'true' : 'false', 'data-peek': w.tail?.length ? `${w.target}: ${w.tail.filter(Boolean).at(-1) ?? ''}` : null, onclick: open, onkeydown: (e) => { if (e.key === 'Enter' && e.target === e.currentTarget) open(); } },
+          g.append(h('div', { class: 'row', tabindex: 0, 'data-target': w.target, 'aria-selected': isWindow(w, selected) ? 'true' : 'false', 'data-peek': w.tail?.length ? `${w.target}: ${w.tail.filter(Boolean).at(-1) ?? ''}` : null, onclick: open, onkeydown: (e) => { if (e.key === 'Enter' && e.target === e.currentTarget) open(); } },
             w.agent ? engine(w.agent.engine) : h('span', { class: 'engine shell' }, w.cmd.slice(0, 4)),
             h('div', { class: 'main-col' },
               h('div', { class: 'l1' }, h('span', { class: 'target' }, w.target), h('span', { class: 'trunc' }, w.name), w.agent?.name && w.agent.name !== w.name ? h('span', { class: 'muted small trunc' }, w.agent.name) : null),
@@ -92,9 +92,15 @@ export default {
       },
       sse(type, data) { if (type === 'snapshot' && ctx.host() === 'local' && Array.isArray(data?.windows)) { windows = data.windows; render(); } },
       key(e) {
-        const rows = [...root.querySelectorAll('.row[tabindex]')]; if (!rows.length) return;
+        const rows = [...wrap.querySelectorAll('.row[tabindex]')]; if (!rows.length) return;
         const idx = rows.findIndex((r) => r.getAttribute('aria-selected') === 'true');
-        if (e.key === 'j' || e.key === 'k') { e.preventDefault(); rows[Math.max(0, Math.min(rows.length - 1, idx + (e.key === 'j' ? 1 : -1)))]?.click(); }
+        if (e.key === 'j' || e.key === 'k') {
+          e.preventDefault();
+          const n = rows[Math.max(0, Math.min(rows.length - 1, idx + (e.key === 'j' ? 1 : -1)))];
+          selected = n.dataset.target;
+          rows[idx]?.setAttribute('aria-selected', 'false'); n.setAttribute('aria-selected', 'true');
+          n.focus({ preventScroll: true }); n.scrollIntoView({ block: 'nearest' });
+        }
         if (e.key === 'Enter' && idx >= 0 && !e.target.closest?.('.row')) { e.preventDefault(); rows[idx].click(); }
       },
     };

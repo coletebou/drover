@@ -30,10 +30,20 @@ export default {
     let alive = true, seq = 0;
     const prefs = { scope: 'fleet', mode: 'hybrid', days: 0, kinds: [], ...JSON.parse(localStorage.getItem(PREF) || '{}') };
     const save = () => localStorage.setItem(PREF, JSON.stringify(prefs));
+    let pending = false;
+    const debouncedRun = debounce(() => {
+      if (!pending) return;
+      pending = false;
+      if (input.value.trim().length >= 3) run(input.value);
+    }, 450);
+    const schedule = () => {
+      pending = true; seq++; debouncedRun();
+      if (input.value.trim().length < 3) list.querySelector('.pending')?.remove();
+    };
 
     const meta = h('span', { class: 'muted small' });
     const input = h('input', { type: 'search', class: 'search-q', placeholder: 'What are you looking for? Plain words, or exact strings like !1234, a SHA or a file name', 'aria-label': 'Search sessions', autofocus: true,
-      onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); run(input.value); } }, oninput: debounce(() => { if (input.value.trim().length >= 3) run(input.value); }, 450) });
+      onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); run(input.value); } }, oninput: schedule });
     const kindsEl = h('div', { class: 'chips' });
     const drawKinds = () => { clear(kindsEl); for (const [k, label] of KINDS) kindsEl.append(chip(label, prefs.kinds.includes(k), () => { prefs.kinds = prefs.kinds.includes(k) ? prefs.kinds.filter((x) => x !== k) : [...prefs.kinds, k]; save(); drawKinds(); rerun(); })); };
     const daysSel = h('select', { 'aria-label': 'How far back', onchange: () => { prefs.days = Number(daysSel.value); save(); rerun(); } },
@@ -51,8 +61,9 @@ export default {
 
     const rerun = () => { if (input.value.trim()) run(input.value); };
     async function run(text) {
+      pending = false;
       const query = String(text ?? '').trim();
-      if (!query) return;
+      if (!alive || !query) return;
       const mine = ++seq;
       clear(list); list.append(loading(prefs.scope === 'fleet' ? 'Searching every machine' : 'Searching'));
       clear(status);
@@ -100,10 +111,12 @@ export default {
       }
     }
     async function showStatus() {
+      pending = false;
+      const mine = ++seq;
       clear(list); list.append(loading('Reading the index'));
       try {
         const s = await ctx.callQuiet('search.status', {}, { host: ctx.host() });
-        if (!alive) return;
+        if (!alive || mine !== seq) return;
         clear(list);
         const ix = s.index ?? {}; const em = s.embedder ?? {}; const idx = s.indexer ?? {};
         list.append(h('section', { class: 'card' }, h('h2', null, `Index on ${s.host}`), kv([
@@ -119,15 +132,15 @@ export default {
           ['Database', s.db ? `${(s.db.bytes / 1e6).toFixed(1)} MB` : ''],
           ['Note', s.note ?? ''],
         ])));
-      } catch (e) { clear(list); list.append(empty('Status failed', e.message)); }
+      } catch (e) { if (alive && mine === seq) { clear(list); list.append(empty('Status failed', e.message)); } }
     }
 
     const want = params?.[0];
     if (want) { input.value = want; run(want); } else input.focus();
     return {
-      destroy() { alive = false; },
+      destroy() { alive = false; pending = false; },
       params(p) { if (p?.[0] && p[0] !== input.value.trim()) { input.value = p[0]; run(p[0]); } },
-      search(v) { input.value = v; if (v.trim().length >= 3) debounce(() => run(v), 450)(); },
+      search(v) { input.value = v; schedule(); },
     };
   },
 };

@@ -1,6 +1,7 @@
 // Command palette: jump to a session, window, host, workspace or view ("Agents › Wall"); or run a command
 // like "msg webapp-f8 status?" / "ask who is waiting?" (the manager) / "capture work:30" / "launch" / "prompts parser".
 import { h, clear, engine, dot } from './dom.js';
+import { sendMessage } from './send-message.js';
 
 /**
  * What the palette searches. Agents come from the board's strips when the daemon has the compact board (they follow
@@ -35,8 +36,8 @@ export class Palette {
     document.body.append(this.el);
     this.input.addEventListener('input', () => this.#update());
     this.input.addEventListener('keydown', (e) => {
-      if (e.key === 'ArrowDown') { e.preventDefault(); this.sel = Math.min(this.items.length - 1, this.sel + 1); this.#draw(); }
-      else if (e.key === 'ArrowUp') { e.preventDefault(); this.sel = Math.max(0, this.sel - 1); this.#draw(); }
+      if (e.key === 'ArrowDown') { e.preventDefault(); this.#select(Math.min(this.items.length - 1, this.sel + 1), true); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); this.#select(Math.max(0, this.sel - 1), true); }
       else if (e.key === 'Enter') { e.preventDefault(); this.#run(this.items[this.sel]); }
       else if (e.key === 'Escape') { this.close(); }
     });
@@ -71,7 +72,7 @@ export class Palette {
     }
     if (/^(msg|message|say)$/i.test(cmd) && rest.length >= 2) {
       const name = rest[0]; const text = rest.slice(1).join(' ');
-      for (const s of this.#findSessions(name)) items.push({ kind: 'command', label: `Message ${s.name ?? s.id}`, small: text, run: () => this.ctx.callQuiet('sessions.message', { id: s.id, text }, { host: s.host }).then(() => this.ctx.toast(`Sent to ${s.name ?? s.id}`, 'ok')).catch((e) => this.ctx.toast(e.message, 'error')) });
+      for (const s of this.#findSessions(name)) items.push({ kind: 'command', label: `Message ${s.name ?? s.id}`, small: text, run: () => sendMessage(this.ctx, { id: s.id, text, host: s.host, name: s.name }).catch(() => {}) });
     }
     if (/^(cap|capture)$/i.test(cmd) && rest[0]) items.push({ kind: 'command', label: `Open window ${rest[0]}`, run: () => this.ctx.open({ kind: 'window', id: rest[0] }) });
     if (/^keys?$/i.test(cmd) && rest.length >= 2) items.push({ kind: 'command', label: `Send ${rest.slice(1).join(' ')} to ${rest[0]}`, run: () => this.ctx.callQuiet('tmux.keys', { target: rest[0], keys: rest.slice(1) }).then(() => this.ctx.toast('Keys sent', 'ok')).catch((e) => this.ctx.toast(e.message, 'error')) });
@@ -101,12 +102,20 @@ export class Palette {
     this.items = items.slice(0, 40); this.sel = 0; this.#draw();
   }
   #findSessions(name) { const n = name.toLowerCase(); return (this.index?.sessions ?? []).filter((s) => s.live && ((s.name ?? '').toLowerCase().includes(n) || String(s.id).startsWith(n))).slice(0, 3); }
+  #select(i, scroll = false) {
+    if (i === this.sel || !this.items[i]) return;
+    this.results.children[this.sel]?.setAttribute('aria-selected', 'false');
+    this.sel = i;
+    const row = this.results.children[i];
+    row.setAttribute('aria-selected', 'true');
+    if (scroll) row.scrollIntoView({ block: 'nearest' });
+  }
   #draw() {
     clear(this.results);
     if (!this.items.length) { this.results.append(h('div', { class: 'pr' }, h('span', { class: 'kind' }, ''), h('span', { class: 'lbl muted' }, 'Nothing matches'))); return; }
     this.items.forEach((it, i) => {
-      const row = h('div', { class: 'pr', 'aria-selected': i === this.sel ? 'true' : 'false', onclick: () => this.#run(it), onmousemove: () => { if (this.sel !== i) { this.sel = i; this.#draw(); } } },
-        h('span', { class: 'kind' }, ['claude', 'codex', 'hermes', 'antigravity', 'headless'].includes(it.kind) ? engine(it.kind) : it.kind),
+      const row = h('div', { class: 'pr', 'aria-selected': i === this.sel ? 'true' : 'false', onclick: () => this.#run(it), onmousemove: () => this.#select(i) },
+        h('span', { class: 'kind' }, ['claude', 'codex', 'hermes', 'antigravity', 'headless', 'grok', 'openclaw'].includes(it.kind) ? engine(it.kind) : it.kind),
         h('span', { class: 'lbl' }, it.label, it.small ? h('small', null, it.small) : null),
         it.state ? h('span', { class: 'mark' }, dot(it.state), it.state) : h('span', { class: 'hint' }, it.kind === 'command' ? 'run' : 'open'));
       this.results.append(row);
