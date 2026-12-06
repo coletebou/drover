@@ -113,7 +113,7 @@ Details as built by core (these refine the bullets above; DroverKit models and `
   `agent` an agent's own `drover_send`; `headless` a headless launch's first prompt; `sdk` a program's own run
   (`claude -p`, the Agent SDK, `codex exec`) that no Drover launch started. `mine` is whether this record counts as
   the human's own after any mark (a mark decides it when `marked` is true, else the via default: `typed`, `queued`,
-  `drover`, `manager` or `headless`); `actor` is who set the mark, when `marked`. `who` picks what to show: `mine`
+  `drover` or `manager`; `headless` is a program's, listed under `programs`); `actor` is who set the mark, when `marked`. `who` picks what to show: `mine`
   (the default — what a person actually typed, into a session, tmux, Drover, or the manager), `manager` (via
   `manager` only), `agents` (via `peer` or `agent`), `programs` (via `headless` or `sdk`), `not-mine` (`!mine`), or
   `all` (no filter). `via` (a value or a list) is still accepted from older clients and filters on the raw field

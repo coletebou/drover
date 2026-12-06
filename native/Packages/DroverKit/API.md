@@ -20,7 +20,7 @@ add `-Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/
   `.notMine` = `"not-mine"`, `.all`; each has a `title` for a picker; `q`, `host`, `engine`, `label`, `before`,
   `limit`; `arguments`, `after(_:)` for the next page; Encodable as the argument object), `PromptsMerge.merge` (by id,
   newest first), open enum `PromptVia` (`.typed`, `.queued`, `.drover`, `.manager`, `.peer`, `.agent`, `.headless`,
-  `.sdk`; `.mine` is the via default set `[.typed, .queued, .drover, .manager, .headless]`; `.label` for a row).
+  `.sdk`; `.mine` is the via default set `[.typed, .queued, .drover, .manager]` (as the daemon's `web/core/prompts.js`); `.label` for a row).
   Decoding is tolerant: only `id`, `ts` and `text` are required, unknown fields are ignored, and a record (or perHost
   row, sink, gap) that does not decode is dropped from its list instead of failing the answer.
 - `DroverTimestamp`: ISO 8601 string or epoch number (ms if > 1e11, else s); encodes ISO 8601 with fractional seconds.
