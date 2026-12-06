@@ -252,7 +252,7 @@ async function refresh(manual) {
     const msg = String(e?.message ?? 'Could not load the transcript.');
     const missing = e?.status === 404 || /^session not found/i.test(msg);
     if (missing && targetStrip()?.kind === 'window') {
-      tstate = mergeTranscript(null, { engine: t.engine, turns: [] });
+      tstate = mergeTranscript(null, { turns: [] });
       loadError = null;
     } else loadError = { message: msg, options: needsOptions(e), gone: missing };
     renderNotice();

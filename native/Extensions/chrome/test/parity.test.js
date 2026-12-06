@@ -31,14 +31,17 @@ test('board and summary preserve engine-specific metadata and window strips', ()
 
 test('only live local interactive Claude targets qualify for the follower', () => {
   const t = { id: 'demo', engine: 'claude', host: 'local' };
-  assert.equal(followableClaude(t, null, null, true), true);
-  assert.equal(followableClaude(t, { kind: 'window', id: 'demo', tmux: 'dev:1' }, null, true), true);
-  assert.equal(followableClaude(t, { kind: 'window', id: 'demo', tmux: 'demo' }, null, true), false);
-  assert.equal(followableClaude(t, null, null, false), false);
+  const transcript = { engine: 'claude' };
+  assert.equal(followableClaude(t, null, null, true), false);
+  assert.equal(followableClaude(t, null, transcript, true), true);
+  assert.equal(followableClaude(t, { kind: 'window', id: 'demo', tmux: 'dev:1' }, transcript, true), true);
+  assert.equal(followableClaude(t, { kind: 'window', id: 'demo', tmux: 'demo' }, transcript, true), false);
+  assert.equal(followableClaude(t, { entrypoint: 'sdk-cli' }, transcript, true), false);
+  assert.equal(followableClaude(t, null, transcript, false), false);
   assert.equal(followableClaude(t, null, { engine: 'claude', headless: true }, true), false);
-  assert.equal(followableClaude({ ...t, host: 'box-b' }, null, null, true), false);
+  assert.equal(followableClaude({ ...t, host: 'box-b' }, null, transcript, true), false);
   for (const engine of ['antigravity', 'codex', 'hermes', 'grok', 'cursor']) {
-    assert.equal(followableClaude({ ...t, engine }, null, null, true), false);
+    assert.equal(followableClaude({ ...t, engine }, null, { engine }, true), false);
   }
 });
 

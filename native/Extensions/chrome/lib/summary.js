@@ -44,8 +44,9 @@ function sessionFlags(raw) {
 export const workingStrip = (strip) => strip?.lane === 'work';
 
 export function followableClaude(target, strip, transcript, live) {
-  return Boolean(live && target?.host === 'local' && (strip?.engine ?? transcript?.engine ?? target.engine) === 'claude'
-    && !transcript?.headless && !strip?.headless && !String(target.id).startsWith('headless:')
+  // Headless Claude launches can have ordinary UUIDs and the same engine label as interactive sessions.
+  return Boolean(live && target?.host === 'local' && transcript?.engine === 'claude'
+    && !transcript.headless && !strip?.headless && strip?.entrypoint !== 'sdk-cli'
     && (strip?.kind !== 'window' || strip.id !== strip.tmux));
 }
 
@@ -137,6 +138,7 @@ export function normalizeBoard(raw) {
       since: time(x.since),
       headline: str(x.headline, 140),
       kind: x.kind === 'window' ? 'window' : 'session',
+      ...(x.entrypoint ? { entrypoint: str(x.entrypoint, 40) } : {}),
       finished: x.finished && typeof x.finished === 'object' ? { text: str(x.finished.text, 400), ts: time(x.finished.ts) } : null,
       ...dialogFields(x),
       ...sessionFlags(x),
