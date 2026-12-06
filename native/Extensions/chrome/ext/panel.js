@@ -26,7 +26,7 @@ export function openSessionPanel(ctx, target, text) {
 }
 
 /** The side panel page as a popup window (query carries the target; the draft stays in storage). */
-export function openPanelWindow(target = null, mode = 'chat') {
+export async function openPanelWindow(target = null, mode = 'chat') {
   const q = new URLSearchParams({ mode });
   if (target?.id) {
     q.set('host', target.host || 'local');
@@ -35,6 +35,9 @@ export function openPanelWindow(target = null, mode = 'chat') {
     q.set('engine', target.engine ?? '');
   }
   const url = chrome.runtime.getURL(`sidepanel.html?${q}`);
-  if (chrome.windows?.create) return chrome.windows.create({ url, type: 'popup', width: 440, height: 680 });
+  if (chrome.windows?.create) {
+    try { return await chrome.windows.create({ url, type: 'popup', width: 440, height: 680 }); }
+    catch { /* Safari on iOS can open a tab when it cannot create a window. */ }
+  }
   return chrome.tabs.create({ url });
 }

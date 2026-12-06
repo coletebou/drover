@@ -416,6 +416,8 @@ async function smokeDaemon() {
   const summary = JSON.parse(readFileSync(join(ROOT, 'test/fixtures/native-summary-dialog.json'), 'utf8'));
   const board = JSON.parse(readFileSync(join(ROOT, 'test/fixtures/native-board.json'), 'utf8'));
   const tools = JSON.parse(readFileSync(join(ROOT, 'test/fixtures/sessions-transcript-tools.json'), 'utf8'));
+  const toolResult = tools.turns.find((turn) => turn.role === 'tool_result').results[0];
+  toolResult.text += '\n4\tMore output\n5\tMore output\n6\tMore output\n7\tEnd of output';
   const approval = {
     id: 'ap_000000000001', botName: 'Demo', question: 'Continue the synthetic task?',
     options: [{ n: 1, label: 'Continue the task as described' }, { n: 2, label: 'Stop' }],
@@ -471,6 +473,18 @@ async function smokeScene() {
   assert.deepEqual(smoke.approvalAnswers, [{ id: 'ap_000000000001', choice: 1, via: 'chrome' }]);
 
   await check(panel, "document.querySelector('.log .working') && document.querySelector('#picker option:checked').textContent.includes('AGY · Stale')");
+  await check(panel, "document.querySelector('.log .show-all')");
+  const expansion = await evaluate(panel.sessionId, `(() => {
+    const button = document.querySelector('.log .show-all');
+    const group = button.closest('details');
+    const result = button.parentElement.querySelector('pre');
+    group.open = true;
+    button.focus();
+    button.click();
+    return button.isConnected && result.isConnected && document.activeElement === button
+      && button.textContent === 'Show less' && result.textContent.includes('End of output');
+  })()`);
+  assert.equal(expansion, true);
   const idle = { ...smoke.agy, lane: 'idle' };
   smoke.board.strips = smoke.board.strips.map((s) => s.id === idle.id ? idle : s);
   smoke.broadcast('board', smoke.board);

@@ -138,4 +138,9 @@ test('detached Chat opens after the storage handoff, and detached Prompts keeps 
   assert.equal(events[1].searchParams.get('id'), 'demo');
   await openPanelWindow(null, 'prompts');
   assert.equal(events[2].search, '?mode=prompts');
+  chrome.windows.create = async () => { throw new Error('Popup windows are unavailable'); };
+  chrome.tabs = { create: async ({ url }) => { events.push(new URL(url)); } };
+  await openPanelWindow({ id: 'manager' });
+  assert.equal(events[3].searchParams.get('id'), 'manager');
+  assert.equal(events[3].searchParams.get('mode'), 'chat');
 });

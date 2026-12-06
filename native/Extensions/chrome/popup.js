@@ -46,7 +46,7 @@ const approvals = new Map();
 const blockedHashes = new Map();
 let myActor = 'chrome';
 
-chrome.windows?.getCurrent().then((w) => { windowId = w?.id ?? null; }).catch(() => {});
+chrome.windows?.getCurrent?.().then((w) => { windowId = w?.id ?? null; }).catch(() => {});
 
 const headerEl = h('header', { class: 'pop-head' });
 const managerEl = h('section', { class: 'mgr', 'aria-label': 'Manager' });
