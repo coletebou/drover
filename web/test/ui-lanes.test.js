@@ -44,3 +44,15 @@ test('a Grok bot that reported needs-owner or blocked waits until its next statu
   assert.equal(stripsFor(host([bot('idle', 'done')]), {}, now)[0].lane, 'idle');
   assert.equal(stripsFor(host([sess('waiting', { engine: 'claude' })]), {}, now)[0].lane, 'idle', 'other engines still need a live ask');
 });
+
+test('session strips forward stale and reconciled status from the fleet summary', () => {
+  const reason = { from: 'busy', why: 'the pane is idle' };
+  const [stale, reconciled] = stripsFor(host([
+    sess('busy', { statusStale: true }),
+    sess('idle', { id: 'b', sessionId: 'b', statusReconciled: reason }),
+  ]), {}, now);
+  assert.equal(stale.statusStale, true);
+  assert.equal(stale.lane, 'work');
+  assert.deepEqual(reconciled.statusReconciled, reason);
+  assert.equal(reconciled.lane, 'idle');
+});

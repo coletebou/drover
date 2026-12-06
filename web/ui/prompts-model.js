@@ -34,10 +34,16 @@ export function mergePrompts(...lists) {
   return [...by.values()].sort((a, b) => tsOf(b) - tsOf(a) || String(b.id).localeCompare(String(a.id)));
 }
 
+/** Use the daemon's route when available. Older prompt records only have a hostname. */
+export function promptHost(p, frontHost) {
+  const host = p.route ?? p.host;
+  return !host || host === frontHost ? 'local' : host;
+}
+
 /** The board strip for a prompt's session (the UI calls the front daemon's own host "local"), or null. */
 export function stripForPrompt(strips = [], p, frontHost = null) {
   if (!p?.session) return null;
-  const host = !p.host || p.host === frontHost ? 'local' : p.host;
+  const host = promptHost(p, frontHost);
   return strips.find((s) => (s.host ?? 'local') === host && (s.sessionId === p.session || s.id === p.session)) ?? null;
 }
 

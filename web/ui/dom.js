@@ -90,6 +90,11 @@ export function dot(state, { pulse = false } = {}) {
   return h('span', { class: `dot ${c === 'amber' ? 'wait' : c === 'steel' ? 'busy' : c === 'moss' ? 'idle' : c === 'brick' ? 'dead' : ''}${pulse ? ' pulse' : ''}`, 'aria-hidden': 'true' });
 }
 export function mark(state, label) { return h('span', { class: 'mark' }, dot(state), label ?? state ?? ''); }
+export function statusNote({ statusStale, statusReconciled } = {}) {
+  if (statusStale) return h('span', { class: 'muted small', title: 'The session has not confirmed this status recently' }, ' (stale)');
+  if (statusReconciled) return h('span', { class: 'muted small', title: statusReconciled.why }, ` (reconciled${statusReconciled.from ? ` from ${statusReconciled.from}` : ''})`);
+  return null;
+}
 export function engine(e) {
   const k = e === 'claude' ? 'CC' : e === 'codex' ? 'CX' : e === 'headless' ? 'HL' : e === 'openclaw' ? 'OC' : e === 'grok' ? 'GK' : e === 'hermes' ? 'HM' : e === 'antigravity' ? 'AG' : e === 'shell' ? 'sh' : '??';
   return h('span', { class: `engine ${e ?? ''}`, title: e ?? '' }, k);

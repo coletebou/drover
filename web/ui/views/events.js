@@ -91,7 +91,7 @@ export default {
       try {
         const [tail, st] = await Promise.all([
           (quiet ? ctx.callQuiet : ctx.call)('events.tail', { limit }, LOCAL),
-          ctx.callQuiet('events.state', {}, LOCAL).catch(() => null),
+          ctx.callQuiet('events.state', { keys: ['file', 'count'] }, LOCAL).catch(() => null),
         ]);
         if (!alive) return;
         events = Array.isArray(tail) ? tail : []; info = st;

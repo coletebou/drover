@@ -14,6 +14,7 @@
 //    buttons: Approve / Deny / Reply / Open), else the plain Notification API
 import { DEFAULT_SETTINGS, CATEGORIES, decide, coalesce, rateLimit, speechFor, mergeSettings, clone } from './notify-policy.js';
 import { pressKey, announceAnswered } from './answer-model.js';
+import { sendMessage } from './send-message.js';
 import * as sounds from './sounds.js';
 import * as speech from './speech.js';
 
@@ -213,8 +214,7 @@ export class Notifier {
     }
     if (action === 'reply') {
       if (reply && data.sessionId) {
-        try { await this.ctx.callQuiet('sessions.message', { id: data.sessionId, text: reply }, { host }); this.ctx.toast(`Sent to ${data.name ?? 'the session'}`, 'ok'); }
-        catch (e) { this.ctx.toast(`sessions.message: ${e.message}`, 'error'); }
+        await sendMessage(this.ctx, { id: data.sessionId, text: reply, host, name: data.name }).catch(() => {});
         return;
       }
       if (data.sessionId) { this.ctx.open({ kind: 'session', id: data.sessionId, host, name: data.name, engine: data.engine, focusComposer: true }); return; }

@@ -115,7 +115,8 @@ export default {
     async function openFileForce(p) { const was = current; current = null; await openFile(p); if (!current) current = was; }
 
     loadRoots();
-    const want = params?.[0] ?? JSON.parse(localStorage.getItem(LAST_KEY) || 'null')?.path;
+    const last = JSON.parse(localStorage.getItem(LAST_KEY) || 'null');
+    const want = params?.[0] ?? (last?.host === host() ? last.path : null);
     if (want) openFile(want);
     else { ta.placeholder = 'Pick a file on the left: a repo CLAUDE.md, a skill, a memory index, or browse a root.'; }
     const guard = (e) => { if (current && ta.value !== current.text) { e.preventDefault(); e.returnValue = ''; } };

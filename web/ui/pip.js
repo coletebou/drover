@@ -10,6 +10,7 @@
 import { h, clear, engine, ago, btn, empty } from './dom.js';
 import { waitingStrips, finishedStrips } from './strips.js';
 import { answerModel, pressKey, pressedLabel, announceAnswered, pressApproval, oneTap, approvalToast } from './answer-model.js';
+import { sendMessage } from './send-message.js';
 
 /** Render the waiting list into `root`; returns { update(), destroy() }. */
 export function mountWaiting(root, ctx, { compact = true, onOpen } = {}) {
@@ -47,8 +48,8 @@ export function mountWaiting(root, ctx, { compact = true, onOpen } = {}) {
   async function reply(s, text) {
     if (!text.trim()) return;
     busy.add(s.key); paint();
-    try { await ctx.callQuiet('sessions.message', { id: s.sessionId, text }, { host: s.host }); drafts.delete(s.key); ctx.toast(`Sent to ${s.name}`, 'ok'); }
-    catch (e) { ctx.toast(`${s.name}: ${e.message}`, 'error'); }
+    try { await sendMessage(ctx, { id: s.sessionId, text, host: s.host, name: s.name }); drafts.delete(s.key); }
+    catch { /* the draft stays available after an error */ }
     busy.delete(s.key); paint();
   }
 

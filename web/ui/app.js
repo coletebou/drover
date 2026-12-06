@@ -644,7 +644,7 @@ function takeActionFromHash() {
  */
 async function loadNotifies() {
   if (state.boardOp === true) return;
-  try { const st = await api.call('events.state', {}, { host: 'local' }); state.notifies = { ...(st?.notifies ?? {}), ...state.notifies }; updateBadge(); } catch { /* the board retries */ }
+  try { const st = await api.call('events.state', { keys: ['notifies'] }, { host: 'local' }); state.notifies = { ...(st?.notifies ?? {}), ...state.notifies }; updateBadge(); } catch { /* the board retries */ }
   try { rememberFinished((await api.call('notify.list', { category: 'finished', limit: 120 }, { host: 'local' })).map((e) => ({ ...e, body: e.message }))); updateBadge(); } catch { /* older daemon */ }
 }
 async function bootSolo() {

@@ -51,7 +51,8 @@ export const pluginViewUrls = () => serverInfo.plugins.flatMap((p) => (Array.isA
 
 /**
  * Run one op. `host` defaults to the remembered host; pass {host:'local'} to
- * force the front daemon. FRONT_ONLY ops (host.list, host.probe) ignore host.
+ * force the front daemon. FRONT_ONLY ops always use its HTTP endpoint. For
+ * prompts.list and search.fleet, a body host is a filter on the front daemon.
  */
 export async function call(op, args = {}, { host = getHost(), signal } = {}) {
   if (typeof op !== 'string' || !OP_NAME.test(op)) throw new ApiError(`not an op name: ${JSON.stringify(String(op)).slice(0, 80)}`, { op, badOp: true });
@@ -69,7 +70,9 @@ export async function call(op, args = {}, { host = getHost(), signal } = {}) {
       peerDown.set(host, Date.now());
     }
   }
-  if (host && host !== 'local') body.host = host; else delete body.host;
+  if (!(['prompts.list', 'search.fleet'].includes(op) && Object.hasOwn(body, 'host'))) {
+    if (host && host !== 'local') body.host = host; else delete body.host;
+  }
   let res;
   try {
     res = await fetch(`/api/op/${op}`, { method: 'POST', headers: authHeaders(), body: JSON.stringify(body), signal });
@@ -82,7 +85,7 @@ async function settle(op, host, res) {
   let j = null;
   try { j = await res.json(); } catch { /* not JSON */ }
   if (res.status === 401) throw new ApiError('unauthorized: the token was rejected', { op, status: 401 });
-  if (!res.ok || !j || j.ok === false) throw new ApiError(j?.error ?? `HTTP ${res.status}`, { op, status: res.status, event: j?.event });
+  if (!res.ok || !j || j.ok === false) throw new ApiError(j?.error ?? `HTTP ${res.status}`, { op, status: res.status, event: j?.event, ...(j && Object.hasOwn(j, 'elsewhere') ? { elsewhere: j.elsewhere } : {}) });
   if (j.cache) lastCache.set(`${op}|${host}`, j.cache);
   return j.result;
 }
@@ -90,7 +93,11 @@ async function settle(op, host, res) {
 // ---------------------------------------------------------------- direct peers
 // Names and URLs come from the shared settings (settings.peers); tokens live
 // only in this browser's localStorage, keyed by peer name.
-const FRONT_ONLY = new Set(['host.list', 'host.probe', 'fleet.summary', 'docker.fleet', 'settings.get', 'settings.set', 'settings.reset', 'notify.mute', 'notify.unmute', 'notify.list', 'notify.test']);
+const FRONT_ONLY = new Set([
+  'host.list', 'host.probe', 'fleet.summary', 'fleet.vitals', 'fleet.place', 'fleet.versions',
+  'native.summary', 'native.board', 'native.notifications', 'search.fleet', 'search.grepFleet', 'docker.fleet', 'prompts.list',
+  'settings.get', 'settings.set', 'settings.reset', 'notify.mute', 'notify.unmute', 'notify.list', 'notify.test',
+]);
 const PEER_TOKENS_KEY = 'drover.peerTokens';
 let peerConf = { enabled: false, list: [] };
 const peerDown = new Map(); // host -> ts of the last failure (skip it for a minute)

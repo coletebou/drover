@@ -1,4 +1,4 @@
-// Prompts › Mine and Prompts › All: every prompt typed into Claude Code, Codex or Hermes on any machine, verbatim
+// Prompts › Mine and Prompts › All: prompts from Claude Code, Codex and OpenClaw across the fleet, verbatim
 // (secrets redacted at collection), newest first (docs/specs/2026-11-21-cohesion-overhaul.md, "Prompts: the spool").
 // prompts.list on the front daemon fans out to every host; the search box is its `q` (every word must match, asked of
 // the daemons, debounced), the filters its host, engine, label and `who` — the same six chips everywhere (Mine,
@@ -11,7 +11,7 @@
 // decided it). New turns and writes refresh the top, at most every few seconds. The status line is prompts.status
 // (records, newest, each sink's last sync or error); Sync now is prompts.sync. Pure half: prompts-model.js.
 import { h, clear, engine, fmtTime, fmtAgo, empty, loading, debounce, copyBtn, btn, seg, kv, shortPath, plural } from '../dom.js';
-import { listArgs, markArgs, mergePrompts, stripForPrompt, statusLine, firstLine, FILTERS, FILTER_LABEL, PAGE } from '../prompts-model.js';
+import { listArgs, markArgs, mergePrompts, promptHost, stripForPrompt, statusLine, firstLine, FILTERS, FILTER_LABEL, PAGE } from '../prompts-model.js';
 
 const LIVE_MS = 4000;
 const unknownOp = (e) => /unknown op/i.test(e?.message ?? '');
@@ -40,7 +40,7 @@ function promptsView({ id, label, scope }) {
       const qIn = h('input', { type: 'search', class: 'search-q', placeholder: 'Search every prompt on every machine (all words must match)', 'aria-label': 'Search prompts', value: F.q, autocomplete: 'off', spellcheck: 'false' });
       const sel_ = (name, opts) => h('select', { 'aria-label': name, onchange: (e) => { F[name] = e.target.value; reload(); } }, ...opts.map(([v, l]) => h('option', { value: v }, l)));
       const hostSel = sel_('host', [['', 'every host']]);
-      const engSel = sel_('engine', [['', 'every engine'], ['claude', 'Claude Code'], ['codex', 'Codex'], ['hermes', 'Hermes']]);
+      const engSel = sel_('engine', [['', 'every engine'], ['claude', 'Claude Code'], ['codex', 'Codex'], ['openclaw', 'OpenClaw']]);
       const labelSel = sel_('label', [['', 'every label']]);
       qIn.addEventListener('input', debounce(() => { F.q = qIn.value; reload(); }, 300));
       qIn.addEventListener('keydown', (e) => { if (e.key === 'Escape') { qIn.blur(); } });
@@ -55,9 +55,9 @@ function promptsView({ id, label, scope }) {
       drawDetail();
 
       function fillHosts() {
-        const want = ['', ...ctx.hosts().map((x) => (x.name === 'local' ? ctx.state.frontHost ?? null : x.name)).filter(Boolean)];
+        const want = ['', ...ctx.hosts().map((x) => x.name)];
         if (hostSel.options.length === want.length) return;
-        clear(hostSel); for (const v of want) hostSel.append(h('option', { value: v, selected: v === F.host ? true : null }, v || 'every host'));
+        clear(hostSel); for (const v of want) hostSel.append(h('option', { value: v, selected: v === F.host ? true : null }, v === 'local' ? ctx.state.frontHost ?? v : v || 'every host'));
       }
       function fillLabels() {
         const seen = [...new Set(list.map((p) => p.label).filter(Boolean))].sort();
@@ -82,25 +82,30 @@ function promptsView({ id, label, scope }) {
         if (!alive) return;
         clear(listEl);
         if (!supported) { listEl.append(empty('This daemon keeps no prompts yet', 'prompts.list comes with the prompts collector (drover prompts). Update the daemon, then the spool fills from every transcript on the machine.')); sentinel.textContent = ''; return; }
-        if (!list.length) { listEl.append(empty(F.q || F.host || F.engine || F.label ? 'Nothing matches' : `No ${FILTER_LABEL[F.scope].toLowerCase()} prompts yet`, F.q ? 'Every word must appear in the prompt.' : 'They appear here as you type them into Claude Code, Codex or Hermes.')); sentinel.textContent = ''; return; }
+        if (!list.length) { listEl.append(empty(F.q || F.host || F.engine || F.label ? 'Nothing matches' : `No ${FILTER_LABEL[F.scope].toLowerCase()} prompts yet`, F.q ? 'Every word must appear in the prompt.' : 'They appear here as you type them into Claude Code, Codex or OpenClaw.')); sentinel.textContent = ''; return; }
         for (const p of list) listEl.append(row(p));
         sentinel.textContent = done ? `${plural(list.length, 'prompt')}, the oldest is ${fmtAgo(list.at(-1).ts, { short: false }).replace(/ ago$/, '')} old` : 'loading older prompts as you scroll';
       }
       async function fetchPage(before) {
         const r = await ctx.callQuiet('prompts.list', listArgs({ ...F, before }), { host: 'local' });
-        const down = (r?.perHost ?? []).filter((x) => x && x.ok === false);
+        const page = r?.prompts ?? [];
+        return { page, hasMore: typeof r?.more === 'boolean' ? r.more : page.length >= PAGE, down: (r?.perHost ?? []).filter((x) => x && x.ok === false) };
+      }
+      function paintCoverage(down) {
         notice.hidden = !down.length;
         notice.textContent = down.length ? `${down.map((x) => `${x.host}${x.error ? ` (${x.error})` : ''}`).join(', ')} did not answer: ${down.length > 1 ? 'their' : 'its'} prompts come from the last sync.` : '';
-        return r?.prompts ?? [];
       }
+      // Re-observe after painting. A short page may leave the sentinel in view and never cross the threshold again.
+      function watchMore() { io.unobserve(sentinel); if (!done && list.length) io.observe(sentinel); }
       async function reload() {
         const my = ++seq; busy = true;
         try {
-          const page = await fetchPage();
+          const { page, hasMore, down } = await fetchPage();
           if (!alive || my !== seq) return;
-          supported = true; list = mergePrompts(page); done = page.length < PAGE;
+          supported = true; list = mergePrompts(page); done = !hasMore;
+          paintCoverage(down);
           if (sel && !list.some((p) => p.id === sel)) sel = null;
-          fillLabels(); paint(); drawDetail();
+          fillLabels(); paint(); drawDetail(); watchMore();
         } catch (e) {
           if (!alive || my !== seq) return;
           if (unknownOp(e)) { supported = false; paint(); syncBtn.disabled = true; return; }
@@ -111,29 +116,34 @@ function promptsView({ id, label, scope }) {
         if (busy || done || !list.length || !supported) return;
         busy = true; const my = seq;
         try {
-          const page = await fetchPage(list.at(-1).id);
+          const { page, hasMore, down } = await fetchPage(list.at(-1).id);
           if (!alive || my !== seq) return;
+          paintCoverage(down);
           const before = list.length;
-          list = mergePrompts(list, page); done = page.length < PAGE || list.length === before;
+          const cursor = list.at(-1).id;
+          list = mergePrompts(list, page); done = !hasMore || list.at(-1).id === cursor;
           for (const p of list.slice(before)) listEl.append(row(p));
           fillLabels();
           sentinel.textContent = done ? `${plural(list.length, 'prompt')}` : 'loading older prompts as you scroll';
-        } catch (e) { sentinel.textContent = `Could not read older prompts: ${e.message}`; }
-        finally { busy = false; }
+          watchMore();
+        } catch (e) { if (alive && my === seq) sentinel.textContent = `Could not read older prompts: ${e.message}`; }
+        finally { if (my === seq) busy = false; }
       }
       /** New prompts at the top, the pages already read kept (a live refresh). */
       async function refreshTop() {
         if (busy || !supported) return;
+        const my = seq;
         try {
-          const page = await fetchPage();
-          if (!alive) return;
+          const { page, hasMore, down } = await fetchPage();
+          if (!alive || my !== seq) return;
+          paintCoverage(down);
           const before = list[0]?.id;
+          if (!list.length) done = !hasMore;
           list = mergePrompts(page, list);
-          if (list[0]?.id !== before) { const y = root.scrollTop; paint(); root.scrollTop = y; }
+          if (list[0]?.id !== before) { const y = root.scrollTop; paint(); root.scrollTop = y; watchMore(); }
         } catch { /* the next event tries again */ }
       }
       const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) more(); }, { root, rootMargin: '300px 0px' });
-      io.observe(sentinel);
 
       // ------------------------------------------------------------ the detail panel
       function choose(pid) {
@@ -143,7 +153,7 @@ function promptsView({ id, label, scope }) {
         drawDetail();
       }
       function stripOf(p) { return stripForPrompt(ctx.board(), p, ctx.state.frontHost); }
-      function launchWith(p) { ctx.nav('fleet/launch', p.text ?? '', p.cwd || '~', !p.host || p.host === ctx.state.frontHost ? 'local' : p.host); }
+      function launchWith(p) { ctx.nav('fleet/launch', p.text ?? '', p.cwd || '~', promptHost(p, ctx.state.frontHost)); }
       function drawDetail() {
         clear(detail);
         const p = list.find((x) => x.id === sel);

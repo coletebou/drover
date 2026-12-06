@@ -138,7 +138,7 @@ export default {
     }
     async function load(quiet = false) {
       try {
-        const st = await (quiet ? ctx.callQuiet : ctx.call)('events.state', {}, LOCAL);
+        const st = await (quiet ? ctx.callQuiet : ctx.call)('events.state', { keys: ['surveys', 'surveyItems'] }, LOCAL);
         if (!alive) return;
         surveys = st.surveys ?? [];
         rows = (st.surveyItems ?? []).map((e) => {

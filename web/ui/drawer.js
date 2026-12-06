@@ -15,7 +15,7 @@
 // usual history / nudges / keys. The head has copy, pop-out, mute and share. Terminal opens a ttyd attached to the
 // window (terminals.open) in the drawer's own Terminal tab when the window is on this machine (ttyd binds loopback),
 // else in a tab of its own.
-import { h, clear, btn, engine, dot, ago, kv, fmtTime, shortPath, loading, empty, seg, plural } from './dom.js';
+import { h, append, clear, btn, engine, dot, statusNote, ago, kv, fmtTime, shortPath, loading, empty, seg, plural } from './dom.js';
 import { tmuxWindowTarget, isWindow } from './transcript.js';
 import { copyButton, copyText, saveText, canShare, share, fileToBase64 } from './clip.js';
 import { openMenu } from './menu.js';
@@ -28,6 +28,7 @@ import { chatItems, mergeTurns, rebase, withReceipts, lastUnreadReply } from './
 import { answerCard } from './answer.js';
 import { answerModel, readScreen, screenHash } from './answer-model.js';
 import { owner } from './owner.js';
+import { sendMessage } from './send-message.js';
 
 // Outside a dialog the key row is the keys that move a session along; a dialog brings its own (answer card).
 const KEYS = [['Enter', 'Enter'], ['Escape', 'Esc'], ['C-c', '^C'], ['Up', '↑'], ['Down', '↓']];
@@ -40,6 +41,7 @@ const POLL_TICK_MS = 3000;        // the poll timer; whether a tick reads depend
 const FOLLOWED_POLL_MS = 15_000;  // once turn events arrive for a session, a read is only a safety net
 const AFTER_PRESS_MS = 4000;      // how long after a press the answered dialog's screen counts as not moved on yet
 const BOARD_LAG_MS = 20_000;      // how long after a press the board's strip is older than the pane
+const INBOX_ENGINES = new Set(['claude', 'codex', 'headless', 'grok', 'hermes', 'antigravity']);
 
 export class Drawer {
   constructor(el, stage, ctx) {
@@ -370,12 +372,25 @@ export class Drawer {
       resume ? copyButton(resume, 'Copy resume command', { title: resume }) : null,
       (s.cwd ?? w.cwd) ? copyButton(s.cwd ?? w.cwd, 'Copy cwd') : null,
       this.windowTarget() ? copyButton(this.windowTarget(), 'Copy tmux target') : null));
+    const status = h('span', null, this.statusLabel(), this.#statusNote());
     body.append(kv([
-      ['engine', t.engine], ['name', t.name], ['status', s.status ?? w.agent?.status], ['host', this.hostLabel()], ['session id', h('code', null, sid)],
+      ['engine', t.engine], ['name', t.name], ['status', status], ['host', this.hostLabel()], ['session id', h('code', null, sid)],
       ['tmux', h('code', null, t.tmux ?? w.target ?? '')], ['pid', s.pid ?? w.panePid], ['cwd', h('code', null, s.cwd ?? w.cwd ?? '')], ['started', s.startedAt ? fmtTime(s.startedAt) : null], ['version', s.version], ['model', s.model],
       ['resume', resume ? h('code', null, resume) : null],
       ['transcript', s.transcript ? h('code', null, s.transcript) : null], ['socket', s.socket ? h('code', null, s.socket) : null], ['kind', s.sessionKind ?? s.kind], ['command', w.cmd], ['panes', w.panes],
     ]));
+    // sessions.get returns the registry status. The compact board can omit reconciliation details from sessions.list.
+    const source = this.#statusSource();
+    if (t.engine === 'claude' && sid && s.status === 'busy' && !source?.statusStale && !source?.statusReconciled) {
+      this.#quiet('sessions.list', { includeRecent: false, compact: true }).then(({ sessions }) => {
+        if (this.target !== t || !status.isConnected) return;
+        const row = sessions?.find((x) => x.id === sid || x.sessionId === sid);
+        if (!row?.statusStale && !row?.statusReconciled) return;
+        Object.assign(s, { status: row.status, statusStale: row.statusStale, statusReconciled: row.statusReconciled });
+        clear(status); append(status, [this.statusLabel(), this.#statusNote()]);
+        this.#paintStatus(this.statusLabel());
+      }).catch(() => {});
+    }
     // A bot's own Routine; "every Grok bot" (grok:*, where broadcasts go) has none.
     if (t.engine === 'grok' && (this.sessionIdForChat() ?? t.id) !== 'grok:*') body.append(this.#routineSection(body));
     const notes = h('div', { style: { marginTop: '16px' } }, h('h3', null, 'Notes'), h('p', { class: 'muted small' }, 'Notes are kept in the truth file against this id.'));
@@ -431,16 +446,15 @@ export class Drawer {
     if (!text.trim() && !ready.length) return;
     this.#clearDictNotice();
     const full = ready.length ? `${text.trim()}${text.trim() ? '\n\n' : ''}Attached file${ready.length > 1 ? 's' : ''} on ${this.hostLabel()} (read ${ready.length > 1 ? 'them' : 'it'} with the Read tool):\n${ready.map((a) => `- ${a.path}`).join('\n')}` : text;
-    const viaInbox = Boolean(sid) && (t.engine === 'claude' || t.engine === 'codex' || t.engine === 'headless' || t.engine === 'grok' || t.engine === 'hermes') && this.mode !== 'pane';
+    const viaInbox = Boolean(sid) && INBOX_ENGINES.has(t.engine) && this.mode !== 'pane';
     let echo = null;
     try {
       if (viaInbox) {
         // The echo shows at once and gives way to the transcript's copy (chat-model.js mergeTurns).
         echo = { role: 'user', ts: new Date().toISOString(), text: full, local: true, localId: `local:${++this.seq}`, actor: owner() };
         this.turns = [...this.turns, echo]; this.#updateChat({ stick: true });
-        const r = await this.#call('sessions.message', { id: sid, text: full });
+        const r = await sendMessage(this.ctx, { id: sid, host: t.host, name: t.name, text: full });
         const mine = this.turns.find((x) => x.localId === echo.localId); if (mine && r?.event) mine.serverId = r.event;
-        this.ctx.toast(r.queuedBehindTurn ? 'Queued; the session is busy and will take it after this turn' : `Delivered${r.via ? ' via ' + r.via : ''}`, 'ok');
         this.lastReadAt = 0;   // the next poll tick reads (an unfollowed session's copy arrives by reading)
       } else {
         if (!win) throw new Error('nothing to send to');
@@ -452,7 +466,7 @@ export class Drawer {
       this.pendingForce = null; this.attachments = []; this.#renderComposer({ keep: '' });
     } catch (e) {
       if (echo) { this.turns = this.turns.map((x) => (x.localId === echo.localId ? { ...x, failed: e.message } : x)); this.#updateChat(); }
-      this.#renderComposer({ keep: text }); /* ctx.call toasted */
+      this.#renderComposer({ keep: text });
     }
   }
   async force() {
@@ -584,7 +598,7 @@ export class Drawer {
     const sub = [this.hostLabel() !== this.ctx.state.frontHost ? this.hostLabel() : null, t.tmux ?? w.target, shortPath(s.cwd ?? w.cwd, 60), s.sessionId ? s.sessionId.slice(0, 8) : null].filter(Boolean).join('   ');
     const sid = s.sessionId ?? s.threadId ?? t.sessionId ?? (t.kind === 'session' ? t.id : null);
     const head = h('div', { class: 'drawer-head' },
-      h('div', { class: 'title' }, t.engine ? engine(t.engine) : null, h('h2', null, t.name ?? t.id), h('span', { class: 'mark' }, status ? [dot(status, { pulse: status === 'busy' }), status] : null), s.startedAt ? h('span', { class: 'muted small' }, 'since ', ago(s.startedAt)) : null),
+      h('div', { class: 'title' }, t.engine ? engine(t.engine) : null, h('h2', null, t.name ?? t.id), h('span', { class: 'mark' }, status ? [dot(status, { pulse: status === 'busy' }), status, this.#statusNote()] : null), s.startedAt ? h('span', { class: 'muted small' }, 'since ', ago(s.startedAt)) : null),
       h('div', { class: 'actions' },
         sid ? copyButton(sid, 'Copy id', { title: `Copy the session id ${sid}` }) : null,
         this.windowTarget() ? btn('Terminal', () => this.#openTerminal(), { cls: 'sm quiet', title: 'Open a real terminal attached to this window' }) : null,
@@ -602,9 +616,14 @@ export class Drawer {
     this.#renderComposer({ keep });
   }
   /** The head's status mark, from the session record, the strip or the screen. */
+  #statusSource() {
+    const strip = this.strip();
+    return strip?.statusStale || strip?.statusReconciled ? strip : this.target.session ?? this.target.window?.agent;
+  }
+  #statusNote() { return statusNote(this.#statusSource()); }
   #paintStatus(status) {
     const m = this.el.querySelector('.drawer-head .mark'); if (!m) return;
-    clear(m); if (status) m.append(dot(status, { pulse: status === 'busy' }), status);
+    clear(m); if (status) append(m, [dot(status, { pulse: status === 'busy' }), status, this.#statusNote()]);
   }
   #renderKeys() {
     const box = this.el.querySelector('.composer .keys'); if (!box) return;
@@ -632,7 +651,7 @@ export class Drawer {
     const prior = keep ?? this.ta?.value ?? '';
     clear(foot);
     const t = this.target; const sid = this.sessionIdForChat(); const win = this.windowTarget();
-    const canInbox = Boolean(sid) && ['claude', 'codex', 'headless', 'grok', 'hermes'].includes(t.engine);
+    const canInbox = Boolean(sid) && INBOX_ENGINES.has(t.engine);
     if (!canInbox && !win) { this.ta = null; foot.append(h('div', { class: 'muted small' }, 'Nothing to send to.')); return; }
     if (this.mode === undefined) this.mode = canInbox ? 'inbox' : 'pane';
     if (!canInbox) this.mode = 'pane';
@@ -714,7 +733,7 @@ export class Drawer {
       const s = this.strip();
       // The head's mark and the working line follow the board; a board that now says "waiting" reads the pane.
       const sess = type === 'snapshot' ? data?.sessions?.find((x) => x.id === this.sessionIdForChat() || x.sessionId === this.sessionIdForChat()) : null;
-      if (sess && this.target.session && sess.status !== this.target.session.status) this.target.session.status = sess.status;
+      if (sess && this.target.session) Object.assign(this.target.session, { status: sess.status, statusStale: sess.statusStale, statusReconciled: sess.statusReconciled });
       const status = this.statusLabel();
       if (status) this.#paintStatus(status);
       const sig = s ? `${s.lane}|${s.hash ?? ''}|${s.screen ?? ''}` : '';

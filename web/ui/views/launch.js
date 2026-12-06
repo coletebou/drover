@@ -10,7 +10,7 @@ export default {
   mount(root, ctx, params) {
     let saved = {};
     try { saved = JSON.parse(localStorage.getItem(SAVE_KEY) || '{}'); } catch { saved = {}; }
-    let profiles = null; let alive = true; let tmuxSessions = []; let credStatus = null;
+    let profiles = null; let alive = true; let tmuxSessions = []; let credStatus = null; let profileLoad = 0;
     // Effort levels per engine from launch.efforts on the selected host; null while loading or when that
     // host's apx predates efforts (it would ignore the field, so the select stays disabled there).
     let efforts = null; let effortsError = null;
@@ -237,6 +237,7 @@ export default {
     }
     async function loadHostBits() {
       const host = f.host.value;
+      const mine = profileLoad;
       identityEl.textContent = 'identity: loading';
       credHint.textContent = 'credential pool: loading';
       try {
@@ -245,42 +246,49 @@ export default {
           ctx.callQuiet('tmux.sessions', {}, { host }).catch(() => []),
           ctx.callQuiet('credentials.status', {}, { host }).catch(() => null),
         ]);
-        if (!alive || f.host.value !== host) return;
+        if (!alive || f.host.value !== host || mine !== profileLoad) return;
         const id = idn?.identity ?? {};
         identityEl.textContent = `on ${idn?.host ?? host}: DF_IDENTITY=${id.DF_IDENTITY ?? '?'} DF_ROLE=${id.DF_ROLE ?? '?'}${id.DF_MACHINE ? ` DF_MACHINE=${id.DF_MACHINE}` : ''} node ${idn?.node ?? '?'}`;
         tmuxSessions = (Array.isArray(sess) ? sess : []).map((s) => s.name);
         fillTmuxList();
         credStatus = cred;
         fillCredentials(cred, host); toggleCredential(); preview();
-      } catch (e) { if (alive) identityEl.textContent = `identity unavailable: ${e.message}`; }
+      } catch (e) { if (alive && f.host.value === host && mine === profileLoad) identityEl.textContent = `identity unavailable: ${e.message}`; }
     }
     function fillTmuxList() {
       clear(f.tmuxList);
       for (const s of [...new Set([...tmuxSessions, ...(profiles?.tmuxSessions ?? [])])]) f.tmuxList.append(h('option', { value: s }));
     }
     async function load() {
+      const host = f.host.value;
+      const mine = ++profileLoad;
       try {
-        profiles = await ctx.call('launch.profiles', {}, { host: f.host.value });
-        if (!alive) return;
+        const r = await ctx.callQuiet('launch.profiles', {}, { host });
+        if (!alive || f.host.value !== host || mine !== profileLoad) return;
+        profiles = r;
         fillProfiles();
         if (!f.tmuxSession.value) f.tmuxSession.value = defaultSession();
         clear(f.cwdList); for (const c of profiles.cwdSuggestions ?? []) f.cwdList.append(h('option', { value: c }));
         fillTmuxList(); toggleEngine(); toggleCredential(); preview();
-      } catch { previewEl.textContent = 'profiles.json could not be loaded'; }
+      } catch {
+        if (!alive || f.host.value !== host || mine !== profileLoad) return;
+        previewEl.textContent = 'profiles.json could not be loaded';
+      }
       loadEfforts();
       loadHostBits();
     }
     /** Ask the host which effort levels it takes. Older Drover code answers "unknown op launch.efforts". */
     async function loadEfforts() {
       const host = f.host.value;
+      const mine = profileLoad;
       efforts = null; effortsError = null; fillEfforts();
       try {
         const r = await ctx.callQuiet('launch.efforts', {}, { host });
-        if (!alive || f.host.value !== host) return;
+        if (!alive || f.host.value !== host || mine !== profileLoad) return;
         efforts = r && typeof r === 'object' ? r : null;
         if (!efforts) effortsError = 'no levels reported';
       } catch (e) {
-        if (!alive || f.host.value !== host) return;
+        if (!alive || f.host.value !== host || mine !== profileLoad) return;
         effortsError = e.message;
       }
       fillEfforts(); preview();
@@ -304,16 +312,19 @@ export default {
       try {
         const r = await ctx.call('launch.start', req, { host });
         if (!alive) return;
+        const rawLanded = r.gate?.movedTo ?? r.placement?.host ?? host;
+        const landed = rawLanded === ctx.state.frontHost ? 'local' : rawLanded;
+        const moveReason = landed !== host && r.gate?.reason ? ` (${r.gate.reason})` : '';
         const where = r.mode === 'tmux' ? `tmux window ${r.target} (${r.name})` : `headless ${r.headlessId}${r.sessionId ? `, session ${r.sessionId}` : ''}${r.threadId ? `, thread ${r.threadId}` : ''}`;
         result.className = 'notice ok'; clear(result);
         append(result, [
-          h('div', null, engine(eng), ' Launched ', where, h('span', { class: 'muted' }, ` on ${host}${r.effort ? `, effort ${r.effort}` : ''}${r.credential ? `, credential ${r.credential}` : ''}${r.event ? `, event ${r.event}` : ''}`)),
+          h('div', null, engine(eng), ' Launched ', where, h('span', { class: 'muted' }, ` on ${landed}${moveReason}${r.effort ? `, effort ${r.effort}` : ''}${r.credential ? `, credential ${r.credential}` : ''}${r.event ? `, event ${r.event}` : ''}`)),
           r.credentialReason ? h('div', { class: 'muted small', title: r.credentialReason }, `credential: ${r.credential ?? 'none'} (${r.credentialReason})`) : null,
           r.argv ? h('pre', { class: 'screen', style: { marginTop: '6px' } }, r.argv.join(' ')) : null]);
-        ctx.toast(`Launched ${where} on ${host}`, 'ok');
-        if (host !== ctx.host()) ctx.setHost(host, { remount: false });
-        if (r.mode === 'tmux') ctx.open({ kind: 'window', id: r.target, host, name: r.name, engine: eng, tmux: r.target });
-        else ctx.open({ kind: 'session', id: r.headlessId, host, engine: eng, name: req.name ?? `${eng} headless` });
+        ctx.toast(`Launched ${where} on ${landed}${moveReason}`, 'ok');
+        if (landed !== ctx.host()) ctx.setHost(landed, { remount: false });
+        if (r.mode === 'tmux') ctx.open({ kind: 'window', id: r.target, host: landed, name: r.name, engine: eng, tmux: r.target });
+        else ctx.open({ kind: 'session', id: r.headlessId, host: landed, engine: eng, name: req.name ?? `${eng} headless` });
         loadHostBits();   // refresh the active counts and the recommendation
       } catch (err) {
         if (!alive) return;
