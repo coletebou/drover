@@ -109,10 +109,29 @@ async function preferDaemon(op, args, local) {
 }
 const readCodexThreads = (opts) => preferDaemon('codex.threads', opts, () => codex.listThreads(opts));
 const readCodexThread = (threadId) => preferDaemon('codex.thread', { threadId }, () => codex.readThread(threadId));
+// A headless agent lives in the memory of the process that launched it: the daemon whenever one answers (the MCP
+// server and `drover op` send launch.start there), else that process (a peer's rpc front, which runs launch.start
+// itself, or an MCP server that launched before a daemon came up). A read in any other process (`drover op`, a peer's
+// rpc) would see none of the daemon's, so it takes this process's own agents and adds the daemon's, live (fresh: the
+// daemon caches headless.list for 3 s). In the daemon, preferDaemon calls nothing and the two are the same map.
+async function readHeadlessList() {
+  const own = launchMod.headlessList();
+  const held = await preferDaemon('headless.list', { fresh: true }, () => []).catch(() => []);
+  const ids = new Set(own.map((h) => h.id));
+  return [...own, ...(Array.isArray(held) ? held : []).filter((h) => !ids.has(h.id))];
+}
+const readHeadless = async (id) => launchMod.headlessGet(id) ?? preferDaemon('headless.get', { id }, () => null).catch(() => null);
+// A follow-up or a stop goes to the process that holds the agent: this one when it does, else the daemon. A daemon that
+// fails the call is not tried again here (the message may already be delivered); only no daemon runs it here.
+const isOwnHeadless = (id) => launchMod.headlessGet(id) !== null;
+const sendHeadless = (id, text) => (isOwnHeadless(id) ? launchMod.headlessSend(id, text)
+  : preferDaemon('headless.send', { id, text }, () => launchMod.headlessSend(id, text)));
+const stopHeadless = (id) => (isOwnHeadless(id) ? launchMod.headlessStop(id)
+  : preferDaemon('headless.stop', { id }, () => launchMod.headlessStop(id)));
 
 /** Merge Claude registry, Codex threads, headless sessions, the OpenClaw manager, the Grok bots, Hermes and Antigravity sessions into one list. */
 async function listSessionsLocal({ includeRecent = true } = {}) {
-  const [cl, cx, recent, rollouts, manager, bots, hermesSessions, agySessions] = await Promise.all([
+  const [cl, cx, recent, rollouts, manager, bots, hermesSessions, agySessions, rawHeadless] = await Promise.all([
     // A Claude session stuck "busy" in its registry for an hour with an idle screen is listed idle (claude.reconcileStaleBusy).
     claude.listSessions().then((list) => claude.reconcileStaleBusy(list)),
     readCodexThreads({ limit: 60 }).catch((e) => ({ error: e.message })),
@@ -122,6 +141,7 @@ async function listSessionsLocal({ includeRecent = true } = {}) {
     grok.configured() ? grok.listSessions({ host: hosts.localShortName() }).catch(() => []) : [],
     hermes.configured() ? hermes.listSessions({ includeRecent }).catch((e) => { process.stderr.write(`[hermes] listing failed: ${e.message}\n`); return []; }) : [],
     antigravity.configured() ? antigravity.listSessions({ includeRecent }).catch((e) => { process.stderr.write(`[antigravity] listing failed: ${e.message}\n`); return []; }) : [],
+    readHeadlessList(),
   ]);
   const live = new Set(cl.map((s) => s.sessionId));
   const codexThreads = Array.isArray(cx) ? cx : [];
@@ -130,7 +150,6 @@ async function listSessionsLocal({ includeRecent = true } = {}) {
   // made; a prompt that conversation holds (a one-shot that needed a human left it to the gateway) comes with the entry.
   // Matched by conversation: a resumed one-shot may report a later segment, and the list keys conversations.
   const hermesById = new Map(hermesSessions.map((s) => [s.id, s]));
-  const rawHeadless = launchMod.headlessList();
   const hermesIds = rawHeadless.filter((h) => h.engine === hermes.ENGINE && h.sessionId).map((h) => h.sessionId);
   // In whichever profile has it: a headless launch may run under a named profile's HERMES_HOME.
   const convOf = new Map(hermesIds.length && hermes.configured() ? hermesIds.map((id) => [id, hermes.conversationIdOf(id)]) : []);
@@ -180,7 +199,7 @@ async function sessionById(id) {
   const threads = await readCodexThreads({ limit: 200 }).catch(() => []);
   const t = threads.find((x) => x.threadId === id || x.threadId?.startsWith(id));
   if (t) return { engine: 'codex', ...t };
-  const h = launchMod.headlessGet(id);
+  const h = await readHeadless(id);
   if (h) return { engine: h.engine, headless: true, ...h };
   // The OpenClaw manager ("manager", "openclaw"), on a host that has its state dir.
   const manager = await openclaw.findSession(id);
@@ -365,7 +384,7 @@ async function listTranscripts({ engine, kind, days = 4, limit = 50, parent } = 
     if (want('codex')) for (const r of await codex.recentRollouts({ days: d, limit: 5000 })) out.push({ engine: 'codex', kind: 'thread', id: r.threadId, path: r.file, mtime: r.mtime, bytes: r.bytes, head: 'codex' });
     if (want('openclaw')) for (const st of await tx.openclawStores(openclaw.stateDir())) for (const w of await tx.openclawWindows(st.file, { agent: st.agent })) if (w.mtime && Date.parse(w.mtime) >= cutoff) { const { store, ...rest } = w; out.push(rest); }
     if (want(antigravity.ENGINE)) out.push(...antigravity.recentTranscripts({ days: d, limit: 5000 }));
-    for (const h of launchMod.headlessList()) if (want(h.engine)) out.push({ engine: h.engine, kind: 'headless', id: h.id, name: h.name ?? null, status: h.status, sessionId: h.sessionId ?? null, threadId: h.threadId ?? null, cwd: h.cwd ?? null, mtime: h.startedAt ? new Date(h.startedAt).toISOString() : null });
+    for (const h of await readHeadlessList()) if (want(h.engine)) out.push({ engine: h.engine, kind: 'headless', id: h.id, name: h.name ?? null, status: h.status, sessionId: h.sessionId ?? null, threadId: h.threadId ?? null, cwd: h.cwd ?? null, mtime: h.startedAt ? new Date(h.startedAt).toISOString() : null });
   }
   out.sort((a, b) => ((a.mtime ?? '') < (b.mtime ?? '') ? 1 : -1));
   // What each Claude or Codex file is (headless run, reflection, codex exec...) comes from its head: read for every
@@ -626,7 +645,7 @@ export const local = {
     // A Hermes session's approval or question is held by its gateway, not drawn in a pane: answered there (core/hermes.js
     // answer). A headless Hermes entry answers for the conversation it made.
     const h = WINDOW_TARGET.test(sid) || !hermes.configured() || (await claude.findSession(sid)) ? null
-      : (await headlessHermesSession(launchMod.headlessGet(sid))) ?? await hermes.findSession(sid).catch(() => null);
+      : (await headlessHermesSession(await readHeadless(sid))) ?? await hermes.findSession(sid).catch(() => null);
     if (h) return answerHermes(h, str(key, 'key', { max: 20 }), expect, actor);
     const target = await answerTarget(sid);
     return { ...(await local['tmux.answer']({ target, key, expect, actor })), target };
@@ -670,8 +689,8 @@ export const local = {
     const hh = s.headless ? await headlessHermesSession(s) : null;
     if (hh) r = hermes.lastReply(hh);
     else if (s.headless) {
-      const evs = launchMod.headlessGet(s.id)?.events ?? [];
-      const turns = headlessTurns(evs).filter((t) => (t.role === 'assistant' || t.role === 'result') && t.text?.trim() && !t.delta);
+      // sessionById read the agent where it lives (this process or the daemon), events included.
+      const turns = headlessTurns(s.events ?? []).filter((t) => (t.role === 'assistant' || t.role === 'result') && t.text?.trim() && !t.delta);
       const t = turns.at(-1); if (t) r = { text: t.text, ts: t.ts ?? null };
     } else if (s.engine === 'claude') r = await claude.lastAssistantText(s.transcript);
     else if (s.engine === 'openclaw') { const t = (await openclaw.transcript({ limit: 50 })).turns.filter((x) => x.role === 'assistant' && !x.pending).at(-1); if (t) r = { text: t.text, ts: t.ts }; }
@@ -722,7 +741,7 @@ export const local = {
     }
     let delivery;
     try {
-      if (s.headless) delivery = await launchMod.headlessSend(s.id, text);
+      if (s.headless) delivery = await sendHeadless(s.id, text);
       else if (s.engine === grok.ENGINE) delivery = await grok.send(s.id, text, { actor });
       else if (s.engine === 'claude') delivery = await claude.sendToSession(s, text, { fromName: `drover (${actor})` });
       else if (s.engine === hermes.ENGINE) delivery = await hermes.send(s, text);
@@ -743,16 +762,16 @@ export const local = {
   // efforts does not know this op, while it would silently ignore an effort field on launch.start.
   async 'launch.efforts'() { return effortLevels(); },
   async 'launch.start'(args) { return launchGated(args); },
-  async 'headless.list'() { return launchMod.headlessList(); },
+  async 'headless.list'() { return readHeadlessList(); },
   // Served by the daemon's one reader. Reached in any other process (a peer's rpc,
   // `drover op`), they go to the daemon too: the daemon resolves them locally.
   async 'codex.threads'({ limit, cwd, includeArchived } = {}) {
     return readCodexThreads({ limit: limit === undefined ? undefined : Number(limit), cwd: cwd || undefined, includeArchived: includeArchived === true || includeArchived === 'true' });
   },
   async 'codex.thread'({ threadId }) { return readCodexThread(str(threadId, 'threadId', { max: 200 })); },
-  async 'headless.get'({ id }) { return launchMod.headlessGet(str(id, 'id')); },
-  async 'headless.send'({ id, text }) { return launchMod.headlessSend(str(id, 'id'), str(text, 'text')); },
-  async 'headless.stop'({ id }) { return launchMod.headlessStop(str(id, 'id')); },
+  async 'headless.get'({ id }) { return readHeadless(str(id, 'id')); },
+  async 'headless.send'({ id, text }) { return sendHeadless(str(id, 'id'), str(text, 'text')); },
+  async 'headless.stop'({ id }) { return stopHeadless(str(id, 'id')); },
 
   // ---- truth file
   async 'events.state'({ keys, ...featureArgs } = {}) {
