@@ -15,7 +15,7 @@ struct ApprovalCard: View {
     /// Load the whole request at once when a notification for it opened this card (the bot's detail only).
     var reviewsOnOpen = false
     @Environment(AppModel.self) private var model
-    @ScaledMetric(relativeTo: .body) private var minHeight: CGFloat = 44
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     private enum Review: Equatable {
         case none, loading, failed(String)
@@ -64,8 +64,17 @@ struct ApprovalCard: View {
             case .review:
                 reviewPrompt
             case .answer(let request):
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(request.options) { option in button(option, of: request) }
+                let horizontal = !typeSize.isAccessibilitySize
+                    && (2...3).contains(request.options.count)
+                    && request.options.allSatisfy { ApprovalFormat.title($0).count <= 14 }
+                if horizontal {
+                    HStack(spacing: 8) {
+                        ForEach(request.options) { option in button(option, of: request, centered: true) }
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(request.options) { option in button(option, of: request, centered: false) }
+                    }
                 }
             }
 
@@ -97,14 +106,12 @@ struct ApprovalCard: View {
                 Task { await load() }
             } label: {
                 HStack(spacing: 8) {
-                    Text("Review the request").font(.body.weight(.semibold))
+                    Text("Review the request").font(.subheadline.weight(.semibold))
                     Spacer(minLength: 0)
-                    if current == .loading { ProgressView().accessibilityLabel("Loading") }
+                    if current == .loading { ProgressView().controlSize(.small).accessibilityLabel("Loading") }
                 }
-                .frame(maxWidth: .infinity, minHeight: minHeight, alignment: .leading)
             }
-            .buttonStyle(.bordered)
-            .tint(Theme.waiting)
+            .buttonStyle(DroverActionButtonStyle(tint: Theme.waiting, emphasized: true))
             .disabled(current == .loading)
             .accessibilityHint("Loads the whole request from Drover, so you can answer it")
         }
@@ -127,7 +134,7 @@ struct ApprovalCard: View {
         else if case .loaded = next { A11y.announce("The whole request is shown") }
     }
 
-    private func button(_ option: ApprovalRequest.Option, of request: ApprovalRequest) -> some View {
+    private func button(_ option: ApprovalRequest.Option, of request: ApprovalRequest, centered: Bool) -> some View {
         let title = ApprovalFormat.title(option)
         let pressing = model.answeringApprovals[request.id]
         return Button {
@@ -140,16 +147,17 @@ struct ApprovalCard: View {
                 }
             }
         } label: {
-            HStack(spacing: 8) {
-                Text(title).font(.body.weight(.semibold)).multilineTextAlignment(.leading)
+            HStack(spacing: 6) {
+                if centered { Spacer(minLength: 0) }
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .multilineTextAlignment(centered ? .center : .leading)
+                    .lineLimit(centered ? 1 : nil)
+                if pressing == option.n { ProgressView().controlSize(.small).accessibilityLabel("Sending") }
                 Spacer(minLength: 0)
-                if pressing == option.n { ProgressView().accessibilityLabel("Sending") }
             }
-            .frame(maxWidth: .infinity, minHeight: minHeight, alignment: .leading)
         }
-        // Bordered, so a press is this button's, not a tap that opens the row.
-        .buttonStyle(.bordered)
-        .tint(Theme.waiting)
+        .buttonStyle(DroverActionButtonStyle(tint: Theme.waiting, centered: centered))
         .disabled(pressing != nil)
         .accessibilityLabel("Answer \(title)")
         .accessibilityHint("Tells \(botName ?? "the bot") your answer at once")

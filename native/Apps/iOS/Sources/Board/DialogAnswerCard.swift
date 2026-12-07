@@ -10,21 +10,28 @@ struct DialogAnswerCard: View {
     /// The row already shows the question (the board row's headline); the detail screen does not.
     var showsQuestion = true
     @Environment(AppModel.self) private var model
-    @ScaledMetric(relativeTo: .body) private var minHeight: CGFloat = 44
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     private var buttons: [DialogAnswer.Button] { DialogAnswer.buttons(dialog: item.dialog, keys: item.keys) }
     private var pressing: String? { model.answeringDialogs[item.ref.key] }
+    private var horizontal: Bool { !typeSize.isAccessibilitySize && DialogAnswer.prefersHorizontalLayout(buttons) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if showsQuestion, let question = DialogAnswer.question(item) {
                 // A String value, never a literal: Text does not read it as Markdown.
-                Text(question).font(.body).foregroundStyle(Theme.textPrimary)
+                Text(question).font(.subheadline).foregroundStyle(Theme.textPrimary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if model.hasMainToken {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(buttons) { button in answerButton(button) }
+                if horizontal {
+                    HStack(spacing: 8) {
+                        ForEach(buttons) { button in answerButton(button, centered: true) }
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(buttons) { button in answerButton(button, centered: false) }
+                    }
                 }
             } else {
                 Text("Read-only token: add the main token in Settings to answer.")
@@ -33,7 +40,7 @@ struct DialogAnswerCard: View {
         }
     }
 
-    private func answerButton(_ b: DialogAnswer.Button) -> some View {
+    private func answerButton(_ b: DialogAnswer.Button, centered: Bool) -> some View {
         Button {
             Haptics.tap()
             Task {
@@ -44,16 +51,19 @@ struct DialogAnswerCard: View {
                 }
             }
         } label: {
-            HStack(spacing: 8) {
-                Text(b.title).font(.body.weight(b.selected ? .bold : .semibold)).multilineTextAlignment(.leading)
+            HStack(spacing: 6) {
+                if centered { Spacer(minLength: 0) }
+                Text(b.title)
+                    .font(.subheadline.weight(b.selected || centered ? .semibold : .medium))
+                    .multilineTextAlignment(centered ? .center : .leading)
+                    .lineLimit(centered ? 1 : nil)
+                if pressing == b.key {
+                    ProgressView().controlSize(.small).accessibilityLabel("Sending")
+                }
                 Spacer(minLength: 0)
-                if pressing == b.key { ProgressView().accessibilityLabel("Sending") }
             }
-            .frame(maxWidth: .infinity, minHeight: minHeight, alignment: .leading)
         }
-        // Bordered, so a press is this button's, not a tap that opens the row.
-        .buttonStyle(.bordered)
-        .tint(Theme.waiting)
+        .buttonStyle(DroverActionButtonStyle(tint: Theme.waiting, emphasized: b.selected, centered: centered))
         .disabled(pressing != nil)
         .accessibilityLabel("Answer \(b.title)")
         .accessibilityHint("Sends this answer to \(item.title)")

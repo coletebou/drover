@@ -213,6 +213,7 @@ struct PromptRow: View {
 struct PromptDetailView: View {
     let record: PromptRecord
     @Environment(AppModel.self) private var model
+    @Environment(\.horizontalSizeClass) private var sizeClass
 
     var body: some View {
         let ref = model.prompts.sessionRef(for: record)
@@ -237,6 +238,7 @@ struct PromptDetailView: View {
         .background(Theme.background)
         .navigationTitle(record.project ?? record.host)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(sizeClass == .compact ? .hidden : .visible, for: .tabBar)
     }
 
     @ViewBuilder
