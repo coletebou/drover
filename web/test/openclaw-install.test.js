@@ -402,7 +402,7 @@ function fakeHost(home) {
     if (has('automations', 'add') && host.addFails) return { code: 1, stdout: '', stderr: 'Error: invalid cron expression' };
     if (has('automations', 'add') && host.addStarting > 0) { host.addStarting--; host.clock += 1000; return { code: 1, stdout: '', stderr: 'Error: Agent main has not completed startup inspection and preparation. Inspection and writable admission continue after the Gateway listener binds.' }; }
     if (has('automations', 'add')) {
-      const job = { id: `job-${host.jobs.length}`, name: flag('--name'), enabled: !host.addConvergesDisabled, schedule: { kind: 'cron', expr: flag('--cron'), tz: flag('--tz') }, sessionTarget: flag('--session'), payload: { kind: 'agentTurn', message: flag('--message'), model: flag('--model'), thinking: flag('--thinking') } };
+      const job = { id: `job-${host.jobs.length}`, name: flag('--name'), declarationKey: flag('--declaration-key'), enabled: !host.addConvergesDisabled, schedule: { kind: 'cron', expr: flag('--cron'), tz: flag('--tz') }, sessionTarget: flag('--session'), payload: { kind: 'agentTurn', message: flag('--message'), model: flag('--model'), thinking: flag('--thinking') } };
       host.jobs.push(job);
       return ok(JSON.stringify({ ...job, created: !host.addConvergesDisabled, job }));
     }
@@ -417,9 +417,10 @@ function fakeHost(home) {
     if (has('plugins', 'install')) {
       const spec = a[a.indexOf('install') + 1]; const m = /^npm:@openclaw\/([a-z0-9-]+)@(.+)$/.exec(spec);
       if (!m || !has('--force', '--accept-capabilities')) return { code: 1, stdout: '', stderr: `bad install ${a.join(' ')}` };
-      host.plugins = [...(host.plugins ?? []).filter((p) => p.id !== m[1]), { id: m[1], version: m[2], status: 'loaded', origin: 'global' }];
+      const id = { 'amazon-bedrock-provider': 'amazon-bedrock' }[m[1]] ?? m[1];   // a package whose plugin id differs
+      host.plugins = [...(host.plugins ?? []).filter((p) => p.id !== id), { id, version: m[2], status: 'loaded', origin: 'global' }];
       host.pluginInstalls = (host.pluginInstalls ?? 0) + 1;
-      return ok('Installed plugin: ' + m[1]);
+      return ok('Installed plugin: ' + id);
     }
     return { code: 9, stdout: '', stderr: `fake openclaw: unexpected ${a.join(' ')}` };
   };
@@ -1147,6 +1148,16 @@ describe('setup in a sandbox', () => {
     assert.ok(host.calls.slice(from).some((c) => c.endsWith(`automations edit ${digestJob.id} --model amazon-bedrock-mantle/openai.gpt-6.2-sol --thinking max`)), 'edited in place');
     assert.equal(host.jobs.length, 2, 'the sweep, and no second digest job');
     assert.equal((await install.setup({})).steps.find((x) => x.step === 'automation fleet-digest').action, 'unchanged');
+    // A second job of the same name with no declaration key (cpt-dev-master, 2026-12-07): the declared job is the one
+    // brought to the definition, and the copy is disabled rather than edited or left running the duty twice.
+    const copy = { ...structuredClone(digestJob), id: 'job-copy', declarationKey: undefined, payload: { ...digestJob.payload, model: 'x/old' } };
+    Object.assign(digestJob.payload, { model: 'amazon-bedrock-mantle/openai.gpt-6-luna' });
+    host.jobs.push(copy);
+    const d = await install.setup({});
+    assert.deepEqual(d.steps.filter((x) => x.step === 'automation fleet-digest').map((x) => x.action), ['updated', 'duplicate disabled']);
+    assert.equal(digestJob.payload.model, want.model, 'the declared job got the model');
+    assert.deepEqual([copy.enabled, copy.payload.model], [false, 'x/old'], 'the copy is disabled, not edited');
+    assert.deepEqual((await install.setup({})).steps.filter((x) => x.step === 'automation fleet-digest').map((x) => x.action), ['unchanged', 'duplicate disabled'], 'still reported, not re-disabled');
     done();
   });
 
@@ -1211,6 +1222,13 @@ describe('setup in a sandbox', () => {
     const stale = await install.setup({});
     assert.deepEqual(stale.steps.filter((x) => x.step === 'plugin codex').map((x) => x.action), ['reinstalled'], 'another version is replaced by the tree\'s');
     await assert.rejects(install.setup({ profile: 'bad', overlay: await makeOverlay({ 'profiles/bad.json': { ...withPlugins, plugins: ['../x'] } }), scope: 'local' }), /plugin id "\.\.\/x" is not a package name/);
+    // A plugin whose package is named otherwise: `<id>:<package>` installs the package, and matches the loaded id.
+    const bedrock = await makeOverlay({ 'profiles/br.json': { ...withPlugins, plugins: ['amazon-bedrock:amazon-bedrock-provider'] } });
+    host.plugins = [{ id: 'amazon-bedrock', version: '2026.10.1', status: 'loaded', origin: 'global' }];   // an October install's copy
+    const br = await install.setup({ profile: 'br', overlay: bedrock, scope: 'local' });
+    assert.deepEqual(br.steps.filter((x) => x.step === 'plugin amazon-bedrock').map((x) => [x.action, x.detail]), [['reinstalled', `npm:@openclaw/amazon-bedrock-provider@${version} (was 2026.10.1, loaded)`]]);
+    assert.equal((await install.setup({})).steps.find((x) => x.step === 'plugin amazon-bedrock').action, 'unchanged', 'found again by its plugin id');
+    await assert.rejects(install.setup({ profile: 'bad2', overlay: await makeOverlay({ 'profiles/bad2.json': { ...withPlugins, plugins: ['a:../x'] } }), scope: 'local' }), /is not a package name/);
     const plain = await install.setup({ profile: 'default', overlay: 'none', scope: 'local' }).catch((e) => e);
     if (!(plain instanceof Error)) assert.equal(plain.steps.some((x) => /^plugin/.test(x.step)), false, 'a profile without plugins has no plugin step');
     done();

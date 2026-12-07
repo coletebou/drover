@@ -182,10 +182,11 @@ export function loadProfile(name, src = SRC, overlay = envOverlay()) {
     if (o.model != null && (typeof o.model !== 'string' || !o.model)) throw new Error(`profile ${name}: automations.${a}.model must be a provider/model id`);
     if (o.thinking != null && !THINK_LEVELS.includes(o.thinking)) throw new Error(`profile ${name}: automations.${a}.thinking must be one of ${THINK_LEVELS.join(', ')}, not ${JSON.stringify(o.thinking)}`);
   }
-  // OpenClaw plugin packages this profile's template needs that OpenClaw does not bundle, by id (`@openclaw/<id>`);
-  // setup installs them at the tree's own version (ensurePlugins).
+  // OpenClaw plugins this profile's template needs, pinned to the tree's own version (ensurePlugins): `<id>`
+  // when the npm package is `@openclaw/<id>`, `<id>:<package>` when it is not (amazon-bedrock ships as
+  // @openclaw/amazon-bedrock-provider).
   const plugins = p.plugins ?? [];
-  if (!Array.isArray(plugins) || plugins.some((id) => typeof id !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(id))) throw new Error(`profile ${name}: plugin id ${JSON.stringify(Array.isArray(plugins) ? plugins.find((id) => typeof id !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(id)) : plugins)} is not a package name`);
+  if (!Array.isArray(plugins) || plugins.some((id) => typeof id !== 'string' || !PLUGIN_RE.test(id))) throw new Error(`profile ${name}: plugin id ${JSON.stringify(Array.isArray(plugins) ? plugins.find((id) => typeof id !== 'string' || !PLUGIN_RE.test(id)) : plugins)} is not a package name`);
   const configRel = p.config ?? 'openclaw.json';
   return { name, file, summary: p.summary ?? '', config: sourceFile(configRel, { src, overlay }) ?? path.join(src, configRel), env: p.env ?? {}, secrets, egress: p.egress ?? { allow: [] }, port, vars, flags, automations , plugins };
 }
@@ -210,6 +211,8 @@ export function loadRole(name, src = SRC, overlay = envOverlay()) {
  * whose supportedReasoningEfforts stop at xhigh runs at xhigh.
  */
 export const THINK_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'adaptive', 'max', 'ultra'];
+/** A profile's plugin entry: `<id>` (package @openclaw/<id>) or `<id>:<package>`. */
+const PLUGIN_RE = /^[a-z][a-z0-9-]{0,63}(:[a-z][a-z0-9-]{0,63})?$/;
 
 // ---------------------------------------------------------------- scope
 /** Mustache-lite for role files: {{NAME}} values, and {{#flag}}...{{/flag}} or {{^flag}}...{{/flag}} sections kept when the flag is on or off. */
@@ -869,19 +872,20 @@ async function ocJson(lay, rt, args, opts) {
  * and without it every such job fails with 'Agent harness runtime "codex" is unavailable' (2026-11-25).
  */
 async function ensurePlugins(lay, rt, { profile, lock, dryRun, step }) {
-  const wanted = profile.plugins ?? [];
-  if (!wanted.length) return;
-  for (const id of wanted) if (!/^[a-z][a-z0-9-]{0,63}$/.test(id)) throw new Error(`profile ${profile.name}: plugin id ${JSON.stringify(id)} is not a package name`);
-  if (dryRun) { step('plugins', 'would ensure', wanted.map((id) => `@openclaw/${id}@${lock.version}`).join(', ')); return; }
+  const entries = profile.plugins ?? [];
+  if (!entries.length) return;
+  for (const e of entries) if (!PLUGIN_RE.test(e)) throw new Error(`profile ${profile.name}: plugin id ${JSON.stringify(e)} is not a package name`);
+  const wanted = entries.map((e) => { const [id, pkg = id] = e.split(':'); return { id, pkg }; });
+  if (dryRun) { step('plugins', 'would ensure', wanted.map((w) => `@openclaw/${w.pkg}@${lock.version}`).join(', ')); return; }
   let listed = null, err;
   for (let i = 0; i < 6 && !listed; i++) {
     try { listed = (await ocJson(lay, rt, ['plugins', 'list'])).plugins; } catch (e) { err = e; await _deps.sleep(10_000); }
   }
   if (!Array.isArray(listed)) { step('plugins', 'not ok', `the plugin list did not answer: ${err?.message ?? 'no list'}; re-run drover manager setup`); return; }
-  for (const id of wanted) {
+  for (const { id, pkg } of wanted) {
     const have = listed.find((p) => p.id === id);
     if (have && have.status === 'loaded' && have.version === lock.version) { step(`plugin ${id}`, 'unchanged', `${have.version}, ${have.origin}`); continue; }
-    const spec = `npm:@openclaw/${id}@${lock.version}`;
+    const spec = `npm:@openclaw/${pkg}@${lock.version}`;
     const r = await oc(lay, rt, ['plugins', 'install', spec, '--force', '--accept-capabilities', '--acknowledge-install-policy-warning'], { timeoutMs: 600_000 });
     if (r.code !== 0) { step(`plugin ${id}`, 'error', cliError(r, ['plugins', 'install', spec])); continue; }
     step(`plugin ${id}`, have ? 'reinstalled' : 'installed', `${spec}${have ? ` (was ${have.version ?? '?'}, ${have.status})` : ''}`);
@@ -1233,7 +1237,19 @@ export async function setup({ role: name = 'manager', profile: profileName, over
       }
       if (!list) step('automations', 'not ok', 'the automation list did not answer; duties not reconciled, re-run drover manager setup');
       else {
-        const jobs = new Map(list.map((j) => [j.name, j]));
+        // The job a duty owns: the one carrying its declaration key, else one of that name an older install made
+        // without a key. Never the last of a name (a Map by name kept that one): on cpt-dev-master (2026-12-07) an
+        // undeclared copy of fleet-digest got the model change and the declared job kept failing on the old one.
+        const keyOf = (n) => `drover:${name}:${n}`;
+        const jobs = { get: (n) => list.find((j) => j.declarationKey === keyOf(n)) ?? list.find((j) => j.name === n && !j.declarationKey) ?? null };
+        // Another job of a duty's name (and no other declaration) runs that duty twice: disable it, kept so it
+        // can be read or removed.
+        const dupes = async (n, keep) => {
+          for (const d of list.filter((j) => j.name === n && j.id !== keep && (!j.declarationKey || j.declarationKey === keyOf(n)))) {
+            if (d.enabled !== false) await ocOk(['automations', 'disable', d.id]);
+            step(`automation ${n}`, 'duplicate disabled', `${d.id}, another job named ${n} (remove it: ${lay.oc} automations rm ${d.id})`);
+          }
+        };
         // After a restart (a new OpenClaw tree, a doctor migration) the gateway listens, and answers the list,
         // before its agent has finished startup inspection, and refuses writes until then: setup on the Mac
         // (2026-11-22) failed its first `automations add` that way and never created sweep. Wait it out
@@ -1258,6 +1274,7 @@ export async function setup({ role: name = 'manager', profile: profileName, over
             if (!job.enabled) await ocOk(['automations', 'enable', job.id]);
             const action = !job.enabled ? 'enabled' : added.updated ? 'updated' : 'unchanged';
             step(`automation ${a.name}`, added.created === false ? action : 'created', a.cron);
+            await dupes(a.name, job.id);
             continue;
           }
           // An existing job is brought to the role's definition in place: an older one may carry no declaration
@@ -1268,6 +1285,7 @@ export async function setup({ role: name = 'manager', profile: profileName, over
           if (diff.length) await ocOk(['automations', 'edit', j.id, ...diff.flatMap((k) => [`--${k}`, want[k]])]);
           if (j.enabled === false) await ocOk(['automations', 'enable', j.id]);
           step(`automation ${a.name}`, j.enabled === false ? 'enabled' : diff.length ? 'updated' : 'unchanged', diff.length ? diff.join(', ') : undefined);
+          await dupes(a.name, j.id);
         }
         for (const n of view.offAutomations) {
           const j = jobs.get(n);
