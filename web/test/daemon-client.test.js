@@ -263,6 +263,85 @@ test('with no daemon the codex.threads op reads locally, and codex.thread checks
   await assert.rejects(api.dispatchLocal('codex.thread', {}), /threadId/);
 });
 
+test('headless agents the daemon holds are seen outside it: headless.list/get and every sessions read', async () => {
+  codex.clearListCache(); await daemonUp();
+  const agent = { id: 'hl-1', engine: 'claude', name: 'corpus-e2e', cwd: '/r', status: 'idle', eventCount: 2 };
+  const events = [{ type: 'user', ts: 't1', text: 'find the 1890 birth' },
+    { type: 'assistant', ts: 't2', message: { content: [{ type: 'text', text: 'Born 19 Mar 1890.' }] } }];
+  answer = async (req, raw) => {
+    if (req.url === '/api/op/headless.list') return { status: 200, body: { ok: true, result: [agent] } };
+    if (req.url === '/api/op/headless.get') return { status: 200, body: { ok: true, result: JSON.parse(raw).id === 'hl-1' ? { ...agent, events } : null } };
+    if (req.url === '/api/op/codex.threads') return { status: 200, body: { ok: true, result: [] } };
+    return { status: 404, body: { ok: false, error: 'no such route' } };
+  };
+  assert.deepEqual((await api.dispatchLocal('headless.list', {})).map((h) => h.id), ['hl-1']);
+  assert.deepEqual(JSON.parse(seen.filter((s) => s.url === '/api/op/headless.list').at(-1).body), { fresh: true }, 'live, not the cached list');
+  assert.equal((await api.dispatchLocal('headless.get', { id: 'hl-1' })).events.length, 2);
+  assert.equal(await api.dispatchLocal('headless.get', { id: 'hl-2' }), null);
+  const r = await api.dispatchLocal('sessions.list', { includeRecent: false });
+  assert.deepEqual(r.sessions.filter((s) => s.kind === 'headless').map((s) => [s.id, s.live]), [['hl-1', true]]);
+  assert.deepEqual((await api.dispatchLocal('sessions.transcript', { id: 'hl-1' })).turns.map((t) => t.role), ['user', 'assistant']);
+  assert.equal((await api.dispatchLocal('sessions.lastReply', { id: 'hl-1' })).text, 'Born 19 Mar 1890.');
+});
+
+test('agents this process holds stay visible while a daemon answers, beside the daemon\'s', async () => {
+  // A peer's rpc front runs launch.start here, and an MCP server may have launched before a daemon came up.
+  const launch = await import('../core/launch.js');
+  codex.clearListCache(); await daemonUp();
+  launch.headless.set('own-1', { id: 'own-1', engine: 'claude', name: 'rpc-launched', cwd: '/o', profile: 'p', model: null,
+    status: 'idle', startedAt: 't0', subscribers: new Set(),
+    events: [{ type: 'assistant', ts: 't1', message: { content: [{ type: 'text', text: 'Held here.' }] } }] });
+  answer = async (req) => (req.url === '/api/op/headless.list'
+    ? { status: 200, body: { ok: true, result: [{ id: 'hl-1', engine: 'claude', status: 'idle' }] } }
+    : req.url === '/api/op/codex.threads' ? { status: 200, body: { ok: true, result: [] } }
+      : { status: 200, body: { ok: true, result: null } });
+  try {
+    assert.deepEqual((await api.dispatchLocal('headless.list', {})).map((h) => h.id), ['own-1', 'hl-1']);
+    const asked = seen.filter((s) => s.url === '/api/op/headless.get').length;
+    assert.equal((await api.dispatchLocal('headless.get', { id: 'own-1' })).name, 'rpc-launched');
+    assert.equal(seen.filter((s) => s.url === '/api/op/headless.get').length, asked, 'its own agent needs no daemon call');
+    assert.equal((await api.dispatchLocal('sessions.lastReply', { id: 'own-1' })).text, 'Held here.');
+    const r = await api.dispatchLocal('sessions.list', { includeRecent: false });
+    assert.deepEqual(r.sessions.filter((s) => s.kind === 'headless').map((s) => s.id), ['own-1', 'hl-1']);
+  } finally { launch.headless.delete('own-1'); }
+});
+
+test('a daemon that cannot answer a headless read leaves this process\'s own agents, and so does no daemon', async () => {
+  codex.clearListCache(); await daemonUp();
+  answer = async (req) => (req.url === '/api/op/codex.threads'
+    ? { status: 200, body: { ok: true, result: [] } } : { status: 500, body: { ok: false, error: 'busy' } });
+  const r = await api.dispatchLocal('sessions.list', { includeRecent: false });
+  assert.deepEqual(r.sessions.filter((s) => s.kind === 'headless'), [], 'sessions.list still answers');
+  await daemonGone();
+  assert.deepEqual(await api.dispatchLocal('headless.list', {}), []);
+  assert.equal(await api.dispatchLocal('headless.get', { id: 'hl-1' }), null);
+});
+
+test('a follow-up or a stop reaches the daemon that holds the agent; this process\'s own stay here', async () => {
+  const launch = await import('../core/launch.js');
+  codex.clearListCache(); await daemonUp();
+  const stopped = [];
+  launch.headless.set('own-2', { id: 'own-2', engine: 'codex', name: 'mine', cwd: '/o', status: 'idle', startedAt: 't0', subscribers: new Set(),
+    events: [], threadId: null, unsub: () => stopped.push('own-2') });
+  answer = async (req, raw) => {
+    if (req.url === '/api/op/headless.get') return { status: 200, body: { ok: true, result: JSON.parse(raw).id === 'hl-1' ? { id: 'hl-1', engine: 'claude', status: 'idle', events: [] } : null } };
+    if (req.url === '/api/op/headless.send' || req.url === '/api/op/headless.stop') return { status: 200, body: { ok: true, result: { ok: true, by: 'daemon' } } };
+    if (req.url === '/api/op/codex.threads') return { status: 200, body: { ok: true, result: [] } };
+    return { status: 200, body: { ok: true, result: null } };
+  };
+  try {
+    assert.deepEqual(await api.dispatchLocal('headless.send', { id: 'hl-1', text: 'and the 1891 census?' }), { ok: true, by: 'daemon' });
+    assert.deepEqual(JSON.parse(seen.filter((s) => s.url === '/api/op/headless.send').at(-1).body), { id: 'hl-1', text: 'and the 1891 census?' });
+    assert.deepEqual(await api.dispatchLocal('headless.stop', { id: 'hl-1' }), { ok: true, by: 'daemon' });
+    const asked = seen.filter((s) => s.url === '/api/op/headless.stop').length;
+    assert.deepEqual(await api.dispatchLocal('headless.stop', { id: 'own-2' }), { ok: true });
+    assert.deepEqual(stopped, ['own-2'], 'its own agent is stopped here');
+    assert.equal(seen.filter((s) => s.url === '/api/op/headless.stop').length, asked, 'and the daemon is not asked');
+  } finally { launch.headless.delete('own-2'); }
+  await daemonGone();
+  await assert.rejects(api.dispatchLocal('headless.send', { id: 'hl-1', text: 'x' }), /no such headless session/);
+});
+
 // Last: marking is one-way for the process.
 test('the daemon process never forwards to itself', async () => {
   await daemonUp();
