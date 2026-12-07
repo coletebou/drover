@@ -95,6 +95,15 @@ test('the CLI sends a write to the daemon when one answers (recorded once, there
   assert.deepEqual(calls, [['daemon', 'cache.invalidate', 'cli'], ['here', 'host.identity', 'cli'], ['daemon', 'features.upsert', 'alice']]);
 });
 
+test('a daemon call lasts as long as the op was told to wait, plus a minute, and never less than five minutes', async () => {
+  const { cliOp, _deps } = await import('../core/cli-op.js');
+  const saved = { ..._deps }, got = [];
+  Object.assign(_deps, { daemonEndpoint: async () => ({ url: 'http://127.0.0.1:1/', token: 't' }), callDaemon: async (ep, op, args, o) => { got.push(o.timeoutMs); return { ok: true }; } });
+  try { for (const waitMs of [undefined, 60_000, 600_000, 9e9, 'x']) await cliOp('cache.invalidate', waitMs === undefined ? {} : { waitMs }); }
+  finally { Object.assign(_deps, saved); }
+  assert.deepEqual(got, [300_000, 300_000, 660_000, 3_660_000, 300_000]);
+});
+
 test('the log stays cheap and clean: a 2 MB text, a failing write with a secret in its error, wider secret names', async () => {
   const real = api.local['docker.exec'];
   api.local['docker.exec'] = async () => ({ ok: true });

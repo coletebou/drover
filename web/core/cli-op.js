@@ -24,5 +24,8 @@ export async function cliOp(op, args = {}) {
   const ep = isWrite(op) ? await _deps.daemonEndpoint() : null;
   if (!ep) return _deps.dispatchRecorded(op, args, { actor: 'cli' });
   // A daemon call that fails is not retried here: the write may already have run there.
-  return _deps.callDaemon(ep, op, args.actor ? args : { ...args, actor: 'cli' }, { timeoutMs: 300_000 });
+  // An op told to wait (spaces.start waitMs) gets that long plus a minute, never less than five minutes.
+  const waitMs = Number(args?.waitMs);
+  const timeoutMs = Math.max(300_000, Number.isFinite(waitMs) && waitMs > 0 ? Math.min(waitMs, 3_600_000) + 60_000 : 0);
+  return _deps.callDaemon(ep, op, args.actor ? args : { ...args, actor: 'cli' }, { timeoutMs });
 }
