@@ -9,6 +9,7 @@
 // reply is there.
 import { mergeTurns, rebase } from './chat-model.js';
 import { owner } from './owner.js';
+import { parseSettingsCommand, settingsOp, settingsReply, SETTINGS_USAGE } from './manager-commands.js';
 
 export const THREAD_RE = /^[A-Za-z0-9_.:@%-]{1,64}$/;   // core/openclaw.js threadOf
 export const MAIN = 'main';
@@ -59,6 +60,7 @@ export class ManagerStore {
     this.listeners = new Set();
     this.seq = 0; this.lastEventAt = 0;
     this.awaiting = new Map();   // thread -> { since, event, turnId, timer }
+    this.settings = null;        // the last openclaw.settings answer for a thread ({ thread, ...view } or { thread, error })
   }
   #get(k) { try { return this.storage?.getItem(k) ?? null; } catch { return null; } }
   #set(k, v) { try { if (v == null) this.storage?.removeItem(k); else this.storage?.setItem(k, v); } catch { /* quota */ } }
@@ -92,7 +94,7 @@ export class ManagerStore {
     if (pin) { this.pinnedHost = true; this.#set(HOST_KEY, h); }
     if (h === this.host) return;
     for (const a of this.awaiting.values()) this.timers.clear(a.timer);
-    this.host = h; this.convs.clear(); this.awaiting.clear(); this.threads = null; this.threadsOp = null;
+    this.host = h; this.convs.clear(); this.awaiting.clear(); this.threads = null; this.threadsOp = null; this.settings = null;
     this.status = { up: null, sessionStatus: null, cost: null, costAt: 0, lastNoteAt: null };
     this.emit('host');
     this.load();
@@ -203,6 +205,9 @@ export class ManagerStore {
   async send(text, { thread = this.thread, keepDraft = false } = {}) {
     const body = String(text ?? '');
     if (!body.trim()) return null;
+    // /model, /effort (/think, /thinking) and /settings are the manager's settings, not chat: they never go to the model.
+    const cmd = parseSettingsCommand(body);
+    if (cmd) return this.settingsCommand(cmd, body, { thread, keepDraft });
     const c = this.conv(thread);
     const echo = { role: 'user', text: body, ts: iso(this.now()), local: true, localId: `local:${++this.seq}`, thread, actor: owner() };
     c.turns = capTurns([...c.turns, echo]);
@@ -254,6 +259,43 @@ export class ManagerStore {
     this.#settleIf(thread, server);
     this.emit('turns', thread);
     return r;
+  }
+  /** A line in the conversation that only this client has (a command's answer); error: shown as a failure. */
+  note(thread, text, { error = null } = {}) {
+    const c = this.conv(thread);
+    c.turns = capTurns([...c.turns, { role: 'system', text, ts: iso(this.now()), local: true, localId: `local:${++this.seq}`, thread, pre: true, ...(error ? { error } : {}) }]);
+    this.emit('turns', thread);
+  }
+  /**
+   * A settings command typed in the composer: the openclaw.settings* op for exactly this conversation (thread), its answer
+   * as a note. A refusal is a failed note carrying the daemon's reason, never a success line. Returns the op's result.
+   */
+  async settingsCommand(cmd, line, { thread = this.thread, keepDraft = false } = {}) {
+    this.pushHistory(line); if (!keepDraft) this.setDraft(thread, '');
+    const c = this.conv(thread);
+    c.turns = capTurns([...c.turns, { role: 'user', text: line, ts: iso(this.now()), local: true, localId: `local:${++this.seq}`, thread, actor: owner(), command: true }]);
+    this.emit('turns', thread);
+    if (cmd.kind === 'error') { this.note(thread, cmd.message, { error: cmd.message }); return null; }
+    if (cmd.kind === 'help') { this.note(thread, SETTINGS_USAGE); return null; }
+    const { op, args } = settingsOp(cmd);
+    try {
+      const r = await this.call(op, { ...args, thread });
+      this.settings = { thread, ...r };
+      this.note(thread, settingsReply(cmd, r), r?.configured === false ? { error: 'no manager' } : {});
+      this.emit('settings', thread);
+      return r;
+    } catch (e) {
+      const m = /unknown op/i.test(e.message) ? 'this daemon predates model and effort settings: update it and try again' : e.message;
+      this.note(thread, m, { error: m });
+      return null;
+    }
+  }
+  /** Read DEFAULT / EFFECTIVE for a thread (the settings card); null when the daemon cannot say. */
+  async refreshSettings(thread = this.thread) {
+    try { this.settings = { thread, ...(await this.call('openclaw.settings', { thread })) }; }
+    catch (e) { this.settings = { thread, error: /unknown op/i.test(e.message) ? 'this daemon predates model and effort settings' : e.message }; }
+    this.emit('settings', thread);
+    return this.settings;
   }
   /** Ask the manager to sweep now (not a chat message); a line in the conversation says so. */
   async sweep(thread = this.thread) {

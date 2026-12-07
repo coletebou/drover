@@ -137,8 +137,28 @@ rest scroll (the wheel, or the arrows); `+`/`-` step from 1x1 to 6x5.
 | Mouse | a click on a workspace tab goes there (" drover " opens the palette, the waiting count Agents › Lanes), on a sub-tab to that sub-view; on a key hint in the bottom bar presses that key (not a range like `j/k` or `1-7`); on a row, a strip, a tile, a chat item or Chat/Screen/Info selects it, a second click opens it (Enter; on a tile: zooms); on a composer types there, the cursor where you clicked; on a palette entry runs it, outside the palette or help closes it. The wheel scrolls. Shift-drag still selects text in most terminals; `--no-mouse`, `DROVER_TUI_MOUSE=0` or the palette's "Mouse: off" leave the mouse to the terminal |
 | Hover | with the mouse on, the row, strip, tile, tab, sub-tab, key hint or palette entry under the pointer is drawn on a light tint (style `hover`, underlined with no colour or 16 colours), and the bottom bar previews it on the right while no toast is up (a prompt's text, a strip's or tile's last line, an event's summary). Hover is information, a click is action: it never selects, so it can never arm an answer key |
 
-Slash commands in the manager: `/thread <name>`, `/threads`, `/look [target]`, `/sweep`, `/status`, `/board`,
-`/help`, `/quit`.
+Slash commands in the manager: `/thread <name>`, `/threads`, `/look [target]`, `/sweep`, `/status`, `/model`,
+`/effort`, `/settings`, `/board`, `/help`, `/quit`.
+
+Model and effort. They are settings, never chat text: each becomes one `openclaw.settings*` op for the thread you
+are on, and the answer is a local note. `/settings` (or `/model`, `/effort` with no argument) prints DEFAULT (what the
+manager runs with, and whether that is the install template's or one you saved), EFFECTIVE (what the next message
+of this conversation runs with) and whether an OVERRIDE is active, then the model catalog with each model's efforts.
+
+| Command | Does |
+|---|---|
+| `/model <name>` | this conversation only: that model (`provider/id`, a unique id or a unique part of one) |
+| `/effort <level>` (also `/think`, `/thinking`, `/think:<level>`) | this conversation only: off minimal low medium high xhigh adaptive max ultra, as the model lists them |
+| `/model default`, `/effort default` (also `reset`, `inherit`, `clear`) | clear that override; the conversation inherits the default again |
+| `/settings reset [model\|effort\|all]` | clear this conversation's override |
+| `/settings default model <name>`, `/settings default effort <level>` | change the manager's saved defaults (live config through `openclaw config set`; `drover manager setup` keeps them) |
+| `/settings default reset [model\|effort\|all]` | put the saved defaults back to what the install template says |
+| `/settings help` | this table, in the composer |
+
+Tab completes the command, then the model or effort from the choices of the last answer (the first Tab asks).
+An override belongs to the thread you are on: main is shared by the owner's clients, `/thread side` has its own, and
+an agent's conversation is never touched. A value the catalog or the model does not allow is refused with the choices and
+nothing changes. Changing the defaults is for the owner's own clients; the manager and agents cannot.
 
 Answer keys act only on what you selected: Lanes arms only a strip selected there, and that starts empty every time
 it is shown (an agent selected in List, Windows, Wall or Space is shown but arms nothing), the manager needs `w`, a

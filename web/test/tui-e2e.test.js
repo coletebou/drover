@@ -185,6 +185,32 @@ describe('drover tui against a current daemon', { skip: hasTmux ? false : 'tmux 
     await c.until((x) => x.includes('thread main'), 'back to the manager');
   });
 
+  test('/settings, /model and /effort: DEFAULT vs EFFECTIVE, an override that belongs to its thread, a refusal that changes nothing', async () => {
+    const chats = c.daemon.callsOf('sessions.message').length;
+    c.tmux.keys('t', 'i');
+    c.tmux.type('t', '/settings'); c.tmux.keys('t', 'Enter');
+    await c.until((x) => x.includes('DEFAULT   fake/manager at max effort') && x.includes('EFFECTIVE fake/manager at max effort in the main conversation') && x.includes('OVERRIDE  none'), '/settings');
+    c.tmux.type('t', '/model small'); c.tmux.keys('t', 'Enter');
+    await c.until((x) => x.includes('model is now set for this conversation only') && x.includes('OVERRIDE  active here: model fake/small'), '/model small');
+    c.tmux.type('t', '/think ultra'); c.tmux.keys('t', 'Enter');
+    await c.until((x) => x.includes('does not take effort ultra; it takes low, medium, high'), 'the refusal');
+    assert.deepEqual(c.daemon.callsOf('openclaw.settings.set').map((x) => x.args), [{ scope: 'session', model: 'small', thread: 'main' }, { scope: 'session', effort: 'ultra', thread: 'main' }]);
+    c.tmux.type('t', '/thread side'); c.tmux.keys('t', 'Enter');
+    await c.until((x) => x.includes('thread side'), 'the side thread');
+    c.tmux.type('t', '/settings'); c.tmux.keys('t', 'Enter');
+    await c.until((x) => x.includes('EFFECTIVE fake/manager at max effort in thread side'), 'the side thread inherits the defaults');
+    assert.equal(c.daemon.callsOf('openclaw.settings').at(-1).args.thread, 'side');
+    c.tmux.type('t', '/thread main'); c.tmux.keys('t', 'Enter');
+    await c.until((x) => x.includes('thread main (shared by every client)'), 'back on main');
+    c.tmux.type('t', '/model default'); c.tmux.keys('t', 'Enter');
+    await c.until((x) => x.includes('model is now set for this conversation only') && x.includes('OVERRIDE  none'), '/model default clears it');
+    assert.deepEqual(c.daemon.callsOf('openclaw.settings.set').at(-1).args, { scope: 'session', model: 'default', thread: 'main' });
+    c.tmux.type('t', '/help'); c.tmux.keys('t', 'Enter');
+    await c.until((x) => x.includes('/model') && x.includes('/effort') && x.includes('/settings'), '/help lists them');
+    assert.equal(c.daemon.callsOf('sessions.message').length, chats, 'none of it was sent to the manager as a message');
+    c.tmux.keys('t', 'Escape'); c.tmux.keys('t', 'Escape');   // the help sheet, then the text box: back to the keys, as the next test expects
+  });
+
   test('slash commands: /status and /threads answer inline; q quits and gives the terminal back', async () => {
     c.tmux.keys('t', 'i');
     c.tmux.type('t', '/status'); c.tmux.keys('t', 'Enter');

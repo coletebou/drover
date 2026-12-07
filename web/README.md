@@ -115,6 +115,17 @@ Drover was called apx-web (CLI `apxw`) until 2026-10-15. The compatibility shim 
   when the delivery failed). `wait: false` returns before the reply. `sessions.transcript` for
   the manager is rebuilt from those events, so it survives restarts and is the same in every
   client; `openclaw.threads` lists the conversations.
+  **Model and effort.** `openclaw.settings` shows, for one conversation (actor + thread), the DEFAULT model and
+  effort, the EFFECTIVE ones the next message runs with, whether an override is active, and the model catalog
+  (from the manager's own config: each model's allowed efforts, never an endpoint or key).
+  `openclaw.settings.set` / `.reset` change either: scope `session` (default) overrides one conversation
+  (the model rides the request as `x-openclaw-model`, the effort is the gateway session's thinking level through
+  `sessions.patch`, re-applied before each message; the owner's clients share main, a named thread, an agent or
+  another actor each have their own), scope `default` changes the manager's defaults (only the owner's clients: an
+  agent is refused; from the CLI pass `"actor":"owner"`) through `openclaw config set`, saved in
+  `~/.openclaw-manager/drover-settings.json` so `drover manager setup` keeps them. Values are checked against the
+  catalog and the model/effort pair before anything is written. In a composer: `/model`, `/effort` (`/think`,
+  `/thinking`), `/settings` (`web/tui/README.md`); the Manager view has a Model and effort card.
   Installed and refreshed only by `drover manager setup --scope local|all` from `openclaw-manager/`
   (`core/openclaw-install.js`: pinned lockfile, one role with a scope per install, profiles as data, launchd
   or systemd, a manifest the console reads); see `openclaw-manager/README.md`.
@@ -714,7 +725,7 @@ drover op files.wait '{"host":"box-a","path":"~/runs/status","glob":"WS-*.md","s
   (`drover status` says when it needs a restart).
 - Views: Settings, Files (editor over `files.*`, allowlisted to ~/.dotfiles,
   ~/.claude, ~/.codex, ~/code/*/CLAUDE.md and AGENTS.md, secrets refused),
-  Manager (OpenClaw console: `openclaw.status/check/sweep/feed`). `w` opens the
+  Manager (OpenClaw console: `openclaw.status/check/sweep/feed`, and the model and effort card: `openclaw.settings`). `w` opens the
   waiting board in Document Picture-in-Picture; `p` pops a drawer out; `?`
   lists every shortcut. Direct peers (Settings) let the browser call another
   daemon over a forwarded port or the tailnet instead of ssh rpc.

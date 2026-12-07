@@ -27,11 +27,12 @@ export default {
     const head = h('div', { class: 'view-head' }, h('h1', null, 'Manager'), h('span', { class: 'muted small' }, 'OpenClaw manager on'), hostSel, h('span', { class: 'spacer' }),
       sweepBtn, btn('Pop out', () => ctx.manager.popOut(), { cls: 'sm', title: 'Float the conversation above every app' }), btn('Refresh', () => { load(true); loadFeed(true); store.refreshThreads(); }, { cls: 'sm quiet' }));
     const chatEl = h('section', { class: 'manager-chat' });
+    const settingsEl = h('section', { class: 'card set-card' });
     const threadsEl = h('section', { class: 'card set-card' });
     const statusEl = h('section', { class: 'card set-card' });
     const actionsEl = h('section', { class: 'card set-card' });
     const feedEl = h('section', { class: 'card set-card' });
-    root.append(head, h('div', { class: 'manager' }, chatEl, h('div', { class: 'manager-col' }, threadsEl, statusEl, actionsEl, feedEl)));
+    root.append(head, h('div', { class: 'manager' }, chatEl, h('div', { class: 'manager-col' }, settingsEl, threadsEl, statusEl, actionsEl, feedEl)));
     const chat = mountManagerChat(chatEl, ctx, { store, variant: 'view', onPopOut: () => ctx.manager.popOut() });
     // On this view m goes to this conversation, and a reply here is not "unread".
     const offDock = ctx.manager.registerDock({ visible: () => alive, focus: () => chat.focus() });
@@ -47,6 +48,48 @@ export default {
     }
     const offStore = store.on((what) => { if (!alive) return; if (what === 'threads' || what === 'thread') paintThreads(); if (what === 'host' && store.host !== host) { host = store.host; fill(); st = null; feedItems = null; paint(); load(); loadFeed(); } });
     paintThreads();
+
+    // ---- model and effort (openclaw.settings*, core/manager-settings.js): DEFAULT vs EFFECTIVE for the conversation shown,
+    // the manager's saved defaults, and this conversation's override. Same ops as the /model, /effort and /settings commands.
+    const optionsFor = (sel, values, current, extra = []) => { clear(sel); for (const [v, label] of [...extra, ...values.map((x) => [x, x])]) sel.append(h('option', { value: v, selected: v === current ? true : null }, label)); };
+    async function change(op, args, done) {
+      try { await ctx.call(op, { ...args, thread: store.thread }, { host }); ctx.toast(done, 'ok', 4000); }
+      catch { /* toasted by ctx.call */ }
+      store.refreshSettings();
+    }
+    function paintSettings() {
+      clear(settingsEl);
+      const thr = store.thread;
+      settingsEl.append(h('div', { class: 'set-head' }, h('h2', null, 'Model and effort'), h('p', { class: 'muted small' }, `DEFAULT is what the manager runs with. EFFECTIVE is what ${thr === 'main' ? 'the main conversation' : `thread ${thr}`} runs with now. /model, /effort and /settings in the composer do the same.`)));
+      const s = store.settings && store.settings.thread === thr ? store.settings : null;
+      if (!s) { settingsEl.append(loading('Asking the manager host')); return; }
+      if (s.error) { settingsEl.append(empty('Could not read the settings', s.error)); return; }
+      if (!s.configured) { settingsEl.append(empty('No manager on this host', s.reason)); return; }
+      const d = s.defaults, e = s.effective, o = s.override;
+      settingsEl.append(kv([
+        ['default', h('span', null, h('code', null, d.model ?? '?'), ` at ${d.effort ?? 'the model\'s own'} effort`, h('span', { class: 'muted small' }, `  ${d.source.model === d.source.effort ? d.source.model : `model: ${d.source.model}, effort: ${d.source.effort}`}`))],
+        [`effective (${thr})`, h('span', null, h('code', null, e.model ?? '?'), ` at ${e.effort ?? 'the model\'s own'} effort`, e.loweredFrom ? h('span', { class: 'muted small' }, `  (${e.loweredFrom} lowered: the model does not list it)`) : null)],
+        ['override', o ? h('span', null, h('span', { class: 'mark' }, h('span', { class: 'dot busy', 'aria-hidden': 'true' }), 'active'), h('span', { class: 'muted small' }, `  ${[o.model ? `model ${o.model}` : null, o.effort ? `effort ${o.effort}` : null].filter(Boolean).join(', ')}`)) : h('span', { class: 'muted' }, 'none: this conversation inherits the defaults')],
+      ]));
+      const refs = s.catalog.map((r) => r.ref);
+      const effortsOf = (ref) => s.catalog.find((r) => r.ref === ref)?.efforts ?? s.levels;
+      // The manager's defaults (the owner's clients only; saved so drover manager setup keeps them).
+      const dModel = h('select', { 'aria-label': 'Default model' }); const dEffort = h('select', { 'aria-label': 'Default effort' });
+      optionsFor(dModel, refs, d.model); optionsFor(dEffort, effortsOf(d.model), d.effort);
+      dModel.onchange = () => optionsFor(dEffort, effortsOf(dModel.value), dEffort.value);
+      settingsEl.append(h('div', { class: 'set-sub' }, h('h3', null, 'Manager default'), h('div', { class: 'row-ctl' }, dModel, dEffort,
+        btn('Save default', () => change('openclaw.settings.set', { scope: 'default', model: dModel.value, effort: dEffort.value }, 'Default saved and applied to the live config'), { cls: 'sm primary', title: 'openclaw config set agents.defaults.model.primary / thinkingDefault; drover manager setup keeps it' }),
+        btn('Back to the template', () => change('openclaw.settings.reset', { scope: 'default' }, 'Defaults put back to the install template'), { cls: 'sm', title: 'Remove the saved choice and apply what the install template says' }))));
+      // This conversation only.
+      const cModel = h('select', { 'aria-label': 'Model for this conversation' }); const cEffort = h('select', { 'aria-label': 'Effort for this conversation' });
+      optionsFor(cModel, refs, o?.model ?? '', [['', '(inherit the default)']]); optionsFor(cEffort, effortsOf(o?.model ?? d.model), o?.effort ?? '', [['', '(inherit the default)']]);
+      cModel.onchange = () => optionsFor(cEffort, effortsOf(cModel.value || d.model), cEffort.value, [['', '(inherit the default)']]);
+      settingsEl.append(h('div', { class: 'set-sub' }, h('h3', null, `This conversation (${thr})`), h('div', { class: 'row-ctl' }, cModel, cEffort,
+        btn('Apply', () => change('openclaw.settings.set', { scope: 'session', model: cModel.value || 'default', effort: cEffort.value || 'default' }, 'Override applied to this conversation only'), { cls: 'sm primary', title: 'Applies to the next message of this conversation only' }),
+        btn('Clear override', () => change('openclaw.settings.reset', { scope: 'session' }, 'Override cleared'), { cls: 'sm', disabled: o ? null : true }))));
+    }
+    const offSettings = store.on((what) => { if (!alive) return; if (what === 'settings') paintSettings(); if (what === 'thread' || what === 'host') { paintSettings(); store.refreshSettings(); } });
+    paintSettings(); store.refreshSettings();
 
     function paint() {
       clear(statusEl);
@@ -120,9 +163,10 @@ export default {
     paint(); load(); loadFeed(); store.refreshThreads();
     const timer = setInterval(() => { load(); loadFeed(); }, 60_000);
     return {
-      destroy() { alive = false; clearInterval(timer); offStore(); offDock(); chat.destroy(); },
+      destroy() { alive = false; clearInterval(timer); offStore(); offSettings(); offDock(); chat.destroy(); },
       sse(type, data) {
         if (type === 'mutation' && /^(sessions\.message|events\.append|openclaw\.sweep)$/.test(data?.op)) setTimeout(() => loadFeed(true), 1500);
+        if (type === 'mutation' && /^openclaw\.settings\./.test(data?.op)) store.refreshSettings();
         if (type === 'turn' && data?.id === 'manager') { clearTimeout(this.threadsTimer); this.threadsTimer = setTimeout(() => store.refreshThreads(), 1200); }
       },
     };

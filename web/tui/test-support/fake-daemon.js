@@ -74,7 +74,7 @@ export async function startFakeDaemon({ token = 'test-token', mode = 'new', port
   const manager = { main: [] };
   let seq = 0;
   const emit = (type, data) => { for (const c of streams) if (!c.topics || c.topics.has(type)) c.res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`); };
-  const unknown = new Set(old ? ['native.board', 'sessions.answer', 'openclaw.threads', 'prompts.list', 'tmux.captureMany'] : []);
+  const unknown = new Set(old ? ['native.board', 'sessions.answer', 'openclaw.threads', 'prompts.list', 'tmux.captureMany', 'openclaw.settings', 'openclaw.settings.set', 'openclaw.settings.reset'] : []);
   const prompts = promptRecords();
   const marks = new Map();   // id -> true | false, from prompts.mark; absent = automatic (MINE_VIA)
   const mineOf = (p) => (marks.has(p.id) ? marks.get(p.id) : MINE_VIA.has(p.via));
@@ -96,6 +96,28 @@ export async function startFakeDaemon({ token = 'test-token', mode = 'new', port
     for (const id of list) { if (mine === null) marks.delete(id); else marks.set(id, Boolean(mine)); }
     return { ok: true, ids: list, mine, event: `ev-mark-${++seq}` };
   }
+  // The settings contract of core/manager-settings.js in miniature: a catalog with efforts per model, the default, and an
+  // override per thread. A bad model or a model/effort pair the catalog does not allow is a 500 with the reason, as the real op does.
+  const catalog = [{ ref: 'fake/manager', efforts: ['low', 'medium', 'high', 'max'] }, { ref: 'fake/small', efforts: ['low', 'medium', 'high'] }, { ref: 'fake/plain', efforts: ['off'] }];
+  const defaults = { model: 'fake/manager', effort: 'max' };
+  const overrides = {};
+  const settingsView = (thread, extra = {}) => {
+    const o = overrides[thread] ?? null; const model = o?.model ?? defaults.model; const row = catalog.find((r) => r.ref === model);
+    const effort = o?.effort ?? defaults.effort; const ok = row.efforts.includes(effort);
+    const v = { configured: true, host: 'fakehost', thread, defaults, override: o, effective: { model, effort: ok ? effort : row.efforts.at(-1), efforts: row.efforts }, catalog };
+    return { ...v, text: `DEFAULT   ${defaults.model} at ${defaults.effort} effort\nEFFECTIVE ${v.effective.model} at ${v.effective.effort} effort in ${thread === 'main' ? 'the main conversation' : `thread ${thread}`}\n${o ? `OVERRIDE  active here: ${Object.entries(o).map(([k, x]) => `${k} ${x}`).join(', ')}` : 'OVERRIDE  none: this conversation inherits the defaults'}`, ...extra };
+  };
+  const settingsSet = ({ scope = 'session', thread = 'main', model, effort }) => {
+    const row = (ref) => catalog.find((r) => r.ref === ref);
+    if (scope === 'default') { const m = model ?? defaults.model; if (!row(m)) throw new Error(`no model "${model}"`); if (effort && !row(m).efforts.includes(effort)) throw new Error(`${m} does not take effort ${effort}`); Object.assign(defaults, { model: m, effort: effort ?? defaults.effort }); return settingsView(thread, { ok: true, scope, changed: ['default'] }); }
+    const o = { ...(overrides[thread] ?? {}) };
+    if (model === 'default') delete o.model; else if (model) { const r = catalog.find((c) => c.ref.includes(model)); if (!r) throw new Error(`no model "${model}" in this manager's catalog; choices: ${catalog.map((c) => c.ref).join(', ')}`); o.model = r.ref; }
+    if (effort === 'default') delete o.effort; else if (effort) o.effort = effort;
+    const m = row(o.model ?? defaults.model);
+    if (o.effort && !m.efforts.includes(o.effort)) throw new Error(`${m.ref} does not take effort ${o.effort}; it takes ${m.efforts.join(', ')}`);
+    if (Object.keys(o).length) overrides[thread] = o; else delete overrides[thread];
+    return settingsView(thread, { ok: true, changed: [model && 'model', effort && 'effort'].filter(Boolean) });
+  };
 
   function managerMessage({ text, thread = 'main', wait }) {
     const th = old ? 'main' : thread;
@@ -147,6 +169,9 @@ export async function startFakeDaemon({ token = 'test-token', mode = 'new', port
     'openclaw.status': () => ({ configured: true, host: 'fakehost', actor: 'manager-test', unit: { active: 'active', uptimeSec: 7200 }, gateway: { up: true, url: 'http://127.0.0.1:1' }, health: { ok: true }, model: { primary: 'fake/manager' }, automations: {}, cost: { todayUsd: 0.12 }, wal24h: { notes: 3, pins: 1, chats: 2 } }),
     'openclaw.threads': () => Object.entries(manager).map(([thread, turns]) => ({ thread, turns: turns.length, lastTs: turns.at(-1)?.ts ?? null, lastText: turns.at(-1)?.text ?? '' })),
     'openclaw.sweep': () => ({ ok: true }),
+    'openclaw.settings': ({ thread = 'main' }) => settingsView(thread),
+    'openclaw.settings.set': (a) => settingsSet(a),
+    'openclaw.settings.reset': ({ thread = 'main', scope = 'session' }) => { if (scope === 'default') Object.assign(defaults, { model: 'fake/manager', effort: 'max' }); else delete overrides[thread]; return settingsView(thread, { ok: true }); },
   };
 
   const json = (res, code, body) => { const s = JSON.stringify(body); res.writeHead(code, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(s) }); res.end(s); };

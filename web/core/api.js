@@ -1707,7 +1707,7 @@ const INVALIDATES = {
   'settings.set': ['settings.', 'events.'], 'settings.reset': ['settings.', 'events.'], 'notify.mute': ['settings.', 'events.'], 'notify.unmute': ['settings.', 'events.'],
   'notify.test': ['notify.', 'events.'], 'notify.send': ['notify.', 'events.'],
   'sessions.seen': ['events.', 'sessions.'],
-  'openclaw.sweep': ['openclaw.', 'events.'],
+  'openclaw.sweep': ['openclaw.', 'events.'], 'openclaw.settings.set': ['openclaw.', 'events.'], 'openclaw.settings.reset': ['openclaw.', 'events.'],
   'uploads.put': ['uploads.', 'events.'], 'uploads.remove': ['uploads.', 'events.'], 'files.write': ['files.', 'events.'],
   'docker.restart': ['docker.'], 'docker.start': ['docker.'], 'docker.exec': ['docker.'], 'docker.run': ['docker.'],
   'prompts.sync': ['prompts.'], 'prompts.mark': ['prompts.', 'events.'],

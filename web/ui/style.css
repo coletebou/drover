@@ -522,6 +522,10 @@ input[type=checkbox] { accent-color: var(--ink-2); width: 16px; height: 16px; }
 .set-head { margin-bottom: 10px; }
 .set-head h2 { margin-bottom: 2px; }
 .set-head p { margin: 0; max-width: 90ch; }
+.set-sub { margin-top: 12px; }
+.set-sub h3 { margin: 0 0 6px; font-size: 13px; color: var(--ink-3); font-weight: 600; }
+.row-ctl { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.row-ctl select { max-width: 100%; min-width: 0; }
 .perm-grid { display: grid; grid-template-columns: max-content minmax(0, 1fr) auto; gap: 8px 16px; align-items: center; }
 .perm { display: contents; }
 .perm-name { font-style: italic; color: var(--ink-2); font-size: var(--fs-1); }

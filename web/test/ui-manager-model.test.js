@@ -209,3 +209,61 @@ describe('review fixes: replies already on their way, failures, a long-lived pag
     assert.equal(parsePopHash('#/pop-manager'), null);
   });
 });
+
+describe('settings commands in the composer', () => {
+  const view = { configured: true, host: 'h', text: 'DEFAULT   a at max effort\nEFFECTIVE b at low effort in thread side\nOVERRIDE  active here: model b', changed: ['model'], catalog: [{ ref: 'a' }, { ref: 'b' }], effective: { efforts: ['low'] } };
+  test('/model and /effort never go to the manager as chat: one settings op for the thread shown, the answer as a note', async () => {
+    const { store, calls } = rig({ answers: { 'openclaw.settings.set': view, 'openclaw.settings': view, 'openclaw.settings.reset': view } });
+    store.setThread('side');
+    await store.send('/model b');
+    await store.send('/think low');
+    await store.send('/settings');
+    await store.send('/settings reset effort');
+    await store.send('/settings default effort high');
+    assert.deepEqual(calls.filter((c) => c.op !== 'sessions.transcript').map((c) => [c.op, c.args]), [
+      ['openclaw.settings.set', { scope: 'session', model: 'b', thread: 'side' }],
+      ['openclaw.settings.set', { scope: 'session', effort: 'low', thread: 'side' }],
+      ['openclaw.settings', { thread: 'side' }],
+      ['openclaw.settings.reset', { scope: 'session', what: 'effort', thread: 'side' }],
+      ['openclaw.settings.set', { scope: 'default', effort: 'high', thread: 'side' }],
+    ]);
+    assert.ok(!calls.some((c) => c.op === 'sessions.message'));
+    const turns = store.turns('side');
+    assert.equal(turns.filter((t) => t.role === 'user').length, 5, 'each command is shown as typed');
+    assert.ok(turns.filter((t) => t.role === 'system').every((t) => t.pre === true && !t.error), 'answers are notes with their lines kept');
+    assert.match(turns.at(-1).text, /^default changed: saved, and applied to the live config\nDEFAULT /);
+    assert.equal(store.busy('side'), false, 'nothing is awaited: no reply is coming');
+    assert.deepEqual(store.turns('main').length, 0, 'main was not touched');
+    assert.equal(store.settings.thread, 'side');
+  });
+  test('a refusal is a failed note with the daemon\'s words; a bad line never calls the daemon; an old daemon is named', async () => {
+    const { store, calls } = rig({ answers: { 'openclaw.settings.set': new Error('openclaw.settings.set: b does not take effort max; it takes low') } });
+    await store.send('/effort max');
+    const t = store.turns().at(-1);
+    assert.deepEqual([t.role, t.error, t.text], ['system', t.text, 'openclaw.settings.set: b does not take effort max; it takes low']);
+    assert.ok(!store.turns().some((x) => /is now set/.test(x.text ?? '')), 'no success line');
+    await store.send('/settings nonsense');
+    assert.equal(calls.length, 1, 'the second line was refused before any call');
+    assert.match(store.turns().at(-1).text, /\/settings takes default, reset or help/);
+    const old = rig({ answers: { 'openclaw.settings': new Error('unknown op openclaw.settings') } });
+    await old.store.send('/model');
+    assert.match(old.store.turns().at(-1).text, /this daemon predates model and effort settings/);
+  });
+  test('a message that merely starts with a slash word is still a message; the draft and history follow the command', async () => {
+    const { store, calls } = rig({ answers: { 'sessions.message': { ok: true, pending: true, event: 'm1' }, 'openclaw.settings': view } });
+    await store.send('/modelling is what I want to ask about');
+    assert.equal(calls[0].op, 'sessions.message');
+    store.setDraft('main', '/model');
+    await store.send('/model');
+    assert.equal(store.draft('main'), '', 'the box is cleared like after a send');
+    assert.equal(store.history[0], '/model');
+  });
+  test('refreshSettings keeps the card\'s data, per thread, and says why when it cannot', async () => {
+    const { store } = rig({ answers: { 'openclaw.settings': (a) => ({ configured: true, thread: a.thread }) } });
+    await store.refreshSettings('x');
+    assert.deepEqual([store.settings.thread, store.settings.configured], ['x', true]);
+    const bad = rig({ answers: { 'openclaw.settings': new Error('boom') } });
+    await bad.store.refreshSettings();
+    assert.equal(bad.store.settings.error, 'boom');
+  });
+});

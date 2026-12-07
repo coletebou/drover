@@ -15,6 +15,7 @@ import { envvar } from './envvars.js';
 import { isOwnerClient } from './util.js';
 import { OWNER } from './owner.js';
 import * as install from './openclaw-install.js';
+import * as managerSettings from './manager-settings.js';
 
 export const STATE_DIR = install.layout().state;
 export const ID = 'manager';
@@ -167,9 +168,10 @@ export async function findSession(id) {
 /**
  * One chat turn with the manager over the gateway's streaming chat completions. Returns { ok, reply, model, via,
  * user }; onDelta(delta, textSoFar) hears the reply as it streams. Throws on transport, auth or gateway errors.
- * A gateway that ignores stream: true and answers with one JSON body works too.
+ * A gateway that ignores stream: true and answers with one JSON body works too. model: a catalog ref for this turn only (the
+ * header), else the agent's configured model.
  */
-export async function send(text, { user = gatewayUser(OWNER, 'main'), timeoutMs = 900_000, onDelta } = {}) {
+export async function send(text, { user = gatewayUser(OWNER, 'main'), model: modelRef, timeoutMs = 900_000, onDelta } = {}) {
   if (typeof text !== 'string' || !text.trim()) throw new Error('empty message');
   const bearer = await token();
   if (!bearer) throw new Error(`no OPENCLAW_GATEWAY_TOKEN (environment or ${path.join(stateDir(), '.env')})`);
@@ -179,7 +181,8 @@ export async function send(text, { user = gatewayUser(OWNER, 'main'), timeoutMs 
     const res = await fetch(`${base()}/v1/chat/completions`, {
       method: 'POST',
       signal: ctl.signal,
-      headers: { Authorization: `Bearer ${bearer}`, 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      // x-openclaw-model: this conversation's model override (core/manager-settings.js); the gateway checks it against the agent's model policy.
+      headers: { Authorization: `Bearer ${bearer}`, 'Content-Type': 'application/json', Accept: 'text/event-stream', ...(modelRef ? { 'x-openclaw-model': modelRef } : {}) },
       body: JSON.stringify({ model: 'openclaw/default', user, stream: true, messages: [{ role: 'user', content: text }] }),
     });
     if (!res.ok || !/event-stream/i.test(res.headers.get('content-type') ?? '')) {
@@ -253,7 +256,11 @@ async function deliver(msg, { text, user, thread, timeoutMs }) {
   const flush = () => { timer = null; if (f.text.length > sent) { emit('manager', { ...note, phase: 'delta', delta: f.text.slice(sent), text: f.text }); sent = f.text.length; } };
   const tag = thread !== 'main' ? { thread } : {};
   try {
-    const r = await send(text, { user, ...(timeoutMs ? { timeoutMs } : {}), onDelta: (_d, soFar) => { f.text = soFar; if (!timer) timer = setTimeout(flush, DELTA_MS); } });
+    // This conversation's override (core/manager-settings.js): the model rides the request; the effort is held by the gateway
+    // session, so make sure it still is (a rolled-over session has lost it). A refusal fails the turn rather than running it unasked.
+    const want = await managerSettings.requestFor(user);
+    if (want.effort) await managerSettings.applyEffort(user, want.effort);
+    const r = await send(text, { user, ...(want.model ? { model: want.model } : {}), ...(timeoutMs ? { timeoutMs } : {}), onDelta: (_d, soFar) => { f.text = soFar; if (!timer) timer = setTimeout(flush, DELTA_MS); } });
     clearTimeout(timer);
     const chat = await _deps.appendEvent({ type: 'chat', to, from: ID, text: r.reply, inReplyTo: msg.id, ...tag, ...(r.model ? { model: r.model } : {}) }, { actor: ID });
     remember(chat);
@@ -538,7 +545,56 @@ export async function feed({ limit = 60, since } = {}) {
   return evs.slice(-lim).reverse().map((e) => ({ id: e.id, ts: e.ts, type: e.type, actor: e.actor, about: e.about ?? null, to: e.to?.name ?? e.to?.id ?? null, text: String(e.type === 'chat' && e.error ? `did not answer: ${e.error}` : e.text ?? e.title ?? e.notes ?? '').slice(0, 2000), ...(e.thread ? { thread: e.thread } : {}), host: e.host }));
 }
 
+// ---------------------------------------------------------------- model and effort settings (core/manager-settings.js)
+managerSettings._deps.host = () => _deps.host();
+const settingsWho = (actor) => (isOwnerClient(actor ?? OWNER) ? 'owner' : String(actor));
+function settingsScope(a = {}) {
+  const actor = a.actor ?? OWNER; const thread = threadOf(a.thread);
+  const user = gatewayUser(actor, thread);
+  // gatewayUser joins actor and thread with ':', so an actor named "<owner>:popup" lands on the owner's popup thread.
+  // Only the owner's own clients may reach a conversation in the owner's namespace: any other actor is refused there,
+  // so an agent can never pin a model or effort onto (or clear it from) a conversation of the owner's.
+  if (!isOwnerClient(actor)) {
+    const mine = `drover:${OWNER}`.toLowerCase(), u = user.toLowerCase();
+    if (u === mine || u.startsWith(`${mine}:`)) throw new Error(`actor "${actor}" names a conversation of the owner's; only the owner's own clients change those`);
+  }
+  return { actor, thread, who: settingsWho(actor), user };
+}
+const noManager = () => { if (!configured()) throw new Error(`the manager is not configured on this host (no ${path.join(stateDir(), 'openclaw.json')})`); };
+
+/** The manager's DEFAULT and EFFECTIVE model and effort for the caller's conversation (actor + thread), the override if any, and the model catalog. */
+export async function settingsView(a = {}) { const sc = settingsScope(a); return managerSettings.view(sc); }
+
+/** scope session (default): this conversation's override; scope default: the manager's saved defaults (the owner's clients only). */
+export async function settingsSet(a = {}) {
+  const sc = settingsScope(a); const scope = a.scope ?? 'session';
+  if (!['session', 'default'].includes(scope)) throw new Error('scope is session or default');
+  noManager();
+  const args = { model: a.model, effort: a.effort ?? a.thinking, dryRun: a.dryRun === true || a.dryRun === 'true' };
+  if (scope === 'default') {
+    const r = await managerSettings.setDefaults({ actor: sc.actor, ...args });
+    return { ...(await managerSettings.view(sc)), ...r, scope };
+  }
+  return { ...(await managerSettings.setSession({ ...sc, ...args })), scope };
+}
+
+/** Clear an override (scope session, default) or put the saved defaults back to the install template (scope default). what: model, effort or all. */
+export async function settingsReset(a = {}) {
+  const sc = settingsScope(a); const scope = a.scope ?? 'session';
+  if (!['session', 'default'].includes(scope)) throw new Error('scope is session or default');
+  noManager();
+  const args = { what: a.what ?? 'all', dryRun: a.dryRun === true || a.dryRun === 'true' };
+  if (scope === 'default') {
+    const r = await managerSettings.resetDefaults({ actor: sc.actor, ...args });
+    return { ...(await managerSettings.view(sc)), ...r, scope };
+  }
+  return { ...(await managerSettings.resetSession({ ...sc, ...args })), scope };
+}
+
 export const consoleOps = {
+  'openclaw.settings': (a = {}) => settingsView(a),
+  'openclaw.settings.set': (a = {}) => settingsSet(a),
+  'openclaw.settings.reset': (a = {}) => settingsReset(a),
   'openclaw.status': () => status(),
   'openclaw.check': (a = {}) => check(a),
   'openclaw.sweep': (a = {}) => sweep(a),

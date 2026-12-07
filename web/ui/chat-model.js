@@ -283,14 +283,14 @@ export function chatItems(turns, { showMeta = false } = {}) {
       const text = peer ? peer.body : String(t.text ?? '');
       if (!text.trim() && !t.local) continue;
       group = null;
-      items.push({ kind: 'user', key: turnKey(t), turn: t, label: sp.label, actor: sp.actor, via: sp.via, text, local: Boolean(t.local), failed: t.failed ?? null, meta: Boolean(t.meta), receipt: t.receipt ?? null, ...(t.queued === true ? { queued: true } : {}) });
+      items.push({ kind: 'user', key: turnKey(t), turn: t, label: sp.label, actor: sp.actor, via: sp.via, text, local: Boolean(t.local && !t.command), failed: t.failed ?? null, meta: Boolean(t.meta), receipt: t.receipt ?? null, ...(t.queued === true ? { queued: true } : {}) });
       continue;
     }
     if (role === 'tool') { group = null; items.push({ kind: 'system', key: turnKey(t), turn: t, sub: 'tool', text: String(t.text ?? '') }); continue; }
     const text = String(t.text ?? '');
     if (!text.trim() && role !== 'result') continue;
     group = null;
-    items.push({ kind: role === 'result' ? 'result' : 'system', key: turnKey(t), turn: t, sub: role, text, error: t.error ?? null });
+    items.push({ kind: role === 'result' ? 'result' : 'system', key: turnKey(t), turn: t, sub: role, text, error: t.error ?? null, ...(t.pre ? { pre: true } : {}) });
   }
   for (const it of items) if (it.kind === 'tools') { it.line = verbLine(it.calls); it.errors = it.calls.filter((c) => c.result?.isError).length; it.waiting = it.calls.filter((c) => !c.result).length; }
   return items;

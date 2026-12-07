@@ -351,6 +351,7 @@ export class App {
     items.push({ label: 'Manager: threads', run: () => { this.go('manager'); m.threads(); } });
     items.push({ label: 'Manager: sweep now', run: () => { this.go('manager'); m.command('/sweep'); } });
     items.push({ label: 'Manager: status', run: () => { this.go('manager'); m.status(); } });
+    items.push({ label: 'Manager: model and effort (DEFAULT vs EFFECTIVE)', hint: '/settings, /model, /effort', run: () => { this.go('manager'); m.command('/settings'); } });
     items.push({ label: 'Manager: look at the window I came from', run: () => { this.go('manager'); m.lookAt(null); } });
     for (const s of this.board.strips.slice(0, 80)) items.push({ label: `Open ${oneLine(s.name)}`, hint: `${s.lane === 'wait' ? 'waiting' : s.lane === 'work' ? 'working' : 'idle'} · ${s.host === 'local' ? this.frontHost ?? 'local' : s.host}`, run: () => this.openStrip(s) });
     for (const x of ['local', ...this.hosts.map((y) => y.name).filter((n) => n !== 'local')]) items.push({ label: `Host ${this.hostLabel(x)}`, hint: 'for Agents › List and Windows', run: () => { this.host = x; const v = this.front(); if (v.def?.perHost) v.show({ hostChange: true }); this.toast(`host ${this.hostLabel(x)}`, 'dim', 1500); } });

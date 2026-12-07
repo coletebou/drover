@@ -1193,6 +1193,45 @@ describe('setup in a sandbox', () => {
     done();
   });
 
+  test('saved manager defaults (model and effort) survive a setup refresh and touch nothing else; a model the template lost is skipped; removing them gives the template back', async () => {
+    const by = (r, s) => r.steps.find((x) => x.step === s);
+    const first = { scope: 'all', exclude: ['laptop'], digest: true, actor: 'manager' };
+    await install.setup(first);
+    const L = lay();
+    const tpl = JSON.parse(await readFile(L.config, 'utf8'));
+    assert.equal(tpl.agents.defaults.model.primary, 'amazon-bedrock-mantle/openai.gpt-6.2-sol');
+    assert.equal(tpl.agents.defaults.thinkingDefault, 'max');
+    // The owner's choice (core/manager-settings.js writes this file) and a key OpenClaw wrote itself.
+    const ASTRA = 'amazon-bedrock-mantle/openai.gpt-6-astra';
+    await writeFile(L.userSettings, JSON.stringify({ schema: 1, manager: { model: ASTRA, thinking: 'high' } }));
+    const live = JSON.parse(await readFile(L.config, 'utf8')); live.agents.entries = { main: { default: true } }; await writeFile(L.config, JSON.stringify(live));
+    const r1 = await install.setup({});
+    const c1 = JSON.parse(await readFile(L.config, 'utf8'));
+    assert.deepEqual([c1.agents.defaults.model.primary, c1.agents.defaults.thinkingDefault], [ASTRA, 'high'], 'the refresh keeps the saved choice');
+    assert.deepEqual(c1.agents.defaults.model.fallbacks, tpl.agents.defaults.model.fallbacks, 'the template\'s fallbacks stay the template\'s');
+    assert.deepEqual(c1.agents.entries, { main: { default: true } }, 'OpenClaw\'s own keys stay');
+    assert.deepEqual(install.diffPaths(tpl, c1), ['agents.defaults.model.primary', 'agents.defaults.thinkingDefault'], 'only those two paths differ from the template');
+    assert.deepEqual([by(r1, 'settings').action, by(r1, 'settings').detail], ['kept', `saved defaults model=${ASTRA}, thinking=high`]);
+    assert.ok(by(r1, 'config').detail.includes('agents.defaults.model.primary'), 'the config step says which paths moved');
+    // Again: nothing to write, and the console's expectation (status drift) is the same file.
+    const r2 = await install.setup({});
+    assert.equal(by(r2, 'config').action, 'unchanged');
+    assert.deepEqual(install.diffPaths(JSON.parse(await readFile(L.config, 'utf8')), install.expectedConfig({ manifest: install.readManifest(L), live: JSON.parse(await readFile(L.config, 'utf8')), lay: L })), [], 'no drift reported for the saved choice');
+    // A model the rendered catalog does not have is not written; the effort still is.
+    await writeFile(L.userSettings, JSON.stringify({ schema: 1, manager: { model: 'gone/vanished', thinking: 'low' } }));
+    const r3 = await install.setup({});
+    const c3 = JSON.parse(await readFile(L.config, 'utf8'));
+    assert.deepEqual([c3.agents.defaults.model.primary, c3.agents.defaults.thinkingDefault], [tpl.agents.defaults.model.primary, 'low']);
+    assert.equal(by(r3, 'settings').action, 'partly kept');
+    assert.match(by(r3, 'settings').detail, /left at the template: model gone\/vanished \(not in the rendered model catalog\)/);
+    // A malformed file is ignored, and with none the template is back.
+    await writeFile(L.userSettings, '{broken');
+    await install.setup({});
+    assert.deepEqual(JSON.parse(await readFile(L.config, 'utf8')).agents.defaults, tpl.agents.defaults);
+    assert.equal(install.readUserSettings(L) && Object.keys(install.readUserSettings(L)).length, 0);
+    done();
+  });
+
   test('a first install needs a scope; no usable node is a clear error', async () => {
     await assert.rejects(install.setup({}), /first install on this host: pass --scope local/);
     await rm(path.join(home, '.local', 'share', 'fnm'), { recursive: true });
