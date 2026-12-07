@@ -37,7 +37,8 @@ const { META, isMutating } = await import('../core/ops-meta.js');
 const lay = install.layout();
 const CLI = fileURLToPath(new URL('./fake-openclaw-cli.mjs', import.meta.url));
 const manifest = { schema: 1, role: 'manager', profile: 'default', actor: 'manager', scope: { hosts: 'local', exclude: [], digest: false }, node: { path: process.execPath, version: process.version }, openclaw: { version: '2026.10.1', mjs: CLI, dir: path.dirname(CLI) }, refreshedAt: '2026-10-30T00:00:00Z' };
-const TEMPLATE_MODEL = 'cliproxy/gpt-6.1-sol-ultrafast-br';
+const TEMPLATE_MODEL = 'amazon-bedrock-mantle/openai.gpt-6.2-sol';
+const FALLBACK = 'amazon-bedrock-mantle/openai.gpt-6.2-astra';   // the template's first fallback
 const ASTRA = 'amazon-bedrock-mantle/openai.gpt-6-astra';
 const LUNA = 'amazon-bedrock-mantle/openai.gpt-6-luna';
 const SONNET = 'amazon-bedrock/us.anthropic.claude-sonnet-5-5';
@@ -82,16 +83,16 @@ test('the view labels DEFAULT, EFFECTIVE and whether an override is active, and 
   assert.equal(v.configured, true);
   assert.equal(v.defaults.model, TEMPLATE_MODEL);
   assert.equal(v.defaults.effort, 'max');
-  assert.deepEqual(v.defaults.fallbacks, [ASTRA, SONNET]);
+  assert.deepEqual(v.defaults.fallbacks, [FALLBACK, SONNET]);
   assert.equal(v.override, null);
   assert.deepEqual([v.effective.model, v.effective.effort, v.effective.modelFrom, v.effective.effortFrom], [TEMPLATE_MODEL, 'max', 'default', 'default']);
-  assert.deepEqual(v.catalog.map((r) => r.ref).sort(), [TEMPLATE_MODEL, 'cliproxy/gpt-6-astra-ultrafast-br', LUNA, ASTRA, SONNET, 'amazon-bedrock/us.anthropic.claude-opus-5-5', CUSTOM].sort());
+  assert.deepEqual(v.catalog.map((r) => r.ref).sort(), [TEMPLATE_MODEL, 'cliproxy/gpt-6.1-sol-ultrafast-br', 'cliproxy/gpt-6-astra-ultrafast-br', 'cliproxy/gpt-6.2-astra-ultrafast-br', 'amazon-bedrock-mantle/openai.gpt-6.1-sol', LUNA, FALLBACK, ASTRA, SONNET, 'amazon-bedrock/us.anthropic.claude-opus-5-5', CUSTOM].sort());
   assert.deepEqual(v.catalog.find((r) => r.ref === LUNA).efforts, ['low', 'medium', 'high'], 'a model\'s efforts are the config\'s supportedReasoningEfforts');
   assert.equal(v.catalog.find((r) => r.ref === LUNA).declared, true);
   assert.equal(v.catalog.find((r) => r.ref === CUSTOM).declared, false, 'a row without a list defers to the gateway');
   assert.equal(v.catalog.find((r) => r.ref === TEMPLATE_MODEL).default, true);
-  assert.match(v.text, /^DEFAULT   cliproxy\/gpt-6\.1-sol-ultrafast-br at max effort/m);
-  assert.match(v.text, /^EFFECTIVE cliproxy\/gpt-6\.1-sol-ultrafast-br at max effort in the main conversation/m);
+  assert.match(v.text, /^DEFAULT   amazon-bedrock-mantle\/openai\.gpt-6\.2-sol at max effort/m);
+  assert.match(v.text, /^EFFECTIVE amazon-bedrock-mantle\/openai\.gpt-6\.2-sol at max effort in the main conversation/m);
   assert.match(v.text, /^OVERRIDE  none: this conversation inherits the defaults/m);
 });
 
@@ -150,7 +151,7 @@ test('isolation: main, another thread, an agent and another actor keep the defau
   assert.equal((await openclaw.settingsView({})).override, null);
   assert.equal(gw.sessions[keyOf('mcp', 'main')].thinkingLevel, 'high');
   assert.equal(gw.sessions[keyOf(OWNER, 'main')], undefined, 'the owner\'s main session was never patched');
-  await openclaw.settingsSet({ actor: 'tui', model: 'astra-ultra' });
+  await openclaw.settingsSet({ actor: 'tui', model: 'gpt-6-astra-ultra' });
   assert.equal((await openclaw.settingsView({ actor: 'web' })).override.model, 'cliproxy/gpt-6-astra-ultrafast-br', 'the owner\'s clients share one main');
 });
 
@@ -191,7 +192,7 @@ test('invalid input is refused with the choices and changes nothing', async () =
   const bad = [
     [{ effort: 'turbo' }, /"turbo" is not an effort level; choices: off, minimal, low, medium, high, xhigh, adaptive, max, ultra/],
     [{ model: 'nope' }, /no model "nope" in this manager's catalog; choices: cliproxy\/gpt-6\.1-sol-ultrafast-br/],
-    [{ model: 'astra' }, /"astra" matches 2 models: .*openai\.gpt-6-astra.*use the full name/],
+    [{ model: 'astra' }, /"astra" matches 4 models: .*openai\.gpt-6-astra.*use the full name/],
     [{ model: 'x; rm -rf /' }, /a model is a catalog name like provider\/id/],
     [{ model: '$(touch /tmp/pwned)' }, /a model is a catalog name/],
     [{ effort: 'max' }, /amazon-bedrock-mantle\/openai\.gpt-6-luna does not take effort max; it takes low, medium, high/],
@@ -267,7 +268,7 @@ test('defaults: only the owner\'s clients change them; an agent or a manager is 
   await fresh();
   const before = JSON.stringify(await liveCfg());
   for (const actor of ['mcp', 'manager', 'manager-laptop', 'grok:alpha']) {
-    await assert.rejects(openclaw.settingsSet({ scope: 'default', model: 'astra-ultra', actor }), /only the owner's own clients change the manager's defaults/, actor);
+    await assert.rejects(openclaw.settingsSet({ scope: 'default', model: 'gpt-6-astra-ultra', actor }), /only the owner's own clients change the manager's defaults/, actor);
     await assert.rejects(openclaw.settingsReset({ scope: 'default', actor }), /only the owner's own clients/, actor);
   }
   assert.equal(JSON.stringify(await liveCfg()), before);
@@ -279,7 +280,7 @@ test('defaults: change, save and apply through config set; unrelated config and 
   await fresh();
   const was = await liveCfg();
   const plan = await openclaw.settingsSet({ scope: 'default', model: 'astra', dryRun: true }).catch((e) => e);
-  assert.match(plan.message, /matches 2 models/);
+  assert.match(plan.message, /matches 4 models/);
   const dry = await openclaw.settingsSet({ scope: 'default', model: 'mantle/openai.gpt-6-astra', effort: 'xhigh', dryRun: true });
   assert.deepEqual(dry.plan.sets, [`agents.defaults.model.primary = "${ASTRA}"`, 'agents.defaults.thinkingDefault = "xhigh"']);
   assert.equal(JSON.stringify(await liveCfg()), JSON.stringify(was), 'a dry run writes nothing');
@@ -311,7 +312,7 @@ test('defaults: change, save and apply through config set; unrelated config and 
 test('defaults: the combination is checked against the catalog before anything is saved', async () => {
   await fresh();
   await assert.rejects(openclaw.settingsSet({ scope: 'default', model: 'luna' }), /luna does not take effort max|openai\.gpt-6-luna does not take effort max/, 'the current default effort (max) is not one Luna lists');
-  await assert.rejects(openclaw.settingsSet({ scope: 'default', effort: 'ultra' }), /gpt-6\.1-sol-ultrafast-br does not take effort ultra/);
+  await assert.rejects(openclaw.settingsSet({ scope: 'default', effort: 'ultra' }), /openai\.gpt-6\.2-sol does not take effort ultra/);
   await assert.rejects(openclaw.settingsSet({ scope: 'default', model: 'default' }), /use settings reset/);
   assert.equal(await savedFile(), null);
   assert.equal((await cliLog()).length, 0);
@@ -342,7 +343,7 @@ test('defaults: a refresh (setup rendering) keeps the saved choice; reset puts t
   const expected = install.expectedConfig({ manifest, live, lay });
   assert.equal(expected.agents.defaults.model.primary, ASTRA, 'what setup would write keeps the model');
   assert.equal(expected.agents.defaults.thinkingDefault, 'high');
-  assert.deepEqual(expected.agents.defaults.model.fallbacks, [ASTRA, SONNET], 'the template\'s fallbacks stay as the template says');
+  assert.deepEqual(expected.agents.defaults.model.fallbacks, [FALLBACK, SONNET], 'the template\'s fallbacks stay as the template says');
   const tpl = install.expectedConfig({ manifest, live, lay, settings: {} });
   assert.equal(tpl.agents.defaults.model.primary, TEMPLATE_MODEL, 'without a saved choice the template wins');
   // reset

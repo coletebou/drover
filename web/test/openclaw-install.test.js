@@ -1199,7 +1199,7 @@ describe('setup in a sandbox', () => {
     await install.setup(first);
     const L = lay();
     const tpl = JSON.parse(await readFile(L.config, 'utf8'));
-    assert.equal(tpl.agents.defaults.model.primary, 'cliproxy/gpt-6.1-sol-ultrafast-br');
+    assert.equal(tpl.agents.defaults.model.primary, 'amazon-bedrock-mantle/openai.gpt-6.2-sol');
     assert.equal(tpl.agents.defaults.thinkingDefault, 'max');
     // The owner's choice (core/manager-settings.js writes this file) and a key OpenClaw wrote itself.
     const ASTRA = 'amazon-bedrock-mantle/openai.gpt-6-astra';
