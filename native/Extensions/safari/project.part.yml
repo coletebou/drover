@@ -38,7 +38,7 @@ targets:
         CODE_SIGN_ENTITLEMENTS: $(SRCROOT)/Extensions/safari/Native/Support/macOS/Extension/DroverExtension.entitlements
         GENERATE_INFOPLIST_FILE: NO
         MARKETING_VERSION: 0.1.0
-        CURRENT_PROJECT_VERSION: 6
+        CURRENT_PROJECT_VERSION: 7
         SWIFT_VERSION: "6.0"
         SWIFT_STRICT_CONCURRENCY: complete
         CODE_SIGN_STYLE: Automatic
@@ -69,7 +69,7 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         TARGETED_DEVICE_FAMILY: "1,2"
         MARKETING_VERSION: 0.1.0
-        CURRENT_PROJECT_VERSION: 6
+        CURRENT_PROJECT_VERSION: 7
         SWIFT_VERSION: "6.0"
         SWIFT_STRICT_CONCURRENCY: complete
         CODE_SIGN_STYLE: Automatic
@@ -89,7 +89,7 @@ targets:
         # No host app: the tests compile Native/Shared directly. Info.plist is generated for the bundle.
         GENERATE_INFOPLIST_FILE: YES
         MARKETING_VERSION: 0.1.0
-        CURRENT_PROJECT_VERSION: 6
+        CURRENT_PROJECT_VERSION: 7
         SWIFT_VERSION: "6.0"
         SWIFT_STRICT_CONCURRENCY: complete
         CODE_SIGN_STYLE: Automatic
