@@ -88,7 +88,9 @@ Details as built by core (these refine the bullets above; DroverKit models and `
   then allow this session, always allow, deny last); Enter allows once, Escape denies.
 - Rows are identified by host and id together (a strip's `key` is `<host>|<id>`): two hosts can hold the same id.
 - `native.board {}` (main token): `{generatedAt, hosts[], strips[{key,id,name,host,engine,lane,status,screen?,tmux?,cwd?,
-  since?,headline,tail?,ask?,dialog?,hash?,keys?,answer?,held?,finished?,reported?,kind}], totals, manager{up,host,status,lastNoteAt}}`.
+  since?,headline,tail?,ask?,dialog?,hash?,keys?,answer?,held?,finished?,reported?,kind,aiGist?,aiState?}], totals, manager{up,host,status,lastNoteAt}}`.
+  `aiGist` (at most 120 characters) and `aiState` (at most 32) are the tmux window options `@ai_gist` and `@ai_state`
+  when that window set them. On a work strip with no ask, `headline` is the gist. Absent when the window set neither.
 - `GET /api/stream?topics=a,b`: only those events. `board` and `summary` events carry the two ops' results; `turn` also
   carries the manager (`{id:"manager", host, thread, turn}`); `manager` streams a reply (`phase` start|delta|done|error,
   `text` so far, `turnId`, `inReplyTo`).

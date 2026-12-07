@@ -571,8 +571,20 @@ busy, marked `statusStale: true`. Each pane is read at most once a minute.
 lines: 50 KB and more on a busy host. It takes `session` (exact, comma-separated), `name` (substring, any case),
 `agentOnly` and `limit` (the most recently active first), applied on that host before any pane is captured, and
 `compact`, which cuts each row to `target`, `session`, `index`, `windowId`, `name`, `cmd`, `cwd`, `activityTs`,
-`agent`, `screen: { state }` and a dialog with its `hash`, a held message or typed input when there is one. The answer
-is a list either way; with none of them it is exactly what it was.
+`agent`, `screen: { state }`, `aiGist`, `aiState` and a dialog with its `hash`, a held message or typed input when
+there is one. The answer is a list either way; with none of them it is exactly what it was.
+
+A window may carry a summary the session wrote on itself. `listWindows` (`core/tmux.js`) reads the tmux window options
+`@ai_gist` (one line; a value that contains the `<|>` field separator is joined back together) and `@ai_state`
+(whatever string is set). Absent options leave the fields off the row. `compact` keeps both and drops the pane tail.
+On a work strip the headline is `aiGist` when the window has one, otherwise the last pane line. On a finished strip it
+is the finished text, then the gist. A waiting strip still leads with the ask (`ui/lanes.js`). A native board strip
+copies `aiGist` to 120 characters and `aiState` to 32 (`core/native.js`). When a host is down, `tmuxInventoryFallback`
+(`core/cache.js`) reads the same summary from
+`<dotfiles>/claude/tmux-tails-<host>/<session>__<index>.summary.txt` (`DROVER_DOTFILES`, default `~/.dotfiles`; `/` and
+`:` in the session name become `_`): the first non-empty line that is not an `<!-- src:… -->` comment. If that line
+ends with ` · ` and one of `working`, `waiting-on-input`, `error`, `done` or `idle`, the tail is `aiState` and the
+rest is `aiGist`; any other line is `aiGist` alone. A live tmux option is not limited to those five words.
 
 ## Feature queries
 
@@ -818,7 +830,8 @@ halves: `ui/wall-model.js` and `ui/pane-content.js` (tests: `test/ui-wall.test.j
 An agent blocked on the owner asks with `drover_ask` (or `drover ask "Ship it?" --options yes,no`) instead of waiting
 in chat. The **hub**, the daemon on the host `DROVER_ASK_HUB` names, texts the question by Telegram, iMessage or SMS
 with a code (`K7`), reads the reply, and delivers it to the asking session through `sessions.message` (a handoff
-chain's live successor included): `[Owner via telegram, verified] K7 → b (no)`. Asks made on other hosts are recorded
+chain's live successor included): `[Owner via telegram, verified] K7 → b (no)`. While a delegate is active the hub
+holds a new ask for that delegate first (see [Delegates](#delegates)). Asks made on other hosts are recorded
 there; the hub pulls them every 15 s from the fleet hosts of its own identity (`DROVER_ASK_HOSTS` to name them), so
 an asking host never needs to reach the hub. Design, events and failure modes: [docs/ask.md](../docs/ask.md).
 
@@ -867,6 +880,94 @@ refuses `ask` events, and the hub's own calls to the asking host (`ask.deliver`,
 hub's signature: the hub signs them with a key that never leaves it, and every other host checks it against
 `DROVER_ASK_HUB_KEY`, the public key `drover ask status` prints on the hub (no setting, no relayed answer; see
 `docs/ask.md`, trust). Questions that look like work (`DROVER_WORK_CONTEXT`) and machines of the work identity are refused.
+
+## Delegates
+
+A delegate is another identity that may answer for the owner, under its own credential (`core/delegates.js`,
+`core/delegate-items.js`). It is not the owner and not another agent holding the main token: the main token is 403 on
+`/api/delegate/*`, and a delegate token reaches those routes and nothing else. Actions are recorded as `delegate`
+events in the truth file, under the principal `delegate:<id>`. `DROVER_DELEGATES=off` (or `0`, `false`, `no`) turns
+the whole feature off. Delegates act only on the ask hub; any other daemon answers 409.
+
+One delegate holds new work. `holdFor` uses the first active delegate in `delegates.json` (the order `drover delegate
+list` prints). Later ones do nothing until that one is suspended or revoked.
+
+**Owner commands.** Adding, resuming and rotating give a delegate power, so they refuse unless stdin and stdout are a
+terminal. Suspending and revoking do not.
+
+```sh
+drover delegate list
+drover delegate add <id> [--label L] [--hold-minutes 10] [--urgent-hold-minutes 3]
+drover delegate suspend <id|all> [reason]
+drover delegate resume <id|all>
+drover delegate revoke <id>
+drover delegate rotate <id>
+```
+
+An id is lowercase letters, digits and dashes, starting with a letter, at most 31 characters. The token is written to
+`<state>/delegates/<id>.token` (0600). The daemon stores only its SHA-256 in `<state>/delegates.json` (0600). The CLI
+does not print the token. `rotate` replaces it; the old bearer stops working. `revoke` is permanent for that record
+until `add` is used again.
+
+From a verified ask channel the owner can text `<id> off`, `<id> on`, `delegates off` or `delegates on`. `off`
+suspends and sends everything currently held. `undo` puts back the delegate's last policy change from the last 24
+hours. A word that is not a real delegate id stays an answer to an ask (`b off` is not a command).
+
+**What it is handed.** While that delegate is active, each new ask waits `holdMinutes` (default 10, urgent
+`urgentHoldMinutes`, default 3; a policy may set 0–120 and 0–60) before it is texted. An escalation, a suspended or
+revoked delegate, or the end of the hold sends it on as before. The same hold covers pages and the needs-you alerts
+the hub sees: a session stopped on a question, a dialog, a permission prompt or a plan approval; a manager or bot
+notice; a session that died. Categories are `needs-you`, `error`, `held` and `manager`. Finished turns, launches,
+merge requests, host-resource alerts and `test` alerts are not handed over, and neither is an alert the delegate's
+own action caused. Open notices live in `<state>/delegate-items.json`; closed ones older than a day are dropped
+there (the truth file keeps the record). Sweep is every 30 seconds. If the pane's screen moved on, or the pane is
+gone, the item closes without paging the owner.
+
+**What the owner still sees.** With a delegate active, the owner's devices (native banners, the browser's alerts)
+show only that delegate's escalations. The alert ring and the truth file keep everything.
+`DROVER_DELEGATE_QUIET_DEVICES=off` restores every alert on the devices.
+
+**How the delegate calls.** `drover delegate rpc <id>` reads one JSON object from stdin and calls the hub with that
+delegate's token. It is the forced command of the delegate's ssh key, so the delegate never gets a shell that holds
+the main token. Actions: `whoami`, `items`, `decisions` (`since`, default the last hour), `policy`, `policy-set`,
+`pane`, `answer`, `key`, `reply`, `done`, `escalate`. The same routes are `GET` or `POST /api/delegate/<action>`
+with `Authorization: Bearer <token>`.
+
+| Action | What it does |
+|---|---|
+| `items` | Open asks (by code, such as `K7`), unsent pages, and notices (`dn_` plus 10 hex digits) |
+| `answer` | An ask's text, or a notice (a key when the notice's `answer` is `keys`, otherwise a reply) |
+| `key` / `reply` | A notice only. `key` is what the screen's option shows (`1`, `Enter`, `y`, `Escape`, …) |
+| `done` | A notice or a page the delegate handled. The owner is not told. An ask needs `answer` or `escalate` |
+| `escalate` | Send it to the owner now, with a reason. Raises a device alert |
+| `pane` | Open a dialog the delegate can see on `{host, target}`, when the hub has not already made an item |
+| `decisions` | One record per item since `since`: what came in, and whether it was answered, handled, escalated, refused or timed out |
+| `policy` / `policy-set` | Read the rules, or change them |
+
+A policy patch may set only `holdMinutes`, `urgentHoldMinutes`, `loosen` (`owner` or `delegate`), `destructive`
+(`owner` or `delegate`) and `categories` (a subset of the four above). Unknown keys are refused. The delegate may
+change policy only by citing `{channel, messageId}` of the owner's own verified message to it: an instruction item
+under 30 minutes old, used once. Text inside a notice, from a bot, or from an agent does not count. The change is
+texted to the owner (`Reply undo to put it back`) and kept in `policyHistory` (the last 50).
+
+**What it may not press.** Rules are checked on the screen Drover captured, not on anything the delegate or the
+session says (`dialogRule` in `core/delegate-items.js`). A key whose label loosens later prompts (`don't ask again`,
+`always`, bypass, auto-accept, and the rest of `LOOSENS`) is refused unless `loosen` is `delegate`. A yes on a
+screen that shows a destructive or shipping command (force-push, `reset --hard`, `rm -rf`, terraform apply or
+destroy, a deploy script, a publish, and the rest of `DESTRUCTIVE`) is refused unless `destructive` is `delegate`.
+No, cancel, reject and Escape are allowed. A refused answer goes to the owner at once. Text an agent or a bot wrote
+is wrapped in an untrusted fence; strings shaped like Drover's own verified headers are defused inside it.
+
+**Limits.** Per delegate, sliding windows. Passing one refuses that call. Twenty refusals in an hour, or two
+different limits passed within an hour, suspends the delegate until the owner resumes it.
+
+| Class | Cap |
+|---|---|
+| `read` (`GET`, including `whoami`, `items`, `decisions`, `policy`) | 60 per minute |
+| `answer` (every other POST, including a policy change) | 6 per minute, 30 per hour |
+| `escalate` | 10 per minute, 30 per hour |
+| `policy` | 3 per hour, on top of the answer cap |
+| `refused` | 20 per hour, then suspended |
 
 ## Browser terminals
 

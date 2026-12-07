@@ -34,6 +34,9 @@ refuses `type: ask`.
   fleet catalog's hosts of its own identity, or `DROVER_ASK_HOSTS`. A host need not reach the hub; the hub reaches it.
 - Codes are a letter and the smallest number no open ask holds and none closed in the last 30 minutes held, so a late
   `7b` never lands on a newer question.
+- While a delegate is active, a new ask is held for that delegate before any of this (10 minutes, 3 if urgent, unless
+  its policy says otherwise). An escalation, a suspended delegate, or the end of the hold sends it on as before.
+  `DROVER_DELEGATES=off` skips the hold. See web/README.md, "Delegates".
 - Channels in order (`DROVER_ASK_CHANNELS`, default telegram, imessage, sms); a failed send falls over to the next.
 - Normal asks wait out quiet hours (`DROVER_ASK_QUIET` 22:00-08:00, `DROVER_ASK_TZ` America/New_York), a pause and the
   rate limit (`DROVER_ASK_RATE` 6 texts an hour), then held asks go out together in one text. Urgent asks skip those,
