@@ -550,7 +550,15 @@ managerSettings._deps.host = () => _deps.host();
 const settingsWho = (actor) => (isOwnerClient(actor ?? OWNER) ? 'owner' : String(actor));
 function settingsScope(a = {}) {
   const actor = a.actor ?? OWNER; const thread = threadOf(a.thread);
-  return { actor, thread, who: settingsWho(actor), user: gatewayUser(actor, thread) };
+  const user = gatewayUser(actor, thread);
+  // gatewayUser joins actor and thread with ':', so an actor named "<owner>:popup" lands on the owner's popup thread.
+  // Only the owner's own clients may reach a conversation in the owner's namespace: any other actor is refused there,
+  // so an agent can never pin a model or effort onto (or clear it from) a conversation of the owner's.
+  if (!isOwnerClient(actor)) {
+    const mine = `drover:${OWNER}`.toLowerCase(), u = user.toLowerCase();
+    if (u === mine || u.startsWith(`${mine}:`)) throw new Error(`actor "${actor}" names a conversation of the owner's; only the owner's own clients change those`);
+  }
+  return { actor, thread, who: settingsWho(actor), user };
 }
 const noManager = () => { if (!configured()) throw new Error(`the manager is not configured on this host (no ${path.join(stateDir(), 'openclaw.json')})`); };
 

@@ -131,6 +131,21 @@ test('a conversation override changes the next inference: the model rides the re
   assert.deepEqual(gw.calls.at(-1), { user: `drover:${OWNER}:popup`, key: keyOf(OWNER, 'popup'), model: LUNA, thinking: 'low' });
 });
 
+test('an actor named after an owner conversation cannot reach it: "<owner>:popup" is refused, the owner\'s override stays', async () => {
+  await fresh();
+  await openclaw.settingsSet({ actor: 'tui', thread: 'popup', model: 'luna' });
+  for (const actor of [`${OWNER}:popup`, `${OWNER.toUpperCase()}:popup`, `${OWNER}:other`]) {
+    await assert.rejects(openclaw.settingsSet({ actor, model: 'gpt-6-astra-ultra' }), /names a conversation of the owner's/, actor);
+    await assert.rejects(openclaw.settingsReset({ actor }), /names a conversation of the owner's/, actor);
+  }
+  assert.equal((await openclaw.settingsView({ thread: 'popup' })).override.model, LUNA, 'the owner\'s popup override is untouched');
+  assert.deepEqual(gw.calls, [], 'no gateway session was patched');
+  // An actor that merely starts with the owner's name, but is not in the owner's namespace, keeps its own conversation.
+  const r = await openclaw.settingsSet({ actor: `${OWNER}-bot`, effort: 'high' });
+  assert.deepEqual([r.ok, r.conversation, r.override.effort], [true, `${OWNER}-bot`, 'high']);
+  assert.equal(gw.sessions[keyOf(`${OWNER}-bot`, 'main')].thinkingLevel, 'high', 'its own session, not the owner\'s');
+});
+
 test('isolation: main, another thread, an agent and another actor keep the defaults', async () => {
   await fresh();
   await openclaw.settingsSet({ thread: 'popup', model: 'luna', effort: 'low' });
