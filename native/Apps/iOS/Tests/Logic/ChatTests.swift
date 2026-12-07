@@ -64,6 +64,9 @@ extension Suites {
         expect(ComposerText.dictated(base: "note", partial: "hello") == "note hello", "dictation appended")
         expect(ComposerText.dictated(base: "", partial: "hello") == "hello", "dictation empty base")
         expect(ComposerText.dictated(base: "note", partial: "") == "note", "dictation empty partial")
+        expect(ComposerText.cleanedTerminalText("  line 1\n\nline 2\n   \n\n") == "  line 1\n\nline 2",
+               "cleanedTerminalText trims trailing blank lines but keeps indentation and internal blanks")
+        expect(ComposerText.cleanedTerminalText("   \n\n  ") == "", "cleanedTerminalText all whitespace is empty")
     }
 }
 

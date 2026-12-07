@@ -13,6 +13,7 @@ enum Theme {
     static let surface = dynamic(light: Palette.light.surface, dark: Palette.dark.surface)
     static let surfaceRaised = dynamic(light: Palette.light.surfaceRaised, dark: Palette.dark.surfaceRaised)
     static let separator = dynamic(light: Palette.light.separator, dark: Palette.dark.separator)
+    static let terminalBackground = dynamic(light: 0xFAFAFA, dark: 0x0C0D0F)
     static let textPrimary = dynamic(light: Palette.light.textPrimary, dark: Palette.dark.textPrimary)
     static let textSecondary = dynamic(light: Palette.light.textSecondary, dark: Palette.dark.textSecondary)
 
@@ -105,4 +106,31 @@ enum A11y {
 extension Date {
     /// "3 min ago" style, for since/updated labels.
     var relativeLabel: String { formatted(.relative(presentation: .named, unitsStyle: .abbreviated)) }
+}
+
+/// Compact rounded-rect action button that avoids iOS 26 bordered capsule inflation while keeping crisp contrast
+/// and generous tap targets.
+struct DroverActionButtonStyle: ButtonStyle {
+    var tint: Color = Theme.waiting
+    var emphasized = false
+    var centered = false
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(isEnabled ? tint : Theme.textSecondary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, minHeight: 38, alignment: centered ? .center : .leading)
+            .background(
+                tint.opacity(isEnabled ? (emphasized ? 0.22 : 0.13) : 0.06),
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(tint.opacity(isEnabled ? (emphasized ? 0.55 : 0.28) : 0.12), lineWidth: 0.75)
+            )
+            .opacity(configuration.isPressed ? 0.72 : 1.0)
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
 }

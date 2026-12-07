@@ -41,6 +41,12 @@ enum DialogAnswer {
         return out
     }
 
+    /// Short 2-3 button prompts (e.g. Enter/Escape, Yes/No, Allow/Deny) fit side-by-side on one row so they don't
+    /// eat vertical screen space on a phone.
+    static func prefersHorizontalLayout(_ buttons: [Button]) -> Bool {
+        (2...3).contains(buttons.count) && buttons.allSatisfy { $0.title.count <= 14 }
+    }
+
     /// The question to show above the buttons: the dialog's, else the waiting item's headline.
     static func question(_ item: NativeSummary.WaitingItem) -> String? {
         let q = item.dialog?.question.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

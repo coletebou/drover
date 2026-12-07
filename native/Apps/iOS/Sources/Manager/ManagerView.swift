@@ -5,7 +5,6 @@ struct ManagerView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @ScaledMetric(relativeTo: .body) private var minSize: CGFloat = 44
 
     private enum Mode: String, CaseIterable, Identifiable {
         case chat = "Chat", feed = "Feed"
@@ -127,26 +126,42 @@ struct ManagerView: View {
     }
 
     private var composer: some View {
-        HStack(alignment: .bottom, spacing: 8) {
+        let canSend = canWrite && !isSending && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return HStack(alignment: .bottom, spacing: 6) {
             TextField("Message the manager", text: $draft, axis: .vertical)
+                .font(.subheadline)
                 .lineLimit(1...5)
                 .textFieldStyle(.plain)
-                .padding(10)
-                .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.separator))
+                .padding(.vertical, 8)
+                .padding(.leading, 12)
                 .disabled(!canWrite)
             Button { send() } label: {
-                Image(systemName: "arrow.up.circle.fill").font(.title)
-                    .frame(minWidth: minSize, minHeight: minSize)
+                Group {
+                    if isSending {
+                        ProgressView().controlSize(.mini).tint(Theme.background)
+                    } else {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(canSend ? Theme.background : Theme.textSecondary)
+                    }
+                }
+                .frame(width: 30, height: 30)
+                .background(canSend ? Theme.textPrimary : Theme.separator.opacity(0.6), in: Circle())
             }
+            .buttonStyle(.plain)
+            .padding(.trailing, 4)
+            .padding(.bottom, 4)
             .keyboardShortcut(.return, modifiers: .command)
             .accessibilityLabel("Send")
             .accessibilityHint("Sends the message to the manager")
-            .disabled(!canWrite || isSending || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .disabled(!canSend)
         }
-        .padding(.horizontal)
+        .background(Theme.surfaceRaised, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(Theme.separator, lineWidth: 0.75))
+        .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(.bar)
+        .background(Theme.surface)
+        .overlay(alignment: .top) { Divider() }
     }
 
     // MARK: feed
@@ -272,40 +287,58 @@ private struct ManagerStatusHeader: View {
     let status: ManagerStatus?
     let error: String?
     @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var expanded = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let status {
-                let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6)) : AnyLayout(HStackLayout(spacing: 8))
-                layout {
-                    if let up = status.isUp {
-                        StateBadge(state: up ? .manager : .error, text: up ? "Manager up" : "Manager down")
+                Button {
+                    withAnimation(.snappy(duration: 0.18)) { expanded.toggle() }
+                } label: {
+                    HStack(spacing: 8) {
+                        if let up = status.isUp {
+                            StateBadge(state: up ? .manager : .error, text: up ? "Manager up" : "Manager down")
+                        }
+                        if status.pausedByBudget == true {
+                            StateBadge(state: .waiting, text: "Paused")
+                        }
+                        if !expanded, let summary = compactSummary(status) {
+                            Text(summary)
+                                .font(.caption)
+                                .foregroundStyle(Theme.textSecondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(Theme.textSecondary)
                     }
-                    if status.pausedByBudget == true {
-                        StateBadge(state: .waiting, text: "Paused by budget")
-                    }
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 if status.configured == false {
                     Text(status.reason ?? "The manager is not configured on this host.")
                         .font(.footnote).foregroundStyle(Theme.textSecondary)
                 }
-                line("Unit", status.unitState)
-                line("Model", status.model)
-                line("Thinking", status.thinking)
-                line("Cost", status.costLine)
-                line("Heartbeat", status.heartbeatEvery.map { "every \($0)" })
-                line("Last activity", status.lastActivity?.relativeLabel)
-                if !status.details.isEmpty {
-                    DisclosureGroup("Details") {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(status.details) { d in
-                                Text("\(d.key): \(d.value)").font(Theme.mono()).foregroundStyle(Theme.textSecondary)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                if expanded {
+                    line("Unit", status.unitState)
+                    line("Model", status.model)
+                    line("Thinking", status.thinking)
+                    line("Cost", status.costLine)
+                    line("Heartbeat", status.heartbeatEvery.map { "every \($0)" })
+                    line("Last activity", status.lastActivity?.relativeLabel)
+                    if !status.details.isEmpty {
+                        DisclosureGroup("Details") {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(status.details) { d in
+                                    Text("\(d.key): \(d.value)").font(Theme.mono()).foregroundStyle(Theme.textSecondary)
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
                             }
                         }
+                        .font(.subheadline)
                     }
-                    .font(.subheadline)
                 }
             } else if let error {
                 Text(error).font(.footnote).foregroundStyle(Theme.error)
@@ -313,15 +346,24 @@ private struct ManagerStatusHeader: View {
                 ProgressView().accessibilityLabel("Loading manager status")
             }
         }
-        .padding()
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12))
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func compactSummary(_ status: ManagerStatus) -> String? {
+        let parts = [status.model, status.costLine].compactMap { s -> String? in
+            guard let s, !s.isEmpty else { return nil }
+            return s
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     @ViewBuilder private func line(_ title: String, _ value: String?) -> some View {
         if let value, !value.isEmpty {
             (Text(title + ": ").foregroundStyle(Theme.textSecondary) + Text(value).foregroundStyle(Theme.textPrimary))
-                .font(.subheadline)
+                .font(.footnote)
                 .accessibilityElement(children: .combine)
         }
     }

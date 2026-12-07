@@ -21,11 +21,11 @@ struct ComposerView: View {
     let tmux: String?
     let chat: ChatStore
     let screen: ScreenStore
+    @Binding var target: ComposerTarget
 
     @Environment(AppModel.self) private var model
     @Environment(\.dynamicTypeSize) private var typeSize
-    @ScaledMetric(relativeTo: .body) private var minSize: CGFloat = 44
-    @ScaledMetric(relativeTo: .body) private var thumb: CGFloat = 56
+    @ScaledMetric(relativeTo: .body) private var thumb: CGFloat = 52
 
     @State private var text = ""
     /// Bumped synchronously on every edit (typing and dictation), so a send clears only a draft nobody
@@ -36,7 +36,6 @@ struct ComposerView: View {
         Binding(get: { text }, set: { text = $0; textRevision &+= 1 })
     }
     @State private var attachments: [ComposerAttachment] = []
-    @State private var target: ComposerTarget = .session
     @State private var error: String?
     /// The last message was delivered with a warning (a slash command that did not run): what it says, and, with a pane,
     /// a way to type the same text there.
@@ -52,39 +51,51 @@ struct ComposerView: View {
     private var canSend: Bool { canWrite && !chat.sendInFlight && ComposerText.canSend(text: text, attachmentCount: attachments.count) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if tmux != nil {
-                Picker("Send to", selection: $target) {
-                    ForEach(ComposerTarget.allCases) { Text($0.rawValue).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                .accessibilityLabel("Send to")
-            }
+        VStack(alignment: .leading, spacing: 6) {
             if !attachments.isEmpty { chips }
             if let warning { warningRow(warning) }
             if let message = error ?? dictation.errorMessage {
-                Text(message).font(.footnote).foregroundStyle(Theme.error)
+                Text(message).font(.caption).foregroundStyle(Theme.error)
             }
-            let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(alignment: .bottom))
+            let layout = typeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+                : AnyLayout(HStackLayout(alignment: .bottom, spacing: 8))
             layout {
-                TextField(target == .pane ? "Type into the pane" : "Reply to the session", text: editableText, axis: .vertical)
-                    .lineLimit(1...6)
-                    .textFieldStyle(.plain)
-                    .padding(10)
-                    .background(Theme.surfaceRaised, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .disabled(!canWrite)
-                // Three scaled 44 pt targets can exceed the width at the largest sizes, so stack them then.
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 4) { attachMenu; micButton; sendButton }
-                    VStack(alignment: .leading, spacing: 4) { attachMenu; micButton; sendButton }
+                HStack(spacing: 4) {
+                    attachMenu
+                    if tmux != nil { targetToggle }
                 }
+                HStack(alignment: .bottom, spacing: 6) {
+                    TextField(target == .pane && tmux != nil ? "Type into pane" : "Message session",
+                              text: editableText, axis: .vertical)
+                        .font(.subheadline)
+                        .lineLimit(1...5)
+                        .textFieldStyle(.plain)
+                        .padding(.vertical, 8)
+                        .padding(.leading, 12)
+                        .padding(.trailing, dictation.isAvailable ? 2 : 8)
+                        .disabled(!canWrite)
+                    if dictation.isAvailable {
+                        micButton
+                            .padding(.trailing, 4)
+                            .padding(.bottom, 2)
+                    }
+                    sendButton
+                        .padding(.trailing, 4)
+                        .padding(.bottom, 4)
+                }
+                .background(Theme.surfaceRaised, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .stroke(Theme.separator, lineWidth: 0.75)
+                )
             }
             if !canWrite {
                 Text("Read-only token: add the main token in Settings to reply.")
-                    .font(.footnote).foregroundStyle(Theme.textSecondary)
+                    .font(.caption).foregroundStyle(Theme.textSecondary)
             }
         }
-        .padding(.horizontal)
+        .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(Theme.surface)
         .overlay(alignment: .top) { Divider() }
@@ -104,24 +115,50 @@ struct ComposerView: View {
 
     // MARK: pieces
 
+    /// Compact inline toggle between Session inbox and raw tmux Pane (replaces the full-width segmented bar).
+    private var targetToggle: some View {
+        Button {
+            Haptics.tap()
+            target = target == .pane ? .session : .pane
+            A11y.announce("Sending to \(target.rawValue.lowercased())")
+        } label: {
+            Image(systemName: target == .pane ? "terminal" : "bubble.left")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(target == .pane ? Theme.waiting : Theme.textSecondary)
+                .frame(width: 34, height: 34)
+                .background(
+                    (target == .pane ? Theme.waiting.opacity(0.16) : Theme.surfaceRaised),
+                    in: Circle()
+                )
+                .overlay(
+                    Circle().stroke(target == .pane ? Theme.waiting.opacity(0.45) : Theme.separator, lineWidth: 0.75)
+                )
+        }
+        .buttonStyle(.plain)
+        .frame(minWidth: 36, minHeight: 36)
+        .accessibilityLabel("Send target: \(target.rawValue)")
+        .accessibilityHint("Switches between sending to the session inbox and typing into the tmux pane")
+    }
+
     /// The daemon delivered the message with a warning: say it in full, and offer to type the same text into the pane.
     private func warningRow(_ w: SendWarning) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.waiting).accessibilityHidden(true)
-                Text(w.text).font(.footnote).foregroundStyle(Theme.textPrimary)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(Theme.waiting).accessibilityHidden(true)
+                Text(w.text).font(.caption).foregroundStyle(Theme.textPrimary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 if w.canSendToPane {
                     Button("Send to pane") { Task { await sendWarnedToPane(w) } }
-                        .buttonStyle(.bordered)
-                        .tint(Theme.waiting)
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(DroverActionButtonStyle(tint: Theme.waiting, centered: true))
+                        .fixedSize(horizontal: true, vertical: false)
                         .disabled(!canWrite || chat.sendInFlight)
                         .accessibilityHint("Types the same message into the terminal pane, where it runs")
                 }
                 Button("Dismiss") { warning = nil }
-                    .font(.footnote).buttonStyle(.borderless)
+                    .font(.caption).foregroundStyle(Theme.textSecondary).buttonStyle(.plain)
             }
         }
         .accessibilityElement(children: .contain)
@@ -150,15 +187,16 @@ struct ComposerView: View {
                             Image(systemName: "xmark.circle.fill")
                                 .symbolRenderingMode(.palette)
                                 .foregroundStyle(Theme.textPrimary, Theme.surface)
-                                .frame(minWidth: minSize, minHeight: minSize)
+                                .frame(minWidth: 28, minHeight: 28)
                         }
-                        .offset(x: 14, y: -14)
+                        .buttonStyle(.plain)
+                        .offset(x: 8, y: -8)
                         .accessibilityLabel("Remove \(a.name)")
                     }
-                    .padding(.trailing, 6)
+                    .padding(.trailing, 4)
                 }
             }
-            .padding(.top, 8)
+            .padding(.top, 6)
         }
     }
 
@@ -169,9 +207,14 @@ struct ComposerView: View {
                 .disabled(!UIPasteboard.general.hasImages)
             Button("Files", systemImage: "folder") { showFiles = true }
         } label: {
-            Image(systemName: "paperclip")
-                .frame(minWidth: minSize, minHeight: minSize)
+            Image(systemName: "plus")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(Theme.textSecondary)
+                .frame(width: 34, height: 34)
+                .background(Theme.surfaceRaised, in: Circle())
+                .overlay(Circle().stroke(Theme.separator, lineWidth: 0.75))
         }
+        .frame(minWidth: 36, minHeight: 36)
         .disabled(!canWrite || attachments.count >= Self.maxAttachments)
         .accessibilityLabel("Attach image")
         .accessibilityHint("Choose a photo, a clipboard image or a file")
@@ -183,9 +226,11 @@ struct ComposerView: View {
             dictation.toggle(base: text) { text = $0; textRevision &+= 1 }
         } label: {
             Image(systemName: dictation.isListening ? "mic.fill" : "mic")
-                .foregroundStyle(dictation.isListening ? Theme.error : Theme.textPrimary)
-                .frame(minWidth: minSize, minHeight: minSize)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(dictation.isListening ? Theme.error : Theme.textSecondary)
+                .frame(width: 30, height: 30)
         }
+        .buttonStyle(.plain)
         .disabled(!canWrite || !dictation.isAvailable)
         .accessibilityLabel("Dictate")
         .accessibilityValue(dictation.isListening ? "Listening" : "")
@@ -198,11 +243,19 @@ struct ComposerView: View {
         Button {
             Task { await send() }
         } label: {
-            Image(systemName: "paperplane.fill")
-                .frame(minWidth: minSize, minHeight: minSize)
+            Group {
+                if chat.sendInFlight {
+                    ProgressView().controlSize(.mini).tint(Theme.background)
+                } else {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(canSend ? Theme.background : Theme.textSecondary)
+                }
+            }
+            .frame(width: 30, height: 30)
+            .background(canSend ? Theme.textPrimary : Theme.separator.opacity(0.6), in: Circle())
         }
-        .buttonStyle(.borderedProminent)
-        .tint(Theme.textPrimary)
+        .buttonStyle(.plain)
         .disabled(!canSend)
         .keyboardShortcut(.return, modifiers: .command)
         .accessibilityLabel("Send")

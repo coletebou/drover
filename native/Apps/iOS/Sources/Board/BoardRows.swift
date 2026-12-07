@@ -4,21 +4,31 @@ import SwiftUI
 struct BoardTotalsHeader: View {
     let summary: NativeSummary?
     let fallbackDate: Date?
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             if let t = summary?.totals {
-                BoardAdaptiveStack(spacing: 12) {
-                    BoardCount(value: t.waiting, label: "waiting", state: .waiting)
-                    BoardCount(value: t.working, label: "working", state: .working)
-                    BoardCount(value: t.idle, label: "idle", state: .idle)
-                    BoardCount(value: t.hosts, label: t.hosts == 1 ? "host" : "hosts", state: nil)
+                if typeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 8) {
+                        BoardCount(value: t.waiting, label: "waiting", state: .waiting)
+                        BoardCount(value: t.working, label: "working", state: .working)
+                        BoardCount(value: t.idle, label: "idle", state: .idle)
+                        BoardCount(value: t.hosts, label: t.hosts == 1 ? "host" : "hosts", state: nil)
+                    }
+                } else {
+                    HStack(spacing: 0) {
+                        BoardCount(value: t.waiting, label: "waiting", state: .waiting).frame(maxWidth: .infinity, alignment: .leading)
+                        BoardCount(value: t.working, label: "working", state: .working).frame(maxWidth: .infinity, alignment: .leading)
+                        BoardCount(value: t.idle, label: "idle", state: .idle).frame(maxWidth: .infinity, alignment: .leading)
+                        BoardCount(value: t.hosts, label: t.hosts == 1 ? "host" : "hosts", state: nil).frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
             } else {
                 Text("No data yet").font(.subheadline).foregroundStyle(Theme.textSecondary)
             }
             if let date = summary?.generatedAt?.date ?? fallbackDate {
-                Text("Updated \(date.relativeLabel)").font(.footnote).foregroundStyle(Theme.textSecondary)
+                Text("Updated \(date.relativeLabel)").font(.caption).foregroundStyle(Theme.textSecondary)
             }
         }
         .padding(.vertical, 4)
@@ -32,9 +42,11 @@ private struct BoardCount: View {
     let state: BoardState?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text("\(value)").font(Theme.title(.title)).foregroundStyle(state.map(Theme.color(for:)) ?? Theme.textPrimary)
-            Text(label).font(.caption).foregroundStyle(Theme.textSecondary)
+        VStack(alignment: .leading, spacing: 1) {
+            Text("\(value)")
+                .font(.title2.weight(.bold).monospacedDigit())
+                .foregroundStyle(state.map(Theme.color(for:)) ?? Theme.textPrimary)
+            Text(label).font(.caption2).foregroundStyle(Theme.textSecondary)
         }
         .accessibilityElement(children: .combine)
     }

@@ -53,4 +53,14 @@ enum ComposerText {
         if base.isEmpty || base.hasSuffix(" ") || base.hasSuffix("\n") { return base + p }
         return base + " " + p
     }
+
+    /// Drops trailing blank lines from a tmux pane capture while keeping leading indentation and internal spacing,
+    /// so the live prompt sits right above the composer instead of floating above empty rows.
+    static func cleanedTerminalText(_ raw: String) -> String {
+        var lines = raw.split(separator: "\n", omittingEmptySubsequences: false)
+        while let last = lines.last, last.allSatisfy(\.isWhitespace) {
+            lines.removeLast()
+        }
+        return lines.joined(separator: "\n")
+    }
 }
