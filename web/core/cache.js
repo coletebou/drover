@@ -165,6 +165,24 @@ export async function stats() {
   return { dir: DIR, entries: entries.sort((a, b) => a.age - b.age), warm: [...warmers.keys()], persistedFiles: files };
 }
 
+const SUMMARY_STATES = new Set(['working', 'waiting-on-input', 'error', 'done', 'idle']);
+
+async function readSummarySidecar(tailsDir, session, windowIdx) {
+  const safe = String(session ?? '').replace(/[/:]/g, '_');
+  const p = path.join(tailsDir, `${safe}__${windowIdx}.summary.txt`);
+  try {
+    const raw = await readFile(p, 'utf8');
+    const line = raw.split('\n').find((l) => l.trim() && !l.startsWith('<!-- src:'))?.trim() ?? '';
+    if (!line) return {};
+    const sep = line.lastIndexOf(' · ');
+    if (sep > 0) {
+      const st = line.slice(sep + 3).trim().toLowerCase();
+      if (SUMMARY_STATES.has(st)) return { aiGist: line.slice(0, sep).trim(), aiState: st };
+    }
+    return { aiGist: line };
+  } catch { return {}; }
+}
+
 /**
  * Last-resort fallback for a host that is down: claude/tmux-inventory-<host>.jsonl in the dotfiles (DROVER_DOTFILES,
  * default ~/.dotfiles), which a tmux picker there may write and the dotfiles sync brings to every host.
@@ -176,8 +194,16 @@ export async function tmuxInventoryFallback(host, dotfiles = envvar('DOTFILES') 
   for (const line of (await readFile(f, 'utf8')).split('\n')) { if (!line.trim()) continue; try { rows.push(JSON.parse(line)); } catch { /* skip */ } }
   if (!rows.length) return null;
   const ts = Math.max(...rows.map((r) => (r.ts ?? 0) * 1000));
-  return {
-    source: 'tmux-inventory', ts: new Date(ts).toISOString(),
-    windows: rows.map((r) => ({ target: `${r.session}:${r.window_idx}`, session: r.session, index: r.window_idx, name: r.window_name, active: Boolean(r.active), panes: r.panes, cmd: r.cmd, cwd: r.path, panePid: r.pane_pid, activityTs: (r.ts ?? 0) * 1000, agent: r.claude ? { engine: 'claude', sessionId: r.claude.uuid, name: r.claude.name, status: r.claude.status } : null, screen: null, tail: [] })),
-  };
+  const tailsDir = path.join(dotfiles, 'claude', `tmux-tails-${host}`);
+  const windows = await Promise.all(rows.map(async (r) => {
+    const ai = await readSummarySidecar(tailsDir, r.session, r.window_idx);
+    return {
+      target: `${r.session}:${r.window_idx}`, session: r.session, index: r.window_idx, name: r.window_name,
+      active: Boolean(r.active), panes: r.panes, cmd: r.cmd, cwd: r.path, panePid: r.pane_pid,
+      activityTs: (r.ts ?? 0) * 1000,
+      agent: r.claude ? { engine: 'claude', sessionId: r.claude.uuid, name: r.claude.name, status: r.claude.status } : null,
+      screen: null, tail: [], ...ai,
+    };
+  }));
+  return { source: 'tmux-inventory', ts: new Date(ts).toISOString(), windows };
 }

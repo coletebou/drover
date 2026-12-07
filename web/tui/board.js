@@ -50,7 +50,7 @@ export function fromFleet(fleet, { notifies = {}, finished = {}, now = Date.now(
   const strips = [];
   const hosts = [];
   for (const hs of fleet?.hosts ?? []) {
-    const own = stripsFor(hs, notifies, now, finished).map((s) => ({ ...s, headline: s.question ?? s.ask?.text ?? s.finished?.text ?? s.tail?.at(-1) ?? s.status ?? '' }));
+    const own = stripsFor(hs, notifies, now, finished).map((s) => ({ ...s, headline: s.question ?? s.ask?.text ?? s.finished?.text ?? s.aiGist ?? s.tail?.at(-1) ?? s.status ?? '' }));
     strips.push(...own);
     hosts.push({ name: hs.host, up: hs.ok !== false, waiting: own.filter((s) => s.lane === 'wait').length, working: own.filter((s) => s.lane === 'work').length, idle: own.filter((s) => s.lane === 'idle').length, ...(hs.ok === false ? { error: hs.error ?? 'unreachable' } : {}), ...(hs.fallback ? { stale: true } : {}) });
   }

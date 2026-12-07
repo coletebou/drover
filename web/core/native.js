@@ -236,7 +236,7 @@ function sessionsById(hs) {
 export function boardStrip(st, host, byId = null) {
   const engine = st.engine ?? 'claude';
   const last = [...(st.tail ?? [])].reverse().find((l) => l && String(l).trim());
-  const head = st.lane === 'wait' ? st.ask?.text || st.question || (st.tail ?? []).join(' ') : st.lane === 'work' ? last ?? st.status ?? '' : st.finished?.text ?? '';
+  const head = st.lane === 'wait' ? st.ask?.text || st.question || (st.tail ?? []).join(' ') : st.lane === 'work' ? st.aiGist || last || st.status || '' : st.finished?.text || st.aiGist || '';
   const out = {
     key: `${host}|${st.id}`, id: st.sessionId ?? st.id, name: displayName(st), host, engine, lane: st.lane, status: st.status ?? null, kind: st.kind ?? 'session',
     headline: headline(head),
@@ -245,6 +245,8 @@ export function boardStrip(st, host, byId = null) {
   if (st.screen) out.screen = st.screen;
   if (st.tmux) out.tmux = st.tmux;
   if (st.windowName && st.windowName !== st.name) out.windowName = clean(st.windowName, 80);
+  if (st.aiGist) out.aiGist = clean(st.aiGist, 120);
+  if (st.aiState) out.aiState = clean(st.aiState, 32);
   if (st.cwd) out.cwd = clean(st.cwd, 160);   // clean() writes home dirs as ~
   const since = toIso(st.since); if (since) out.since = since;
   if (st.tail?.length) out.tail = st.tail.slice(-3).map((l) => clean(l, 200));

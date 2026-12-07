@@ -132,11 +132,11 @@ export default {
       const color = s.lane === 'wait' ? 'amber' : s.lane === 'work' ? 'steel' : s.status === 'dead' ? 'brick' : 'moss';
       // A dialog answered from here shows its question; the pane's footer ("Esc to cancel") is the buttons now.
       const keys = s.lane === 'wait' ? keysRow(s) : null;
-      const tail = keys ? [s.ask?.text ?? s.dialog?.question].filter(Boolean) : s.tail;
+      const tail = keys ? [s.ask?.text ?? s.dialog?.question].filter(Boolean) : (s.tail?.length ? s.tail : s.aiGist ? [s.aiGist] : s.tail);
       const el = h('article', {
         class: `strip ${color}${s.faded ? ' faded' : ''}${isNew && s.lane === 'wait' ? ' new' : ''}${busy.has(s.key) ? ' sending' : ''}`, tabindex: 0, 'data-key': s.key,
         // Hover shows the strip's last line whole (the tail clips at three).
-        'data-peek': `${s.name}: ${(s.ask?.text ?? s.tail?.filter(Boolean).at(-1) ?? s.status ?? '').toString().split('\n').filter(Boolean).at(-1) ?? ''}`,
+        'data-peek': `${s.name}: ${(s.ask?.text ?? s.aiGist ?? s.tail?.filter(Boolean).at(-1) ?? s.status ?? '').toString().split('\n').filter(Boolean).at(-1) ?? ''}`,
         onclick: () => open(s), onkeydown: (e) => { if (e.key === 'Enter' && e.target === el) open(s); },
       },
       h('div', { class: 'title' }, engine(s.engine), h('span', { class: 'name', title: s.cwd ?? '' }, s.name), s.status === 'busy' || s.lane === 'work' ? dot('busy', { pulse: true }) : null,

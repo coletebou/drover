@@ -40,16 +40,24 @@ export default {
       const bySession = new Map();
       for (const w of vis) { if (!bySession.has(w.session)) bySession.set(w.session, []); bySession.get(w.session).push(w); }
       for (const [session, wins] of bySession) {
-        const g = h('section', { class: 'group' }, h('div', { class: 'group-head' }, h('h2', null, session), h('span', { class: 'meta' }, `${plural(wins.length, 'window')}${wins[0].sessionAttached ? ', attached' : ''}`)));
+        const waitN = wins.filter((w) => w.screen?.state === 'dialog' || w.aiState === 'waiting-on-input').length;
+        const errN = wins.filter((w) => w.aiState === 'error').length;
+        const metaBits = [
+          `${plural(wins.length, 'window')}${wins[0].sessionAttached ? ', attached' : ''}`,
+          waitN ? `${waitN} waiting` : null,
+          errN ? `${errN} error` : null,
+        ].filter(Boolean).join(' · ');
+        const g = h('section', { class: 'group' }, h('div', { class: 'group-head' }, h('h2', null, session), h('span', { class: 'meta' }, metaBits)));
         for (const w of wins) {
-          const st = w.screen?.state ?? (w.agent?.status);
+          const st = w.screen?.state ?? w.agent?.status ?? (w.aiState && w.aiState !== 'idle' ? w.aiState : null);
           const open = () => { selected = w.target; render(); ctx.open({ kind: 'window', id: w.target, host: ctx.host(), name: w.agent?.name ?? w.name, engine: w.agent?.engine, sessionId: w.agent?.sessionId, tmux: w.target }); };
-          g.append(h('div', { class: 'row', tabindex: 0, 'data-target': w.target, 'aria-selected': isWindow(w, selected) ? 'true' : 'false', 'data-peek': w.tail?.length ? `${w.target}: ${w.tail.filter(Boolean).at(-1) ?? ''}` : null, onclick: open, onkeydown: (e) => { if (e.key === 'Enter' && e.target === e.currentTarget) open(); } },
+          const peekText = w.aiGist || w.tail?.filter(Boolean).at(-1) || '';
+          g.append(h('div', { class: 'row', tabindex: 0, 'data-target': w.target, 'aria-selected': isWindow(w, selected) ? 'true' : 'false', 'data-peek': peekText ? `${w.target}: ${peekText}` : null, onclick: open, onkeydown: (e) => { if (e.key === 'Enter' && e.target === e.currentTarget) open(); } },
             w.agent ? engine(w.agent.engine) : h('span', { class: 'engine shell' }, w.cmd.slice(0, 4)),
             h('div', { class: 'main-col' },
               h('div', { class: 'l1' }, h('span', { class: 'target' }, w.target), h('span', { class: 'trunc' }, w.name), w.agent?.name && w.agent.name !== w.name ? h('span', { class: 'muted small trunc' }, w.agent.name) : null),
-              h('div', { class: 'l2' }, [w.panes > 1 ? plural(w.panes, 'pane') : null, w.cwd ? tildePath(w.cwd) : null, w.tail?.at(-1)].filter(Boolean).join('   '))),
-            h('span', { class: 'row-acts' }, h('span', { class: 'mark' }, st ? dot(st, { pulse: st === 'busy' }) : null, st ?? '', w.activityTs ? h('span', { class: 'muted small' }, ' ', ago(w.activityTs)) : null),
+              h('div', { class: 'l2' }, [w.aiGist || null, w.panes > 1 ? plural(w.panes, 'pane') : null, w.cwd ? tildePath(w.cwd) : null, !w.aiGist ? w.tail?.at(-1) : null].filter(Boolean).join('   '))),
+            h('span', { class: 'row-acts' }, h('span', { class: 'mark' }, st ? dot(st, { pulse: st === 'busy' || st === 'working' }) : null, st ?? '', w.activityTs ? h('span', { class: 'muted small' }, ' ', ago(w.activityTs)) : null),
               ctx.isLocal() && term.available() !== null ? h('button', { class: 'btn sm quiet row-term', type: 'button', title: `Open a terminal attached to ${w.target}`, onclick: (e) => { e.stopPropagation(); openTerminal(w); } }, 'Terminal') : null)));
         }
         wrap.append(g);

@@ -39,17 +39,22 @@ export async function serverUp() {
   return r.code === 0;
 }
 
-/** All windows across all sessions, with the active pane's pid/cmd/path. */
+/** All windows across all sessions, with the active pane's pid/cmd/path and optional @ai_state/@ai_gist summaries. */
 export async function listWindows() {
   if (!(await serverUp())) return [];
-  const fmt = ['#{session_name}', '#{window_index}', '#{window_id}', '#{window_name}', '#{window_active}', '#{window_panes}', '#{pane_id}', '#{pane_pid}', '#{pane_current_command}', '#{pane_current_path}', '#{window_activity}', '#{session_attached}'].join(SEP);
+  const fmt = ['#{session_name}', '#{window_index}', '#{window_id}', '#{window_name}', '#{window_active}', '#{window_panes}', '#{pane_id}', '#{pane_pid}', '#{pane_current_command}', '#{pane_current_path}', '#{window_activity}', '#{session_attached}', '#{@ai_state}', '#{@ai_gist}'].join(SEP);
   const { stdout } = await run('tmux', ['list-windows', '-a', '-F', fmt]);
   return stdout.split('\n').filter(Boolean).map((line) => {
-    const [session, index, windowId, name, active, panes, paneId, panePid, cmd, cwd, activity, attached] = line.split(SEP);
+    const parts = line.split(SEP);
+    const [session, index, windowId, name, active, panes, paneId, panePid, cmd, cwd, activity, attached, aiStateRaw] = parts;
+    const aiState = (aiStateRaw ?? '').trim();
+    const aiGist = parts.slice(13).join(SEP).trim();
     return {
       target: `${session}:${index}`, session, index: Number(index), windowId, name,
       active: active === '1', panes: Number(panes), paneId, panePid: Number(panePid), cmd, cwd,
       activityTs: Number(activity) * 1000 || null, sessionAttached: attached !== '0',
+      ...(aiGist ? { aiGist } : {}),
+      ...(aiState ? { aiState } : {}),
     };
   });
 }
