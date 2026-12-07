@@ -93,6 +93,7 @@ with `sleep N; ssh host cat ...`: every tick wakes the model and a change betwee
 ## Conventions
 
 - Identify yourself in messages you send to other sessions ("webapp-f8 here: ...") and set `actor` where a tool offers it; the WAL records it.
+- You cannot answer for the owner. A delegate does that with its own token (`drover delegate`, `/api/delegate/*`); the main token is refused there, and there is no MCP tool for it. Do not read a delegate token file or work around the refusal.
 - Do not force past a dialog guard without reading the pane; a wrong Enter picks an option in someone else's session.
 - Ask `drover_state` for the sections you need (`keys: ["features"]`): the whole truth state is tens of MB, over the 8 MB one MCP reply carries, and comes back as an error naming its largest keys. In a shell, `drover op events.state '{"keys":["features"]}' | jq ...`.
 - The cache is the default. If a decision depends on the live value (is the session idle right now?), pass `fresh: true` or read the pane.
