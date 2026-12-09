@@ -794,12 +794,12 @@ export class Indexer {
    */
   async #embedPart(part) {
     const save = (items, vecs) => this.store.addVectors(items.map((p, j) => { const { q, scale } = quantize(vecs[j]); return { hash: p.hash, q, scale }; }));
-    try { save(part, await this.embedder.embed(part.map((p) => docText(p.title, p.text)))); return part.length; }
+    try { save(part, await this.embedder.embed(part.map((p) => docText(p.title, p.text)), { background: true })); return part.length; }
     catch (e) {
       if (part.length === 1 && !/HTTP 4\d\d|HTTP 5\d\d|vectors for/.test(e.message)) throw e;
       let n = 0;
       for (const p of part) {
-        try { save([p], await this.embedder.embed([docText(p.title, p.text)])); n++; }
+        try { save([p], await this.embedder.embed([docText(p.title, p.text)], { background: true })); n++; }
         catch (e1) {
           if (!/HTTP 4\d\d|HTTP 5\d\d|vectors for/.test(e1.message)) throw e1;   // the runtime, not this input
           this.store.markEmbedFailed(p.hash, e1.message);

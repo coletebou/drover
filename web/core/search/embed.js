@@ -77,15 +77,19 @@ export function defaultThreads(env = process.env, n = cpus().length) {
 }
 
 /**
- * Inputs per backfill request. A query waits behind the request in flight, so a
- * CPU box (≈950 tokens/s) sends 4 (≈2 s) and a Metal Mac (≈16k tokens/s) 16.
+ * Inputs per backfill request. llama-server runs with --parallel 2, so sending 1 input per backfill
+ * request on CPU boxes keeps the second slot free for interactive queries (search.embed / search.semantic)
+ * instead of occupying both slots for 4-6 s; a Metal Mac (~16k tokens/s) batches 16 cleanly.
  */
 export function defaultBatch(env = process.env, os = platform()) {
   const b = Number(envvar('EMBED_BATCH', env));
-  return Number.isInteger(b) && b > 0 ? Math.min(b, 64) : os === 'darwin' ? 16 : 4;
+  return Number.isInteger(b) && b > 0 ? Math.min(b, 64) : os === 'darwin' ? 16 : 1;
 }
 
 export class Embedder {
+  #interactive = 0;
+  #idleWaiters = [];
+
   constructor({ env = process.env, idleMs = 10 * 60_000, spawnFn = spawn, fetchFn = fetch, log = () => {} } = {}) {
     this.env = env; this.idleMs = idleMs; this.spawnFn = spawnFn; this.fetchFn = fetchFn; this.log = log;
     this.batch = defaultBatch(env);
@@ -161,18 +165,36 @@ export class Embedder {
   /**
    * Embed texts (already prefixed with queryText / docText) and return
    * 256-dim normalized Float32Arrays in input order.
+   * Background indexer callers pass `{ background: true }` so they yield while an interactive query is active.
    */
-  async embed(texts) {
+  async embed(texts, { background = false } = {}) {
     if (!texts.length) return [];
-    const t0 = Date.now();
-    const res = await this.#post(texts);
-    if (!res.ok) { const msg = `embed HTTP ${res.status}: ${(await res.text().catch(() => '')).slice(0, 200)}`; this.stats.lastError = msg; throw new Error(msg); }
-    const body = await res.json();
-    const data = [...(body.data ?? [])].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
-    if (data.length !== texts.length) throw new Error(`embed returned ${data.length} vectors for ${texts.length} inputs`);
-    this.stats.requests++; this.stats.inputs += texts.length; this.stats.tokens += body.usage?.prompt_tokens ?? 0; this.stats.ms += Date.now() - t0;
-    this.#touch();
-    return data.map((d) => truncateNormalize(d.embedding, DIMS));
+    if (background) {
+      while (this.#interactive > 0) {
+        await new Promise((r) => this.#idleWaiters.push(r));
+      }
+    } else {
+      this.#interactive++;
+    }
+    try {
+      const t0 = Date.now();
+      const res = await this.#post(texts);
+      if (!res.ok) { const msg = `embed HTTP ${res.status}: ${(await res.text().catch(() => '')).slice(0, 200)}`; this.stats.lastError = msg; throw new Error(msg); }
+      const body = await res.json();
+      const data = [...(body.data ?? [])].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+      if (data.length !== texts.length) throw new Error(`embed returned ${data.length} vectors for ${texts.length} inputs`);
+      this.stats.requests++; this.stats.inputs += texts.length; this.stats.tokens += body.usage?.prompt_tokens ?? 0; this.stats.ms += Date.now() - t0;
+      this.#touch();
+      return data.map((d) => truncateNormalize(d.embedding, DIMS));
+    } finally {
+      if (!background) {
+        this.#interactive--;
+        if (this.#interactive === 0 && this.#idleWaiters.length) {
+          const waiters = this.#idleWaiters.splice(0);
+          for (const resolve of waiters) resolve();
+        }
+      }
+    }
   }
 
   /**
