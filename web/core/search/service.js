@@ -13,7 +13,8 @@
 import { stat, rm } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { Store, DB_PATH, STATE_DIR } from './store.js';
-import { Embedder } from './embed.js';
+import { Embedder, MODEL_ID, queryText, docText } from './embed.js';
+import { DIMS } from './vec.js';
 import { Indexer } from './indexer.js';
 import { search } from './query.js';
 import { grepTranscripts } from './grep.js';
@@ -128,6 +129,31 @@ async function reindexHere({ rebuild = false } = {}) {
 }
 reindexHere.op = 'search.reindex';
 
+/** Embed 1-64 strings with this host's local EmbeddingGemma 2 server, sharing the daemon's warm process. */
+async function embedHere({ texts, kind = 'query' } = {}) {
+  if (!Array.isArray(texts) || texts.length === 0 || texts.length > 64) {
+    throw new Error('texts must be a non-empty array of at most 64 strings');
+  }
+  if (!['query', 'document', 'raw'].includes(kind)) {
+    throw new Error('kind must be query, document or raw');
+  }
+  const s = service();
+  if (!s.embedder.installed()) throw new Error(`embedding runtime not installed on ${localShortName()} (run drover embed setup)`);
+  const formatted = texts.map((t) => {
+    const raw = String(t ?? '');
+    if (kind === 'raw') return raw;
+    return kind === 'document' ? docText('', raw) : queryText(raw);
+  });
+  const vectors = await s.embedder.embed(formatted);
+  return {
+    host: localShortName(),
+    model: s.embedder.modelId?.() ?? MODEL_ID,
+    dims: vectors[0]?.length ?? DIMS,
+    vectors: vectors.map((v) => Array.from(v)),
+  };
+}
+embedHere.op = 'search.embed';
+
 /** Raw transcript grep on this host. It needs no index, so it runs in whichever process got the op (no daemon hop). */
 async function grepHere(args = {}) {
   return { host: localShortName(), ...(await grepTranscripts(args, { env: _deps.env })) };
@@ -142,6 +168,7 @@ export const ops = {
     try { return { host: localShortName(), enabled: enabled(), index: store.stats(), db: { path: file, bytes: await dbBytes(file) }, note: why }; } finally { store.close(); }
   }),
   'search.reindex': local(reindexHere, null),
+  'search.embed': local(embedHere, null),
   'search.grep': grepHere,
 };
 
