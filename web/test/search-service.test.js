@@ -136,12 +136,43 @@ describe('Embedder', () => {
     assert.equal(e.installed(), false);
     await assert.rejects(e.embed(['x']), /drover embed setup/);
   });
-  test('defaults: threads a quarter of the cores (2-8), batch 16 on a Mac and 4 elsewhere; pid check by command', () => {
+  test('defaults: threads a quarter of the cores (2-8), batch 16 on a Mac and 1 elsewhere; pid check by command', () => {
     assert.equal(defaultThreads({}, 32), 8); assert.equal(defaultThreads({}, 4), 2); assert.equal(defaultThreads({ DROVER_EMBED_THREADS: '12' }, 4), 12);
-    assert.equal(defaultBatch({}, 'darwin'), 16); assert.equal(defaultBatch({}, 'linux'), 4); assert.equal(defaultBatch({ DROVER_EMBED_BATCH: '200' }, 'linux'), 64);
+    assert.equal(defaultBatch({}, 'darwin'), 16); assert.equal(defaultBatch({}, 'linux'), 1); assert.equal(defaultBatch({ DROVER_EMBED_BATCH: '200' }, 'linux'), 64);
     assert.equal(isLlamaServer(process.pid), false, 'node is not llama-server');
     assert.equal(isLlamaServer(1), false); assert.equal(isLlamaServer(-5), false);
     assert.match(MODEL_ID, /^embeddinggemma-2-q8_0@2188ac1deca4\/256$/);
+  });
+  test('background embed calls yield until in-flight interactive queries finish', async () => {
+    const rt = fakeRuntime();
+    const f = fakes({ healthAfter: 1 });
+    const order = [];
+    let releaseInteractive;
+    const gate = new Promise((r) => { releaseInteractive = r; });
+    const e = new Embedder({
+      env: rt.env,
+      spawnFn: f.spawnFn,
+      fetchFn: async (url, opts) => {
+        if (String(url).endsWith('/v1/embeddings')) {
+          const input = JSON.parse(opts.body).input[0];
+          order.push(`start:${input}`);
+          if (input === 'interactive') await gate;
+          const r = await f.fetchFn(url, opts);
+          order.push(`end:${input}`);
+          return r;
+        }
+        return f.fetchFn(url, opts);
+      },
+    });
+    const pInteractive = e.embed(['interactive']);
+    await new Promise((r) => setTimeout(r, 40));
+    const pBg = e.embed(['bg'], { background: true });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(order, ['start:interactive']);
+    releaseInteractive();
+    await Promise.all([pInteractive, pBg]);
+    assert.deepEqual(order, ['start:interactive', 'end:interactive', 'start:bg', 'end:bg']);
+    e.stop();
   });
 });
 
