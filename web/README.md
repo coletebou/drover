@@ -1175,7 +1175,7 @@ drover embed status
 Ops: `search.semantic` (one host), `search.fleet` (every reachable host of this machine's fleet, merged, with
 `coverage.notCovered` naming the hosts it could not see; with a fleet catalog only this identity's machines are asked
 or reported, as for `fleet.vitals`, and a named host the catalog gives another identity is refused), `search.grep` / `search.grepFleet` (ripgrep over the raw transcripts),
-`search.status`, `search.reindex`; MCP tools `drover_search_*`. `maxSnippetChars` (40 to 4000, default 320) sets
+`search.status`, `search.reindex`, `search.embed` (1–64 local EmbeddingGemma 2 vectors sharing the daemon's warm server); MCP tools `drover_search_*`. `maxSnippetChars` (40 to 4000, default 320) sets
 each hit's snippet length on `search.semantic` and `search.fleet`, and `compact` (on `search.fleet`) cuts each hit to
 what opens it (score, kind, host and hosts, sessionId, title, project, cwd, role, ts, snippet, ref, path, and id,
 status or restore when it has them), dropping the ranking legs, the text hash and per-copy provenance; both are

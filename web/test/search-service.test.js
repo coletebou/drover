@@ -234,6 +234,11 @@ describe('search ops (not the daemon)', () => {
     service._deps.fetch = async () => ({ ok: false, status: 400, json: async () => ({ ok: false, error: 'query must be a non-empty string' }) });
     await assert.rejects(service.ops['search.semantic']({ query: ' ' }), /non-empty/);
     await assert.rejects(service.ops['search.reindex']({}), /non-empty/, 'reindex has no fallback');
+    service._deps.fetch = async (url, init) => { calls.push({ url: String(url), init }); return { ok: true, status: 200, json: async () => ({ ok: true, result: { host: 'h', model: MODEL_ID, dims: 256, vectors: [[0.5, 0.5]] } }) }; };
+    const emb = await service.ops['search.embed']({ texts: ['hello'], kind: 'query' });
+    assert.equal(emb.dims, 256);
+    assert.equal(calls.at(-1).url, 'http://127.0.0.1:7337/api/op/search.embed');
+    assert.deepEqual(JSON.parse(calls.at(-1).init.body), { texts: ['hello'], kind: 'query' });
   });
   test('a daemon URL that is not local is refused (falls back), and DROVER_SEARCH=off disables the ops', async () => {
     await writeFile(path.join(STATE, 'daemon.json'), JSON.stringify({ url: 'http://example.com:7337/' }));
@@ -253,6 +258,8 @@ describe('op and MCP surface', () => {
     assert.equal(isMutating('search.reindex'), true);
     assert.equal(isMutating('search.semantic'), false);
     assert.equal(isMutating('search.grep'), false); assert.equal(isMutating('search.grepFleet'), false);
+    assert.equal(isMutating('search.embed'), false);
+    assert.deepEqual(META['search.embed'].s.required, ['texts']);
     assert.deepEqual(META['search.grep'].s.required, ['pattern']);
     // openclaw: OpenClaw windows from allowlisted state dirs (core/search/openclaw-source.js). brain: a plugin's remote
     // source, asked by the front at query time and never indexed (core/search/remote.js).
@@ -272,5 +279,14 @@ describe('Search view helpers', () => {
     // A preserved ref is restored, with the command the hit carries.
     assert.equal(resumeCommand({ kind: 'preserved', ref: 'wip/x-laptop-20261019', restore: `drover op preserve.restore '{"ref":"wip/x-laptop-20261019"}'` }), `drover op preserve.restore '{"ref":"wip/x-laptop-20261019"}'`);
     assert.equal(resumeCommand({ kind: 'preserved', ref: 'wip/x' }), null);
+  });
+});
+
+describe('search.embed daemon validation', () => {
+  test('rejects invalid texts and kind when running inside the daemon', async () => {
+    service.markDaemon();
+    await assert.rejects(service.ops['search.embed']({ texts: [] }), /non-empty array/);
+    await assert.rejects(service.ops['search.embed']({ texts: Array(65).fill('a') }), /at most 64/);
+    await assert.rejects(service.ops['search.embed']({ texts: ['a'], kind: 'bogus' }), /kind must be/);
   });
 });
