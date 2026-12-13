@@ -105,6 +105,12 @@ Drover was called apx-web (CLI `apxw`) until 2026-10-15. The compatibility shim 
   `DROVER_CODEX_LIST_MAX_STALE_MS` (default 600000) change those windows.
   Messages to a TUI thread go through `codex queue --thread`. Headless threads
   still run on the shared server the daemon holds.
+  A session lookup by id (`sessionById`: `sessions.get`, `lastReply`, `transcript`)
+  asks Codex's thread list last of the live backends, after Claude, the OpenClaw
+  manager, Hermes and Antigravity, and gives it `DROVER_CODEX_LOOKUP_MS` (default
+  5000) before treating it as empty; after a miss or a timeout it is skipped for
+  15 seconds, so a hung `thread/list` costs an unknown id one short wait and an
+  Antigravity or Hermes session none.
 - OpenClaw manager (`core/openclaw.js`): on the host whose `~/.openclaw-manager/`
   holds an `openclaw.json`, one session `manager` (engine `openclaw`) is listed;
   `sessions.message` POSTs to the gateway's loopback `/v1/chat/completions` (streaming) with

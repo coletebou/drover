@@ -191,16 +191,33 @@ async function headlessHermesSession(h) {
   return h?.engine === hermes.ENGINE && h.sessionId && hermes.configured() ? hermes.findSession(h.sessionId).catch(() => null) : null;
 }
 
+// Codex's thread list is the one lookup that can hang: on a busy host `thread/list` of 200 runs past its own 30 s limit,
+// and a session that is not Codex's (an Antigravity one, or none at all) used to pay all of it before the other
+// backends were asked. So it goes after the cheap local ones, with a short limit of its own, and after a failure it is
+// skipped for a moment: the same request often looks an id up twice (sessions.lastReply, then the transcript
+// fallback), and the second look must not wait again. The list itself keeps loading behind the timeout and fills its
+// cache, so the next lookup in a long-lived process is usually instant.
+const codexLookupMs = () => { const n = Number(process.env.DROVER_CODEX_LOOKUP_MS); return Number.isFinite(n) && n > 0 ? n : 5_000; };
+const CODEX_LOOKUP_COOLDOWN_MS = 15_000;
+let codexLookupSkipUntil = 0;
+async function codexThreadsForLookup() {
+  if (Date.now() < codexLookupSkipUntil) return [];
+  const list = readCodexThreads({ limit: 200 });
+  list.catch(() => {}); // when the timeout wins, a late failure is nobody's to handle
+  let timer;
+  const slow = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('codex thread list is slow')), codexLookupMs()); });
+  try { return await Promise.race([list, slow]); }
+  catch { codexLookupSkipUntil = Date.now() + CODEX_LOOKUP_COOLDOWN_MS; return []; }
+  finally { clearTimeout(timer); }
+}
+export function _resetCodexLookup() { codexLookupSkipUntil = 0; }
+
 async function sessionById(id) {
   // Grok bots (grok:<name>, grok:*) on the host that keeps them; checked first, the name cannot be anything else's.
   if (grok.isGrokTarget(id) && grok.configured()) return grok.findSession(id);
   const s = await claude.findSession(id);
   if (s) return { engine: 'claude', ...s };
-  const threads = await readCodexThreads({ limit: 200 }).catch(() => []);
-  const t = threads.find((x) => x.threadId === id || x.threadId?.startsWith(id));
-  if (t) return { engine: 'codex', ...t };
-  const h = await readHeadless(id);
-  if (h) return { engine: h.engine, headless: true, ...h };
+  // Backends that read local state, cheap whatever the host is doing, before the one that can hang (below).
   // The OpenClaw manager ("manager", "openclaw"), on a host that has its state dir.
   const manager = await openclaw.findSession(id);
   if (manager) return manager;
@@ -208,6 +225,11 @@ async function sessionById(id) {
   if (hermes.configured()) { const h = await hermes.findSession(id).catch(() => null); if (h) return h; }
   // An Antigravity CLI conversation (by id, or its exact title), on a host that keeps agy's state.
   if (antigravity.configured()) { const a = await antigravity.findSession(id).catch(() => null); if (a) return a; }
+  const threads = await codexThreadsForLookup();
+  const t = threads.find((x) => x.threadId === id || x.threadId?.startsWith(id));
+  if (t) return { engine: 'codex', ...t };
+  const h = await readHeadless(id);
+  if (h) return { engine: h.engine, headless: true, ...h };
   // Not live: maybe a transcript or rollout on disk.
   const recent = await claude.recentTranscripts({ days: 365, limit: 5000 });
   const r = recent.find((x) => x.sessionId === id);
