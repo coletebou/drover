@@ -1191,6 +1191,13 @@ search asks for both (240 characters, compact) unless told otherwise. UI: the Se
 `DROVER_SEARCH_DAYS=N` limits it; `DROVER_SEARCH_KINDS=claude,subagent` indexes only those kinds (an archive
 host); `DROVER_SEARCH_DOCS` replaces the document patterns (`|`-separated, `off` for none).
 
+The local embedder is one loopback `llama-server` started with `--parallel 2` (`core/search/embed.js`). A
+backfill request on Linux sends a single input, so the second slot stays free for `search.semantic` or
+`search.embed` while that request is already in flight. macOS batches 16. `DROVER_EMBED_BATCH` replaces either
+default and is capped at 64. Indexer calls are background: they wait until every interactive embed in this
+process has returned, and they do not cancel a request `llama-server` has already accepted. On a CPU host, a
+batch above 1 occupies both slots for the length of that backfill request.
+
 A hub can index other machines' transcripts too. `DROVER_SEARCH_ARCHIVE` names directories (`|`-separated, `~`
 expanded) laid out as `<dir>/<host>/claude-projects/` (a copy of that machine's `~/.claude/projects`) and
 `<dir>/<host>/codex-sessions/` (its `~/.codex/sessions`), the shape a nightly push from every machine leaves on one
