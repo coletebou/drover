@@ -19,7 +19,7 @@ import Testing
         let r = try client(FakeTransport()).streamRequest(topics: AppIdentifiers.streamTopics)
         #expect(r.url?.path == "/api/stream")
         let items = URLComponents(url: try #require(r.url), resolvingAgainstBaseURL: false)?.queryItems ?? []
-        #expect(items == [URLQueryItem(name: "topics", value: "summary,alerts,manager,turn")])
+        #expect(items == [URLQueryItem(name: "topics", value: "summary,alerts,manager,turn,focus")])
         #expect(r.url?.absoluteString.contains(secret) == false)
         #expect(r.value(forHTTPHeaderField: "Authorization") == "Bearer " + secret)
     }
@@ -103,7 +103,7 @@ import Testing
         let t = FakeTransport(data: { r in
             r.url?.path == "/api/op/native.summary" ? (500, Data()) : (200, okBody(#"{"cursor":"c","items":[]}"#))
         }, lines: { r, n in
-            #expect(r.url?.query == "topics=summary,alerts,manager,turn")
+            #expect(r.url?.query == "topics=summary,alerts,manager,turn,focus")
             return n == 1 ? (200, lines) : (401, [])
         })
         let s = MenuBarStore(preferences: { .default }, tokens: StaticTokens([.main: secret]), transport: t)

@@ -1,0 +1,15 @@
+event: hello
+data: {"host":"demo-mac","topics":["manager","focus"]}
+
+event: manager
+data: {"type":"sweep","phase":"requested","sweepId":"sw-0000000000a1","host":"demo-box","at":"2026-12-16T06:32:00.000Z"}
+
+event: manager
+data: {"type":"sweep","phase":"accepted","sweepId":"sw-0000000000a1","host":"demo-box","at":"2026-12-16T06:32:01.000Z"}
+
+event: manager
+data: {"phase":"delta","host":"demo-box","thread":"main","turnId":"t-demo-1","inReplyTo":"e-demo-1","delta":"Two agents wait","text":"Two agents wait"}
+
+event: focus
+data: {"id":"00000000-demo-4000-8000-000000000001","host":"local","name":"demo-build","source":"web","at":"2026-12-16T06:31:00.000Z"}
+

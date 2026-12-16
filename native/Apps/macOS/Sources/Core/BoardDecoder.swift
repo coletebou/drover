@@ -1,3 +1,4 @@
+import DroverKit
 import Foundation
 
 /// `native.board` result (and the SSE `board` event, which carries the same object) -> BoardSnapshot. Pure.
@@ -9,16 +10,43 @@ enum BoardDecoder {
         let hosts = r["hosts"]?.array.compactMap(host) ?? []
         let sessions = r["strips"]?.array.compactMap(strip) ?? []
         let m = r["manager"]
-        let manager = ManagerInfo(up: m?["up"]?.bool ?? false, host: m?["host"]?.text, lastNoteAt: m?["lastNoteAt"]?.date)
+        let manager = managerInfo(m)
         return BoardSnapshot(generatedAt: r["generatedAt"]?.date ?? now, hosts: hosts, sessions: sessions,
-                             usedNativeSummary: true, manager: manager, source: .board)
+                             usedNativeSummary: true, manager: manager, source: .board, attention: attention(r["attention"]))
+    }
+
+    /// `manager {up, host?, lastNoteAt?, reachable?, lastSeenAt?}`. `reachable` and `lastSeenAt` are newer: absent reads as
+    /// today (reachable unknown).
+    static func managerInfo(_ m: JSONValue?) -> ManagerInfo {
+        ManagerInfo(up: m?["up"]?.bool ?? false, host: m?["host"]?.text, lastNoteAt: m?["lastNoteAt"]?.date,
+                    reachable: flagOrNil(m?["reachable"]), lastSeenAt: m?["lastSeenAt"]?.date)
+    }
+
+    /// `attention {count, waiting, stalled, oldestSince, items[]}`: decoded by DroverKit's lenient model so every client
+    /// reads it the same way. Anything malformed reads as absent (the waiting lane is then the number).
+    static func attention(_ v: JSONValue?) -> Attention? {
+        guard let v, v.object != nil, let data = try? JSONEncoder().encode(v) else { return nil }
+        return try? JSONDecoder().decode(Attention.self, from: data)
+    }
+
+    /// `identity {title, folder, host, window}` on strips and items; an empty or malformed one reads as absent.
+    static func identity(_ v: JSONValue?) -> SessionIdentity? {
+        guard let v, v.object != nil, let data = try? JSONEncoder().encode(v),
+              let id = try? JSONDecoder().decode(SessionIdentity.self, from: data), !id.isEmpty else { return nil }
+        return id
+    }
+
+    /// A JSON boolean, or nil for anything else (absent, null, a string).
+    static func flagOrNil(_ v: JSONValue?) -> Bool? {
+        if case .bool(let b)? = v { return b }
+        return nil
     }
 
     static func host(_ h: JSONValue) -> HostItem? {
         guard let name = (h["name"] ?? h["host"])?.text else { return nil }
         return HostItem(name: name, up: h["up"]?.bool ?? true, waiting: h["waiting"]?.int ?? 0,
                         working: h["working"]?.int ?? 0, idle: h["idle"]?.int ?? 0, error: h["error"]?.text,
-                        stale: h["stale"].map { $0.isPresent && $0.bool != false } ?? false)
+                        stale: h["stale"].map { $0.isPresent && $0.bool != false } ?? false, asOf: h["asOf"]?.date)
     }
 
     static func strip(_ s: JSONValue) -> SessionItem? {
@@ -76,7 +104,9 @@ enum BoardDecoder {
             reported: flag(s["reported"]),
             statusStale: flag(s["statusStale"]),
             statusReconciled: statusReconciled(s["statusReconciled"]),
-            unread: max(0, s["unread"]?.int ?? 0))
+            unread: max(0, s["unread"]?.int ?? 0),
+            stale: flag(s["stale"]),
+            identity: identity(s["identity"]))
     }
 
     /// A JSON boolean that is true. Anything else (absent, null, a string) reads as false, so an older daemon's strip is

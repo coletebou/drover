@@ -93,6 +93,23 @@ event: manager
 data: {"phase":"delta","text":"Two sessions wait","turnId":"t-demo-01","inReplyTo":"u-demo-01"}
 
 """#,
+        "events.manager.sweep.sse.txt": #"""
+event: hello
+data: {"host":"demo-mac","topics":["manager","focus"]}
+
+event: manager
+data: {"type":"sweep","phase":"requested","sweepId":"sw-0000000000a1","host":"demo-box","at":"2026-12-16T06:32:00.000Z"}
+
+event: manager
+data: {"type":"sweep","phase":"accepted","sweepId":"sw-0000000000a1","host":"demo-box","at":"2026-12-16T06:32:01.000Z"}
+
+event: manager
+data: {"phase":"delta","host":"demo-box","thread":"main","turnId":"t-demo-1","inReplyTo":"e-demo-1","delta":"Two agents wait","text":"Two agents wait"}
+
+event: focus
+data: {"id":"00000000-demo-4000-8000-000000000001","host":"local","name":"demo-build","source":"web","at":"2026-12-16T06:31:00.000Z"}
+
+"""#,
         "events.sse.txt": #"""
 event: hello
 data: {"host":"local","ts":1791757200000}
@@ -136,6 +153,30 @@ data: "line"}
   "ms": 6,
   "cache": null,
   "result": { "fid": "f-demo-0002", "state": "in-progress", "title": "needs-owner: pick the demo cache key", "repo": "demo-repo", "notes": "A or B; both pass the demo suite.\nPicked A on the phone.", "links": ["#12", "feat/demo-cache", "#13"], "created": "2026-12-05T10:00:00.000Z", "updated": "2026-12-06T10:01:00.000Z", "event": "ev-demo-0120" }
+}
+"""#,
+        "focus.get.empty.json": #"""
+{ "ok": true, "ms": 1, "cache": null, "result": { "focus": null } }
+"""#,
+        "focus.get.json": #"""
+{
+  "ok": true,
+  "ms": 1,
+  "cache": null,
+  "result": {
+    "focus": { "id": "00000000-demo-4000-8000-000000000001", "host": "local", "name": "demo-build", "source": "web", "at": "2026-12-16T06:31:00.000Z" }
+  }
+}
+"""#,
+        "focus.set.json": #"""
+{
+  "ok": true,
+  "ms": 1,
+  "cache": null,
+  "result": {
+    "ok": true,
+    "focus": { "id": "00000000-demo-4000-8000-000000000001", "host": "local", "name": "demo-build", "source": "web", "at": "2026-12-16T06:31:00.000Z" }
+  }
 }
 """#,
         "host.list.json": #"""
@@ -280,6 +321,41 @@ data: "line"}
   }
 }
 """#,
+        "native.board.stale.json": #"""
+{
+  "ok": true,
+  "ms": 11,
+  "cache": null,
+  "result": {
+    "generatedAt": "2026-12-16T06:30:00.000Z",
+    "hosts": [
+      { "name": "local", "up": true, "waiting": 1, "working": 1, "idle": 0, "stale": false, "asOf": "2026-12-16T06:30:00.000Z" },
+      { "name": "demo-box", "up": false, "waiting": 0, "working": 1, "idle": 1, "stale": true, "asOf": "2026-12-16T06:23:10.000Z", "error": "demo-box: sessions.list timed out" }
+    ],
+    "strips": [
+      { "key": "local|00000000-demo-4000-8000-000000000001", "id": "00000000-demo-4000-8000-000000000001", "name": "demo-build", "host": "local", "engine": "claude", "lane": "wait", "status": "waiting", "kind": "session", "headline": "Do you want to proceed?", "since": "2026-12-16T06:10:00.000Z", "screen": "dialog", "tmux": "demo:@1",
+        "answer": "keys", "dialog": { "question": "Do you want to proceed?", "options": [{ "n": 1, "label": "Yes", "selected": true }, { "n": 2, "label": "No" }] }, "hash": "h-demo-claude-02", "keys": ["1", "2"],
+        "identity": { "title": "demo-build", "folder": "demo", "host": "local", "window": "demo:1" } },
+      { "key": "local|00000000-demo-4000-8000-000000000032", "id": "00000000-demo-4000-8000-000000000032", "name": "demo-docs", "host": "local", "engine": "claude", "lane": "work", "status": "busy", "kind": "session", "headline": "Running the demo suite", "tmux": "demo:@2",
+        "identity": { "title": "Fix the demo parser", "folder": "demo", "host": "local", "window": "demo:2" } },
+      { "key": "demo-box|00000000-demo-4000-8000-000000000004", "id": "00000000-demo-4000-8000-000000000004", "name": "demo-docs", "host": "demo-box", "engine": "claude", "lane": "work", "status": "busy", "kind": "session", "headline": "Writing the README section", "stale": true,
+        "identity": { "title": "demo-docs", "folder": "docs", "host": "demo-box" } },
+      { "key": "demo-box|manager", "id": "manager", "name": "manager", "host": "demo-box", "engine": "openclaw", "lane": "idle", "status": "idle", "kind": "session", "headline": "", "stale": true }
+    ],
+    "totals": { "waiting": 1, "working": 2, "idle": 1, "hosts": 2 },
+    "manager": { "up": true, "host": "demo-box", "status": "idle", "lastNoteAt": "2026-12-16T06:00:00.000Z", "reachable": false, "lastSeenAt": "2026-12-16T06:23:10.000Z" },
+    "attention": {
+      "count": 2, "waiting": 1, "stalled": 1, "oldestSince": "2026-12-16T05:40:00.000Z",
+      "items": [
+        { "id": "00000000-demo-4000-8000-000000000001", "name": "demo-build", "host": "local", "engine": "claude", "kind": "decision", "since": "2026-12-16T06:10:00.000Z", "headline": "Do you want to proceed?",
+          "identity": { "title": "demo-build", "folder": "demo", "host": "local", "window": "demo:1" } },
+        { "id": "00000000-demo-4000-8000-000000000008", "name": "demo-lint", "host": "demo-box", "engine": "codex", "kind": "unfinished", "since": "2026-12-16T05:40:00.000Z", "headline": "Stopped with the lint fixes half applied" }
+      ]
+    },
+    "owner": "owner"
+  }
+}
+"""#,
         "native.notifications.approval.json": #"""
 {
   "ok": true,
@@ -348,6 +424,43 @@ data: "line"}
     "working": [],
     "totals": { "waiting": 2, "working": 0, "idle": 0, "hosts": 1 },
     "manager": { "up": false, "lastNoteAt": null },
+    "owner": "owner"
+  }
+}
+"""#,
+        "native.summary.attention.json": #"""
+{
+  "ok": true,
+  "ms": 6,
+  "cache": null,
+  "result": {
+    "generatedAt": "2026-12-16T06:30:00.000Z",
+    "hosts": [
+      { "name": "local", "up": true, "waiting": 2, "working": 1, "idle": 2, "stale": false, "asOf": "2026-12-16T06:30:00.000Z" },
+      { "name": "demo-box", "up": false, "waiting": 0, "working": 1, "idle": 3, "stale": true, "asOf": "2026-12-16T06:23:10.000Z", "error": "demo-box: sessions.list timed out" }
+    ],
+    "waiting": [
+      { "id": "00000000-demo-4000-8000-000000000001", "name": "demo-build", "host": "local", "engine": "claude", "since": "2026-12-16T06:10:00.000Z", "kind": "decision", "headline": "Do you want to proceed?",
+        "identity": { "title": "demo-build", "folder": "demo", "host": "local" } },
+      { "id": "00000000-demo-4000-8000-000000000002", "name": "demo-review", "host": "local", "engine": "claude", "since": "2026-12-16T06:20:00.000Z", "kind": "question", "headline": "Push the branch now, or wait for the second review?",
+        "identity": { "title": "demo-review", "folder": "webapp", "host": "local" } }
+    ],
+    "working": [
+      { "id": "00000000-demo-4000-8000-000000000004", "name": "demo-docs", "host": "demo-box", "engine": "claude", "headline": "Writing the README section",
+        "identity": { "title": "demo-docs", "folder": "docs", "host": "demo-box" } }
+    ],
+    "totals": { "waiting": 2, "working": 2, "idle": 5, "hosts": 2 },
+    "manager": { "up": true, "lastNoteAt": "2026-12-16T06:00:00.000Z", "host": "demo-box", "reachable": false, "lastSeenAt": "2026-12-16T06:23:10.000Z" },
+    "attention": {
+      "count": 4, "waiting": 2, "stalled": 2, "oldestSince": "2026-12-16T05:40:00.000Z",
+      "items": [
+        { "id": "00000000-demo-4000-8000-000000000001", "name": "demo-build", "host": "local", "engine": "claude", "kind": "decision", "since": "2026-12-16T06:10:00.000Z", "headline": "Do you want to proceed?" },
+        { "id": "00000000-demo-4000-8000-000000000002", "name": "demo-review", "host": "local", "engine": "claude", "kind": "question", "since": "2026-12-16T06:20:00.000Z", "headline": "Push the branch now, or wait for the second review?" },
+        { "id": "00000000-demo-4000-8000-000000000008", "name": "demo-lint", "host": "demo-box", "engine": "codex", "kind": "unfinished", "since": "2026-12-16T05:40:00.000Z", "headline": "Stopped with the lint fixes half applied",
+          "identity": { "title": "demo-lint", "folder": "webapp", "host": "demo-box" } },
+        { "id": "00000000-demo-4000-8000-000000000009", "name": "demo-notes", "host": "local", "engine": "claude", "kind": "unsent-input", "since": "2026-12-16T05:55:00.000Z", "headline": "A reply is typed and was never sent" }
+      ]
+    },
     "owner": "owner"
   }
 }
@@ -426,6 +539,14 @@ data: "line"}
   }
 }
 """#,
+        "openclaw.sweep.json": #"""
+{
+  "ok": true,
+  "ms": 40,
+  "cache": null,
+  "result": { "ok": true, "queued": "sweep now", "sweepId": "sw-0000000000a1", "requestedAt": "2026-12-16T06:32:00.000Z", "host": "demo-box" }
+}
+"""#,
         "prompts.list.json": #"""
 {
   "ok": true,
@@ -450,6 +571,33 @@ data: "line"}
       "searched": ["demo-mac", "demo-box"],
       "notCovered": [{ "host": "demo-spare", "reason": "down at the last probe" }],
       "partial": [{ "host": "demo-spare", "reason": "from the personal sink clone (as of its last pull)" }]
+    }
+  }
+}
+"""#,
+        "prompts.list.partial.json": #"""
+{
+  "ok": true,
+  "ms": 20012,
+  "cache": { "stale": true, "ageMs": 4200 },
+  "result": {
+    "ms": 20010,
+    "partial": true,
+    "prompts": [
+      { "v": 1, "id": "p_5e6f708192a3b4c5", "ts": "2026-12-16T06:12:00.000Z", "host": "demo-mac", "engine": "claude", "session": "00000000-demo-4000-8000-000000000001", "cwd": "~/code/demo", "project": "demo", "label": "work", "via": "typed", "text": "Run the demo suite again.", "route": "local", "mine": true,
+        "sessionTitle": "Fix the demo parser", "identity": { "title": "Fix the demo parser", "folder": "demo", "host": "demo-mac", "window": "demo:1" } },
+      { "v": 1, "id": "p_6f708192a3b4c5d6", "ts": "2026-12-16T05:50:00.000Z", "host": "demo-mac", "engine": "codex", "session": "019a0000-demo-7000-8000-000000000002", "cwd": "~/code/webapp", "project": "webapp", "label": "work", "via": "queued", "text": "Check the login form labels.", "route": "local", "mine": true }
+    ],
+    "more": false,
+    "perHost": [
+      { "host": "demo-mac", "ok": true, "count": 2, "ms": 14, "more": false },
+      { "host": "demo-box", "ok": false, "error": "demo-box: prompts.local timed out after 8000 ms" },
+      { "host": "demo-lab", "ok": false, "error": "demo-lab: unreachable" }
+    ],
+    "coverage": {
+      "searched": ["demo-mac"],
+      "notCovered": [{ "host": "demo-box", "reason": "timed out" }, { "host": "demo-lab", "reason": "unreachable" }],
+      "partial": []
     }
   }
 }

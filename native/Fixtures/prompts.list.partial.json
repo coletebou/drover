@@ -1,0 +1,25 @@
+{
+  "ok": true,
+  "ms": 20012,
+  "cache": { "stale": true, "ageMs": 4200 },
+  "result": {
+    "ms": 20010,
+    "partial": true,
+    "prompts": [
+      { "v": 1, "id": "p_5e6f708192a3b4c5", "ts": "2026-12-16T06:12:00.000Z", "host": "demo-mac", "engine": "claude", "session": "00000000-demo-4000-8000-000000000001", "cwd": "~/code/demo", "project": "demo", "label": "work", "via": "typed", "text": "Run the demo suite again.", "route": "local", "mine": true,
+        "sessionTitle": "Fix the demo parser", "identity": { "title": "Fix the demo parser", "folder": "demo", "host": "demo-mac", "window": "demo:1" } },
+      { "v": 1, "id": "p_6f708192a3b4c5d6", "ts": "2026-12-16T05:50:00.000Z", "host": "demo-mac", "engine": "codex", "session": "019a0000-demo-7000-8000-000000000002", "cwd": "~/code/webapp", "project": "webapp", "label": "work", "via": "queued", "text": "Check the login form labels.", "route": "local", "mine": true }
+    ],
+    "more": false,
+    "perHost": [
+      { "host": "demo-mac", "ok": true, "count": 2, "ms": 14, "more": false },
+      { "host": "demo-box", "ok": false, "error": "demo-box: prompts.local timed out after 8000 ms" },
+      { "host": "demo-lab", "ok": false, "error": "demo-lab: unreachable" }
+    ],
+    "coverage": {
+      "searched": ["demo-mac"],
+      "notCovered": [{ "host": "demo-box", "reason": "timed out" }, { "host": "demo-lab", "reason": "unreachable" }],
+      "partial": []
+    }
+  }
+}

@@ -1,15 +1,13 @@
+import DroverKit
 import Foundation
 
 /// Pure helpers for the board slice, kept static so the harness can test them.
 enum BoardFormat {
-    /// Short relative time like "2 min. ago". Static (no ticking) so rows do not jitter. "now" under 10 s.
+    /// Short relative time like "2 min ago". Static (no ticking) so rows do not jitter. "now" under 10 s. One rule for
+    /// every client (DroverKit `RelativeTime`), not the system formatter's locale-dependent words.
     static func relative(_ date: Date?, now: Date = Date()) -> String {
         guard let date else { return "" }
-        if abs(now.timeIntervalSince(date)) < 10 { return "now" }
-        let f = RelativeDateTimeFormatter()
-        f.locale = Locale(identifier: "en_US")
-        f.unitsStyle = .abbreviated
-        return f.localizedString(for: date, relativeTo: now)
+        return RelativeTime.ago(date, now: now)
     }
 
     /// `drover://session/<id>?host=<host>`; host omitted when empty or "local".
@@ -28,9 +26,9 @@ enum BoardFormat {
         return c.url ?? URL(fileURLWithPath: "/")
     }
 
-    /// "2 waiting · 1 working", "idle" when all zero, "offline · <error>" when down, "· last known" when the daemon
-    /// could not reach the host and shows what it saw last.
-    static func hostCaption(_ h: HostItem) -> String {
+    /// "2 waiting · 1 working", "idle" when all zero, "offline · <error>" when down, "· last known 3 min ago" when the daemon
+    /// could not reach the host and shows what it saw last (the age when it says when).
+    static func hostCaption(_ h: HostItem, now: Date = Date()) -> String {
         if !h.up {
             if let e = h.error, !e.isEmpty { return "offline · \(e)" }
             return "offline"
@@ -39,7 +37,7 @@ enum BoardFormat {
         if h.waiting > 0 { parts.append("\(h.waiting) waiting") }
         if h.working > 0 { parts.append("\(h.working) working") }
         if parts.isEmpty { parts.append("idle") }
-        if h.stale { parts.append("last known") }
+        if h.stale { parts.append(HostFreshness.age(stale: true, asOf: h.asOf, now: now).map { "last known \($0)" } ?? "last known") }
         return parts.joined(separator: " · ")
     }
 
@@ -106,6 +104,20 @@ enum BoardFormat {
         var t = "\(s.host) · \(engineLabel(s.engine))"
         if let target = s.tmuxTarget, !target.isEmpty { t += " · \(target)" }
         return t
+    }
+
+    /// A row's second line, by the one rule every surface shares: `folder · host` (and the window), then the engine. The
+    /// first line is `session.label.primary` (the title the session has, else its name).
+    static func rowSubtitle(_ s: SessionItem) -> String {
+        let l = s.label.secondary
+        return l.isEmpty ? engineLabel(s.engine) : "\(l) · \(engineLabel(s.engine))"
+    }
+
+    /// "last known 3 min ago" for a row of a host that did not answer; nil for a fresh one.
+    static func staleNote(_ s: SessionItem, hosts: [HostItem], now: Date = Date()) -> String? {
+        guard s.stale || hosts.first(where: { $0.name == s.host })?.stale == true else { return nil }
+        let asOf = hosts.first(where: { $0.name == s.host })?.asOf
+        return asOf.map { "last known \(RelativeTime.ago($0, now: now))" } ?? "last known"
     }
 
     /// Second line of a row: a bot's approval question (whole: the headline may be cut), else the headline, else a

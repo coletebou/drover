@@ -84,16 +84,21 @@ public struct PromptRecord: Sendable, Hashable, Codable, Identifiable {
     public var marked: Bool?
     /// Who set the mark, when `marked`.
     public var actor: String?
+    /// The session's current title, when the daemon can resolve it (newer daemons). Prefer it to `label` on a row.
+    public var sessionTitle: String?
+    /// Title, folder, host and window of the session (newer daemons).
+    public var identity: SessionIdentity?
 
     public init(v: Int? = 1, id: String, ts: DroverTimestamp, host: String, engine: Engine, session: String? = nil, cwd: String? = nil,
                 project: String? = nil, label: String? = nil, via: PromptVia? = nil, text: String, from: String? = nil,
-                route: String? = nil, source: String? = nil, mine: Bool? = nil, marked: Bool? = nil, actor: String? = nil) {
+                route: String? = nil, source: String? = nil, mine: Bool? = nil, marked: Bool? = nil, actor: String? = nil,
+                sessionTitle: String? = nil, identity: SessionIdentity? = nil) {
         self.v = v; self.id = id; self.ts = ts; self.host = host; self.engine = engine; self.session = session; self.cwd = cwd
         self.project = project; self.label = label; self.via = via; self.text = text; self.from = from; self.route = route; self.source = source
-        self.mine = mine; self.marked = marked; self.actor = actor
+        self.mine = mine; self.marked = marked; self.actor = actor; self.sessionTitle = sessionTitle; self.identity = identity
     }
 
-    private enum CodingKeys: String, CodingKey { case v, id, ts, host, engine, session, cwd, project, label, via, text, from, route, source, mine, marked, actor }
+    private enum CodingKeys: String, CodingKey { case v, id, ts, host, engine, session, cwd, project, label, via, text, from, route, source, mine, marked, actor, sessionTitle, identity }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -115,6 +120,8 @@ public struct PromptRecord: Sendable, Hashable, Codable, Identifiable {
         mine = try? c.decodeIfPresent(Bool.self, forKey: .mine)
         marked = try? c.decodeIfPresent(Bool.self, forKey: .marked)
         actor = Self.string(c, .actor)
+        sessionTitle = Self.string(c, .sessionTitle)
+        identity = try? c.decodeIfPresent(SessionIdentity.self, forKey: .identity)
     }
 
     private static func string(_ c: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys) -> String? {
@@ -124,6 +131,9 @@ public struct PromptRecord: Sendable, Hashable, Codable, Identifiable {
 
     /// The `host` arg to open this prompt's session with: `route`, else the record's own host.
     public var opHost: String { route ?? (host.isEmpty ? "local" : host) }
+
+    /// The row's two lines (primary: `sessionTitle ?? label`, secondary: `folder · host`), as every surface shows them.
+    public var rowLabel: SessionLabel { SessionLabel.prompt(sessionTitle: sessionTitle, label: label, identity: identity, host: host, cwd: cwd) }
 
     /// The first non-blank line, cut to `max` characters (a one-line preview).
     public func firstLine(max: Int = 160) -> String {
@@ -145,12 +155,15 @@ public struct PromptsList: Sendable, Hashable, Codable {
     public var coverage: Coverage?
     /// Every match, when every host read every day file (first pages only).
     public var total: Int?
+    /// A host did not answer in time (`perHost` says which): the rows are what the others sent. Absent on an older
+    /// daemon, which waited for every host.
+    public var partial: Bool?
 
-    public init(ms: Double? = nil, prompts: [PromptRecord], more: Bool = false, perHost: [HostResult] = [], coverage: Coverage? = nil, total: Int? = nil) {
-        self.ms = ms; self.prompts = prompts; self.more = more; self.perHost = perHost; self.coverage = coverage; self.total = total
+    public init(ms: Double? = nil, prompts: [PromptRecord], more: Bool = false, perHost: [HostResult] = [], coverage: Coverage? = nil, total: Int? = nil, partial: Bool? = nil) {
+        self.ms = ms; self.prompts = prompts; self.more = more; self.perHost = perHost; self.coverage = coverage; self.total = total; self.partial = partial
     }
 
-    private enum CodingKeys: String, CodingKey { case ms, prompts, more, perHost, coverage, total }
+    private enum CodingKeys: String, CodingKey { case ms, prompts, more, perHost, coverage, total, partial }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -160,6 +173,7 @@ public struct PromptsList: Sendable, Hashable, Codable {
         perHost = ((try? c.decodeIfPresent([Lossy<HostResult>].self, forKey: .perHost)) ?? []).compactMap(\.value)
         coverage = try? c.decodeIfPresent(Coverage.self, forKey: .coverage)
         total = (try? c.decodeIfPresent(Double.self, forKey: .total)).map { Int($0) }
+        partial = try? c.decodeIfPresent(Bool.self, forKey: .partial)
     }
 
     /// One host's answer: `ok: false` with `error` when it did not answer, `source: sink:<name>` when its records
@@ -201,6 +215,25 @@ public struct PromptsList: Sendable, Hashable, Codable {
 
     /// Hosts that did not answer (their prompts, if any, come from a sink clone).
     public var downHosts: [HostResult] { perHost.filter { !$0.ok && $0.source == nil } }
+
+    /// Names of every host that did not answer in time (a sink copy of its prompts does not make it answer), in order,
+    /// without repeats: "N hosts did not answer" names these.
+    public var unansweredHosts: [String] {
+        var seen = Set<String>(), out: [String] = []
+        for h in perHost where !h.ok && seen.insert(h.host).inserted { out.append(h.host) }
+        return out
+    }
+
+    /// The rows are not the whole fleet's: the daemon said so (`partial`), or a host did not answer.
+    public var isPartial: Bool { partial == true || !unansweredHosts.isEmpty }
+
+    /// "box-a did not answer", "2 hosts did not answer (box-a, box-b)"; nil when every host answered.
+    public var partialNote: String? {
+        let names = unansweredHosts
+        if names.count == 1 { return "\(names[0]) did not answer" }
+        if names.count > 1 { return "\(names.count) hosts did not answer (\(names.joined(separator: ", ")))" }
+        return partial == true ? "A host did not answer" : nil
+    }
 }
 
 /// `prompts.status` result: the spool on one machine.
@@ -308,14 +341,8 @@ public struct PromptsStatus: Sendable, Hashable, Codable {
         return (n < 0 ? "-" : "") + out
     }
 
-    /// "now", "4m", "3h", "2d".
-    public static func ago(_ date: Date, now: Date = Date()) -> String {
-        let s = max(0, Int(now.timeIntervalSince(date).rounded()))
-        if s < 45 { return "now" }
-        if s < 3600 { return "\(Int((Double(s) / 60).rounded()))m" }
-        if s < 86_400 { return "\(Int((Double(s) / 3600).rounded()))h" }
-        return "\(Int((Double(s) / 86_400).rounded()))d"
-    }
+    /// "now", "4m", "3h", "2d" (`RelativeTime.compact`).
+    public static func ago(_ date: Date, now: Date = Date()) -> String { RelativeTime.compact(date, now: now) }
 }
 
 /// `prompts.sync` result: the scan it ran, then each sink's push.

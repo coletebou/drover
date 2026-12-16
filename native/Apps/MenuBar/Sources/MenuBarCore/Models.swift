@@ -1,3 +1,4 @@
+import DroverKit
 import Foundation
 
 // Wire models for the Drover ops the menu bar uses. Shapes follow CONTRACT.md (`native.summary`,
@@ -49,7 +50,30 @@ struct SummaryHost: Codable, Sendable, Hashable, Identifiable {
     var waiting: Int
     var working: Int
     var idle: Int
+    /// The host did not answer the last read: its counts are the last known (CONTRACT "freshness"). nil: an older daemon.
+    var stale: Bool? = nil
+    /// ISO 8601 time its data was read; kept as a string like `since` (see `asOfDate`).
+    var asOf: String? = nil
+    var error: String? = nil
     var id: String { name }
+
+    var isStale: Bool { stale == true }
+    var asOfDate: Date? { asOf.flatMap(ISODate.parse) }
+}
+
+extension SummaryHost {
+    /// The core fields are strict; the freshness ones are optional and new, so a malformed one reads as absent.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        up = try c.decode(Bool.self, forKey: .up)
+        waiting = try c.decode(Int.self, forKey: .waiting)
+        working = try c.decode(Int.self, forKey: .working)
+        idle = try c.decode(Int.self, forKey: .idle)
+        stale = try? c.decodeIfPresent(Bool.self, forKey: .stale)
+        asOf = try? c.decodeIfPresent(String.self, forKey: .asOf)
+        error = try? c.decodeIfPresent(String.self, forKey: .error)
+    }
 }
 
 /// One option of an on-screen dialog: its number, its cleaned label, and whether it is the highlighted
@@ -165,7 +189,11 @@ struct WaitingItem: Codable, Sendable, Hashable, Identifiable {
     /// The dialog is one the session reports itself (a Hermes approval or question its gateway holds), not one drawn in
     /// its pane. Answered the same way: `sessions.answer` with `hash` as `expect`.
     var reported: Bool? = nil
+    /// Title, folder, host and window as the daemon names them; nil on an older daemon (CONTRACT "identity").
+    var identity: SessionIdentity? = nil
 
+    /// The two lines every surface shows for a session: its title (else its name), then `folder · host`.
+    var label: SessionLabel { SessionLabel.session(name: name, identity: identity, host: host) }
     var sinceDate: Date? { since.flatMap(ISODate.parse) }
     /// "Claude", "Hermes": the engine as a person reads it.
     var engineLabel: String { EngineLabel.human(engine) }
@@ -197,6 +225,7 @@ extension WaitingItem {
         approval = try? c.decodeIfPresent(ApprovalInfo.self, forKey: .approval)
         moreApprovals = try? c.decodeIfPresent(Int.self, forKey: .moreApprovals)
         reported = try? c.decodeIfPresent(Bool.self, forKey: .reported)
+        identity = try? c.decodeIfPresent(SessionIdentity.self, forKey: .identity)
     }
 }
 
@@ -206,8 +235,22 @@ struct WorkingItem: Codable, Sendable, Hashable, Identifiable {
     var host: String
     var engine: String
     var headline: String
+    var identity: SessionIdentity? = nil
 
     var engineLabel: String { EngineLabel.human(engine) }
+    var label: SessionLabel { SessionLabel.session(name: name, identity: identity, host: host) }
+}
+
+extension WorkingItem {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        host = try c.decode(String.self, forKey: .host)
+        engine = try c.decode(String.self, forKey: .engine)
+        headline = try c.decode(String.self, forKey: .headline)
+        identity = try? c.decodeIfPresent(SessionIdentity.self, forKey: .identity)
+    }
 }
 
 extension WorkingItem {
@@ -227,11 +270,30 @@ struct ManagerState: Codable, Sendable, Hashable {
     var lastNoteAt: String?
     /// The host the manager runs on, as an op `host` argument (`local` or nil: the daemon's own machine).
     var host: String? = nil
+    /// `false`: the manager's host did not answer the last read, so `up` and `host` are last known. nil: an older daemon.
+    var reachable: Bool? = nil
+    /// ISO 8601 time a live manager session was last seen on its host.
+    var lastSeenAt: String? = nil
+
+    var lastSeenDate: Date? { lastSeenAt.flatMap(ISODate.parse) }
+    /// Up, host unreachable (retrying) or down (DroverKit's rule, shared by every surface).
+    var presence: ManagerPresence { ManagerPresence(up: up, reachable: reachable) }
 
     /// The `host` argument for manager ops: nil for the daemon's own machine.
     var opHost: String? {
         guard let host, !host.isEmpty, host != "local" else { return nil }
         return host
+    }
+}
+
+extension ManagerState {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        up = try c.decode(Bool.self, forKey: .up)
+        lastNoteAt = try c.decodeIfPresent(String.self, forKey: .lastNoteAt)
+        host = try c.decodeIfPresent(String.self, forKey: .host)
+        reachable = try? c.decodeIfPresent(Bool.self, forKey: .reachable)
+        lastSeenAt = try? c.decodeIfPresent(String.self, forKey: .lastSeenAt)
     }
 }
 
@@ -245,10 +307,33 @@ struct Summary: Codable, Sendable, Hashable {
     var manager: ManagerState?
     /// The daemon's owner (`DROVER_OWNER`): their turns read "You" (`AppIdentifiers.isOwner`). Older daemons send none.
     var owner: String? = nil
+    /// What needs the owner: waiting plus stalled, the daemon's count and the stalled items. nil on an older daemon, then
+    /// the waiting lane is the number (`attentionCount`).
+    var attention: Attention? = nil
+
+    /// The number the badge shows: `attention.count` when the daemon sends it, else the waiting lane.
+    var attentionCount: Int { AttentionBadge.count(attention, fallbackWaiting: totals.waiting) }
 
     static let empty = Summary(
         generatedAt: "", hosts: [], waiting: [], working: [],
         totals: SummaryTotals(waiting: 0, working: 0, idle: 0, hosts: 0), manager: nil)
+}
+
+extension Summary {
+    private enum CodingKeys: String, CodingKey { case generatedAt, hosts, waiting, working, totals, manager, owner, attention }
+
+    /// The core fields are strict (a summary without them is not one); the newer optional ones read as absent when malformed.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        generatedAt = try c.decode(String.self, forKey: .generatedAt)
+        hosts = try c.decode([SummaryHost].self, forKey: .hosts)
+        waiting = try c.decode([WaitingItem].self, forKey: .waiting)
+        working = try c.decode([WorkingItem].self, forKey: .working)
+        totals = try c.decode(SummaryTotals.self, forKey: .totals)
+        manager = try c.decodeIfPresent(ManagerState.self, forKey: .manager)
+        owner = try? c.decodeIfPresent(String.self, forKey: .owner)
+        attention = try? c.decodeIfPresent(Attention.self, forKey: .attention)
+    }
 }
 
 struct NotificationItem: Codable, Sendable, Hashable, Identifiable {

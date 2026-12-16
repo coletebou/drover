@@ -16,6 +16,10 @@ targets:
       - path: Sources/MenuBarCore
       # AppIcon (script/app-icons.py writes it); shown on notifications and in Finder.
       - path: Assets.xcassets
+    dependencies:
+      # The shared freshness, reconnect, relative-time, attention and identity rules (root project.yml declares the package).
+      # tools/*.sh build it as a static module (tools/env.sh).
+      - package: DroverKit
     info:
       path: Generated/Info.plist
       properties:

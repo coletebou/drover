@@ -31,6 +31,9 @@ final class PromptsModel {
     private(set) var unsupported = false
     /// Hosts that did not answer (and have no sink copy): their prompts are missing from the list.
     private(set) var downHosts: [String] = []
+    /// "box-a did not answer" / "2 hosts did not answer (box-a, box-b)": the list is partial, and says whose rows are missing.
+    /// Rows from the hosts that did answer are already on screen (the daemon answers a partial list at once).
+    private(set) var partialNote: String?
     private(set) var loaded = false
     var selectedID: String?
 
@@ -89,6 +92,7 @@ final class PromptsModel {
                 self.records = page.prompts
                 self.more = page.more
                 self.downHosts = page.downHosts.map(\.host)
+                self.partialNote = page.partialNote
                 self.error = nil
                 self.unsupported = false
                 if let id = self.selectedID, !page.prompts.contains(where: { $0.id == id }) { self.selectedID = nil }
@@ -140,6 +144,7 @@ final class PromptsModel {
         guard let page = try? await service.prompts(q), gen == generation else { return }
         records = PromptsMerge.merge(page.prompts, records)
         downHosts = page.downHosts.map(\.host)
+        partialNote = page.partialNote
     }
 
     private func searchChanged() {
@@ -159,7 +164,8 @@ final class PromptsModel {
             records = []
             more = false
         } else {
-            error = e.localizedDescription
+            // The last good list stays on screen; the error says why it is not newer.
+            error = records.isEmpty ? e.localizedDescription : "\(e.localizedDescription) Showing the last list."
         }
     }
 
@@ -217,7 +223,7 @@ final class PromptsModel {
         debounceTask?.cancel(); debounceTask = nil
         liveTask?.cancel(); liveTask = nil
         records = []; more = false; loading = false; loadingMore = false
-        error = nil; unsupported = false; downHosts = []; loaded = false; selectedID = nil
+        error = nil; unsupported = false; downHosts = []; partialNote = nil; loaded = false; selectedID = nil
         status = nil; statusError = nil
     }
 

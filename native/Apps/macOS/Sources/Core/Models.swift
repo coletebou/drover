@@ -1,3 +1,4 @@
+import DroverKit
 import Foundation
 
 // App-level models. These are what views see. The adapter in LiveDroverService maps daemon JSON (and, once
@@ -196,10 +197,18 @@ struct SessionItem: Identifiable, Hashable, Sendable {
     var statusReconciled: StatusReconciled? = nil
     /// Replies from a Grok bot the owner has not read (`unread`).
     var unread = 0
+    /// The session's host did not answer now: this row is its last good read (`stale`), shown dimmed.
+    var stale = false
+    /// Title, folder, host and window as the daemon names them (`identity`); nil on an older daemon.
+    var identity: SessionIdentity? = nil
 
     /// Stable key across hosts (ids can collide between machines).
     var key: String { "\(host)|\(id)" }
     var isManager: Bool { engine == "openclaw" || id == "manager" }
+    /// The two lines every surface shows for this session: its title, then `folder · host` (one rule, DroverKit).
+    var label: SessionLabel {
+        SessionLabel.session(name: name, identity: identity, host: host, cwd: cwd, window: windowName, includeWindow: true)
+    }
     /// The id transcript, message and follow calls use (a window strip's session, else `id`).
     var transcriptId: String { sessionId ?? id }
     /// A dialog or held message is up and answers to keys (the answer card and the board buttons show). Never for an
@@ -226,6 +235,8 @@ struct HostItem: Identifiable, Hashable, Sendable {
     var idle: Int
     var error: String?
     var stale: Bool = false
+    /// When this host's data was read (`asOf`); nil on an older daemon.
+    var asOf: Date? = nil
     var id: String { name }
 }
 
@@ -235,8 +246,15 @@ struct ManagerInfo: Hashable, Sendable {
     /// The host that runs it, when the daemon says (nil: this one, or unknown).
     var host: String?
     var lastNoteAt: Date?
+    /// `false`: the manager's host did not answer the last read, so `up` and `host` are last known. nil on an older daemon.
+    var reachable: Bool? = nil
+    /// When a live manager session was last seen on its host.
+    var lastSeenAt: Date? = nil
 
     static let unknown = ManagerInfo(up: false, host: nil, lastNoteAt: nil)
+
+    /// Up, host unreachable (retrying) or down (DroverKit's rule, shared by every surface).
+    var presence: ManagerPresence { ManagerPresence(up: up, reachable: reachable) }
 }
 
 /// Where a board came from: the compact `native.board`, or the fleet.summary + native.summary fallback.
@@ -254,6 +272,9 @@ struct BoardSnapshot: Sendable, Equatable {
     var nativeSummaryJSON: Data? = nil
     var manager: ManagerInfo = .unknown
     var source: BoardSource = .fleet
+    /// The daemon's one "needs you" number, with the waiting/stalled split and the stalled items. nil on an older daemon:
+    /// then the waiting lane is the number (`attentionCount`).
+    var attention: Attention? = nil
 
     static let empty = BoardSnapshot(generatedAt: .distantPast, hosts: [], sessions: [], usedNativeSummary: false)
 
@@ -261,10 +282,16 @@ struct BoardSnapshot: Sendable, Equatable {
         sessions.filter { $0.lane == lane && (host == nil || $0.host == host) }
     }
 
+    /// What the Dock badge, a "waiting" header and the sidebar say: `attention.count` when the daemon sent it, else the
+    /// strips in the waiting lane (today's rule).
+    var attentionCount: Int {
+        AttentionBadge.count(attention, fallbackWaiting: sessions.filter { $0.lane == .waiting }.count)
+    }
+
     /// Same board apart from when it was generated: assigning it would only make views redraw.
     func sameContent(as other: BoardSnapshot) -> Bool {
         hosts == other.hosts && sessions == other.sessions && manager == other.manager && source == other.source
-            && usedNativeSummary == other.usedNativeSummary
+            && usedNativeSummary == other.usedNativeSummary && attention == other.attention
     }
 }
 
@@ -515,6 +542,10 @@ enum ServerEvent: Sendable {
     case board(BoardSnapshot)
     /// A manager reply streaming in.
     case manager(ManagerStreamEvent)
+    /// A sweep's progress (`manager` event of type `sweep`: requested, accepted, failed).
+    case sweep(SweepEvent)
+    /// The session the owner opened on some surface (`focus`).
+    case focus(Focus)
     /// The daemon's settings changed.
     case settings
     /// Board-ish data changed on a daemon without `board` events (`snapshot`, `fleet`, `probe`, `notify`, `summary`).
@@ -532,5 +563,11 @@ enum ConnectionState: Sendable, Equatable {
         case .reconnecting(let n): "Reconnecting (\(n))"
         case .failed(let m): "Offline: \(m)"
         }
+    }
+
+    /// The stream stopped because the daemon rejected or refused the token (retrying cannot help).
+    var isAuthFailure: Bool {
+        if case .failed(let m) = self { return SSEReconnect.isAuthMessage(m) }
+        return false
     }
 }

@@ -144,6 +144,15 @@ struct DroverClient: Sendable {
         _ = try await call("openclaw.sweep", args: args, token: .main, as: AnyResult.self)
     }
 
+    /// `focus.set {id, host, source: "menubar", name?}`: tell the other surfaces which session the owner opened here. The caller
+    /// ignores a failure (an older daemon has no such op).
+    func setFocus(id: String, host: String, name: String?) async throws {
+        var args: [String: JSONValue] = ["id": .string(id), "host": .string(host.isEmpty ? "local" : host),
+                                         "source": "menubar"]
+        if let name, !name.isEmpty { args["name"] = .string(name) }
+        _ = try await call("focus.set", args: args, token: .main, as: AnyResult.self)
+    }
+
     /// `sessions.answer {id, host, key, expect, actor}`: press one key on the dialog a session shows, only if
     /// the screen still hashes to `expect`. A refusal comes back as a result (`ok: false, refused: true`).
     func answer(id: String, host: String, key: String, expect: String?) async throws -> AnswerResult {

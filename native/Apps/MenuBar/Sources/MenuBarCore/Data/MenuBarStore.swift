@@ -1,3 +1,4 @@
+import DroverKit
 import Foundation
 import Observation
 
@@ -37,6 +38,18 @@ final class MenuBarStore {
     private(set) var mutedUntil: Date?
 
     var badge: BadgeState { BadgeState(summary: summary, connection: connection) }
+
+    /// Which session the owner opened on another surface (`focus`, CONTRACT "focus"): the popover is a companion, so it
+    /// highlights and scrolls to it. nil until one arrives; an event from this app itself never lands here.
+    private(set) var followedFocus: Focus?
+    /// Bumped by every focus from elsewhere, so the same session opened again scrolls again.
+    private(set) var focusTick = 0
+    /// The manager's own word on the last sweep ("Sweep requested", "Sweep accepted by the manager", "Sweep failed: ...").
+    private(set) var sweepNote: String?
+    /// The notifications loop is being refused (401 on every token it has): "token rejected: pair again". nil while it works.
+    private(set) var notificationsIssue: DroverError?
+    /// When the message still waiting for its reply was sent (the popover's elapsed timer).
+    private(set) var managerSentAt: Date?
 
     /// True when the main token is present, so replies and quick actions are allowed. Cached (read
     /// at init, `start()` and `reconfigure()`) so SwiftUI renders do not hit the Keychain.
@@ -100,10 +113,21 @@ final class MenuBarStore {
     @ObservationIgnored var approvalNoticeSeconds: Double = 10
     /// How long the daemon's warning about a message stays on show: it says what to do instead, so it outlasts a toast.
     @ObservationIgnored var messageWarningSeconds: Double = 30
-    /// How often a reply in flight is read from the transcript while no stream delivers it.
-    @ObservationIgnored var managerCatchUpInterval: Duration = .seconds(2)
+    /// How often a reply in flight is read from the transcript once the stream has gone quiet (`ManagerReplyPolicy`).
+    @ObservationIgnored var managerCatchUpInterval: Duration = .seconds(ManagerReplyPolicy.pollInterval)
+    /// How long a reply may go without a stream event before the transcript is read (`ManagerReplyPolicy.streamGrace`).
+    @ObservationIgnored var managerStreamGrace: TimeInterval = ManagerReplyPolicy.streamGrace
+    /// Sticky: the manager's host once a summary or the board named it. One read that leaves it out never clears it.
+    @ObservationIgnored private var hostMemory = ManagerHostMemory()
+    /// Wake, network and activation signals: coalescing and what to do (DroverKit).
+    @ObservationIgnored private var lifecycleGate = LifecycleGate()
+    @ObservationIgnored private var focusAnnounce: Task<Void, Never>?
+
 
     @ObservationIgnored private var tasks: [Task<Void, Never>] = []
+    /// The stream and the notifications loop are replaceable (a wake from sleep restarts them), so they live apart.
+    @ObservationIgnored private var streamTask: Task<Void, Never>?
+    @ObservationIgnored private var notificationsTask: Task<Void, Never>?
     @ObservationIgnored private var debounceTask: Task<Void, Never>?
     @ObservationIgnored private var catchUpTask: Task<Void, Never>?
     @ObservationIgnored private var hasBaseline = false
@@ -158,6 +182,11 @@ final class MenuBarStore {
             answersSupported = true
             managerHistoryLoaded = false
             boardManagerHost = nil
+            hostMemory.reset()
+            followedFocus = nil
+            sweepNote = nil
+            notificationsIssue = nil
+            managerSentAt = nil
             configuredBaseURL = base
         }
         guard base != nil, hasMain || tokens.token(.widget) != nil else {
@@ -166,8 +195,18 @@ final class MenuBarStore {
         }
         connection = .connecting
         tasks.append(Task { [weak self] in await self?.pollLoop() })
-        if hasMain { tasks.append(Task { [weak self] in await self?.streamLoop() }) }
-        tasks.append(Task { [weak self] in await self?.notificationsLoop() })
+        if hasMain { startStream() }
+        startNotifications()
+    }
+
+    private func startStream() {
+        streamTask?.cancel()
+        streamTask = Task { [weak self] in await self?.streamLoop() }
+    }
+
+    private func startNotifications() {
+        notificationsTask?.cancel()
+        notificationsTask = Task { [weak self] in await self?.notificationsLoop() }
     }
 
     /// Cancel polling and SSE.
@@ -175,6 +214,9 @@ final class MenuBarStore {
         generation += 1
         tasks.forEach { $0.cancel() }
         tasks = []
+        streamTask?.cancel(); streamTask = nil
+        notificationsTask?.cancel(); notificationsTask = nil
+        focusAnnounce?.cancel(); focusAnnounce = nil
         debounceTask?.cancel()
         debounceTask = nil
         catchUpTask?.cancel()
@@ -192,6 +234,81 @@ final class MenuBarStore {
         notificationCursor = nil
         notificationsBaselined = false
         start()
+    }
+
+    // MARK: Freshness and lifecycle
+
+    /// The connection label and its detail, by the one rule every client shares (DroverKit `DataFreshness`): "Live" only
+    /// while the stream is open, the last request worked and the data is under a minute old; else "Reconnecting…",
+    /// "Updated 2 min ago", or the error.
+    func freshness(now: Date = Date()) -> DataFreshness {
+        var unauthorized = connection == .unauthorized
+        var requestError: String?
+        if let e = lastError {
+            if e == .unauthorized { unauthorized = true } else { requestError = e.userMessage }
+        }
+        // A stream is expected only with the main token; a widget-token menu bar polls and is live on a recent poll.
+        return DataFreshness.evaluate(
+            .init(configured: connection != .unconfigured, hasData: summary != nil, streamExpected: canAct, streamOpen: sseLive,
+                  requestError: requestError, unauthorized: unauthorized, dataAsOf: lastUpdated),
+            now: now)
+    }
+
+    /// Dim, say how old: the hosts that did not answer the last read (their rows and counts are the last known).
+    func lastKnown(_ host: SummaryHost, now: Date = Date()) -> String? {
+        guard host.isStale else { return nil }
+        return HostFreshness.lastKnown(host: host.name, asOf: host.asOfDate, now: now)
+    }
+
+    /// The Mac went to sleep and woke, the network route changed, or the popover's app became active: reconnect the stream
+    /// and refresh now instead of waiting out a backoff or a 60 s poll. `LifecycleGate` coalesces a burst into one.
+    func lifecycle(_ signal: LifecycleSignal, now: Date = Date()) {
+        guard !tasks.isEmpty else { return }
+        let age = lastUpdated.map { now.timeIntervalSince($0) }
+        perform(lifecycleGate.signal(signal, now: now, streamLive: sseLive, dataAge: age))
+    }
+
+    /// A network path update; `signature` changes when the route does (status and interfaces).
+    func networkPath(_ signature: String, now: Date = Date()) {
+        guard !tasks.isEmpty else { return }
+        perform(lifecycleGate.networkPath(signature, now: now))
+    }
+
+    private func perform(_ action: LifecycleGate.Action?) {
+        switch action {
+        case .reconnectAndRefresh?:
+            // A stream that looks open after a sleep may be dead, and a long poll may be hanging on a dead socket.
+            if canAct { sseLive = false; startStream() }
+            startNotifications()
+            Task { [weak self] in await self?.refresh() }
+        case .refreshOnly?:
+            Task { [weak self] in await self?.refresh() }
+        case nil:
+            break
+        }
+    }
+
+    // MARK: Focus (CONTRACT "focus": the popover is a companion surface)
+
+    /// The owner opened `item` from here: tell the other surfaces (`focus.set`, source `menubar`). Best effort and held back
+    /// a moment so a double click is one announcement.
+    func announceFocus(id: String, host: String, name: String?) {
+        guard canAct else { return }
+        followedFocus = nil
+        focusAnnounce?.cancel()
+        focusAnnounce = Task { [weak self] in
+            guard let self else { return }
+            do { try await self.sleep(.milliseconds(300)) } catch { return }
+            guard let client = try? self.mainClient() else { return }
+            // An older daemon has no focus.set: not worth a word.
+            try? await client.setFocus(id: id, host: host, name: name)
+        }
+    }
+
+    /// The session the popover should highlight and scroll to now, by host and id (nil: none).
+    func isFollowed(id: String, host: String) -> Bool {
+        guard let f = followedFocus else { return false }
+        return f.names(id: id, host: host.isEmpty ? nil : host)
     }
 
     /// Fetch `native.summary` now (popover opened, user pressed refresh).
@@ -259,7 +376,8 @@ final class MenuBarStore {
 
     func dismissMessageWarning() { lastMessageWarning = nil }
 
-    /// `openclaw.sweep {}` with the main token, on the manager's host.
+    /// `openclaw.sweep {}` with the main token, on the manager's host. Says "Sweep requested": only the request is done.
+    /// The manager's own `sweep` events say when it accepted it or failed (`sweepNote`); "sweeping" is never claimed.
     func sweepManager() async throws {
         let client = try mainClient()
         let gen = generation
@@ -267,6 +385,15 @@ final class MenuBarStore {
         // The server or token changed while the host was looked up: the sweep was meant for the old one.
         guard gen == generation else { throw DroverError.transport("The server changed. Try again.") }
         try await client.sweep(host: host)
+        if gen == generation { showSweepNote(SweepPhase.requested.wording(error: nil)) }
+    }
+
+    private func showSweepNote(_ text: String) {
+        sweepNote = text
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(12))
+            if self?.sweepNote == text { self?.sweepNote = nil }
+        }
     }
 
     /// Who asked the manager question `q`; nil when it was the owner (the popover's "You"), by the generic actor or the
@@ -276,15 +403,25 @@ final class MenuBarStore {
         return who
     }
 
-    /// The `host` for manager ops: the summary's, else the board's (asked once per connection), else this machine.
+    /// The `host` for manager ops, nil for the daemon's own machine. Sticky: the host a summary named once stays until the
+    /// server changes, so one read that leaves it out never turns the manager into this machine's. A host never learned
+    /// is asked of the board once per connection; if that fails nothing is cached and nil goes out (the daemon routes it).
     private func managerHost(_ client: DroverClient) async -> String? {
+        if let sticky = hostMemory.host { return Self.opHost(sticky) }
         if let host = summary?.manager?.opHost { return host }
         if let known = boardManagerHost { return known }
         let gen = generation
-        let found = (try? await client.managerHost()) ?? nil
-        if gen == generation { boardManagerHost = .some(found) }
-        return found
+        do {
+            let found = try await client.managerHost()   // nil: the board says the manager is on this machine
+            if gen == generation { boardManagerHost = .some(found) }
+            return found
+        } catch {
+            return nil
+        }
     }
+
+    /// `local` and empty are the daemon's own machine, which ops name by leaving `host` out.
+    private static func opHost(_ host: String) -> String? { host.isEmpty || host == "local" ? nil : host }
 
     /// `notify.mute {scope: "category", target, minutes, actor}` for each of `alertCategories`
     /// with the main token; on success sets `mutedUntil`.
@@ -467,6 +604,7 @@ final class MenuBarStore {
         managerSendSeq += 1
         let seq = managerSendSeq
         manager.beginSend(trimmed)
+        managerSentAt = Date()
         let host = await managerHost(client)
         // The server or token changed while the host was looked up: this message was typed for the old one and
         // its client still points there. It is not sent.
@@ -491,6 +629,9 @@ final class MenuBarStore {
         }
     }
 
+    /// When the reply being waited for was asked; nil once it settled (the elapsed timer reads it).
+    var managerWaitingSince: Date? { manager.busy ? managerSentAt : nil }
+
     /// The send `seq` is still the one on show (no reset by a server change, no newer send).
     private func isCurrentSend(_ seq: Int) -> Bool { seq == managerSendSeq && manager.sending }
 
@@ -506,8 +647,8 @@ final class MenuBarStore {
         if manager.reply?.inFlight == true { startManagerCatchUp() }
     }
 
-    /// While a reply is due and the stream is not delivering it, read the transcript every couple of seconds
-    /// (a pending reply carries the text so far). Stops when the reply settles, after 15 minutes, or on stop().
+    /// While a reply is due and the stream is not delivering it, read the transcript every 3 s once the stream has been quiet
+    /// for 20 s (a pending reply carries the text so far). Stops when the reply settles, after 15 minutes, or on stop().
     private func startManagerCatchUp() {
         guard catchUpTask == nil else { return }
         let gen = generation
@@ -517,7 +658,9 @@ final class MenuBarStore {
                   Date().timeIntervalSince(started) < 900 {
                 do { try await self.sleep(self.managerCatchUpInterval) } catch { break }
                 guard !Task.isCancelled, gen == self.generation, self.manager.reply?.inFlight == true else { break }
-                if let at = self.lastManagerEventAt, Date().timeIntervalSince(at) < 5 { continue }
+                // Streamed words arriving: leave it. Only a stream quiet for the grace (20 s) falls back to reading the transcript.
+                if !ManagerReplyPolicy.shouldPoll(sentAt: self.managerSentAt ?? started, lastEventAt: self.lastManagerEventAt,
+                                                  grace: self.managerStreamGrace) { continue }
                 guard let client = try? self.mainClient() else { continue }
                 let host = await self.managerHost(client)
                 guard let page = try? await client.managerTranscript(host: host, limit: 12), gen == self.generation else { continue }
@@ -564,6 +707,8 @@ final class MenuBarStore {
         summary = s
         lastUpdated = Date()
         lastError = nil
+        // Sticky: a summary whose manager has no host (its host did not answer) keeps the last one.
+        hostMemory.observe(s.manager?.host)
         connection = sseLive ? .live : .polling
         pruneAnswerStates(s)
         onSummaryFetched?(s)
@@ -597,7 +742,9 @@ final class MenuBarStore {
 
     private func pollLoop() async {
         while !Task.isCancelled {
-            let interval = preferences().clampedPollSeconds
+            // While the stream is open the poll is a safety net that also confirms the data is current (a board that does
+            // not change sends no event), so the age stays under the minute "Live" allows.
+            let interval = sseLive && !legacyStream ? min(preferences().clampedPollSeconds, Self.liveSafetyPollSeconds) : preferences().clampedPollSeconds
             // While the stream delivers summaries, a tick right after one would only fetch the same board.
             let streamed = sseLive && !legacyStream && lastStreamSummaryAt.map { Date().timeIntervalSince($0) < Double(interval) } == true
             if !streamed { await refresh() }
@@ -648,7 +795,17 @@ final class MenuBarStore {
             guard let s = try? JSONDecoder().decode(Summary.self, from: data) else { return }
             lastStreamSummaryAt = Date()
             apply(s)
+        case "focus":
+            // The session the owner opened on another surface. Our own announcement coming back is not news.
+            guard let f = try? JSONDecoder().decode(Focus.self, from: data), !f.isFrom(.menubar) else { return }
+            followedFocus = f
+            focusTick &+= 1
         case "manager":
+            // A sweep's progress shares the topic but not the shape (`type: "sweep"`, no reply phase).
+            if let sweep = try? JSONDecoder().decode(SweepEvent.self, from: data) {
+                if isManagerHost(sweep.host) { showSweepNote(sweep.wording) }
+                return
+            }
             guard let e = try? JSONDecoder().decode(ManagerStreamEvent.self, from: data), isManagerHost(e.host) else { return }
             lastManagerEventAt = Date()
             manager.apply(e)
@@ -670,7 +827,7 @@ final class MenuBarStore {
     private func isManagerHost(_ host: String?) -> Bool {
         guard let host, !host.isEmpty else { return true }
         let isFront = host == "local" || host == frontHost
-        guard let want = summary?.manager?.opHost ?? boardManagerHost.flatMap({ $0 }) else { return isFront }
+        guard let want = hostMemory.host.flatMap(Self.opHost) ?? summary?.manager?.opHost ?? boardManagerHost.flatMap({ $0 }) else { return isFront }
         return host == want || (isFront && want == frontHost)
     }
 
@@ -684,39 +841,54 @@ final class MenuBarStore {
         }
     }
 
+    /// `native.notifications` long poll. It survives a 401 (the tokens are read again every round, so a pairing that stores a
+    /// new one is picked up, and the widget token is tried when the main one is refused), any transient error, and says
+    /// "token rejected: pair again" (`notificationsIssue`) while every token it has is refused. It only stops with the
+    /// connection (`stop()`).
     private func notificationsLoop() async {
         let gen = generation
         var backoff = 5
-        // Prefer the main token; fall back to the read-only widget token if the main one is rejected.
-        var kind: TokenKind = tokens.token(.main) != nil ? .main : .widget
         while !Task.isCancelled, gen == generation {
-            do {
-                let client = try makeClient()
-                if !notificationsBaselined {
-                    // Baseline: no long-poll wait, just learn the current cursor.
-                    let page = try await client.notifications(since: notificationCursor, wait: nil, limit: 50, token: kind)
-                    guard !Task.isCancelled, gen == generation else { return }
-                    notificationCursor = page.cursor
-                    notificationsBaselined = true
-                } else {
-                    let page = try await client.notifications(since: notificationCursor, wait: 25, limit: 50, token: kind)
-                    guard !Task.isCancelled, gen == generation else { return }
-                    if let c = page.cursor { notificationCursor = c }
-                    if !page.items.isEmpty { onNotifications?(page.items) }
+            var refused = false
+            var failed = false
+            var served = false
+            // Prefer the main token; the read-only widget token serves too. Read from the store every round.
+            for kind in [TokenKind.main, .widget] where tokens.token(kind) != nil {
+                do {
+                    let client = try makeClient()
+                    if !notificationsBaselined {
+                        // Baseline: no long-poll wait, just learn the current cursor.
+                        let page = try await client.notifications(since: notificationCursor, wait: nil, limit: 50, token: kind)
+                        guard !Task.isCancelled, gen == generation else { return }
+                        notificationCursor = page.cursor
+                        notificationsBaselined = true
+                    } else {
+                        let page = try await client.notifications(since: notificationCursor, wait: 25, limit: 50, token: kind)
+                        guard !Task.isCancelled, gen == generation else { return }
+                        if let c = page.cursor { notificationCursor = c }
+                        if !page.items.isEmpty { onNotifications?(page.items) }
+                    }
+                    served = true
+                    break
+                } catch {
+                    if Task.isCancelled || error is CancellationError || gen != generation { return }
+                    if DroverError.from(error) == .unauthorized { refused = true } else { failed = true; break }
                 }
-                backoff = 5
-            } catch {
-                if Task.isCancelled || error is CancellationError || gen != generation { return }
-                if DroverError.from(error) == .unauthorized {
-                    guard kind == .main, tokens.token(.widget) != nil else { return }
-                    kind = .widget
-                    continue
-                }
-                do { try await sleep(.seconds(backoff)) } catch { return }
-                backoff = min(backoff * 2, 60)
             }
+            if served {
+                backoff = 5
+                if notificationsIssue != nil { notificationsIssue = nil }
+                continue
+            }
+            // Every token refused: say so and keep trying, slowly (the daemon may have been given the token since).
+            if refused && !failed { notificationsIssue = .unauthorized }
+            do { try await sleep(.seconds(backoff)) } catch { return }
+            backoff = min(backoff * 2, 60)
         }
     }
+
+    /// How often the board is read while the stream is open: it keeps "data under a minute old" true when nothing changes.
+    static let liveSafetyPollSeconds = 30
 
     /// The daemon's alert categories (ops-meta.js `notify.mute`).
     static let alertCategories = ["needs-you", "error", "resource", "held", "manager", "mr", "finished", "launch"]

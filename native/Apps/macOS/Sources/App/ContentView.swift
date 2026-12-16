@@ -34,6 +34,7 @@ struct ContentView: View {
             }
         }
         .overlay(alignment: .bottom) { ToastView() }
+        .overlay(alignment: .top) { RemoteFocusStrip() }
         .background(Theme.bg)
         .background(WindowReader { window in
             WindowRouter.shared.mainWindowAppeared(open: openWindow, window: window)
@@ -60,6 +61,32 @@ struct ToastView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
                 .id(t.id)
                 .accessibilityAddTraits(.updatesFrequently)
+        }
+    }
+}
+
+/// "Opened in the web UI: demo-build", when another surface's owner opened a session (`focus`). Non-modal: this window is a
+/// primary surface and never moves on its own; the button opens that session here, the cross dismisses.
+struct RemoteFocusStrip: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        if let f = model.remoteFocus {
+            HStack(spacing: 10) {
+                Image(systemName: "arrow.turn.down.right").foregroundStyle(Theme.ink3).accessibilityHidden(true)
+                Text(f.affordance).font(.callout).foregroundStyle(Theme.ink).lineLimit(1)
+                Button("Open here") { model.followRemoteFocus() }.buttonStyle(.borderless)
+                Button { model.dismissRemoteFocus() } label: { Image(systemName: "xmark") }
+                    .buttonStyle(.borderless).foregroundStyle(Theme.ink3)
+                    .accessibilityLabel("Dismiss")
+            }
+            .padding(.horizontal, 14).padding(.vertical, 7)
+            .background(Theme.bg3, in: Capsule())
+            .overlay(Capsule().stroke(Theme.line2, lineWidth: 1))
+            .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+            .padding(.top, 10)
+            .transition(.move(edge: .top).combined(with: .opacity))
+            .accessibilityElement(children: .contain)
         }
     }
 }

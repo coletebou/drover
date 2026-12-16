@@ -9,11 +9,14 @@ let package = Package(
     name: "MenuBarCore",
     platforms: [.macOS(.v14)],
     products: [.library(name: "MenuBarCore", targets: ["MenuBarCore"])],
+    // DroverKit: the freshness, reconnect, relative-time, attention and identity rules every client shares. The app
+    // target gets it from the root project's package (project.part.yml); tools/*.sh build it as a static module.
+    dependencies: [.package(path: "../../Packages/DroverKit")],
     targets: [
-        .target(name: "MenuBarCore", path: "Sources/MenuBarCore"),
+        .target(name: "MenuBarCore", dependencies: [.product(name: "DroverKit", package: "DroverKit")], path: "Sources/MenuBarCore"),
         .testTarget(
             name: "MenuBarCoreTests",
-            dependencies: ["MenuBarCore"],
+            dependencies: ["MenuBarCore", .product(name: "DroverKit", package: "DroverKit")],
             path: "Tests/MenuBarCoreTests",
             resources: [.copy("Fixtures")]
         ),

@@ -1,3 +1,4 @@
+import DroverKit
 import SwiftUI
 
 struct PopoverView: View {
@@ -25,14 +26,18 @@ struct PopoverView: View {
                     .padding(.bottom, 2)
             }
 
-            ScrollView {
-                content
-                    .padding(14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        GeometryReader { proxy in
-                            Color.clear.preference(key: HeightKey.self, value: proxy.size.height)
-                        })
+            ScrollViewReader { scroller in
+                ScrollView {
+                    content
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            GeometryReader { proxy in
+                                Color.clear.preference(key: HeightKey.self, value: proxy.size.height)
+                            })
+                }
+                // A companion surface: the session the owner opened elsewhere is highlighted and scrolled into view.
+                .onChange(of: store.focusTick) { _, _ in followFocus(scroller) }
             }
             .onPreferenceChange(HeightKey.self) { contentHeight = $0 }
             .frame(height: contentHeight > 0 ? min(contentHeight, Self.maxScrollHeight) : Self.maxScrollHeight)
@@ -53,14 +58,17 @@ struct PopoverView: View {
     private var header: some View {
         HStack(spacing: 8) {
             Text("Drover").font(Theme.title)
-            connectionPill
-            Spacer(minLength: 4)
-            // Live means current: the age only matters while polling or offline.
-            if let updated = store.lastUpdated, !store.isLive {
-                Text("Updated \(RelativeDateTimeFormatter().localizedString(for: updated, relativeTo: Date()))")
-                    .font(.caption)
-                    .foregroundStyle(Theme.secondaryText)
-                    .lineLimit(1)
+            // One rule for the connection (DroverKit `DataFreshness`), ticking so the age moves without the data changing.
+            TimelineView(.periodic(from: .now, by: 5)) { timeline in
+                let f = store.freshness(now: timeline.date)
+                connectionPill(f)
+                Spacer(minLength: 4)
+                if let detail = f.detail {
+                    Text(detail)
+                        .font(.caption)
+                        .foregroundStyle(Theme.secondaryText)
+                        .lineLimit(1)
+                }
             }
             Button {
                 refreshing = true
@@ -82,28 +90,27 @@ struct PopoverView: View {
         }
     }
 
-    private var connectionPill: some View {
-        let (label, color) = pillInfo
+    private func connectionPill(_ f: DataFreshness) -> some View {
+        let color = pillColor(f)
         return HStack(spacing: 5) {
             Circle().fill(color).frame(width: 7, height: 7).accessibilityHidden(true)
-            Text(label).font(.caption).foregroundStyle(Theme.text)
+            Text(f.label).font(.caption).foregroundStyle(Theme.text).lineLimit(1)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
         .background(Capsule().fill(Theme.surface))
         .overlay(Capsule().stroke(Theme.separator))
+        .help(f.label)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Connection: \(label)")
+        .accessibilityLabel("Connection: \(f.label)")
     }
 
-    private var pillInfo: (String, Color) {
-        switch store.connection {
-        case .live: ("Live", Theme.idle)
-        case .polling: ("Polling", Theme.working)
-        case .connecting: ("Connecting", Theme.secondaryText)
-        case .offline: ("Offline", Theme.error)
-        case .unauthorized: ("Token rejected", Theme.error)
-        case .unconfigured: ("Not set up", Theme.secondaryText)
+    private func pillColor(_ f: DataFreshness) -> Color {
+        switch f.kind {
+        case .live: Theme.idle
+        case .old, .reconnecting: Theme.working
+        case .loading, .notConfigured: Theme.secondaryText
+        case .failed, .unauthorized: Theme.error
         }
     }
 
@@ -117,8 +124,13 @@ struct PopoverView: View {
             VStack(alignment: .leading, spacing: 14) {
                 if let error = store.lastError, showsErrorBanner {
                     errorBanner(error)
+                } else if store.notificationsIssue != nil {
+                    // The alerts loop keeps trying; until a pairing replaces the token it cannot bring any.
+                    errorBanner(.unauthorized, text: "Alerts are off: token rejected. Pair again in Settings.")
                 }
+                attentionLine
                 waitingSection
+                stalledSection
                 workingSection
                 healthSection
                 Divider().overlay(Theme.separator)
@@ -153,12 +165,12 @@ struct PopoverView: View {
         .padding(.vertical, 20)
     }
 
-    private func errorBanner(_ error: DroverError) -> some View {
+    private func errorBanner(_ error: DroverError, text: String? = nil) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(Theme.error)
                 .accessibilityHidden(true)
-            Text(error.userMessage)
+            Text(text ?? error.userMessage)
                 .font(.callout)
                 .foregroundStyle(Theme.error)
                 .fixedSize(horizontal: false, vertical: true)
@@ -167,6 +179,72 @@ struct PopoverView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 8).fill(Theme.error.opacity(0.12)))
         .accessibilityElement(children: .combine)
+    }
+
+    // MARK: Attention
+
+    /// "7 need you: 2 waiting · 5 stalled" (the daemon's count, the number on the icon), only when something is stalled:
+    /// with nothing stalled the waiting section already says it.
+    @ViewBuilder
+    private var attentionLine: some View {
+        if let a = store.summary?.attention, a.stalled > 0 {
+            Text(AttentionBadge.tooltip(a, fallbackWaiting: store.summary?.totals.waiting ?? 0))
+                .font(.caption)
+                .foregroundStyle(Theme.secondaryText)
+                .accessibilityAddTraits(.isHeader)
+        }
+    }
+
+    /// Items counted in `attention` that are not waiting on a dialog: an owner ask, input typed and not sent, unfinished work.
+    @ViewBuilder
+    private var stalledSection: some View {
+        let items = store.summary?.attention?.stalledItems ?? []
+        if !items.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Stalled").font(.subheadline.weight(.semibold))
+                    Text("\(items.count)").font(.caption.monospacedDigit()).foregroundStyle(Theme.secondaryText)
+                    Spacer()
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isHeader)
+                ForEach(Array(items.prefix(8)), id: \.hostKey) { item in
+                    Button { actions.openItem(item.id, item.host ?? "local", item.engine?.rawValue ?? "", item.name ?? item.id) } label: {
+                        let label = SessionLabel.session(name: item.name ?? item.id, identity: item.identity, host: item.host)
+                        VStack(alignment: .leading, spacing: 1) {
+                            HStack(spacing: 6) {
+                                Text(label.primary).foregroundStyle(Theme.text)
+                                Text(label.secondary).font(Theme.mono).foregroundStyle(Theme.secondaryText)
+                            }
+                            Text([item.kind?.phrase, item.since.map { RelativeTime.ago($0.date) }].compactMap { $0 }.joined(separator: " \u{00B7} "))
+                                .font(.caption)
+                                .foregroundStyle(Theme.secondaryText)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 3)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .id("stalled|\(item.hostKey)")
+                    .accessibilityLabel("Open \(item.name ?? item.id), \(item.kind?.phrase ?? "stalled")")
+                }
+                if items.count > 8 {
+                    Text("And \(items.count - 8) more.").font(.caption).foregroundStyle(Theme.secondaryText)
+                }
+            }
+        }
+    }
+
+    /// Scroll to the session another surface opened (and open the working list when it is in there).
+    private func followFocus(_ scroller: ScrollViewProxy) {
+        guard let f = store.followedFocus else { return }
+        if let w = waitingItems.first(where: { f.names(id: $0.id, host: $0.host) }) {
+            withAnimation { scroller.scrollTo(w.answerKey, anchor: .center) }
+        } else if let w = (store.summary?.working ?? []).first(where: { f.names(id: $0.id, host: $0.host) }) {
+            showWorking = true
+            withAnimation { scroller.scrollTo(w.key, anchor: .center) }
+        }
     }
 
     // MARK: Waiting
@@ -202,6 +280,10 @@ struct PopoverView: View {
                 ForEach(Array(waitingItems.enumerated()), id: \.element.answerKey) { index, item in
                     if index > 0 { Divider().overlay(Theme.separator) }
                     WaitingRow(item: item, store: store, actions: actions)
+                        .padding(.vertical, 2)
+                        .background(RoundedRectangle(cornerRadius: 6)
+                            .fill(store.isFollowed(id: item.id, host: item.host) ? Theme.waiting.opacity(0.12) : .clear))
+                        .id(item.answerKey)
                 }
             }
         }
@@ -220,8 +302,8 @@ struct PopoverView: View {
                     Button { actions.openWorking(item) } label: {
                         VStack(alignment: .leading, spacing: 1) {
                             HStack(spacing: 6) {
-                                Text(item.name).foregroundStyle(Theme.text)
-                                Text("\(item.host) \u{00B7} \(item.engineLabel)").font(Theme.mono).foregroundStyle(Theme.secondaryText)
+                                Text(item.label.primary).foregroundStyle(Theme.text)
+                                Text("\(item.label.secondary) \u{00B7} \(item.engineLabel)").font(Theme.mono).foregroundStyle(Theme.secondaryText)
                             }
                             Text(item.headline)
                                 .font(.caption)
@@ -230,9 +312,12 @@ struct PopoverView: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.vertical, 3)
+                        .background(RoundedRectangle(cornerRadius: 6)
+                            .fill(store.isFollowed(id: item.id, host: item.host) ? Theme.working.opacity(0.12) : .clear))
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .id(item.key)
                     .accessibilityLabel("Open \(item.name) on \(item.host)")
                 }
                 if items.count > 8 {
@@ -260,11 +345,19 @@ struct PopoverView: View {
         if !hosts.isEmpty {
             FlowLayout(spacing: 12, lineSpacing: 6) {
                 ForEach(hosts) { host in
-                    HStack(spacing: 5) {
-                        Circle().fill(color(for: host)).frame(width: 7, height: 7).accessibilityHidden(true)
-                        Text(host.name).font(Theme.mono).foregroundStyle(Theme.secondaryText)
+                    TimelineView(.periodic(from: .now, by: 30)) { timeline in
+                        HStack(spacing: 5) {
+                            Circle().fill(color(for: host)).frame(width: 7, height: 7).accessibilityHidden(true)
+                            Text(host.name).font(Theme.mono).foregroundStyle(Theme.secondaryText)
+                            // A host that did not answer keeps its place, dimmed, with the age of what is shown.
+                            if let known = store.lastKnown(host, now: timeline.date) {
+                                Text(known.replacingOccurrences(of: "\(host.name): ", with: ""))
+                                    .font(.caption2).foregroundStyle(Theme.secondaryText)
+                            }
+                        }
+                        .opacity(host.isStale ? 0.6 : 1)
+                        .help(host.isStale ? (store.lastKnown(host, now: timeline.date) ?? tooltip(for: host)) : tooltip(for: host))
                     }
-                    .help(tooltip(for: host))
                     .accessibilityElement(children: .combine)
                     .accessibilityLabel(tooltip(for: host))
                 }
@@ -273,6 +366,7 @@ struct PopoverView: View {
     }
 
     private func color(for host: SummaryHost) -> Color {
+        if host.isStale { return Theme.working }
         if !host.up { return Theme.error }
         if host.waiting > 0 { return Theme.waiting }
         if host.working > 0 { return Theme.working }

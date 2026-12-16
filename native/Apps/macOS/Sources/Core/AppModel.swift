@@ -1,6 +1,7 @@
 import AppKit
 import DroverKit
 import Foundation
+import Network
 import Observation
 import SwiftUI
 
@@ -61,6 +62,20 @@ final class AppModel {
     private(set) var daemonHost: String?
     /// The daemon said it honours `?topics=` (so `board` events come).
     @ObservationIgnored private var daemonSendsBoard = false
+    /// When the board on screen was last read or pushed by the daemon (the age the connection label shows).
+    private(set) var dataAsOf: Date?
+    /// The last request's failure, nil once a request succeeds again (`lastError` is the same text for the banner).
+    private(set) var requestError: String?
+    /// The stream is open right now (not merely expected).
+    private(set) var streamOpen = false
+    /// Which session the owner last opened on another surface, until dismissed (the "Opened in <source>" strip).
+    private(set) var remoteFocus: Focus?
+    /// Wake, network and activation signals: coalescing and what to do (DroverKit).
+    @ObservationIgnored private var lifecycleGate = LifecycleGate()
+    @ObservationIgnored private var lifecycleObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var pathMonitor: NWPathMonitor?
+    /// Sticky across failed reads: the manager's host once known (`ManagerHostMemory`).
+    @ObservationIgnored private var managerHostMemory = ManagerHostMemory()
 
     // Selection and navigation
     var sidebarSelection: SidebarItem = .all
@@ -101,6 +116,9 @@ final class AppModel {
     @ObservationIgnored private(set) var activeServerURL: String
     @ObservationIgnored private var streamTask: Task<Void, Never>?
     @ObservationIgnored private var pollTask: Task<Void, Never>?
+    /// Ignores state callbacks of a stream that was replaced (a wake or network change restarts it).
+    @ObservationIgnored private var streamEpoch = 0
+    @ObservationIgnored private var focusTask: Task<Void, Never>?
     @ObservationIgnored private var pendingRefresh: Task<Void, Never>?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var lastRefreshAt = Date.distantPast
@@ -146,8 +164,25 @@ final class AppModel {
         return board.sessions.first { $0.isManager && (host == nil || $0.host == host) } ?? board.sessions.first(where: \.isManager)
     }
 
-    /// The host to send manager ops to (nil: the daemon's own).
-    var managerHost: String? { board.manager.host ?? managerSession?.host }
+    /// The host to send manager ops to. Sticky: one read that fails or leaves the host out never clears it, and the app
+    /// never falls back to the daemon's own machine for a manager that lives elsewhere. nil: not known yet (the daemon
+    /// routes it, or says so); `local` means the daemon's own.
+    var managerHost: String? { managerHostMemory.host ?? board.manager.host ?? managerSession?.host }
+
+    /// Up, host unreachable (retrying) or down, from the last board read.
+    var managerPresence: ManagerPresence { board.manager.presence }
+
+    /// The connection label and its detail, by the one shared rule (DroverKit `DataFreshness`).
+    func freshness(now: Date = Date()) -> DataFreshness {
+        DataFreshness.evaluate(
+            .init(configured: connection != .notConfigured, hasData: boardLoaded, streamExpected: true, streamOpen: streamOpen,
+                  requestError: requestError, unauthorized: connection.isAuthFailure || requestError == DroverError.unauthorized.errorDescription,
+                  dataAsOf: dataAsOf),
+            now: now)
+    }
+
+    /// What the Dock badge, the sidebar and any "waiting" header say.
+    var attentionCount: Int { board.attentionCount }
 
     var boardLoaded: Bool { board.generatedAt != .distantPast }
 
@@ -175,12 +210,29 @@ final class AppModel {
     /// Start the event stream, the safety poll, and notifications. Idempotent.
     func start() {
         notifications.start()
+        installLifecycleObservers()
         guard streamTask == nil else { return }
+        startStream()
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.refresh()
+                // With `board` events the poll is only a safety net, and it also keeps the data age under the minute a
+                // "Live" label allows when nothing changes; an older daemon's fleet.summary is polled.
+                let every: Double = self?.usesBoardEvents == true ? 30 : 20
+                try? await Task.sleep(for: .seconds(every))
+            }
+        }
+    }
+
+    private func startStream() {
         let gen = generation
+        streamEpoch &+= 1
+        let epoch = streamEpoch
         let stream = service.events { [weak self] state in
             Task { @MainActor in
-                guard let self, self.generation == gen else { return }
+                guard let self, self.generation == gen, self.streamEpoch == epoch else { return }
                 self.connection = state
+                self.streamOpen = state == .live
             }
         }
         streamTask = Task { [weak self] in
@@ -189,18 +241,67 @@ final class AppModel {
                 self.handle(event)
             }
         }
-        pollTask = Task { [weak self] in
-            while !Task.isCancelled {
-                await self?.refresh()
-                // With `board` events the poll is only a safety net; an older daemon's fleet.summary is polled.
-                let every: Double = self?.board.source == .board ? 60 : 20
-                try? await Task.sleep(for: .seconds(every))
+    }
+
+    /// Drop the stream and any backoff wait, connect again, and read the board at once. What a wake from sleep, a network
+    /// change and coming back to the app do (`LifecycleGate` decides which).
+    func reconnectNow() {
+        guard streamTask != nil else { return }
+        streamTask?.cancel()
+        streamOpen = false
+        startStream()
+        scheduleRefresh(after: 0)
+    }
+
+    /// A lifecycle signal: wake, network change or the app becoming active. Pure policy in DroverKit; this applies it.
+    func lifecycle(_ signal: LifecycleSignal, now: Date = Date()) {
+        guard streamTask != nil else { return }
+        let action = lifecycleGate.signal(signal, now: now, streamLive: streamOpen, dataAge: dataAsOf.map { now.timeIntervalSince($0) })
+        apply(lifecycle: action)
+    }
+
+    private func apply(lifecycle action: LifecycleGate.Action?) {
+        switch action {
+        case .reconnectAndRefresh?:
+            reconnectNow()
+            Task { await manager.refresh() }
+        case .refreshOnly?: scheduleRefresh(after: 0)
+        case nil: break
+        }
+    }
+
+    private func installLifecycleObservers() {
+        guard lifecycleObservers.isEmpty, pathMonitor == nil else { return }
+        // A test harness has no run loop to deliver them to, and nothing to wake.
+        guard Bundle.main.bundleIdentifier != nil else { return }
+        let ws = NSWorkspace.shared.notificationCenter
+        lifecycleObservers.append(ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.lifecycle(.wokeFromSleep) }
+        })
+        lifecycleObservers.append(NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.lifecycle(.becameActive) }
+        })
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            // Status plus the interfaces it runs over: a change of either is a new route.
+            let signature = "\(path.status)|" + path.availableInterfaces.map { "\($0.type)" }.joined(separator: ",")
+            Task { @MainActor in
+                self?.networkPath(signature)
             }
         }
+        monitor.start(queue: DispatchQueue(label: "drover.path"))
+        pathMonitor = monitor
+    }
+
+    /// A network path update (a route appeared, changed or left). Going offline reconnects too: the stream is dead.
+    func networkPath(_ signature: String, now: Date = Date()) {
+        guard streamTask != nil else { return }
+        apply(lifecycle: lifecycleGate.networkPath(signature, now: now))
     }
 
     func stop() {
         streamTask?.cancel(); streamTask = nil
+        streamOpen = false
         pollTask?.cancel(); pollTask = nil
         pendingRefresh?.cancel(); pendingRefresh = nil
     }
@@ -213,6 +314,10 @@ final class AppModel {
         activeServerURL = settings.serverURL?.absoluteString ?? ""
         board = .empty
         lastError = nil
+        requestError = nil
+        dataAsOf = nil
+        remoteFocus = nil
+        managerHostMemory.reset()
         followed = [:]
         chatCache = [:]; chatOrder = []
         approvalReviews = [:]
@@ -239,12 +344,15 @@ final class AppModel {
             guard gen == generation else { return }
             apply(board: snap)
             lastError = nil
+            requestError = nil
         } catch DroverError.notConfigured {
             guard gen == generation else { return }
             connection = .notConfigured
         } catch {
             guard gen == generation, !(error is CancellationError) else { return }
+            // The board on screen stays (its host rows too): the label says it is old, not that it is gone.
             lastError = error.localizedDescription
+            requestError = error.localizedDescription
         }
     }
 
@@ -252,6 +360,9 @@ final class AppModel {
     /// for a new `generatedAt` alone.
     func apply(board snap: BoardSnapshot) {
         let t0 = PerfLog.now()
+        dataAsOf = Date()
+        // Sticky: a read that leaves the manager's host out (its host did not answer) keeps the last one.
+        managerHostMemory.observe(snap.manager.host ?? snap.sessions.first(where: \.isManager)?.host)
         if !snap.sameContent(as: board) {
             board = snap
             updateDockBadge()
@@ -269,11 +380,11 @@ final class AppModel {
         PerfLog.log("apply board", since: t0, "\(snap.sessions.count) sessions, source \(snap.source.rawValue)")
     }
 
-    /// The Dock icon counts the sessions waiting on you.
+    /// The Dock icon counts what needs you (`attention.count`, else the sessions waiting).
     private func updateDockBadge() {
         guard Bundle.main.bundleIdentifier != nil else { return }
-        let waiting = board.sessions.filter { $0.lane == .waiting }.count
-        let label = waiting > 0 ? String(waiting) : nil
+        // The daemon's attention count when it sends one (waiting plus stalled); else the waiting lane, as before.
+        let label = AttentionBadge.badgeLabel(board.attentionCount)
         if NSApp.dockTile.badgeLabel != label { NSApp.dockTile.badgeLabel = label }
     }
 
@@ -329,6 +440,10 @@ final class AppModel {
             route(e)
         case .manager(let m):
             manager.apply(m)
+        case .sweep(let e):
+            manager.apply(sweep: e)
+        case .focus(let f):
+            apply(focus: f)
         case .changed:
             if !usesBoardEvents { scheduleRefresh(after: 1, minGap: 5) }
         case .settings, .unknown:
@@ -639,7 +754,45 @@ final class AppModel {
     func select(_ session: SessionItem?) {
         selectedSessionKey = session?.key
         if session != nil && (sidebarSelection == .manager || sidebarSelection == .prompts) { sidebarSelection = .all }
+        if let session { announceFocus(session) }
     }
+
+    // MARK: focus (CONTRACT "focus": this window is a primary surface)
+
+    /// The owner opened `session` here: tell the other surfaces (`focus.set`, source `mac`). Best effort, and only for a
+    /// real choice (not a pick the app made on its own).
+    private func announceFocus(_ session: SessionItem) {
+        guard !session.isManager else { return }
+        remoteFocus = nil
+        let service = self.service
+        let id = session.transcriptId, host = session.host, name = session.name
+        // Held back a moment: j and k walk the board, and only where the owner stops is where they are looking.
+        focusTask?.cancel()
+        focusTask = Task {
+            try? await Task.sleep(for: .milliseconds(600))
+            if !Task.isCancelled { await service.setFocus(id: id, host: host, name: name) }
+        }
+    }
+
+    /// Another surface's focus event: shown as a non-modal strip; this window is primary, so it never moves on its own.
+    func apply(focus f: Focus) {
+        guard !f.isFrom(.mac) else { return }
+        if let key = selectedSessionKey, session(forKey: key).map({ f.names(id: $0.transcriptId, host: $0.host) }) == true { remoteFocus = nil; return }
+        remoteFocus = f
+    }
+
+    /// The "Opened in <source>: <name>" strip's button: open that session here.
+    func followRemoteFocus() {
+        guard let f = remoteFocus else { return }
+        remoteFocus = nil
+        if let match = board.sessions.first(where: { f.names(id: $0.transcriptId, host: $0.host) || f.names(id: $0.id, host: $0.host) }) {
+            selectedSessionKey = match.key
+            if sidebarSelection == .manager || sidebarSelection == .prompts { sidebarSelection = .all }
+            // Following is the owner's choice here too, but it is not an announcement from this window of something new.
+        }
+    }
+
+    func dismissRemoteFocus() { remoteFocus = nil }
 
     /// j / k: move the selection through `visibleSessions`, wrapping is off.
     func selectNext() { moveSelection(by: 1) }
@@ -651,10 +804,10 @@ final class AppModel {
         guard !list.isEmpty else { return }
         if sidebarSelection == .manager { sidebarSelection = .all }
         guard let key = selectedSessionKey, let i = list.firstIndex(where: { $0.key == key }) else {
-            selectedSessionKey = (delta > 0 ? list.first : list.last)?.key
+            select(delta > 0 ? list.first : list.last)
             return
         }
-        selectedSessionKey = list[max(0, min(list.count - 1, i + delta))].key
+        select(list[max(0, min(list.count - 1, i + delta))])
     }
 
     /// Focus the composer of the selected session (switches to Chat), optionally with a draft.

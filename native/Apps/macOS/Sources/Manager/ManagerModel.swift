@@ -1,3 +1,4 @@
+import DroverKit
 import Foundation
 import Observation
 
@@ -24,8 +25,13 @@ final class ManagerModel {
     private(set) var isLoading = false
     private(set) var loadedThread: String?
     var error: String?
-    /// A short note under the composer ("Sweep queued").
+    /// A short note under the composer ("Sweep requested", then "Sweep accepted by the manager").
     var notice: String?
+    /// When the message still waiting for its reply was sent. nil: nothing is waited for.
+    private(set) var waitingSince: Date?
+    /// The last manager event (or transcript read) for the reply being waited for.
+    @ObservationIgnored private var lastEventAt: Date?
+    @ObservationIgnored private var replyPoll: Task<Void, Never>?
     /// Text the composer starts with (a quick prompt, the panel's reply).
     var draft = ""
     /// Bumped to focus the composer.
@@ -46,12 +52,32 @@ final class ManagerModel {
     // MARK: status
 
     var host: String? { app?.managerHost }
-    var isUp: Bool { app?.board.manager.up ?? false || app?.managerSession?.live == true }
+    /// Up, host unreachable (retrying) or down. A live manager session on the board outranks a stale "down".
+    var presence: ManagerPresence.State? {
+        guard let app, app.boardLoaded || app.managerSession != nil else { return nil }
+        let p = app.managerPresence.state
+        if p == .down && app.managerSession?.live == true { return .up }
+        return p
+    }
+    var isUp: Bool { presence != nil && presence != .down }
     var isBusy: Bool { conversation.isReplying || app?.managerSession?.status == "busy" }
     var statusText: String {
+        if presence == .unreachable { return ManagerPresence(up: false, reachable: false).label }
         if isBusy { return "Answering" }
-        return isUp ? "Up" : (app?.boardLoaded == true ? "Down" : "Unknown")
+        switch presence {
+        case .up?: return "Up"
+        case .down?: return "Down"
+        default: return "Unknown"
+        }
     }
+    /// "last seen 3 min ago" while the host does not answer; the conversation stays and sending still works.
+    func statusDetail(now: Date = Date()) -> String? {
+        guard presence == .unreachable else { return nil }
+        guard let seen = app?.board.manager.lastSeenAt else { return nil }
+        return "last seen \(RelativeTime.ago(seen, now: now))"
+    }
+    /// A reply is still being written by a stream (words arrive), as opposed to only waited for.
+    var isStreaming: Bool { conversation.streams.values.contains { $0.phase == .delta } }
 
     // MARK: loading
 
@@ -81,6 +107,7 @@ final class ManagerModel {
             loadedThread = thread
             loadedKey = key
             error = nil
+            noteProgress()
             relayout()
         } catch {
             if Task.isCancelled || !current(thread, gen) || host != self.host { return }
@@ -117,6 +144,7 @@ final class ManagerModel {
         loadedKey = nil
         error = nil
         notice = nil
+        endWait()
         relayout()
     }
 
@@ -150,6 +178,7 @@ final class ManagerModel {
         error = nil
         relayout()
         let thread = self.thread, host = self.host
+        beginWait()
         Task {
             do {
                 let r = try await service.messageManager(text: text, thread: thread, host: host)
@@ -158,13 +187,60 @@ final class ManagerModel {
                 if !r.pending, let reply = r.reply {
                     // An older daemon: the reply came back inline, no stream.
                     conversation.addInlineReply(reply, inReplyTo: r.event ?? localId)
+                    endWait()
                 }
             } catch {
                 guard current(thread, gen) else { return }
+                // The server's words as they are ("manager host unreachable ..."): the message stays, marked not delivered.
                 conversation.fail(echo: localId, error: error.localizedDescription)
+                endWait()
             }
             relayout()
         }
+    }
+
+    // MARK: waiting for the reply (CONTRACT "manager streaming")
+
+    /// The turn just sent: start the elapsed timer. If no `manager` event comes for `ManagerReplyPolicy.streamGrace`, the
+    /// transcript is read every `pollInterval` until the reply (or its failure) shows.
+    private func beginWait() {
+        let now = Date()
+        waitingSince = now
+        lastEventAt = nil
+        replyPoll?.cancel()
+        replyPoll = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(ManagerReplyPolicy.pollInterval))
+                guard let self, let sent = self.waitingSince else { return }
+                let now = Date()
+                if now.timeIntervalSince(sent) > ManagerReplyPolicy.giveUpAfter { self.endWait(); return }
+                if ManagerReplyPolicy.shouldPoll(sentAt: sent, lastEventAt: self.lastEventAt, now: now) {
+                    await self.pollTranscript()
+                }
+            }
+        }
+    }
+
+    private func endWait() {
+        waitingSince = nil
+        lastEventAt = nil
+        replyPoll?.cancel(); replyPoll = nil
+    }
+
+    /// A transcript read for the fallback: a failure keeps what is shown and says nothing new (the host may be coming back).
+    private func pollTranscript() async {
+        guard let app else { return }
+        let service = app.service, gen = app.generation, thread = self.thread, host = self.host
+        guard let page = try? await service.managerTranscript(thread: thread, host: host), current(thread, gen), host == self.host else { return }
+        conversation.load(page)
+        noteProgress()
+        relayout()
+    }
+
+    /// The reply (or the system line saying there is none) is in the conversation: stop waiting.
+    private func noteProgress() {
+        guard let sent = waitingSince else { return }
+        if conversation.turns.contains(where: { ManagerConversation.isFinal($0) && ($0.ts ?? .distantPast) >= sent.addingTimeInterval(-5) }) { endWait() }
     }
 
     func sweep() {
@@ -177,9 +253,16 @@ final class ManagerModel {
             defer { sweeping = false }
             let note: String
             do { note = try await service.sweep(host: host) }
-            catch { note = "Sweep failed: \(error.localizedDescription)" }
+            catch { note = SweepPhase.failed.wording(error: error.localizedDescription) }
             if current(gen) { notice = note }
         }
+    }
+
+    /// The manager's own word on a sweep (`manager` event type `sweep`): requested, then accepted or failed. "Sweeping" is
+    /// never said: the daemon only knows the request was taken, and the manager only that it started.
+    func apply(sweep e: SweepEvent) {
+        guard hostMatches(e.host) else { return }
+        notice = e.wording
     }
 
     func focusComposer(draft: String? = nil) {
@@ -191,13 +274,17 @@ final class ManagerModel {
 
     func apply(_ e: ManagerStreamEvent) {
         guard hostMatches(e.host) else { return }
+        lastEventAt = Date()
         conversation.apply(stream: e)
+        if e.phase == .done || e.phase == .error { endWait() }
         relayout(delay: e.phase == .delta ? 0.05 : 0)
     }
 
     func apply(turn: TranscriptTurn, host: String?) {
         guard hostMatches(host) else { return }
+        lastEventAt = Date()
         conversation.apply(turn: turn)
+        noteProgress()
         relayout()
     }
 

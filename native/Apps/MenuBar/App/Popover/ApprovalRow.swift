@@ -1,3 +1,4 @@
+import DroverKit
 import SwiftUI
 
 /// A Grok bot's approval request in the waiting list: what it asks for (the bot's own words, shown as plain text in
@@ -13,7 +14,7 @@ struct ApprovalRow: View {
 
     private var age: String? {
         guard let d = item.sinceDate else { return nil }
-        return RelativeDateTimeFormatter().localizedString(for: d, relativeTo: Date())
+        return RelativeTime.ago(d)
     }
 
     /// The words on show: the whole request once reviewed, else the summary's.

@@ -1,3 +1,4 @@
+import DroverKit
 import Foundation
 
 enum StreamUpdate: Sendable, Equatable {
@@ -6,7 +7,8 @@ enum StreamUpdate: Sendable, Equatable {
     case disconnected(DroverError)
 }
 
-/// SSE connection with reconnect and exponential backoff (1, 2, 4 ... 60 s, plus up to 20% jitter).
+/// SSE connection with reconnect and exponential backoff. The policy is DroverKit's `StreamReconnect`, the same for every
+/// client: 1, 2, 4 ... 30 s, jittered, starting over only after a stream that stayed open 10 s; a 401 or 403 stops it.
 struct EventStream: Sendable {
     let makeRequest: @Sendable () throws -> URLRequest
     let transport: any HTTPTransport
@@ -40,7 +42,7 @@ struct EventStream: Sendable {
             do {
                 let request = try makeRequest()
                 let (lines, response) = try await transport.lines(for: request)
-                if response.statusCode == 401 || response.statusCode == 403 {
+                if StreamReconnect.isAuthFailure(status: response.statusCode) {
                     out.yield(.disconnected(.unauthorized))
                     return
                 }
@@ -52,11 +54,11 @@ struct EventStream: Sendable {
                     if let event = parser.feed(line) {
                         // Not on the first event: the daemon sends `hello` on every connect, so only
                         // a connection that stayed up resets the backoff.
-                        if attempt > 0, clock.now - started > .seconds(30) { attempt = 0 }
+                        if attempt > 0, (clock.now - started).seconds >= StreamReconnect.stableAfter { attempt = 0 }
                         out.yield(.event(event))
                     }
                 }
-                if clock.now - started > .seconds(30) { attempt = 0 }
+                if (clock.now - started).seconds >= StreamReconnect.stableAfter { attempt = 0 }
                 out.yield(.disconnected(.transport("The connection closed.")))
             } catch {
                 if Task.isCancelled || error is CancellationError { return }
@@ -64,10 +66,13 @@ struct EventStream: Sendable {
                 out.yield(.disconnected(mapped))
                 if case .missingToken = mapped { return }
             }
-            let base = min(60.0, pow(2.0, Double(attempt)))
             attempt += 1
-            let delay = base * (1 + Double.random(in: 0...0.2))
+            let delay = StreamReconnect.delay(attempt: attempt, jitter: Double.random(in: 1...1.2))
             do { try await sleep(.seconds(delay)) } catch { return }
         }
     }
+}
+
+private extension Duration {
+    var seconds: TimeInterval { Double(components.seconds) + Double(components.attoseconds) / 1e18 }
 }

@@ -159,6 +159,80 @@ Details as built by core (these refine the bullets above; DroverKit models and `
 - `resource` alerts (a machine short of memory, disk or CPU) are their own `kind` and `category`: list them in every
   client's notification settings, on by default, and present them in the foreground like errors.
 
+## Ops and fields added 2026-12-16 (latency and cohesion)
+
+Every surface follows these, so the same fleet reads the same way on each. Everything is additive: a client on
+an older daemon sees the fields missing and shows what it showed before.
+
+**Freshness.** A host whose read failed keeps its last good rows. `fleet.summary` hosts, and `hosts[]` in
+`native.summary` / `native.board`, carry `stale: true`, `asOf` (ISO, when the rows were read) and `error`
+(`up` is false). Board strips of such a host carry `stale: true`, as do summary `waiting[]` / `working[]`
+items. A client says "live" only when its stream is open (or its last poll worked), its last request did not
+fail and its data is under 60 s old; otherwise it says what is true (connecting, reconnecting, "last updated
+N ago", not answering) and keeps the last good data on screen. `asOf` advances with every good read, so `board`
+and `summary` events arrive at least once per fleet read (about 20 s) while anyone listens. `fleet.summary`
+adds `notAsked: [{ host, reason }]`, the fleet hosts that read left out.
+
+**The manager.** `manager` in `native.summary` / `native.board` is
+`{ up, host, status, reachable, lastSeenAt, lastNoteAt }`. `host` stays set once a manager has been seen (it
+survives a failed read and a daemon restart; null only when none was ever seen). `reachable: false` means its
+host did not answer the last read and `up` / `status` are last known: show "Manager host unreachable, retrying",
+keep the transcript and the composer. A manager op sent with no host (`openclaw.*`, or `sessions.message |
+transcript | get | lastReply | answer | seen` with id `manager`) goes to that host from any daemon that has no
+manager of its own. Errors, shown as they are: `the manager's host is not known yet`, and
+`manager host <name> is unreachable: <cause>`.
+
+**Manager replies stream on every machine.** SSE event `manager` (topic `manager`):
+`{ host, thread, turnId, inReplyTo, phase: "start" | "delta" | "done" | "error", text, delta?, id?, error? }`.
+The field is `phase`; `host` is the front daemon's name for the manager's host. `linkLost: true` on an error
+means the link to that host died under the reply, which may still land in the transcript.
+`sessions.message { id: "manager", wait: false }` answers `{ ok, pending: true, event, turnId, thread, host }`
+as soon as the manager's host has recorded the message, for a manager on another host too. After sending: show
+the user's turn at once, a live elapsed timer, then the text as deltas arrive; with no `manager` event within
+20 s, poll `sessions.transcript` every 3 s (a manager host on older code sends none).
+
+**Sweep.** `openclaw.sweep` answers `{ ok, queued, sweepId, requestedAt, host }` and sends `manager` events
+`{ type: "sweep", phase: "requested" | "accepted" | "failed", sweepId, host, at, error? }`. `openclaw.feed`
+rows for a sweep carry `kind: "sweep"`, `phase` and `sweepId`. Accepted means the manager's gateway took the
+event; what the sweep found arrives as the manager's own notes. Say "Sweep requested", then "Sweep accepted by
+the manager" or "Sweep failed: ...", never "is sweeping".
+
+**Attention.** `attention: { count, waiting, stalled, oldestSince, items[] }` in `native.summary` and
+`native.board`: the waiting lane plus the stalled work that is not already waiting, one per session, waiting
+first, oldest first, items capped at 50 (the counts are not). An item: `{ id, name, host, engine, kind, since,
+headline }` with kind `decision`, `question` or `held` (waiting) or `owner-ask`, `unsent-input`, `unfinished`
+(stalled); no path, no window. Every badge and "needs you" number is `attention.count`.
+
+**Identity.** Board strips carry `identity: { title, folder?, host, window? }`; summary `waiting[]` /
+`working[]` items carry `{ title, host }` only (no folder or window under the widget token). `prompts.list` rows
+add `sessionTitle` (the session's current title, when the board has it live) and `identity: { title, folder?,
+host }`. Primary text is the title; secondary is `folder · host`. A prompt row: `sessionTitle ?? label`.
+
+**Focus.** `focus.set { id, host?, source, name? }` (source: web, tui, mac, menubar, chrome, safari, deck or ios;
+`host` is an argument, the op always runs on the daemon asked) answers `{ ok, focus: { id, host, name, source,
+at } }`; `focus.get {}` answers `{ focus | null }`; SSE event `focus` (topic `focus`) carries the same object.
+In memory only, 12 hours. Call it when the owner opens a session. A companion surface (browser side panel, menu
+bar popover) follows a focus from another source; a primary one (web window, Mac window, TUI) offers
+"Opened in <source>: <name>" and jumps only when asked. Ignore your own source.
+
+**Prompts.** `prompts.list` asks each host with a 12 s deadline and adds `partial: true` when one did not answer
+(`perHost[]` says which). Browse pages (no `q`, cursor, time range, session or cwd) are answered from the
+daemon's memory and refreshed behind (the envelope's `cache` says `{ hit, stale, age }`); pass `fresh: true` to
+ask again. Render the rows you got, name the hosts that did not answer, keep the last good list on failure.
+
+**Opening the web UI.** `drover open` prints and opens `<base>/#code=<code>`: one use, 60 s.
+`POST /api/open/redeem { code }` (no token) answers `{ token }` once, else 400 / 404 / 429 `{ error }`.
+`POST /api/open/code` (main token in the Authorization header) mints one. `#token=` still works. `/api/stream`
+takes `Authorization: Bearer`; do not put the token in its query string.
+
+**For agents.** `sessions.waitReply { id, host?, since?, timeoutSec? }` waits until the session has answered and
+stopped working: `{ done: true, waitedMs, status, reply }`, or at the timeout `{ done: false, status, working,
+reply, note }`. `sessions.message` with no host routes to the one host whose fresh row shows the session and says
+so (`routedTo`). `fleet.summary` and `fleet.vitals` take `compact: true` (the MCP tools' default).
+
+**Daemon health.** `daemon.perf { top? }`: event-loop delay (p50, p99, max per five-minute window), each hold of
+half a second or more with what was in flight, and per-op count, failures and p50 / p99 / max.
+
 ## Grok bot read receipts (added 2026-10-27)
 - A Grok bot's `sessions.transcript` (`id` `grok:<name>`) turns carry `id` (their event) and `receipt`: a user turn (a
   message to the bot) `{state: queued|delivered|read|answered, delivered?{at,via}, read?{at,via}, answered?{at,event},

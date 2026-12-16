@@ -1,0 +1,6 @@
+{
+  "ok": true,
+  "ms": 40,
+  "cache": null,
+  "result": { "ok": true, "queued": "sweep now", "sweepId": "sw-0000000000a1", "requestedAt": "2026-12-16T06:32:00.000Z", "host": "demo-box" }
+}

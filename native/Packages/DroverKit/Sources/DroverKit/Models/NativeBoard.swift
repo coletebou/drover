@@ -22,10 +22,29 @@ public struct NativeBoard: Sendable, Hashable, Codable {
     public var totals: NativeSummary.Totals
     public var manager: NativeSummary.ManagerState
     public var owner: String?
+    /// The daemon's one "needs you" number; absent on an older daemon (`attentionCount` falls back to `totals.waiting`).
+    public var attention: Attention?
 
-    public init(generatedAt: DroverTimestamp, hosts: [Host], strips: [Strip], totals: NativeSummary.Totals, manager: NativeSummary.ManagerState, owner: String? = nil) {
+    public init(generatedAt: DroverTimestamp, hosts: [Host], strips: [Strip], totals: NativeSummary.Totals, manager: NativeSummary.ManagerState, owner: String? = nil, attention: Attention? = nil) {
         self.generatedAt = generatedAt; self.hosts = hosts; self.strips = strips; self.totals = totals; self.manager = manager; self.owner = owner
+        self.attention = attention
     }
+
+    private enum CodingKeys: String, CodingKey { case generatedAt, hosts, strips, totals, manager, owner, attention }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        generatedAt = try c.decode(DroverTimestamp.self, forKey: .generatedAt)
+        hosts = try c.decode([Host].self, forKey: .hosts)
+        strips = try c.decode([Strip].self, forKey: .strips)
+        totals = try c.decode(NativeSummary.Totals.self, forKey: .totals)
+        manager = try c.decode(NativeSummary.ManagerState.self, forKey: .manager)
+        owner = try c.decodeIfPresent(String.self, forKey: .owner)
+        attention = try? c.decodeIfPresent(Attention.self, forKey: .attention)
+    }
+
+    /// What a badge or header says: `attention.count`, else the waiting lane.
+    public var attentionCount: Int { AttentionBadge.count(attention, fallbackWaiting: totals.waiting) }
 
     public struct Host: Sendable, Hashable, Codable, Identifiable {
         public var name: String
@@ -34,9 +53,31 @@ public struct NativeBoard: Sendable, Hashable, Codable {
         public var working: Int
         public var idle: Int
         public var error: String?
-        /// The host's rows come from a cache or a fallback.
+        /// The host's rows come from a cache or a fallback (its last good read): they stay, marked old.
         public var stale: Bool?
+        /// When this host's data was read (always present on a daemon that sends `stale`).
+        public var asOf: DroverTimestamp?
         public var id: String { name }
+
+        public init(name: String, up: Bool, waiting: Int = 0, working: Int = 0, idle: Int = 0, error: String? = nil, stale: Bool? = nil, asOf: DroverTimestamp? = nil) {
+            self.name = name; self.up = up; self.waiting = waiting; self.working = working; self.idle = idle
+            self.error = error; self.stale = stale; self.asOf = asOf
+        }
+
+        private enum CodingKeys: String, CodingKey { case name, up, waiting, working, idle, error, stale, asOf }
+        public init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            name = try c.decode(String.self, forKey: .name)
+            up = try c.decode(Bool.self, forKey: .up)
+            waiting = try c.decode(Int.self, forKey: .waiting)
+            working = try c.decode(Int.self, forKey: .working)
+            idle = try c.decode(Int.self, forKey: .idle)
+            error = try? c.decodeIfPresent(String.self, forKey: .error)
+            stale = try? c.decodeIfPresent(Bool.self, forKey: .stale)
+            asOf = try? c.decodeIfPresent(DroverTimestamp.self, forKey: .asOf)
+        }
+
+        public var isStale: Bool { stale == true }
     }
 
     public struct Ask: Sendable, Hashable, Codable {
@@ -87,6 +128,10 @@ public struct NativeBoard: Sendable, Hashable, Codable {
         public var keys: [String]?
         public var approval: ApprovalRequest?
         public var moreApprovals: Int?
+        /// This strip is from a host that did not answer now: its last good read, shown dimmed.
+        public var stale: Bool?
+        /// Title, folder, host and window: what a person calls this session. Absent on an older daemon.
+        public var identity: SessionIdentity?
 
         public init(key: String? = nil, id: String, name: String, host: String, engine: Engine, lane: BoardLane, status: String? = nil, headline: String = "", tmux: String? = nil, reported: Bool? = nil, answer: AnswerMode? = nil, dialog: DialogInfo? = nil, hash: String? = nil, keys: [String]? = nil) {
             self.key = key ?? "\(host)|\(id)"; self.id = id; self.name = name; self.host = host; self.engine = engine; self.lane = lane; self.status = status
@@ -96,6 +141,7 @@ public struct NativeBoard: Sendable, Hashable, Codable {
         private enum CodingKeys: String, CodingKey {
             case key, id, sessionId, name, host, engine, lane, status, kind, headline, screen, tmux, windowName, cwd, since, tail, ask, held, heldFrom, finished
             case entrypoint, faded, reported, unread, statusStale, statusReconciled, answer, dialog, hash, keys, approval, moreApprovals
+            case stale, identity
         }
 
         public init(from decoder: any Decoder) throws {
@@ -132,6 +178,8 @@ public struct NativeBoard: Sendable, Hashable, Codable {
             keys = try? c.decodeIfPresent([String].self, forKey: .keys)
             approval = try? c.decodeIfPresent(ApprovalRequest.self, forKey: .approval)
             moreApprovals = try? c.decodeIfPresent(Int.self, forKey: .moreApprovals)
+            stale = try? c.decodeIfPresent(Bool.self, forKey: .stale)
+            identity = try? c.decodeIfPresent(SessionIdentity.self, forKey: .identity)
         }
 
         public var isReported: Bool { reported ?? false }

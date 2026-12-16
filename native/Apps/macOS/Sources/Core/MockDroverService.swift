@@ -16,6 +16,8 @@ final class MockDroverService: DroverService, @unchecked Sendable {
     var managerReadDelay: Double = 0
     /// When set, only that host runs a manager: a read of any other (nil: the front daemon) is "session not found".
     var managerOnlyAt: String?
+    /// Refuse every message to the manager with this server error (the harness: the manager's host is unreachable).
+    var messageError: String?
     /// The host each manager transcript read asked (nil: the front daemon).
     var managerReadHosts: [String?] { lock.withLock { managerReads } }
     private var managerReads: [String?] = []
@@ -215,6 +217,7 @@ final class MockDroverService: DroverService, @unchecked Sendable {
 
     /// Answers like a streaming daemon: `pending` at once, then `manager` start / delta / done and the final `turn`.
     func messageManager(text: String, thread: String, host: String?) async throws -> MessageResult {
+        if let e = messageError { throw DroverError.server(e) }
         let event = "e-\(UUID().uuidString.prefix(8))", turnId = "r-\(UUID().uuidString.prefix(8))"
         let user = TranscriptTurn(id: event, role: .user, text: text, ts: Date(), tools: [], meta: false, thread: thread)
         lock.withLock {
@@ -248,7 +251,11 @@ final class MockDroverService: DroverService, @unchecked Sendable {
 
     func sweep(host: String?) async throws -> String {
         lock.withLock { sent.append("sweep") }
-        return "Sweep queued: sweep now"
+        return "Sweep requested"
+    }
+
+    func setFocus(id: String, host: String, name: String?) async {
+        lock.withLock { sent.append("focus \(host)|\(id)") }
     }
 
     func supportsUploads() async -> Bool { uploadsSupported }
@@ -257,12 +264,18 @@ final class MockDroverService: DroverService, @unchecked Sendable {
         "/tmp/drover-uploads/\(session.id)/\(fileName)"
     }
 
-    private func emit(_ e: ServerEvent) {
+    /// Push an event to every stream (the harness plays the daemon).
+    func emit(_ e: ServerEvent) {
         let all = lock.withLock { Array(listeners.values) }
         for c in all { c.yield(e) }
     }
 
+    /// How many times a stream was opened (a wake or network change opens a new one).
+    var streamsOpened: Int { lock.withLock { opened } }
+    private var opened = 0
+
     func events(onState: @escaping @Sendable (ConnectionState) -> Void) -> AsyncStream<ServerEvent> {
+        lock.withLock { opened += 1 }
         onState(.live)
         let id = UUID()
         return AsyncStream { c in

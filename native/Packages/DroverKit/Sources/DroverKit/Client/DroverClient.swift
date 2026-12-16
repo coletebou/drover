@@ -206,6 +206,35 @@ public struct DroverClient: Sendable {
         return try await call("prompts.sync", args, timeout: 150, as: PromptsSyncResult.self)
     }
 
+    // MARK: manager sweep and focus (CONTRACT additions 2026-12)
+
+    /// `openclaw.sweep` (a write): the manager looks at the fleet now. Pass the manager's `host` when it is known (a
+    /// daemon without a manager of its own routes to the remembered one). The answer names the sweep (`sweepId`); its
+    /// progress arrives as `manager` events (`SweepEvent`). An older daemon answers `{queued}` only.
+    public func sweepManager(host: String? = nil) async throws -> SweepResult {
+        try requireMain("openclaw.sweep")
+        var args: [String: JSONValue] = ["actor": .string(actor)]
+        Self.put(&args, host: host)
+        return try await call("openclaw.sweep", args, timeout: 120, as: SweepResult.self)
+    }
+
+    /// `focus.set` (a write): the owner opened a session on this surface (`source`: `mac`, `menubar`, `ios`, ...). A daemon
+    /// that predates it answers "unknown op": callers treat that as "no shared focus", never as a failure.
+    @discardableResult
+    public func setFocus(id: String, host: String?, source: FocusSource, name: String? = nil) async throws -> FocusSetResult {
+        try requireMain("focus.set")
+        var args: [String: JSONValue] = ["id": .string(id), "source": .string(source.rawValue)]
+        args["host"] = .string((host?.isEmpty == false ? host : nil) ?? "local")
+        if let name, !name.isEmpty { args["name"] = .string(name) }
+        return try await call("focus.set", args, as: FocusSetResult.self)
+    }
+
+    /// `focus.get`: the session the owner last opened on any surface, or nil.
+    public func focus() async throws -> Focus? {
+        try requireMain("focus.get")
+        return try await call("focus.get", as: FocusState.self).focus
+    }
+
     // MARK: features (the truth file's features)
 
     /// `features.list`: features that match, newest update first, without the rest of the state.

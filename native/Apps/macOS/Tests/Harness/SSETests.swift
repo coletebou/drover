@@ -82,7 +82,7 @@ enum SSETests {
             } else { T.fail("mutation") }
             if case .changed(let n) = ServerEventMapper.map(.init(event: "fleet", data: "")) { T.eq(n, "fleet") } else { T.fail("fleet") }
             if case .settings = ServerEventMapper.map(.init(event: "settings", data: "{}")) {} else { T.fail("settings") }
-            T.eq(ServerEventMapper.topics, ["board", "alerts", "turn", "manager", "mutation", "settings"], "the Mac app's subscription")
+            T.eq(ServerEventMapper.topics, ["board", "alerts", "turn", "manager", "mutation", "settings", "focus"], "the Mac app's subscription (focus: which session another surface opened)")
         }
     }
 }

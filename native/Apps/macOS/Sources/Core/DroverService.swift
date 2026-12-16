@@ -36,8 +36,12 @@ protocol DroverService: Sendable {
     func messageManager(text: String, thread: String, host: String?) async throws -> MessageResult
     /// The manager's conversations, newest first (`openclaw.threads`). Throws `unsupported` on older daemons.
     func managerThreads(host: String?) async throws -> [ManagerThread]
-    /// `openclaw.sweep`: the manager looks at the fleet now.
+    /// `openclaw.sweep` on the manager's host: the manager looks at the fleet now. Returns "Sweep requested": the words
+    /// of the request only. The manager's own `sweep` events say when it accepted or failed (`ServerEvent.sweep`).
     func sweep(host: String?) async throws -> String
+    /// `focus.set`: tell the other surfaces which session the owner opened here (CONTRACT: source `mac`). Best effort: a
+    /// daemon without the op, or any failure, is silent.
+    func setFocus(id: String, host: String, name: String?) async
     /// True when the daemon exposes `uploads.put` (checked via GET /api/ops, cached).
     func supportsUploads() async -> Bool
     /// Store a file in the session's upload inbox on its host; returns the absolute path on that host.
@@ -84,6 +88,7 @@ extension DroverService {
     }
     func managerThreads(host: String?) async throws -> [ManagerThread] { throw DroverError.unsupported("openclaw.threads") }
     func sweep(host: String?) async throws -> String { throw DroverError.unsupported("openclaw.sweep") }
+    func setFocus(id: String, host: String, name: String?) async {}
     func prompts(_ query: PromptsQuery) async throws -> PromptsList { throw DroverError.unsupported("prompts.list") }
     func promptsStatus() async throws -> PromptsStatus { throw DroverError.unsupported("prompts.status") }
     func syncPrompts() async throws -> PromptsSyncResult { throw DroverError.unsupported("prompts.sync") }

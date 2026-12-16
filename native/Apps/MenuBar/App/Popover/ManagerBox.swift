@@ -1,3 +1,4 @@
+import DroverKit
 import SwiftUI
 
 /// The fleet manager, front and center at the top of the popover: ask it something (Enter sends, the reply
@@ -19,7 +20,9 @@ struct ManagerBox: View {
         if let manager = store.summary?.manager {
             VStack(alignment: .leading, spacing: 7) {
                 header(manager)
-                if !manager.up {
+                // Up, host unreachable (retrying) or down. Unreachable keeps the conversation and the composer: the host may
+                // come back, and a send that fails says the server's own words.
+                if manager.presence.state == .down {
                     Text("The manager is not running. Open it to see its status.")
                         .font(.callout)
                         .foregroundStyle(Theme.secondaryText)
@@ -37,6 +40,12 @@ struct ManagerBox: View {
                         .font(.caption)
                         .foregroundStyle(noteIsError ? Theme.error : Theme.idle)
                         .accessibilityAddTraits(.updatesFrequently)
+                } else if let sweep = store.sweepNote {
+                    // "Sweep requested", then "Sweep accepted by the manager": the manager's own events, never "is sweeping".
+                    Text(sweep)
+                        .font(.caption)
+                        .foregroundStyle(sweep.hasPrefix("Sweep failed") ? Theme.error : Theme.secondaryText)
+                        .accessibilityAddTraits(.updatesFrequently)
                 }
             }
             .padding(10)
@@ -51,16 +60,19 @@ struct ManagerBox: View {
     // MARK: Parts
 
     private func header(_ manager: ManagerState) -> some View {
-        HStack(spacing: 6) {
-            Circle().fill(manager.up ? Theme.manager : Theme.error).frame(width: 7, height: 7).accessibilityHidden(true)
+        let state = manager.presence.state
+        return HStack(spacing: 6) {
+            Circle().fill(dotColor(state)).frame(width: 7, height: 7).accessibilityHidden(true)
             Text("Manager").font(.subheadline.weight(.semibold))
             if let host = manager.opHost {
                 Text(host).font(Theme.mono).foregroundStyle(Theme.secondaryText)
             }
-            if store.manager.busy {
+            if state == .unreachable {
+                Text(unreachableText(manager)).font(.caption).foregroundStyle(Theme.working).lineLimit(1)
+            } else if store.manager.busy {
                 ProgressView().controlSize(.mini)
-                Text(statusText).font(.caption).foregroundStyle(Theme.manager)
-            } else if !manager.up {
+                waitingStatus
+            } else if state == .down {
                 Text("down").font(.caption).foregroundStyle(Theme.error)
             }
             Spacer(minLength: 4)
@@ -70,6 +82,35 @@ struct ManagerBox: View {
                 .help("Open the full conversation with the manager")
         }
         .accessibilityElement(children: .combine)
+    }
+
+    private func dotColor(_ state: ManagerPresence.State) -> Color {
+        switch state {
+        case .up: Theme.manager
+        case .unreachable: Theme.working
+        case .down: Theme.error
+        }
+    }
+
+    /// "host unreachable, retrying, last seen 3 min ago".
+    private func unreachableText(_ manager: ManagerState) -> String {
+        var t = "host unreachable, retrying"
+        if let seen = manager.lastSeenDate { t += ", last seen \(RelativeTime.ago(seen))" }
+        return t
+    }
+
+    /// "thinking… 12 s", then "answering… 12 s" once words stream in: the wait is visible, and ticks.
+    @ViewBuilder
+    private var waitingStatus: some View {
+        if let since = store.managerWaitingSince {
+            TimelineView(.periodic(from: .now, by: 1)) { timeline in
+                Text(ManagerReplyPolicy.timerLabel(elapsed: timeline.date.timeIntervalSince(since),
+                                                   streaming: store.manager.reply?.phase == .streaming))
+                    .font(.caption).foregroundStyle(Theme.manager)
+            }
+        } else {
+            Text(statusText).font(.caption).foregroundStyle(Theme.manager)
+        }
     }
 
     private var statusText: String {
@@ -182,8 +223,7 @@ struct ManagerBox: View {
         sweeping = true
         Task {
             do {
-                try await store.sweepManager()
-                show("Sweep requested. The manager's notes land in its feed.", isError: false)
+                try await store.sweepManager()   // sets store.sweepNote: "Sweep requested", then the manager's own word
             } catch {
                 show((error as? DroverError)?.userMessage ?? "That did not work.", isError: true)
             }

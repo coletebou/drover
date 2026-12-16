@@ -1,3 +1,4 @@
+import DroverKit
 import Foundation
 
 // Shared interfaces for every slice of the menu bar app. Owned by the orchestrator: slices build
@@ -20,7 +21,7 @@ enum AppIdentifiers {
     /// The daemon's real SSE route (CONTRACT.md: `/api/events` is not served).
     static let ssePath = "/api/stream"
     /// The events the menu bar needs (`?topics=`): the light summary, alerts and the manager's stream and turns.
-    static let streamTopics = ["summary", "alerts", "manager", "turn"]
+    static let streamTopics = ["summary", "alerts", "manager", "turn", "focus"]
     /// The actor this app writes as: the generic one of the owner's own clients, which the daemon records as its
     /// configured owner (`DROVER_OWNER`).
     static let actor = "owner"
@@ -136,12 +137,17 @@ struct BadgeState: Sendable, Equatable {
             self.init(count: 0, tone: .idle, label: "Drover, loading")
             return
         }
-        let waiting = summary.totals.waiting
+        // The daemon's count when it sends one (waiting plus stalled), else the waiting lane, as before.
+        let waiting = summary.attentionCount
         let working = summary.totals.working
         if case .offline = connection {
             self.init(count: waiting, tone: .error, label: "Drover, offline, \(waiting) waiting when last seen")
         } else if waiting > 0 {
-            self.init(count: waiting, tone: .waiting, label: "Drover, \(waiting) waiting on you")
+            if let a = summary.attention, a.stalled > 0 {
+                self.init(count: waiting, tone: .waiting, label: "Drover, \(waiting) need you: \(AttentionBadge.split(a) ?? "")")
+            } else {
+                self.init(count: waiting, tone: .waiting, label: "Drover, \(waiting) waiting on you")
+            }
         } else if working > 0 {
             self.init(count: 0, tone: .working, label: "Drover, \(working) working")
         } else {

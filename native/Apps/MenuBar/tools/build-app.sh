@@ -22,10 +22,11 @@ case "$out" in
   "$HOME/Applications"*|/Applications*) echo "build-app.sh: refusing to build into an Applications folder" >&2; exit 1 ;;
 esac
 app="$out/DroverMenuBarDev.app"
+droverkit_build "$here/.build/droverkit"
 rm -rf "$app"; mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 find "$here/App" "$here/Sources" -name '*.swift' -print0 | xargs -0 env -u DEVELOPER_DIR swiftc -parse-as-library -swift-version 6 \
   -sdk "$SDK" -target "$TARGET" -plugin-path "$PLUGINS" -D DROVER_DEV -Onone -g \
-  -module-name DroverMenuBar -o "$app/Contents/MacOS/DroverMenuBarDev"
+  "${DROVERKIT_FLAGS[@]}" -module-name DroverMenuBar -o "$app/Contents/MacOS/DroverMenuBarDev"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

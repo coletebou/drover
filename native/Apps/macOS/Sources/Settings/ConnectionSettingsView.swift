@@ -19,7 +19,10 @@ struct ConnectionSettingsView: View {
                     Text("Use an http or https URL, for example http://127.0.0.1:7337")
                         .font(.caption).foregroundStyle(Theme.brick)
                 }
-                LabeledContent("Status", value: model.connection.label)
+                TimelineView(.periodic(from: .now, by: 5)) { t in
+                    let f = model.freshness(now: t.date)
+                    LabeledContent("Status", value: f.detail.map { "\(f.label). \($0)" } ?? f.label)
+                }
             }
             Section("Pairing") {
                 PairingStatus()

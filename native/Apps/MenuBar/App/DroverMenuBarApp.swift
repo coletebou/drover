@@ -65,6 +65,8 @@ final class AppModel {
     let store: MenuBarStore
     @ObservationIgnored let opener: Opener
     @ObservationIgnored private let hotkey: HotkeyManager
+    /// Wake from sleep, network change and the app becoming active: reconnect and refresh at once.
+    @ObservationIgnored private var lifecycle: LifecycleObservers?
     @ObservationIgnored private(set) var notifications: NotificationController?
     @ObservationIgnored private var lastPreferences: MenuBarPreferences
     @ObservationIgnored private var lastWidgetReload: Date = .distantPast
@@ -114,6 +116,10 @@ final class AppModel {
 
         notifications.activate()
         store.start()
+        #if !DROVER_DEV
+        // A dev build runs offscreen on a script and must not react to the machine's sleep or network.
+        lifecycle = LifecycleObservers(store: store)
+        #endif
         #if DROVER_DEV
         DevHarness.start(self)
         #endif
@@ -121,9 +127,21 @@ final class AppModel {
 
     func actions(openSettings: @escaping @MainActor () -> Void) -> PopoverActions {
         let opener = self.opener
+        let store = self.store
         return PopoverActions(
-            openWaiting: { opener.openSession(id: $0.id, host: $0.host, engine: $0.engine, name: $0.name) },
-            openWorking: { opener.openSession(id: $0.id, host: $0.host, engine: $0.engine, name: $0.name) },
+            // Opening a session also tells the other surfaces which one (`focus.set`, source menubar).
+            openWaiting: {
+                store.announceFocus(id: $0.id, host: $0.host, name: $0.name)
+                opener.openSession(id: $0.id, host: $0.host, engine: $0.engine, name: $0.name)
+            },
+            openWorking: {
+                store.announceFocus(id: $0.id, host: $0.host, name: $0.name)
+                opener.openSession(id: $0.id, host: $0.host, engine: $0.engine, name: $0.name)
+            },
+            openItem: { id, host, engine, name in
+                store.announceFocus(id: id, host: host, name: name)
+                opener.openSession(id: id, host: host, engine: engine, name: name)
+            },
             openDashboard: { opener.openDashboard() },
             openManager: { opener.openManager() },
             openSettings: openSettings,

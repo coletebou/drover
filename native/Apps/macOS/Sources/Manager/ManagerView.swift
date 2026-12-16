@@ -1,3 +1,4 @@
+import DroverKit
 import SwiftUI
 
 /// The manager's chat: in the main window's detail column, and (compact) in the floating panel. Status, thread picker,
@@ -20,10 +21,11 @@ struct ManagerView: View {
                     .padding(.horizontal, 12).padding(.vertical, 6)
                     .background(Theme.wash(Theme.brick))
             }
-            ChatTranscriptView(rows: m.rows, working: m.isBusy && !m.items.contains(where: Self.isStreaming),
+            ChatTranscriptView(rows: m.rows, working: m.isBusy && m.waitingSince == nil && !m.items.contains(where: Self.isStreaming),
                                workingLabel: "The manager is answering",
                                emptyText: m.isLoading ? "Loading" : "Ask the manager about the fleet: who waits on you, what finished, what each machine is doing.",
                                resetKey: m.thread)
+            replyTimer(m)
             Divider().overlay(Theme.line)
             quickPrompts(m)
             ManagerComposer(compact: compact)
@@ -38,14 +40,16 @@ struct ManagerView: View {
     }
 
     private func header(_ m: ManagerModel) -> some View {
-        let color = m.isBusy ? Theme.steel : m.isUp ? Theme.lilac : Theme.ink4
+        let color = m.isBusy ? Theme.steel : m.presence == .unreachable ? Theme.amber : m.isUp ? Theme.lilac : Theme.ink4
         return HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
                 Text("Manager").font(Theme.titleFont(compact ? 17 : 20)).foregroundStyle(Theme.ink)
                 HStack(spacing: 6) {
                     StateDot(color: color)
-                    Text(m.statusText).font(.caption).foregroundStyle(Theme.ink3)
+                    Text(m.statusText).font(.caption).foregroundStyle(m.presence == .unreachable ? Theme.amber : Theme.ink3)
                     if let host = m.host { Text("· \(host)").font(Theme.mono).foregroundStyle(Theme.ink4) }
+                    // The host did not answer: the conversation below is kept, and sending still goes to the server.
+                    if let seen = m.statusDetail() { Text("· \(seen)").font(.caption).foregroundStyle(Theme.ink4) }
                 }
             }
             .padding(.leading, compact ? 64 : 0)   // clear of the panel's window buttons
@@ -66,6 +70,22 @@ struct ManagerView: View {
         }
         .buttonStyle(.borderless)
         .padding(.horizontal, 16).padding(.top, compact ? 8 : 14).padding(.bottom, 10)
+    }
+
+    /// "thinking… 12 s", then "answering… 12 s" once words stream in: the wait is visible instead of silent.
+    @ViewBuilder private func replyTimer(_ m: ManagerModel) -> some View {
+        if let since = m.waitingSince {
+            TimelineView(.periodic(from: .now, by: 1)) { timeline in
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text(ManagerReplyPolicy.timerLabel(elapsed: timeline.date.timeIntervalSince(since), streaming: m.isStreaming))
+                        .font(.caption).foregroundStyle(Theme.ink3)
+                    Spacer()
+                }
+                .padding(.horizontal, 14).padding(.vertical, 4)
+                .accessibilityElement(children: .combine)
+            }
+        }
     }
 
     private func threadPicker(_ m: ManagerModel) -> some View {

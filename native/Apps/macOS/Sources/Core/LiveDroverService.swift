@@ -20,6 +20,8 @@ final class LiveDroverService: DroverService, @unchecked Sendable {
     private let opsCache = OpsCache()
     private let caps = Capabilities()
 
+    /// `prompts.list` waits this long: the daemon answers a partial list sooner (CONTRACT "prompts"), so more only hides it.
+    static let promptsTimeout: TimeInterval = 20
     /// Requests idle longer than this fail (> native.notifications' 25 s long poll).
     static let defaultTimeout: TimeInterval = 40
     /// A daemon that predates `wait: false` holds sessions.message to the manager until the reply (up to 15 min).
@@ -329,8 +331,16 @@ final class LiveDroverService: DroverService, @unchecked Sendable {
     func sweep(host: String?) async throws -> String {
         var args: [String: JSONValue] = [:]
         hostArg(host, into: &args)
-        let r = try await call("openclaw.sweep", args, timeout: 120)
-        return r["queued"]?.text.map { "Sweep queued: \($0)" } ?? "Sweep queued"
+        _ = try await call("openclaw.sweep", args, timeout: 120)
+        // Only the request is done: the manager says when it accepted (or failed) in a `sweep` event.
+        return SweepPhase.requested.wording(error: nil)
+    }
+
+    func setFocus(id: String, host: String, name: String?) async {
+        var args: [String: JSONValue] = ["id": .string(id), "host": .string(host.isEmpty ? "local" : host), "source": .string(FocusSource.mac.rawValue)]
+        if let name, !name.isEmpty { args["name"] = .string(name) }
+        // An older daemon has no focus.set; a failed one is not worth a message: focus is a convenience.
+        _ = try? await call("focus.set", args, timeout: 8)
     }
 
     // MARK: uploads, notifications, ping
@@ -374,7 +384,8 @@ final class LiveDroverService: DroverService, @unchecked Sendable {
 
     @concurrent
     func prompts(_ query: PromptsQuery) async throws -> PromptsList {
-        try await decoded("prompts.list", body: try JSONEncoder().encode(query), as: PromptsList.self)
+        // 20 s, not the default 40: the daemon answers a partial list at 18 s (CONTRACT "prompts"), so a longer wait only hides it.
+        try await decoded("prompts.list", body: try JSONEncoder().encode(query), timeout: Self.promptsTimeout, as: PromptsList.self)
     }
 
     @concurrent

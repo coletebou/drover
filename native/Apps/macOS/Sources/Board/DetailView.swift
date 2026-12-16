@@ -1,3 +1,4 @@
+import DroverKit
 import SwiftUI
 
 /// Detail for `model.selectedSession`: tab picker bound to `model.detailTab`;
@@ -43,8 +44,8 @@ struct DetailView: View {
         let color = Theme.color(for: s.lane)
         return HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(s.name).font(Theme.titleFont(20)).foregroundStyle(Theme.ink).lineLimit(1)
-                Text(BoardFormat.subtitle(s) + " · " + BoardFormat.shortId(s.transcriptId))
+                Text(s.label.primary).font(Theme.titleFont(20)).foregroundStyle(Theme.ink).lineLimit(1)
+                Text(BoardFormat.rowSubtitle(s) + " · " + BoardFormat.shortId(s.transcriptId))
                     .font(Theme.mono).foregroundStyle(Theme.ink3).lineLimit(1)
             }
             Spacer()

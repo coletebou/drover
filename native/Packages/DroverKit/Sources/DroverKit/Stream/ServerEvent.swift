@@ -10,6 +10,8 @@ public struct ServerEvent: Sendable, Equatable {
         case summary
         /// A manager reply streaming (`phase` start|delta|done|error, `text` so far, `turnId`, `inReplyTo`).
         case manager
+        /// The session the owner is looking at changed (`focus`: `{id, host, name, source, at}`).
+        case focus
         case unknown
     }
 
@@ -35,6 +37,22 @@ public struct ServerEvent: Sendable, Equatable {
         public var inReplyTo: String?
         public var thread: String?
         public var error: String?
+        /// The manager's host (newer daemons relay a remote manager's events and name it).
+        public var host: String?
+        /// `sweep` for a sweep's progress (`SweepEvent`); absent on a reply's events.
+        public var type: String?
+    }
+
+    /// The payload when this is a `manager` event about a sweep (`type: "sweep"`), else nil.
+    public var sweepEvent: SweepEvent? {
+        guard kind == .manager else { return nil }
+        return try? decode(SweepEvent.self)
+    }
+
+    /// The payload of a `focus` event.
+    public var focusEvent: Focus? {
+        guard kind == .focus else { return nil }
+        return try? decode(Focus.self)
     }
 
     public func decode<T: Decodable>(_ type: T.Type) throws -> T {

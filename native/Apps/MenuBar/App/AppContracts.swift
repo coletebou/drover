@@ -8,6 +8,8 @@ struct PopoverActions {
     var openWaiting: @MainActor (WaitingItem) -> Void
     var openWorking: @MainActor (WorkingItem) -> Void
     /// The board: main app, else the web UI.
+    /// Open a stalled item (`attention.items`): id, host, engine, name.
+    var openItem: @MainActor (String, String, String, String) -> Void
     var openDashboard: @MainActor () -> Void
     /// The full manager: `drover://manager` in the main app, else the web UI's Manager view.
     var openManager: @MainActor () -> Void
@@ -15,5 +17,5 @@ struct PopoverActions {
     var quit: @MainActor () -> Void
 
     static let noop = PopoverActions(
-        openWaiting: { _ in }, openWorking: { _ in }, openDashboard: {}, openManager: {}, openSettings: {}, quit: {})
+        openWaiting: { _ in }, openWorking: { _ in }, openItem: { _, _, _, _ in }, openDashboard: {}, openManager: {}, openSettings: {}, quit: {})
 }

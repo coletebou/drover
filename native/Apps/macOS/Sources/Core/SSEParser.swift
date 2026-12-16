@@ -1,3 +1,4 @@
+import DroverKit
 import Foundation
 
 /// Incremental Server-Sent Events parser (WHATWG rules that matter here: `event:`, `data:` joined by
@@ -58,7 +59,7 @@ struct SSEParser: Sendable {
 /// actor). Unknown names pass through as `.unknown`.
 enum ServerEventMapper {
     /// What the Mac app subscribes to (ux spec "SSE: topics"). Older daemons ignore `topics` and send everything.
-    static let topics = ["board", "alerts", "turn", "manager", "mutation", "settings"]
+    static let topics = ["board", "alerts", "turn", "manager", "mutation", "settings", "focus"]
     /// Events whose data is never read: decoding them would be wasted work.
     static let skipData: Set<String> = ["fleet", "snapshot", "probe", "codex", "headless", "summary", "pair", "botauth"]
 
@@ -81,7 +82,14 @@ enum ServerEventMapper {
             Owner.remember(board: r)
             return .board(BoardDecoder.snapshot(r))
         case "manager":
+            // A sweep's progress shares the topic but not the shape: it has no turn id or reply phase.
+            if json["type"]?.text == "sweep" {
+                return (try? JSONDecoder().decode(SweepEvent.self, from: Data(m.data.utf8))).map(ServerEvent.sweep)
+                    ?? .unknown(name: m.event)
+            }
             return managerEvent(json).map(ServerEvent.manager) ?? .unknown(name: m.event)
+        case "focus":
+            return (try? JSONDecoder().decode(Focus.self, from: Data(m.data.utf8))).map(ServerEvent.focus) ?? .unknown(name: m.event)
         case "settings": return .settings
         case "snapshot", "fleet", "probe", "notify", "summary": return .changed(name: m.event)
         default: return .unknown(name: m.event)

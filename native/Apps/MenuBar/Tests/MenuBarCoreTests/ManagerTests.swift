@@ -281,6 +281,9 @@ import Testing
         })
         let store = MenuBarStore(preferences: { .default }, tokens: StaticTokens([.main: secret]), transport: t)
         store.managerCatchUpInterval = .milliseconds(5)
+        // Intended change (latency pass): the transcript is read only once the stream has been quiet for 20 s, so the
+        // grace is zero here to exercise the fallback itself; the next test covers the 20 s default.
+        store.managerStreamGrace = 0
         await store.askManager("Q")
         for _ in 0..<200 where store.manager.reply?.phase != .done { try await Task.sleep(for: .milliseconds(5)) }
         #expect(store.manager.reply?.text == "Working on it.")
@@ -288,6 +291,22 @@ import Testing
         let reads = t.requests(path: "/api/op/sessions.transcript").count
         try await Task.sleep(for: .milliseconds(50))
         #expect(t.requests(path: "/api/op/sessions.transcript").count == reads, "stops once the reply settles")
+    }
+
+    @Test func theTranscriptIsNotPolledWhileTheStreamHasHadLessThanTheGrace() async throws {
+        let t = FakeTransport(data: { r in
+            switch r.url?.path {
+            case "/api/op/sessions.message": return (200, okBody(#"{"ok":true,"pending":true,"event":"ev-1","turnId":"t-1"}"#))
+            default: return (404, Data())
+            }
+        })
+        let store = MenuBarStore(preferences: { .default }, tokens: StaticTokens([.main: secret]), transport: t)
+        store.managerCatchUpInterval = .milliseconds(5)
+        await store.askManager("Q")
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(t.requests(path: "/api/op/sessions.transcript").isEmpty, "20 s of stream quiet first (ManagerReplyPolicy.streamGrace)")
+        #expect(store.managerWaitingSince != nil, "the elapsed timer has its start")
+        store.stop()
     }
 
     @Test func historyLoadsOncePerConnection() async throws {
@@ -314,6 +333,8 @@ final class Counter: @unchecked Sendable { // lock guards n
     private let lock = NSLock()
     private var n = 0
     func next() -> Int { lock.withLock { defer { n += 1 }; return n } }
+    /// How many times `next()` has been called.
+    var value: Int { lock.withLock { n } }
 }
 
 @MainActor

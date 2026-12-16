@@ -87,8 +87,8 @@ struct PromptsListView: View {
                 .padding(.horizontal, 12).padding(.vertical, 6)
                 .background(Theme.wash(Theme.brick))
         }
-        if !p.downHosts.isEmpty {
-            Text("\(p.downHosts.joined(separator: ", ")) did not answer: \(p.downHosts.count > 1 ? "their" : "its") prompts are missing.")
+        if let note = p.partialNote {
+            Text("\(note): their prompts may be missing; the rest are shown.")
                 .font(.caption).foregroundStyle(Theme.amber).lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 12).padding(.vertical, 6)
@@ -171,12 +171,14 @@ struct PromptRow: View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
                 Text(PromptsModel.time(record.ts.date)).font(Theme.mono).foregroundStyle(Theme.ink3)
-                Text(record.host).font(Theme.mono).foregroundStyle(Theme.ink3).lineLimit(1)
-                EngineBadge(engine: record.engine.rawValue)
-                if let project = record.project {
-                    Text(project).font(.caption).foregroundStyle(Theme.ink2).lineLimit(1).truncationMode(.middle)
-                        .help(record.cwd ?? project)
+                // One rule for every surface: the session's title (else its label), then `folder · host`.
+                let label = record.rowLabel
+                Text(label.primary).font(.caption.weight(.medium)).foregroundStyle(Theme.ink2).lineLimit(1).truncationMode(.middle)
+                    .help(record.cwd ?? label.primary)
+                if !label.secondary.isEmpty {
+                    Text(label.secondary).font(Theme.mono).foregroundStyle(Theme.ink3).lineLimit(1).truncationMode(.middle)
                 }
+                EngineBadge(engine: record.engine.rawValue)
                 if let via = record.via, !via.label.isEmpty {
                     Text(record.from.map { "from \($0)" } ?? via.label).font(.caption).foregroundStyle(Theme.ink4).lineLimit(1)
                 }

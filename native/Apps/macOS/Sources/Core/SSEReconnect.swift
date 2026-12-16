@@ -1,21 +1,21 @@
+import DroverKit
 import Foundation
 
-/// When the event stream retries, and how soon. Pure, harness-tested (LiveDroverService.events runs the loop).
+/// When the event stream retries, and how soon. The policy itself (backoff, the 10 s a stream must stay open to start over,
+/// 401 and 403 stopping it) is DroverKit's `StreamReconnect`, one rule for every client; this is the Mac app's name for it
+/// plus the error mapping that needs this app's types. Pure, harness-tested (LiveDroverService.events runs the loop).
 enum SSEReconnect {
-    /// A stream that stayed open this long counts as having worked: the backoff starts over. One that drops sooner (a
-    /// proxy that accepts and then closes) keeps backing off, instead of reconnecting once a second for ever.
-    static let stableAfter: TimeInterval = 10
+    static var stableAfter: TimeInterval { StreamReconnect.stableAfter }
 
     /// The attempt number for the reconnect that follows a connection which ended. `openFor` is how long it stayed open
     /// (nil: it never opened).
     static func attempt(after attempt: Int, openFor: TimeInterval?) -> Int {
-        let base = (openFor ?? 0) >= stableAfter ? 0 : attempt
-        return base + 1
+        StreamReconnect.attempt(after: attempt, openFor: openFor)
     }
 
     /// 1, 2, 4, 8, 16, 30, 30 ... seconds, times `jitter` (0.8 to 1.2 in the app).
     static func delay(attempt: Int, jitter: Double) -> TimeInterval {
-        min(30.0, pow(2.0, Double(min(max(attempt, 1) - 1, 5)))) * jitter
+        StreamReconnect.delay(attempt: attempt, jitter: jitter)
     }
 
     /// Words for an error that retrying cannot fix: the token is rejected (401) or refused (403). nil for anything that
@@ -23,10 +23,15 @@ enum SSEReconnect {
     static func authFailure(_ error: Error) -> String? {
         if let e = error as? DroverError, e == .unauthorized { return e.errorDescription }
         if let f = error as? SSEConnection.Failure, case .status(let code) = f {
-            if code == 401 { return DroverError.unauthorized.errorDescription }
-            if code == 403 { return "The daemon refused this token (HTTP 403). Check the token in Settings." }
+            return StreamReconnect.authFailureMessage(status: code)
         }
         return nil
+    }
+
+    /// The words `authFailure` gives, recognised again (the connection state keeps only the text).
+    static func isAuthMessage(_ message: String) -> Bool {
+        [401, 403].compactMap(StreamReconnect.authFailureMessage(status:)).contains(message)
+            || message == DroverError.unauthorized.errorDescription
     }
 }
 

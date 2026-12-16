@@ -1,3 +1,4 @@
+import DroverKit
 import SwiftUI
 
 /// One session on the board. A dialog waiting on you shows its answer buttons right here.
@@ -10,8 +11,11 @@ struct SessionRow: View {
     private var laneColor: Color { Theme.color(for: session.lane) }
     private var dotColor: Color { session.isManager ? Theme.lilac : laneColor }
 
+    /// "last known 3 min ago" when this row is the last good read of a host that did not answer now.
+    private var staleNote: String? { BoardFormat.staleNote(session, hosts: model.board.hosts) }
+
     private var spoken: String {
-        let base = "\(session.name), \(session.lane.title), \(session.headline ?? BoardFormat.statusText(session))"
+        let base = "\(session.label.primary), \(staleNote.map { $0 + ", " } ?? "")\(session.lane.title), \(session.headline ?? BoardFormat.statusText(session))"
         return session.unread > 0 ? base + ", \(session.unread) unread" : base
     }
 
@@ -19,8 +23,8 @@ struct SessionRow: View {
         HStack(alignment: .top, spacing: 10) {
             StateDot(color: dotColor).padding(.top, 6)
             VStack(alignment: .leading, spacing: 2) {
-                Text(session.name).font(.body).foregroundStyle(Theme.ink).lineLimit(1)
-                Text(BoardFormat.subtitle(session)).font(Theme.mono).foregroundStyle(Theme.ink3).lineLimit(1)
+                Text(session.label.primary).font(.body).foregroundStyle(Theme.ink).lineLimit(1)
+                Text(BoardFormat.rowSubtitle(session)).font(Theme.mono).foregroundStyle(Theme.ink3).lineLimit(1)
                 // A bot's approval question shows unclipped: a click on the row's buttons answers what is on show.
                 Text(BoardFormat.summaryLine(session))
                     .font(.caption).foregroundStyle(Theme.ink2).lineLimit(session.approval == nil ? 2 : nil)
@@ -38,6 +42,10 @@ struct SessionRow: View {
             VStack(alignment: .trailing, spacing: 3) {
                 Text(BoardFormat.relative(session.updatedAt))
                     .font(.caption).foregroundStyle(Theme.ink4).lineLimit(1)
+                if let note = staleNote {
+                    Text(note).font(.caption2).foregroundStyle(Theme.amber).lineLimit(1)
+                        .help("This machine did not answer the last read: these rows are what the daemon saw last")
+                }
                 if session.unread > 0 {
                     Text("\(session.unread) new").font(.caption2.weight(.medium)).foregroundStyle(Theme.ink)
                         .padding(.horizontal, 6).padding(.vertical, 1)
@@ -57,6 +65,8 @@ struct SessionRow: View {
         .overlay {
             if isSelected { RoundedRectangle(cornerRadius: 6).stroke(laneColor, lineWidth: 1) }
         }
+        // A host that did not answer keeps its rows, dimmed and labelled with their age: totals do not fall.
+        .opacity(staleNote == nil ? 1 : 0.6)
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
         .accessibilityElement(children: .contain)

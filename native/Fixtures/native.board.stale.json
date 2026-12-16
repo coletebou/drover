@@ -1,0 +1,33 @@
+{
+  "ok": true,
+  "ms": 11,
+  "cache": null,
+  "result": {
+    "generatedAt": "2026-12-16T06:30:00.000Z",
+    "hosts": [
+      { "name": "local", "up": true, "waiting": 1, "working": 1, "idle": 0, "stale": false, "asOf": "2026-12-16T06:30:00.000Z" },
+      { "name": "demo-box", "up": false, "waiting": 0, "working": 1, "idle": 1, "stale": true, "asOf": "2026-12-16T06:23:10.000Z", "error": "demo-box: sessions.list timed out" }
+    ],
+    "strips": [
+      { "key": "local|00000000-demo-4000-8000-000000000001", "id": "00000000-demo-4000-8000-000000000001", "name": "demo-build", "host": "local", "engine": "claude", "lane": "wait", "status": "waiting", "kind": "session", "headline": "Do you want to proceed?", "since": "2026-12-16T06:10:00.000Z", "screen": "dialog", "tmux": "demo:@1",
+        "answer": "keys", "dialog": { "question": "Do you want to proceed?", "options": [{ "n": 1, "label": "Yes", "selected": true }, { "n": 2, "label": "No" }] }, "hash": "h-demo-claude-02", "keys": ["1", "2"],
+        "identity": { "title": "demo-build", "folder": "demo", "host": "local", "window": "demo:1" } },
+      { "key": "local|00000000-demo-4000-8000-000000000032", "id": "00000000-demo-4000-8000-000000000032", "name": "demo-docs", "host": "local", "engine": "claude", "lane": "work", "status": "busy", "kind": "session", "headline": "Running the demo suite", "tmux": "demo:@2",
+        "identity": { "title": "Fix the demo parser", "folder": "demo", "host": "local", "window": "demo:2" } },
+      { "key": "demo-box|00000000-demo-4000-8000-000000000004", "id": "00000000-demo-4000-8000-000000000004", "name": "demo-docs", "host": "demo-box", "engine": "claude", "lane": "work", "status": "busy", "kind": "session", "headline": "Writing the README section", "stale": true,
+        "identity": { "title": "demo-docs", "folder": "docs", "host": "demo-box" } },
+      { "key": "demo-box|manager", "id": "manager", "name": "manager", "host": "demo-box", "engine": "openclaw", "lane": "idle", "status": "idle", "kind": "session", "headline": "", "stale": true }
+    ],
+    "totals": { "waiting": 1, "working": 2, "idle": 1, "hosts": 2 },
+    "manager": { "up": true, "host": "demo-box", "status": "idle", "lastNoteAt": "2026-12-16T06:00:00.000Z", "reachable": false, "lastSeenAt": "2026-12-16T06:23:10.000Z" },
+    "attention": {
+      "count": 2, "waiting": 1, "stalled": 1, "oldestSince": "2026-12-16T05:40:00.000Z",
+      "items": [
+        { "id": "00000000-demo-4000-8000-000000000001", "name": "demo-build", "host": "local", "engine": "claude", "kind": "decision", "since": "2026-12-16T06:10:00.000Z", "headline": "Do you want to proceed?",
+          "identity": { "title": "demo-build", "folder": "demo", "host": "local", "window": "demo:1" } },
+        { "id": "00000000-demo-4000-8000-000000000008", "name": "demo-lint", "host": "demo-box", "engine": "codex", "kind": "unfinished", "since": "2026-12-16T05:40:00.000Z", "headline": "Stopped with the lint fixes half applied" }
+      ]
+    },
+    "owner": "owner"
+  }
+}

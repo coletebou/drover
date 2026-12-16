@@ -1,3 +1,4 @@
+import DroverKit
 import SwiftUI
 
 /// One session waiting on you: the question, then what answers it. A dialog gets one button per key the
@@ -25,7 +26,7 @@ struct WaitingRow: View {
 
     private var age: String? {
         guard let d = item.sinceDate else { return nil }
-        return RelativeDateTimeFormatter().localizedString(for: d, relativeTo: Date())
+        return RelativeTime.ago(d)
     }
 
     var body: some View {
@@ -48,13 +49,13 @@ struct WaitingRow: View {
                     Image(systemName: icon)
                         .foregroundStyle(Theme.waiting)
                         .accessibilityHidden(true)
-                    Text(item.name).foregroundStyle(Theme.text)
+                    Text(item.label.primary).foregroundStyle(Theme.text)
                     Spacer(minLength: 4)
                     if let age {
                         Text(age).font(.caption).foregroundStyle(Theme.secondaryText)
                     }
                 }
-                Text("\(item.host) \u{00B7} \(item.engineLabel)")
+                Text("\(item.label.secondary) \u{00B7} \(item.engineLabel)")
                     .font(Theme.mono)
                     .foregroundStyle(Theme.secondaryText)
                 // In full: the dialog's own question, never clipped to a line or two (a reply is typed to it).

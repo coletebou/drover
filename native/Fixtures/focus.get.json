@@ -1,0 +1,8 @@
+{
+  "ok": true,
+  "ms": 1,
+  "cache": null,
+  "result": {
+    "focus": { "id": "00000000-demo-4000-8000-000000000001", "host": "local", "name": "demo-build", "source": "web", "at": "2026-12-16T06:31:00.000Z" }
+  }
+}
