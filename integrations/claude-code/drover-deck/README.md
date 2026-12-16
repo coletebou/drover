@@ -30,7 +30,7 @@ r: refresh  g: manager  q: close
 | | |
 | --- | --- |
 | `/fleet` | A pane beside the conversation: **Needs you** (waiting sessions, stalled work, decision features), **Working**, and **Fleet** (every host and session, with a filter). |
-| Open a row | The dialog it shows with one button per key, its last reply, a field to message it as if typed there, **jump to it** (its tmux window, here or over ssh), **to prompt** (name it to Claude) and **copy attach**. |
+| Open a row | The dialog it shows with one button per key, its last reply, a field to message it as if typed there (what you send is echoed under its reply at once, marked sent, queued or not delivered, and the pane then follows the session: it says while it works and shows each reply as it lands), **jump to it** (its tmux window, here or over ssh), **to prompt** (name it to Claude) and **copy attach**. |
 | The band | One row above the prompt while an agent waits on you: who, and what it asks. **Open** goes straight to it; **Hide** silences it until who is waiting changes. |
 | The meter | `◆2 ●5` beside the prompt: agents that need you and agents working. The first number is the daemon's own `attention.count` when it sends one (waiting plus stalled work); an older daemon gets the waiting count. While the daemon does not answer, the last read stays, dimmed, as `◆2 ●5 · 3m ago ✕`; nothing is drawn only if it never answered. The band does the same. |
 | `/tell <who> <message>` | Message a session, a Grok bot or the fleet manager from the prompt. |
@@ -85,6 +85,7 @@ Little, by design, because a fleet has many sessions and each loads the mod.
 
 - A session asks only while somebody could be looking: its terminal has focus, and it was used in the last ten minutes or its pane is open. A parked session asks nothing.
 - The periodic read is `native.summary` (about 1 KB, cached by the daemon) and `native.notifications`. Stalls (`native.summary` with `stalled: true`, path-free; `fleet.summary` only from a daemon too old to list them), decision features (`events.state`, filtered by the daemon to the newest 30 in-progress ones with the prefix) and the full roster (`native.board`) are read only while the pane is open, at most once a minute.
+- After a message sent from the pane, the pane follows that session while it stays open on that row: one `sessions.waitReply` at a time (held by the daemon for up to 8 seconds, a few transcript reads), from 1.5 seconds after the send. A daemon that does not know the op is read with `sessions.lastReply` every 5 seconds instead. Following ends when the pane goes back, shows another row or closes, after six failed looks in a row, and after ten minutes in which the session said nothing and did not work; reload (or another send) starts it again.
 - `/tell` and `/peek` read the roster the pane holds; a name it lacks is read once more with `fresh: true`, which makes the daemon read the fleet anew under its own cached board, so an agent started seconds ago is found.
 - A daemon that does not answer is asked again after 40 seconds, then less often, up to five minutes.
 - A headless run (`claude -p`, the SDK) keeps the commands and never asks by itself.
@@ -119,4 +120,4 @@ tsc -p integrations/claude-code/drover-deck                    # once the types 
 | `types/index.d.ts` | The state contract. |
 | `tests/deck.test.tsx` | What the mod promises. Every name in it is invented. |
 
-The mod is a client of `native/CONTRACT.md`, like the native apps: a change to an op it calls (`native.summary`, `native.board`, `native.notifications`, `fleet.summary`, `events.state`, `sessions.lastReply`, `sessions.message`, `sessions.answer`, `launch.start`, `focus.set`, `/api/approvals`) can break it.
+The mod is a client of `native/CONTRACT.md`, like the native apps: a change to an op it calls (`native.summary`, `native.board`, `native.notifications`, `fleet.summary`, `events.state`, `sessions.lastReply`, `sessions.waitReply`, `sessions.message`, `sessions.answer`, `launch.start`, `focus.set`, `/api/approvals`) can break it.

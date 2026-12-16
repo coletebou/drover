@@ -97,7 +97,7 @@ type Routes = Record<string, (body: Record<string, unknown>) => unknown>
 const ok = (result: unknown) => ({ ok: true, result })
 
 /** The engine's bottom for everything the mod calls, with a daemon behind it. */
-function world(on: On, given: { routes?: Routes; isPaneUp?: boolean; isDown?: boolean | (() => boolean) } = {}) {
+function world(on: On, given: { routes?: Routes; isPaneUp?: boolean | (() => boolean); isDown?: boolean | (() => boolean) } = {}) {
   const calls: Call[] = []
   const toasts: string[] = []
   const ran: (readonly string[])[] = []
@@ -146,7 +146,7 @@ function world(on: On, given: { routes?: Routes; isPaneUp?: boolean; isDown?: bo
   on('ui.close', () => ({ value: undefined }))
   on('ui.panes', () => ({
     value:
-      given.isPaneUp === false
+      (typeof given.isPaneUp === 'function' ? given.isPaneUp() : given.isPaneUp) === false
         ? []
         : [{ id: 'drover-deck', title: 'Drover', isShown: true, isFocused: true, isPlaced: true }],
   }))
@@ -964,5 +964,215 @@ test('a daemon that does not know focus.set is asked once, and nothing else is a
   expect(focused()).toHaveLength(1)
   // The detail view still opened and read the reply.
   expect(await ui.find({ type: 'Markdown' })).toBeDefined()
+  await ui.unmount()
+})
+
+// What the pane shows after the owner answers from it: the message, that the session works, and what it says next.
+// The pretend daemon holds one session's state, and each look at it (sessions.waitReply) says where it stands.
+function talker() {
+  const state = {
+    working: false,
+    reply: { text: 'All green. **Ready** to ship.', ts: '2026-01-01T00:08:00.000Z' },
+    looks: [] as Record<string, unknown>[],
+  }
+  const routes: Routes = {
+    'op/sessions.lastReply': () => ok(state.reply),
+    'op/sessions.waitReply': body => {
+      state.looks.push(body)
+      const since = Date.parse(String(body.since))
+      const isFresh = Date.parse(state.reply.ts) > since
+
+      return ok(
+        isFresh && !state.working
+          ? { done: true, waitedMs: 10, status: 'idle', reply: state.reply }
+          : { done: false, waitedMs: 8000, status: state.working ? 'busy' : 'idle', working: state.working, reply: state.reply },
+      )
+    },
+  }
+
+  return { state, routes }
+}
+
+const markdownOf = async (ui: { find: (query: { type: string }) => Promise<{ props: Record<string, unknown> } | undefined> }) =>
+  (await ui.find({ type: 'Markdown' }))?.props.text
+
+test('a message sent from the pane is echoed at once, and the session is shown working on it', async ($, on) => {
+  const { state, routes } = talker()
+  const daemon = world(on, { routes })
+
+  await $.session.start(START)
+  await $.command.run({ command: 'fleet', args: 'working', ...TYPED })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  await ui.press({ key: 'row-local_s-2' })
+  expect(await ui.find({ type: 'Text', text: /^YOU SENT$/ })).toBeUndefined()
+  state.working = true
+  await ui.input({ key: 'reply-0', text: 'rebase on the default branch' })
+  // The words typed are under the reply, marked sent, before anything came back; the field is empty again.
+  expect(await ui.find({ type: 'Text', text: /^rebase on the default branch$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^sent · just now$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Waiting for it to take that up/ })).toBeDefined()
+  expect(await ui.find({ key: 'reply-1' })).toBeDefined()
+  expect(await markdownOf(ui)).toBe('All green. **Ready** to ship.')
+
+  // Once it could have taken the message up, the pane asks the daemon how it stands, from the reply it showed.
+  await daemon.clock.advance(1500)
+  expect(state.looks).toEqual([
+    { id: 's-2', since: '2026-01-01T00:08:00.000Z', timeoutSec: 8 },
+  ])
+  expect(await ui.find({ type: 'Text', text: /Working on it/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Waiting for it to take that up/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a message that was not delivered says so in the pane, keeps the words, and follows nothing', async ($, on) => {
+  const { state, routes } = talker()
+  let answer: unknown = { ok: false, error: 'delivery failed' }
+  const daemon = world(on, { routes: { ...routes, 'op/sessions.message': () => answer } })
+
+  await $.session.start(START)
+  await $.command.run({ command: 'fleet', args: 'working', ...TYPED })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  await ui.press({ key: 'row-local_s-2' })
+  await ui.input({ key: 'reply-0', text: 'first try' })
+  expect(await ui.find({ type: 'Text', text: /^first try$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^not delivered · just now · Not sent to demo-build: delivery failed$/ })).toBeDefined()
+  // The field is not drawn anew: what was typed is still there to send again.
+  expect(await ui.find({ key: 'reply-0' })).toBeDefined()
+  expect(await ui.find({ key: 'reply-1' })).toBeUndefined()
+  await daemon.clock.advance(60_000)
+  expect(state.looks).toEqual([])
+
+  // A mailbox is not a delivery either, and a second try replaces the failed one in the list.
+  answer = ok({ ok: false, queued: true, mailbox: 'm1', host: 'box-a', why: 'box-a is not reachable from here' })
+  await ui.input({ key: 'reply-0', text: 'second try' })
+  expect(await ui.find({ type: 'Text', text: /^first try$/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /^queued, not delivered yet · just now · Queued for demo-build, not delivered yet: box-a is not reachable from here$/ })).toBeDefined()
+  await daemon.clock.advance(60_000)
+  expect(state.looks).toEqual([])
+  await ui.unmount()
+})
+
+test('the pane shows the reply when it lands, and keeps following the later turns', async ($, on) => {
+  const { state, routes } = talker()
+  const daemon = world(on, { routes })
+
+  await $.session.start(START)
+  await $.command.run({ command: 'fleet', args: 'working', ...TYPED })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  await ui.press({ key: 'row-local_s-2' })
+  state.working = true
+  await ui.input({ key: 'reply-0', text: 'rebase on the default branch' })
+  await daemon.clock.advance(1500)
+  expect(await markdownOf(ui)).toBe('All green. **Ready** to ship.')
+
+  // It says something while it still works: shown, and still working.
+  state.reply = { text: 'Rebasing now.', ts: '2026-01-01T00:10:30.000Z' }
+  await daemon.clock.advance(8500)
+  expect(await markdownOf(ui)).toBe('Rebasing now.')
+  expect(await ui.find({ type: 'Text', text: /Working on it/ })).toBeDefined()
+
+  // It finishes: the reply, no longer working, and the message reads above the reply that answered it.
+  state.working = false
+  state.reply = { text: 'Rebased and pushed.', ts: '2026-01-01T00:11:00.000Z' }
+  await daemon.clock.advance(8500)
+  expect(await markdownOf(ui)).toBe('Rebased and pushed.')
+  expect(await ui.find({ type: 'Text', text: /Working on it/ })).toBeUndefined()
+  const tree = JSON.stringify(await ui.drawn())
+
+  expect(tree.indexOf('rebase on the default branch')).toBeLessThan(tree.indexOf('Rebased and pushed.'))
+
+  // A turn nobody sent from here is followed too, as long as the pane stays on this row.
+  state.reply = { text: 'Another turn, on its own.', ts: '2026-01-01T00:12:00.000Z' }
+  await daemon.clock.advance(8500)
+  expect(await markdownOf(ui)).toBe('Another turn, on its own.')
+  // The look after a reply asks for what is newer than it.
+  expect(state.looks.at(-1)?.since).toBe('2026-01-01T00:12:00.000Z')
+  await ui.unmount()
+})
+
+test('a daemon that cannot wait is read for the reply every few seconds instead', async ($, on) => {
+  let reply = { text: 'All green. **Ready** to ship.', ts: '2026-01-01T00:08:00.000Z' }
+  const daemon = world(on, { routes: { 'op/sessions.lastReply': () => ok(reply) } })
+  const lastReplies = (): number => daemon.ops().filter(op => op === 'op/sessions.lastReply').length
+
+  await $.session.start(START)
+  await $.command.run({ command: 'fleet', args: 'working', ...TYPED })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  await ui.press({ key: 'row-local_s-2' })
+  const opened = lastReplies()
+
+  await ui.input({ key: 'reply-0', text: 'go' })
+  reply = { text: 'Done.', ts: '2026-01-01T00:10:30.000Z' }
+  await daemon.clock.advance(1500)
+  expect(lastReplies()).toBe(opened + 1)
+  expect(await markdownOf(ui)).toBe('Done.')
+  // The daemon was asked to wait once, and that is not asked again.
+  expect(daemon.ops().filter(op => op === 'op/sessions.waitReply')).toHaveLength(1)
+  await daemon.clock.advance(5000)
+  expect(lastReplies()).toBe(opened + 2)
+  expect(daemon.ops().filter(op => op === 'op/sessions.waitReply')).toHaveLength(1)
+  await ui.unmount()
+})
+
+test('following ends when the pane goes back, shows another row, or closes', async ($, on) => {
+  const { state, routes } = talker()
+  let isUp = true
+  const daemon = world(on, { routes, isPaneUp: () => isUp })
+  // Each delivered message draws the reply field anew, under the next number.
+  let draft = 0
+  type Pane = {
+    press: (target: { key: string }) => Promise<unknown>
+    input: (target: { key: string; text: string }) => Promise<unknown>
+  }
+  const send = async (ui: Pane, key: string, text: string): Promise<void> => {
+    await ui.press({ key })
+    await ui.input({ key: `reply-${draft}`, text })
+    draft += 1
+  }
+
+  await $.session.start(START)
+  await $.command.run({ command: 'fleet', args: 'working', ...TYPED })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  // Back to the board: no look is made, and nothing waits on a timer.
+  await send(ui, 'row-local_s-2', 'to demo-build')
+  await ui.press({ key: 'back' })
+  await daemon.clock.advance(60_000)
+  expect(state.looks).toEqual([])
+
+  // Another row: the first stops being followed, and its message is not drawn under the second.
+  await send(ui, 'row-local_s-2', 'to demo-build')
+  await daemon.clock.advance(1500)
+  expect(state.looks.map(look => look.id)).toEqual(['s-2'])
+  await ui.press({ key: 'back' })
+  await ui.press({ key: 'tab-fleet' })
+  await ui.press({ key: 'row-local_s-3' })
+  expect(await ui.find({ type: 'Text', text: /^to demo-build$/ })).toBeUndefined()
+  await daemon.clock.advance(60_000)
+  expect(state.looks.map(look => look.id)).toEqual(['s-2'])
+
+  // The pane closed under it (here by /fleet close): the next look finds nothing to show and ends.
+  await ui.press({ key: 'back' })
+  await ui.press({ key: 'tab-working' })
+  await send(ui, 'row-local_s-2', 'to demo-build again')
+  const before = state.looks.length
+
+  isUp = false
+  await $.command.run({ command: 'fleet', args: 'close', ...TYPED })
+  await daemon.clock.advance(60_000)
+  expect(state.looks).toHaveLength(before)
+
+  // Closed by something else, with no command to say so: the next look finds the pane gone and ends the following.
+  isUp = true
+  await $.command.run({ command: 'fleet', args: 'working', ...TYPED })
+  await ui.press({ key: 'row-local_s-2' })
+  await ui.input({ key: `reply-${draft}`, text: 'and once more' })
+  isUp = false
+  await daemon.clock.advance(60_000)
+  expect(state.looks).toHaveLength(before)
   await ui.unmount()
 })

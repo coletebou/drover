@@ -12,6 +12,8 @@ export const CORE: Core = {
   fleet: null,
   view: { tab: 'needs', target: null, filter: '', isUnfolded: false, draft: 0 },
   peek: null,
+  echoes: [],
+  live: null,
   flash: null,
   self: { id: '', isInTmux: false, cwd: '' },
   pulse: [],

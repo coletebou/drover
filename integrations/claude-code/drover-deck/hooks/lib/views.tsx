@@ -10,10 +10,12 @@ import type { Elements, RenderElement, RenderSurface } from 'claude-code'
 
 import type {
   Approval,
+  Echo,
   Extras,
   Flash,
   Fleet,
   Link,
+  Live,
   Need,
   Peek,
   Roster,
@@ -83,6 +85,8 @@ export type PaneModel = {
   roster: Roster | null
   view: View
   peek: Peek | null
+  echoes: Echo[]
+  live: Live | null
   flash: Flash | null
   pulse: readonly number[]
   self: Self
@@ -443,7 +447,7 @@ function footer(m: PaneModel): RenderElement {
           })
         }
       />
-      <Button key="close" plain hotkey="q" label="close" role="dismiss" onPress={() => m.io.close()} />
+      <Button key="close" plain hotkey="q" label="close" role="dismiss" onPress={() => m.deck.closePane(m.io)} />
     </Box>
   )
 }
@@ -558,6 +562,69 @@ function lastReply(m: PaneModel, target: Target, now: number): RenderElement | f
   )
 }
 
+/** What the owner sent to this row from the pane, each with what became of it. */
+function sentRows(m: PaneModel, target: Target, now: number): RenderElement | false {
+  const { Box, Text } = m.kit
+  const echoes = m.echoes.filter(echo => echo.key === target.key)
+
+  if (echoes.length === 0) return false
+
+  return (
+    <Box flexDirection="column" marginTop={1}>
+      <Text bold dimColor>
+        YOU SENT
+      </Text>
+      {echoes.map(echo => {
+        const when = ago(new Date(echo.at).toISOString(), now)
+        const words =
+          echo.status === 'sending'
+            ? 'sending…'
+            : echo.status === 'sent'
+              ? 'sent'
+              : echo.status === 'queued'
+                ? 'queued, not delivered yet'
+                : 'not delivered'
+        const color = echo.status === 'sent' ? 'success' : echo.status === 'sending' ? undefined : echo.status === 'queued' ? 'warning' : 'error'
+        const line = dots([words, echo.status === 'sending' ? undefined : when === '' ? undefined : when === 'now' ? 'just now' : `${when} ago`])
+
+        return (
+          <Box flexDirection="column">
+            <Text wrap="wrap" maxLines={6}>
+              {clip(echo.text, 600)}
+            </Text>
+            <Text wrap="wrap" maxLines={3} {...(color === undefined ? { dimColor: true } : { color })}>
+              {echo.detail === undefined || echo.status === 'sent' && echo.detail === '' ? line : dots([line, echo.detail])}
+            </Text>
+          </Box>
+        )
+      })}
+    </Box>
+  )
+}
+
+/** Whether the session works on what was sent, while the pane follows it. */
+function liveRow(m: PaneModel, target: Target): RenderElement | false {
+  const { Text } = m.kit
+  const { live } = m
+
+  if (live === null || live.key !== target.key) return false
+  if (live.state === 'working') return <Text color="suggestion">{`${MARK.work} Working on it…`}</Text>
+  if (live.state === 'waiting') return <Text dimColor>Waiting for it to take that up…</Text>
+  if (live.state === 'quiet') {
+    return (
+      <Text color="warning" wrap="wrap">
+        It is not working and has said nothing new: it may not have taken the message.
+      </Text>
+    )
+  }
+
+  return live.note === undefined ? false : (
+    <Text dimColor wrap="wrap">
+      {live.note}
+    </Text>
+  )
+}
+
 function featureBody(m: PaneModel, need: Need): RenderElement {
   const { Box, Link, Text } = m.kit
 
@@ -575,6 +642,14 @@ function featureBody(m: PaneModel, need: Need): RenderElement {
       )}
     </Box>
   )
+}
+
+/** Whether the reply shown came after the last message sent, so it reads below that message. */
+function newerReply(m: PaneModel, target: Target): boolean {
+  const last = m.echoes.filter(echo => echo.key === target.key).at(-1)
+  const said = m.peek?.key === target.key && m.peek.ts !== undefined ? Date.parse(m.peek.ts) : Number.NaN
+
+  return last !== undefined && !Number.isNaN(said) && said > last.at
 }
 
 function detail(m: PaneModel, target: Target, now: number): RenderElement {
@@ -654,7 +729,14 @@ function detail(m: PaneModel, target: Target, now: number): RenderElement {
       )}
       {request !== undefined && approval(m, request, isWhole)}
       {need !== undefined && target.source === 'feature' && featureBody(m, need)}
+      {newerReply(m, target) ? sentRows(m, target, now) : false}
       {lastReply(m, target, now)}
+      {newerReply(m, target) ? false : sentRows(m, target, now)}
+      {liveRow(m, target) !== false && (
+        <Box flexDirection="column" marginTop={1}>
+          {liveRow(m, target)}
+        </Box>
+      )}
       {canReply && (
         <Box flexDirection="column" marginTop={1}>
           <Input
@@ -696,7 +778,7 @@ function trouble(m: PaneModel): RenderElement {
       )}
       <Box flexDirection="row" gap={2} marginTop={1}>
         <Button key="retry" hotkey="r" label="Try again" onPress={() => m.deck.refresh(m.io)} />
-        <Button key="close" plain hotkey="q" label="close" role="dismiss" onPress={() => m.io.close()} />
+        <Button key="close" plain hotkey="q" label="close" role="dismiss" onPress={() => m.deck.closePane(m.io)} />
       </Box>
     </Box>
   )

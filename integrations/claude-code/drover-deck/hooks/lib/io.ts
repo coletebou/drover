@@ -40,7 +40,8 @@ export type Io = {
   setCore: (change: (value: Core) => Core) => Promise<Core>
   lists: () => Promise<Lists>
   setLists: (change: (value: Lists) => Lists) => Promise<Lists>
-  after: (ms: number, fn: () => void) => void
+  /** `$.clock.after`; the function it returns stops the timer. */
+  after: (ms: number, fn: () => void) => () => void
   panes: () => Promise<readonly UiPane[]>
   /** The terminal's focus as the engine publishes it, undefined where it does not. */
   focus: () => Promise<string | undefined>

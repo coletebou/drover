@@ -193,6 +193,34 @@ export type Peek = {
   approval?: Approval
 }
 
+/**
+ * A message the owner sent from the pane, kept under the session's last reply so the pane shows it was said:
+ * sending until the daemon answers, then sent, queued in a mailbox (not delivered yet) or failed.
+ */
+export type Echo = {
+  /** Which send this is, so its answer lands on it. */
+  id: number
+  /** The row it was sent to. */
+  key: string
+  text: string
+  at: number
+  status: 'sending' | 'sent' | 'queued' | 'failed'
+  /** The daemon's words when they matter: a caveat, the mailbox, why it failed. */
+  detail?: string
+}
+
+/**
+ * What the pane knows of the opened session since a message went to it: waiting for it to take it up, working on
+ * it, quiet (not working and silent: it may not have taken it), or idle again after a reply.
+ */
+export type Live = {
+  key: string
+  state: 'waiting' | 'working' | 'quiet' | 'idle'
+  at: number
+  /** Why, when the state alone does not say: it stopped watching, the daemon stopped answering. */
+  note?: string
+}
+
 /** One line saying what the last action came to. */
 export type Flash = { text: string; tone: 'ok' | 'warn' | 'error'; at: number }
 
@@ -205,6 +233,10 @@ export type Core = {
   fleet: Fleet | null
   view: View
   peek: Peek | null
+  /** Messages sent from the pane to the row it shows (never another row's). */
+  echoes: Echo[]
+  /** Whether the row's session works on what was sent, while the pane follows it. */
+  live: Live | null
   flash: Flash | null
   self: Self
   /** The working count at each of the last refreshes, oldest first. */

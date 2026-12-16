@@ -26,7 +26,7 @@ import { bandTree, boardText, meterTree, paneTree } from './lib/views'
 
 // A shape tag changes when a value's fields do: a reload then reads what
 // older code stored as absent, and starts from the initial.
-const coreState = atom({ plugin: 'drover-deck', key: 'core' } as const, CORE, { shape: 'core-2' })
+const coreState = atom({ plugin: 'drover-deck', key: 'core' } as const, CORE, { shape: 'core-3' })
 const listsState = atom({ plugin: 'drover-deck', key: 'lists' } as const, LISTS, { shape: 'lists-2' })
 
 const TITLE = 'Drover'
@@ -223,7 +223,9 @@ export const register: Register = (on, options) => {
       lists: () => read($, listsState),
       setLists: change => update($, listsState, change),
       after: (ms, fn) => {
-        $.clock.after(ms, fn)
+        const timer = $.clock.after(ms, fn)
+
+        return () => timer.cancel()
       },
       panes: () => $.ui.panes(),
       focus: async () => (await $.state.get({ plugin: 'engine', key: 'focus' } as const)).value,
@@ -244,6 +246,7 @@ export const register: Register = (on, options) => {
     const [id, tmux] = await Promise.all([$.session.id(), $.env.get('TMUX')])
 
     background = io
+    deck.adopt(io)
     await update($, coreState, core => ({
       ...core,
       self: { id, isInTmux: tmux !== undefined && tmux !== '', cwd: e.cwd },
@@ -282,7 +285,9 @@ export const register: Register = (on, options) => {
       lists: () => read($, listsState),
       setLists: change => update($, listsState, change),
       after: (ms, fn) => {
-        $.clock.after(ms, fn)
+        const timer = $.clock.after(ms, fn)
+
+        return () => timer.cancel()
       },
       panes: () => $.ui.panes(),
       focus: async () => (await $.state.get({ plugin: 'engine', key: 'focus' } as const)).value,
@@ -319,7 +324,9 @@ export const register: Register = (on, options) => {
       lists: () => read($, listsState),
       setLists: change => update($, listsState, change),
       after: (ms, fn) => {
-        $.clock.after(ms, fn)
+        const timer = $.clock.after(ms, fn)
+
+        return () => timer.cancel()
       },
       panes: () => $.ui.panes(),
       focus: async () => (await $.state.get({ plugin: 'engine', key: 'focus' } as const)).value,
@@ -365,7 +372,9 @@ export const register: Register = (on, options) => {
       lists: () => read($, listsState),
       setLists: change => update($, listsState, change),
       after: (ms, fn) => {
-        $.clock.after(ms, fn)
+        const timer = $.clock.after(ms, fn)
+
+        return () => timer.cancel()
       },
       panes: () => $.ui.panes(),
       focus: async () => (await $.state.get({ plugin: 'engine', key: 'focus' } as const)).value,

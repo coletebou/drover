@@ -7,7 +7,7 @@
 
 import type { PluginOptions, RenderSurface } from 'claude-code'
 
-import type { Approval, Core, Extras, Flash, Fleet, Link, Need, Roster, Tab, Target } from '../../types'
+import type { Approval, Core, Echo, Extras, Flash, Fleet, Link, Need, Roster, Tab, Target } from '../../types'
 import { callOp, findEndpoint, request } from './daemon'
 import type { Answer, Endpoint, Failure } from './daemon'
 import type { Io } from './io'
@@ -68,6 +68,17 @@ const EXTRAS_MS = 60_000
 const ROSTER_MS = 30_000
 const ENDPOINT_MS = 5 * 60_000
 const FLASH_MS = 20_000
+// After a send the pane follows the session: the first look comes once the message could have been taken up, each
+// look holds the daemon's wait for up to WAIT_S, and a daemon that cannot wait is read every POLL_MS instead.
+const FOLLOW_FIRST_MS = 1500
+const FOLLOW_GAP_MS = 500
+const FOLLOW_POLL_MS = 5000
+const FOLLOW_WAIT_S = 8
+// Not working and silent this long after a send: it may not have taken the message.
+const FOLLOW_QUIET_MS = 20_000
+// Following ends after this long with nothing said and nothing working; reload (or another send) starts it again.
+const FOLLOW_IDLE_MS = 10 * 60_000
+const FOLLOW_FAILURES = 6
 const LOUD: readonly string[] = ['needs-you', 'error', 'held']
 
 const linkOf = (failure: Failure, at: number): Link => ({
@@ -110,6 +121,19 @@ export function createDeck(options: Options) {
   let extrasAt = 0
   let rosterAt = 0
   let cursor: string | undefined
+  // `sessions.waitReply` is newer than the first daemons: one that does not know it is read with lastReply instead.
+  let hasWaitOp = true
+  // The session's own Io: a timer that outlives the hook that asked for it runs on this one, not on the drawing's.
+  let adopted: Io | undefined
+  let echoed = 0
+  // The one session the pane follows now: its row, and the timer of its next look.
+  let watch: { key: string; cancel?: () => void } | undefined
+
+  /** Stops following. The timer is cancelled, and a look already out lands nowhere. */
+  function unfollow(): void {
+    watch?.cancel?.()
+    watch = undefined
+  }
 
   async function connect(io: Io): Promise<Answer<Endpoint>> {
     const now = await io.now()
@@ -175,6 +199,8 @@ export function createDeck(options: Options) {
     const isUp = (await io.panes()).some(pane => pane.id === PANE && pane.isPlaced)
 
     if ((await io.core()).isPaneUp !== isUp) await patch(io, () => ({ isPaneUp: isUp }))
+    // A pane that is gone is watched no more.
+    if (!isUp) unfollow()
 
     return isUp
   }
@@ -352,6 +378,24 @@ export function createDeck(options: Options) {
     if (now - refreshedAt > options.pollMs && now >= nextAt) await refresh(io)
   }
 
+  /** What the session said last (`sessions.lastReply`), from the host that runs it. */
+  async function readLast(io: Io, target: Target): Promise<Answer> {
+    let host = target.host
+
+    if (target.source === 'manager') host = (await loadRoster(io))?.managerHost ?? 'local'
+
+    return op(
+      io,
+      'sessions.lastReply',
+      {
+        id: target.id,
+        ...hostArg(host),
+        ...(target.id.startsWith('grok:') ? { seenBy: 'owner' } : {}),
+      },
+      25_000,
+    )
+  }
+
   async function loadPeek(io: Io, target: Target, need?: Need): Promise<void> {
     const at = await io.now()
     // An answer for a row the person has left is dropped, not drawn.
@@ -380,19 +424,7 @@ export function createDeck(options: Options) {
 
       return
     }
-    let host = target.host
-
-    if (target.source === 'manager') host = (await loadRoster(io))?.managerHost ?? 'local'
-    const answer = await op(
-      io,
-      'sessions.lastReply',
-      {
-        id: target.id,
-        ...hostArg(host),
-        ...(target.id.startsWith('grok:') ? { seenBy: 'owner' } : {}),
-      },
-      25_000,
-    )
+    const answer = await readLast(io, target)
 
     if (!answer.ok) {
       await land({ key: target.key, status: 'error', at, error: answer.failure.message })
@@ -432,12 +464,18 @@ export function createDeck(options: Options) {
   async function open(io: Io, target: Target, need?: Need): Promise<void> {
     const at = await io.now()
 
-    void announceFocus(io, target).catch(() => undefined)
+    const isSame = (await io.core()).view.target?.key === target.key
 
-    // A new view starts clean: the note about the last action goes with it.
+    void announceFocus(io, target).catch(() => undefined)
+    // Another row is not followed, and its messages are not drawn under this one.
+    if (!isSame) unfollow()
+    // A new view starts clean: the note about the last action goes with it. The same row read again (reload)
+    // keeps what was sent to it.
     await patch(io, core => ({
       view: { ...core.view, target },
       peek: { key: target.key, status: 'loading', at },
+      echoes: isSame ? core.echoes : [],
+      live: isSame ? core.live : null,
       flash: null,
     }))
     await loadPeek(io, target, need)
@@ -445,17 +483,154 @@ export function createDeck(options: Options) {
     if (target.source !== 'feature') await loadRoster(io)
   }
 
-  const back = (io: Io): Promise<Core> =>
-    patch(io, core => ({ view: { ...core.view, target: null }, peek: null }))
+  const back = (io: Io): Promise<Core> => {
+    unfollow()
+
+    return patch(io, core => ({ view: { ...core.view, target: null }, peek: null, echoes: [], live: null }))
+  }
 
   async function setTab(io: Io, tab: Tab): Promise<void> {
+    unfollow()
     await patch(io, core => ({
       view: { ...core.view, tab, target: null, filter: '', isUnfolded: false },
       peek: null,
+      echoes: [],
+      live: null,
       flash: null,
     }))
     if (tab === 'needs') await loadExtras(io)
     else await loadRoster(io)
+  }
+
+  type Looked = { text: string; ts: string; working: boolean | undefined; isWaited: boolean }
+
+  /**
+   * One look at the session: `sessions.waitReply`, which holds for up to a few seconds and says at once whether it
+   * works and what it said since `since`; a daemon that does not know the op is read with `sessions.lastReply`.
+   */
+  async function look(io: Io, target: Target, since: string): Promise<Answer<Looked>> {
+    const reading = (value: unknown, working: boolean | undefined, isWaited: boolean): Looked => {
+      const reply = part(value)
+
+      return { text: clean(reply.text ?? reply.line, 4000).trim(), ts: oneLine(reply.ts, 40), working, isWaited }
+    }
+
+    if (hasWaitOp && target.source !== 'manager' && !target.id.startsWith('grok:')) {
+      const waited = await op(
+        io,
+        'sessions.waitReply',
+        { id: target.id, ...hostArg(target.host), since, timeoutSec: FOLLOW_WAIT_S },
+        (FOLLOW_WAIT_S + 30) * 1000,
+      )
+
+      if (waited.ok) {
+        const held = part(waited.result)
+
+        return {
+          ok: true,
+          result: reading(held.reply, held.done === true ? false : typeof held.working === 'boolean' ? held.working : undefined, true),
+        }
+      }
+      if (!/unknown op/i.test(waited.failure.message)) return waited
+      hasWaitOp = false
+    }
+    const last = await readLast(io, target)
+
+    return last.ok ? { ok: true, result: reading(last.result, undefined, false) } : last
+  }
+
+  /**
+   * Follows the opened session after a message went to it, until the pane closes, shows another row, or nothing has
+   * happened for ten minutes: each look shows a reply that landed, and whether the session works on it.
+   */
+  async function follow(io: Io, target: Target, sentAt: number): Promise<void> {
+    unfollow()
+    const self = adopted ?? io
+    const held = (await io.core()).peek
+    // A reply is new when it is newer than the one the pane showed (else than the send).
+    let since =
+      held?.key === target.key && held.ts !== undefined && !Number.isNaN(Date.parse(held.ts))
+        ? held.ts
+        : new Date(sentAt).toISOString()
+    const baseline = Date.parse(since)
+    const mine: { key: string; cancel?: () => void } = { key: target.key }
+    let hasReplied = false
+    let changedAt = sentAt
+    let failures = 0
+
+    unfollow()
+    watch = mine
+    const isMine = (): boolean => watch === mine
+    const live = (state: 'waiting' | 'working' | 'quiet' | 'idle', at: number, note?: string): Promise<Core> =>
+      patch(self, core =>
+        core.view.target?.key === target.key
+          ? { live: { key: target.key, state, at, ...(note === undefined ? {} : { note }) } }
+          : {},
+      )
+    const later = (ms: number): void => {
+      if (isMine()) mine.cancel = self.after(Math.max(ms, FOLLOW_GAP_MS), run)
+    }
+    const stop = (): void => {
+      if (isMine()) watch = undefined
+    }
+
+    async function step(): Promise<void> {
+      if (!isMine()) return
+      const core = await self.core()
+
+      // The pane closed, or shows another row: nothing to follow.
+      if (core.view.target?.key !== target.key || !(await syncPane(self))) return stop()
+      const looked = await look(self, target, since)
+
+      if (!isMine()) return
+      const now = await self.now()
+
+      if (!looked.ok) {
+        failures += 1
+        if (failures >= FOLLOW_FAILURES) {
+          stop()
+          await live('quiet', now, 'The daemon stopped answering, so the pane stopped following. Reload reads it again.')
+
+          return
+        }
+
+        return later(Math.min(30_000, FOLLOW_POLL_MS * 2 ** (failures - 1)))
+      }
+      failures = 0
+      const { text, ts, working, isWaited } = looked.result
+      const shown = (await self.core()).peek
+      const isChanged = text !== '' && (shown?.key !== target.key || shown.text !== text || shown.ts !== (ts === '' ? undefined : ts))
+      const repliedAt = Date.parse(ts)
+
+      if (isChanged) {
+        await patch(self, now0 =>
+          now0.view.target?.key === target.key
+            ? { peek: { key: target.key, status: 'ready', at: now, text, ...(ts === '' ? {} : { ts }) } }
+            : {},
+        )
+        changedAt = now
+      }
+      if (!Number.isNaN(repliedAt)) {
+        if (repliedAt > baseline) hasReplied = true
+        if (repliedAt > Date.parse(since)) since = ts
+      }
+      if (working === true) changedAt = now
+      const state = working === true ? 'working' : hasReplied ? 'idle' : working === false && now - sentAt >= FOLLOW_QUIET_MS ? 'quiet' : 'waiting'
+
+      if (state !== 'working' && now - changedAt > FOLLOW_IDLE_MS) {
+        stop()
+        await live('idle', now, 'Stopped following after ten quiet minutes. Reload reads it again.')
+
+        return
+      }
+      await live(state, now)
+      later(isWaited ? FOLLOW_GAP_MS : FOLLOW_POLL_MS)
+    }
+    function run(): void {
+      void step().catch(() => later(FOLLOW_POLL_MS * 2))
+    }
+
+    later(FOLLOW_FIRST_MS)
   }
 
   /**
@@ -470,7 +645,21 @@ export function createDeck(options: Options) {
     }
     const isManager = target.source === 'manager' || target.id === 'manager'
     let host = target.host
+    // Said under the reply at once, while the daemon is still delivering it: only where the row is open to see it.
+    const isOpen = (await io.core()).view.target?.key === target.key
+    const sentAt = await io.now()
+    const id = (echoed += 1)
+    const echo = (change: Partial<Echo>): Promise<Core> =>
+      patch(io, core => ({ echoes: core.echoes.map(held => (held.id === id ? { ...held, ...change } : held)) }))
 
+    if (isOpen) {
+      await patch(io, core => ({
+        echoes: [
+          ...core.echoes.filter(held => held.key === target.key && held.status !== 'failed'),
+          { id, key: target.key, text: message, at: sentAt, status: 'sending' as const },
+        ].slice(-5),
+      }))
+    }
     if (isManager) host = (await loadRoster(io))?.managerHost ?? 'local'
     const answer = await op(
       io,
@@ -489,26 +678,29 @@ export function createDeck(options: Options) {
     const sent: Sent = { ...outcome, answer }
 
     if (!outcome.ok) {
+      // A message that waits in a mailbox is not lost, and not delivered: the pane says which. The words typed stay
+      // in the field either way, to send again.
+      await echo({ status: answer.ok ? 'queued' : 'failed', detail: outcome.text })
       await say(io, outcome.text, outcome.tone)
 
       return sent
     }
     const at = await io.now()
+    const isQueued = answer.ok && part(answer.result).queuedBehindTurn === true
 
+    await echo({
+      status: 'sent',
+      ...(outcome.tone !== 'ok' ? { detail: outcome.text } : isQueued ? { detail: 'queued behind its running turn' } : {}),
+    })
     // A new draft number draws the reply field anew, and so empty.
     await patch(io, core => ({
       flash: { text: outcome.text, tone: outcome.tone, at },
       view: { ...core.view, draft: core.view.draft + 1 },
+      ...(isOpen ? { live: { key: target.key, state: 'waiting' as const, at } } : {}),
     }))
-    // The answer comes later: read the last reply again once it could be there, if the pane still shows this row
-    // (a /tell from the prompt opens nothing, and a read nobody sees is wasted).
-    for (const wait of [5000, 20_000]) {
-      io.after(wait, () => {
-        void (async () => {
-          if ((await io.core()).view.target?.key === target.key) await loadPeek(io, target)
-        })().catch(() => undefined)
-      })
-    }
+    // The answer comes later: follow the session while the pane shows this row (a /tell from the prompt opens
+    // nothing, and a look nobody sees is wasted).
+    if (isOpen) await follow(io, target, sentAt)
 
     return sent
   }
@@ -670,6 +862,14 @@ export function createDeck(options: Options) {
     toPrompt,
     copy,
     launch,
+    adopt: (io: Io) => {
+      adopted = io
+    },
+    unfollow,
+    closePane: async (io: Io) => {
+      unfollow()
+      await io.close()
+    },
     hideBand: (io: Io) => patch(io, core => ({ quiet: signature(core.fleet?.waiting ?? []) })),
   }
 }
