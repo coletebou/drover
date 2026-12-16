@@ -101,6 +101,8 @@ export function createDeck(options: Options) {
   let endpoint: Endpoint | undefined
   let endpointAt = 0
   let failures = 0
+  // `focus.set` is newer than the first daemons: one that does not know it is not asked again.
+  let hasFocusOp = true
   let nextAt = 0
   let refreshing: Promise<void> | undefined
   let activeAt = 0
@@ -188,7 +190,7 @@ export function createDeck(options: Options) {
 
     if (!answer.ok) {
       if (held !== null) return held
-      const failed: Roster = { at: now, rows: [], error: answer.failure.message }
+      const failed: Roster = { at: now, rows: [], total: 0, error: answer.failure.message }
 
       await io.setLists(lists => ({ ...lists, roster: lists.roster ?? failed }))
 
@@ -410,9 +412,27 @@ export function createDeck(options: Options) {
     })
   }
 
+  /**
+   * Tells the daemon which session the owner opened, so the other surfaces can offer it (contract 6). Best effort: a
+   * daemon that does not know the op, or does not answer, costs nothing and is not asked again until it answers.
+   */
+  async function announceFocus(io: Io, target: Target): Promise<void> {
+    if (!hasFocusOp || target.source === 'feature' || target.source === 'manager') return
+    const answer = await op(io, 'focus.set', {
+      id: target.id,
+      host: target.host,
+      source: 'deck',
+      name: target.title ?? target.name,
+    })
+
+    if (!answer.ok && answer.failure.kind !== 'offline' && answer.failure.kind !== 'unauthorized') hasFocusOp = false
+  }
+
   /** Shows one row in the detail view and reads the last thing it said. */
   async function open(io: Io, target: Target, need?: Need): Promise<void> {
     const at = await io.now()
+
+    void announceFocus(io, target).catch(() => undefined)
 
     // A new view starts clean: the note about the last action goes with it.
     await patch(io, core => ({
@@ -562,6 +582,7 @@ export function createDeck(options: Options) {
 
       return
     }
+    void announceFocus(io, target).catch(() => undefined)
     try {
       const ran = await io.run(argv)
 

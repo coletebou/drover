@@ -32,11 +32,13 @@ r: refresh  g: manager  q: close
 | `/fleet` | A pane beside the conversation: **Needs you** (waiting sessions, stalled work, decision features), **Working**, and **Fleet** (every host and session, with a filter). |
 | Open a row | The dialog it shows with one button per key, its last reply, a field to message it as if typed there, **jump to it** (its tmux window, here or over ssh), **to prompt** (name it to Claude) and **copy attach**. |
 | The band | One row above the prompt while an agent waits on you: who, and what it asks. **Open** goes straight to it; **Hide** silences it until who is waiting changes. |
-| The meter | `◆2 ●5` beside the prompt: agents waiting on you and agents working. |
+| The meter | `◆2 ●5` beside the prompt: agents that need you and agents working. The first number is the daemon's own `attention.count` when it sends one (waiting plus stalled work); an older daemon gets the waiting count. While the daemon does not answer, the last read stays, dimmed, as `◆2 ●5 · 3m ago ✕`; nothing is drawn only if it never answered. The band does the same. |
 | `/tell <who> <message>` | Message a session, a Grok bot or the fleet manager from the prompt. |
 | `/peek <who>` | Bring a session's last reply into this conversation, so you can ask Claude about it. |
 | `/fleet launch [@host] <prompt>` | Start a Claude agent in a tmux window on Drover's default profile. `@auto` lets Drover place it. |
 | Toasts | A line when an agent starts waiting on you or fails. |
+
+Rows are titled with the session's current title and its `folder · host` when the daemon sends an `identity` (the pane's Needs you tab also follows the daemon's attention order); without one they show the session's name as before. The Fleet tab says "Showing 400 of N" when the roster is longer than the pane holds. Opening or jumping to a row tells the daemon (`focus.set`, source `deck`) so other Drover surfaces can offer it; a daemon that does not know the op is asked once.
 
 `<who>` is a session name, an id prefix, `name@host`, `grok:<bot>` or `manager`. When a name matches several sessions, the command lists them and sends nothing.
 
@@ -117,4 +119,4 @@ tsc -p integrations/claude-code/drover-deck                    # once the types 
 | `types/index.d.ts` | The state contract. |
 | `tests/deck.test.tsx` | What the mod promises. Every name in it is invented. |
 
-The mod is a client of `native/CONTRACT.md`, like the native apps: a change to an op it calls (`native.summary`, `native.board`, `native.notifications`, `fleet.summary`, `events.state`, `sessions.lastReply`, `sessions.message`, `sessions.answer`, `launch.start`, `/api/approvals`) can break it.
+The mod is a client of `native/CONTRACT.md`, like the native apps: a change to an op it calls (`native.summary`, `native.board`, `native.notifications`, `fleet.summary`, `events.state`, `sessions.lastReply`, `sessions.message`, `sessions.answer`, `launch.start`, `focus.set`, `/api/approvals`) can break it.

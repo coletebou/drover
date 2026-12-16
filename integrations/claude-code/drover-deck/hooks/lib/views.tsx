@@ -27,15 +27,20 @@ import type { Deck } from './deck'
 import type { Io } from './io'
 import {
   ago,
+  agoAt,
   attachLine,
+  byAttention,
   clip,
   engineLabel,
   headline,
   jumpArgv,
+  needCount,
+  placeOf,
   signature,
   spark,
   statusLabel,
   targetOfNeed,
+  titleOf,
   targetOfSession,
 } from './model'
 
@@ -89,7 +94,8 @@ const others = (fleet: Fleet, self: Self): Need[] =>
 function header(m: PaneModel): RenderElement {
   const { Box, Text } = m.kit
   const { fleet, link } = m
-  const isWaiting = fleet !== null && fleet.totals.waiting > 0
+  const count = fleet === null ? 0 : (fleet.attention?.count ?? fleet.totals.waiting)
+  const isWaiting = fleet !== null && count > 0
   const up = fleet?.hosts.filter(host => host.up).length ?? 0
   const status =
     fleet === null
@@ -111,7 +117,7 @@ function header(m: PaneModel): RenderElement {
           </Text>
           {fleet !== null && (
             <Text bold={isWaiting} dimColor={!isWaiting} {...(isWaiting ? { color: 'warning' } : {})}>
-              {`${MARK.wait} ${fleet.totals.waiting}`}
+              {`${MARK.wait} ${count}`}
             </Text>
           )}
           {fleet !== null && <Text color="suggestion">{`${MARK.work} ${fleet.totals.working}`}</Text>}
@@ -171,7 +177,7 @@ const TABS: readonly { id: Tab; label: string; hotkey: string }[] = [
 function tabs(m: PaneModel, fleet: Fleet): RenderElement {
   const { Box, Button, Text } = m.kit
   const counts: Record<Tab, number> = {
-    needs: others(fleet, m.self).length + (m.extras?.stalls.length ?? 0) + (m.extras?.featureTotal ?? 0),
+    needs: needCount(fleet, m.self) + (fleet.attention === undefined ? (m.extras?.stalls.length ?? 0) : 0) + (m.extras?.featureTotal ?? 0),
     working: fleet.totals.working,
     fleet: fleet.totals.waiting + fleet.totals.working + fleet.totals.idle,
   }
@@ -204,7 +210,7 @@ function needRow(m: PaneModel, need: Need, now: number): RenderElement {
   const mark = need.source === 'waiting' ? MARK.wait : need.source === 'stall' ? MARK.stall : MARK.feature
   const meta = dots([
     need.source === 'feature' ? need.repo : engineLabel(need.engine),
-    need.source === 'feature' ? undefined : need.host,
+    need.source === 'feature' ? undefined : placeOf(need),
     KIND[need.kind] ?? need.kind,
     ago(need.since, now),
   ])
@@ -215,7 +221,7 @@ function needRow(m: PaneModel, need: Need, now: number): RenderElement {
         <Text color="warning" dimColor={need.source !== 'waiting'}>
           {mark}
         </Text>{' '}
-        <Text bold>{clip(need.name, Math.max(12, m.columns - 4))}</Text>
+        <Text bold>{clip(titleOf(need), Math.max(12, m.columns - 4))}</Text>
       </Button>
       <Box flexDirection="column" paddingLeft={2}>
         <Text dimColor wrap="truncate-end">
@@ -249,8 +255,8 @@ function fold(m: PaneModel, hidden: number): RenderElement | false {
 
 function needsTab(m: PaneModel, fleet: Fleet): RenderElement {
   const { Box, Text } = m.kit
-  const waiting = others(fleet, m.self)
-  const stalls = m.extras?.stalls ?? []
+  const waiting = byAttention(others(fleet, m.self), fleet)
+  const stalls = byAttention(m.extras?.stalls ?? [], fleet)
   const features = m.extras?.features ?? []
   const total = m.extras?.featureTotal ?? 0
   const room = m.view.isUnfolded ? 40 : 5
@@ -310,14 +316,14 @@ function workingTab(m: PaneModel, fleet: Fleet): RenderElement {
               onPress={() => m.deck.open(m.io, targetOfSession(row ?? worker))}
             >
               <Text color="suggestion">{MARK.work}</Text>{' '}
-              <Text bold>{clip(worker.name, Math.max(12, m.columns - 4))}</Text>
+              <Text bold>{clip(titleOf(worker), Math.max(12, m.columns - 4))}</Text>
               {worker.id === m.self.id ? <Text dimColor> (this session)</Text> : ''}
             </Button>
             <Box flexDirection="column" paddingLeft={2}>
               <Text dimColor wrap="truncate-end">
                 {dots([
                   engineLabel(worker.engine),
-                  worker.host,
+                  placeOf(worker),
                   worker.statusStale === true && 'maybe stale',
                   row?.tmux === undefined ? undefined : `tmux ${row.tmux}`,
                   folder(row?.cwd),
@@ -342,7 +348,7 @@ function fleetTab(m: PaneModel, fleet: Fleet): RenderElement {
     .filter(
       row =>
         wanted === '' ||
-        `${row.name} ${row.host} ${row.engine} ${engineLabel(row.engine)} ${statusLabel(row)}`.toLowerCase().includes(wanted),
+        `${row.name} ${row.title ?? ''} ${row.folder ?? ''} ${row.host} ${row.engine} ${engineLabel(row.engine)} ${statusLabel(row)}`.toLowerCase().includes(wanted),
     )
     .sort(
       (a, b) =>
@@ -381,6 +387,11 @@ function fleetTab(m: PaneModel, fleet: Fleet): RenderElement {
         }}
       />
       {m.roster === null && <Text dimColor>Reading every session…</Text>}
+      {m.roster !== null && m.roster.total > m.roster.rows.length && (
+        <Text dimColor wrap="wrap">
+          {`Showing ${m.roster.rows.length} of ${m.roster.total} sessions: the daemon lists more than the pane holds. Filter to find the rest.`}
+        </Text>
+      )}
       {m.roster?.error !== undefined && (
         <Text color="error" wrap="wrap" maxLines={2}>
           {m.roster.error}
@@ -393,10 +404,10 @@ function fleetTab(m: PaneModel, fleet: Fleet): RenderElement {
           >
             {MARK[row.lane]}
           </Text>{' '}
-          <Text bold={row.lane !== 'idle'}>{clip(row.name, 28)}</Text>{' '}
+          <Text bold={row.lane !== 'idle'}>{clip(titleOf(row), 28)}</Text>{' '}
           <Text dimColor>
             {dots([
-              row.host,
+              placeOf(row),
               engineLabel(row.engine),
               statusLabel(row),
               ago(row.since, fleet.at),
@@ -614,7 +625,7 @@ function detail(m: PaneModel, target: Target, now: number): RenderElement {
       <Box flexDirection="row" gap={1} marginTop={1}>
         <Text color={need === undefined ? 'suggestion' : 'warning'}>{mark}</Text>
         <Text bold wrap="wrap">
-          {target.name}
+          {target.title ?? target.name}
         </Text>
       </Box>
       <Text dimColor wrap="wrap">
@@ -706,7 +717,7 @@ export function paneTree(m: PaneModel): RenderElement {
         </Text>
         <Text wrap="wrap">{fleet === null ? m.link.status : headline(fleet)}</Text>
         {first !== undefined && (
-          <Text color="warning" wrap="wrap" maxLines={2}>{`${MARK.wait} ${first.name}: ${first.headline}`}</Text>
+          <Text color="warning" wrap="wrap" maxLines={2}>{`${MARK.wait} ${titleOf(first)}: ${first.headline}`}</Text>
         )}
       </Box>
     )
@@ -746,6 +757,8 @@ export type BandModel = {
   self: Self
   isPaneUp: boolean
   hasSurvey: boolean
+  /** The time of this drawing, for how old a fleet read while the daemon did not answer is. */
+  now: number
   onOpen: (need: Need | undefined) => Promise<unknown>
   onHide: () => Promise<unknown>
 }
@@ -754,9 +767,12 @@ export type BandModel = {
 export function bandTree(b: BandModel): RenderElement | undefined {
   const { Box, Button, Text } = b.kit
 
-  if (b.mode === 'off' || b.hasSurvey || b.fleet === null || b.link.status !== 'live') return undefined
+  if (b.mode === 'off' || b.hasSurvey || b.fleet === null) return undefined
   const waiting = others(b.fleet, b.self)
   const [first] = waiting
+  const isLive = b.link.status === 'live'
+  // The daemon stopped answering: the last read stays, dimmed, with how old it is, and it is not offered for answering.
+  const old = isLive ? '' : ` ${MARK.bad} offline, ${agoAt(b.fleet.at, b.now)}`
 
   if (first === undefined) {
     return b.mode === 'always' ? (
@@ -765,46 +781,73 @@ export function bandTree(b: BandModel): RenderElement | undefined {
           ▌
         </Text>
         <Text dimColor wrap="truncate-end">
-          {headline(b.fleet)}
+          {`${headline(b.fleet)}${old}`}
         </Text>
       </Box>
     ) : undefined
   }
   // Hidden until who is waiting changes, and never said twice beside the pane.
   if (b.isPaneUp || signature(waiting) === b.quiet) return undefined
-  const count = waiting.length === 1 ? 'needs you' : `${waiting.length} need you`
+  const many = Math.max(waiting.length, needCount(b.fleet, b.self))
+  const count = many === 1 ? 'needs you' : `${many} need you`
   const lead = `${MARK.wait} ${count}`
-  const room = Math.max(10, b.columns - lead.length - 22)
+  const room = Math.max(10, b.columns - lead.length - old.length - 22)
+
+  if (!isLive) {
+    return (
+      <Box flexDirection="row" gap={1}>
+        <Text dimColor>{lead}</Text>
+        <Text dimColor wrap="truncate-end">{clip(`${titleOf(first)}: ${first.headline}`, room)}</Text>
+        <Text dimColor>{old.trim()}</Text>
+      </Box>
+    )
+  }
 
   return (
     <Box flexDirection="row" gap={1}>
       <Text bold color="warning">
         {lead}
       </Text>
-      <Text wrap="truncate-end">{clip(`${first.name}: ${first.headline}`, room)}</Text>
+      <Text wrap="truncate-end">{clip(`${titleOf(first)}: ${first.headline}`, room)}</Text>
       <Button key="open" hotkey="o" label="Open" onPress={() => b.onOpen(waiting.length === 1 ? first : undefined)} />
       <Button key="hide" hotkey="h" label="Hide" onPress={b.onHide} />
     </Box>
   )
 }
 
-/** The cell beside the prompt: who waits and who works, in a few columns. */
+/**
+ * The cell beside the prompt: who needs you and who works, in a few columns. The first number is the daemon's own
+ * `attention.count` when it sends one. While the daemon does not answer, the last read stays, dimmed, with how old it is
+ * and an offline mark; it is hidden only when nothing was ever read.
+ */
 export function meterTree(
   kit: Pick<Kit, 'Box' | 'Text'>,
   fleet: Fleet | null,
   link: Link,
   self: Self,
   maxColumns: number,
+  now: number = fleet?.at ?? 0,
 ): RenderElement | undefined {
   const { Box, Text } = kit
 
-  if (fleet === null || link.status !== 'live') return undefined
-  const waiting = others(fleet, self).length
+  if (fleet === null) return undefined
+  const waiting = needCount(fleet, self)
   const wait = `${MARK.wait}${waiting}`
   const work = `${MARK.work}${fleet.totals.working}`
+  const isLive = link.status === 'live'
 
   if (waiting === 0 && fleet.totals.working === 0) return undefined
   if (maxColumns < work.length) return undefined
+  if (!isLive) {
+    const full = `${waiting > 0 ? `${wait} ` : ''}${work} · ${agoAt(fleet.at, now)} ${MARK.bad}`
+    const short = `${waiting > 0 ? `${wait} ` : ''}${work} ${MARK.bad}`
+
+    return (
+      <Box flexDirection="row" gap={1}>
+        <Text dimColor>{maxColumns >= full.length ? full : maxColumns >= short.length ? short : work}</Text>
+      </Box>
+    )
+  }
   const hasBoth = waiting > 0 && maxColumns >= wait.length + 1 + work.length
 
   return (
@@ -830,11 +873,11 @@ export function boardText(fleet: Fleet, self: Self): string {
 
   if (waiting.length > 0) lines.push('', 'Needs you')
   for (const need of waiting) {
-    lines.push(`  ${MARK.wait} ${need.name} (${dots([engineLabel(need.engine), need.host, ago(need.since, fleet.at)])}): ${clip(need.headline, 200)}`)
+    lines.push(`  ${MARK.wait} ${titleOf(need)} (${dots([engineLabel(need.engine), placeOf(need), ago(need.since, fleet.at)])}): ${clip(need.headline, 200)}`)
   }
   if (fleet.working.length > 0) lines.push('', 'Working')
   for (const worker of fleet.working.slice(0, 20)) {
-    lines.push(`  ${MARK.work} ${worker.name} (${dots([engineLabel(worker.engine), worker.host, worker.statusStale === true && 'maybe stale'])})`)
+    lines.push(`  ${MARK.work} ${titleOf(worker)} (${dots([engineLabel(worker.engine), placeOf(worker), worker.statusStale === true && 'maybe stale'])})`)
   }
 
   return lines.join('\n')

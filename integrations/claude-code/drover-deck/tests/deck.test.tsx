@@ -825,3 +825,144 @@ test('stalls, features and send outcomes read the daemon as it answers', () => {
   expect(sendOutcome(target, { ok: true, result: { ok: false, queued: true, why: 'x' } })).toMatchObject({ ok: false, tone: 'warn' })
   expect(sendOutcome(target, { ok: false, failure: { kind: 'offline', message: 'down' } })).toEqual({ ok: false, tone: 'error', text: 'Not sent to deploy-api: down' })
 })
+
+test('while the daemon does not answer, the band and meter keep the last counts, dimmed, with their age and an offline mark', async ($, on) => {
+  let isDown = false
+  const daemon = world(on, { isPaneUp: false, isDown: () => isDown })
+
+  await $.session.start(START)
+  await daemon.clock.advance(20_000)
+  isDown = true
+  for (let n = 0; n < 8; n++) await daemon.clock.advance(60_000)
+  const wide = { ...METER, props: { ...METER.props, maxColumns: 40 } }
+  const meter = await $.ui.mount({ ...wide, surface: 'terminal' })
+  const cell = (await meter.find({ type: 'Text', text: /●/ }))?.text
+
+  expect(cell).toMatch(/^◆1 ●1 · \d+m ago ✕$/)
+  expect((await meter.find({ type: 'Text', text: /●/ }))?.props.dimColor).toBe(true)
+  await meter.unmount()
+  // A narrow cell drops the age before it drops the counts.
+  const narrow = await $.ui.mount({ ...METER, props: { ...METER.props, maxColumns: 9 }, surface: 'terminal' })
+
+  expect((await narrow.find({ type: 'Text', text: /●/ }))?.text).toBe('◆1 ●1 ✕')
+  await narrow.unmount()
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+
+  expect((await band.find({ type: 'Text', text: /offline/ }))?.text).toMatch(/^✕ offline, \d+m ago$/)
+  // Dimmed means not to be answered from here: no Open button while the daemon is away.
+  expect(await band.find({ key: 'open' })).toBeUndefined()
+  await band.unmount()
+})
+
+test('a daemon that never answered shows no meter at all', async ($, on) => {
+  world(on, { isDown: true })
+
+  await $.session.start(START)
+  const meter = await $.ui.mount({ ...METER, surface: 'terminal' })
+
+  expect(await meter.find({ type: 'Text', text: /●|◆/ })).toBeUndefined()
+  await meter.unmount()
+})
+
+test("the daemon's own attention number leads the meter, the header and the needs tab order", async ($, on) => {
+  const attention = {
+    count: 4,
+    waiting: 1,
+    stalled: 3,
+    oldestSince: '2026-01-01T00:00:00.000Z',
+    items: [
+      { id: 's-1', name: 'deploy-api', host: 'box-a', kind: 'decision', since: '2026-01-01T00:07:00.000Z' },
+      { id: 's-3', name: 'web-a', host: 'local', kind: 'owner-ask', since: '2026-01-01T00:01:00.000Z' },
+    ],
+  }
+  const daemon = world(on, {
+    routes: { 'op/native.summary': () => ok({ ...SUMMARY, attention }) },
+  })
+
+  await $.session.start(START)
+  await daemon.clock.advance(20_000)
+  const meter = await $.ui.mount({ ...METER, surface: 'terminal' })
+
+  expect((await meter.find({ type: 'Text', text: /◆/ }))?.text).toBe('◆4')
+  await meter.unmount()
+  await $.command.run({ command: 'fleet', args: '', ...TYPED })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  expect((await ui.find({ type: 'Text', text: /^◆ 4$/ }))?.text).toBe('◆ 4')
+  await ui.unmount()
+  expect((await $.command.run({ command: 'fleet', args: '', ...TYPED })).text).toMatch(/^Drover: 4 need you/)
+})
+
+test('without attention the meter counts the waiting rows as it always did', async ($, on) => {
+  const daemon = world(on)
+
+  await $.session.start(START)
+  await daemon.clock.advance(20_000)
+  const meter = await $.ui.mount({ ...METER, surface: 'terminal' })
+
+  expect((await meter.find({ type: 'Text', text: /◆/ }))?.text).toBe('◆1')
+  await meter.unmount()
+})
+
+test('rows are titled by the daemon\'s identity when it sends one', async ($, on) => {
+  const identity = { title: 'Fix the parser', folder: 'demo-app', host: 'box-a', window: 'work:3' }
+  const daemon = world(on, {
+    routes: { 'op/native.summary': () => ok({ ...SUMMARY, waiting: [{ ...WAITING, identity }] }) },
+  })
+
+  await $.session.start(START)
+  await daemon.clock.advance(20_000)
+  await $.command.run({ command: 'fleet', args: '', ...TYPED })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  expect(await ui.find({ type: 'Text', text: /^Fix the parser$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /demo-app · box-a/ })).toBeDefined()
+  // Without one, the session's name, as before.
+  expect(await ui.find({ type: 'Text', text: /^deploy-api$/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a roster longer than the pane holds says so', async ($, on) => {
+  const strips = Array.from({ length: 450 }, (_, n) => ({ id: `s-${n}`, name: `agent-${n}`, host: 'local', engine: 'claude', lane: 'idle', status: 'idle' }))
+  const daemon = world(on, { routes: { 'op/native.board': () => ok({ ...BOARD, strips }) } })
+
+  await $.session.start(START)
+  await $.command.run({ command: 'fleet', args: '', ...TYPED })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  await ui.press({ key: 'tab-fleet' })
+  expect(await ui.find({ type: 'Text', text: /Showing 400 of 450 sessions/ })).toBeDefined()
+  await ui.unmount()
+  expect(daemon.ops()).toContain('op/native.board')
+})
+
+test('opening a row tells the daemon, as the deck, and an older daemon is asked once', async ($, on) => {
+  const daemon = world(on, { routes: { 'op/focus.set': () => ok({ ok: true }) } })
+  const focused = () => daemon.calls.filter(call => call.path === 'op/focus.set')
+
+  await $.session.start(START)
+  await $.command.run({ command: 'fleet', args: '', ...TYPED })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  await ui.press({ key: 'row-box-a_s-1' })
+  expect(focused()).toHaveLength(1)
+  expect(focused()[0]?.body).toEqual({ id: 's-1', host: 'box-a', source: 'deck', name: 'deploy-api' })
+  await ui.unmount()
+})
+
+test('a daemon that does not know focus.set is asked once, and nothing else is affected', async ($, on) => {
+  const daemon = world(on)
+  const focused = () => daemon.calls.filter(call => call.path === 'op/focus.set')
+
+  await $.session.start(START)
+  await $.command.run({ command: 'fleet', args: '', ...TYPED })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  await ui.press({ key: 'row-box-a_s-1' })
+  await ui.press({ key: 'back' })
+  await ui.press({ key: 'row-box-a_s-1' })
+  expect(focused()).toHaveLength(1)
+  // The detail view still opened and read the reply.
+  expect(await ui.find({ type: 'Markdown' })).toBeDefined()
+  await ui.unmount()
+})

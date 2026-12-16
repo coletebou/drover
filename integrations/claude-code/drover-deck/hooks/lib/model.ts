@@ -4,6 +4,7 @@
 import type { Answer } from './daemon'
 import type {
   Approval,
+  Attention,
   Choice,
   Fleet,
   HostRow,
@@ -152,6 +153,7 @@ function needOf(value: unknown): Need | undefined {
     name: oneLine(item.name, 120) || id,
     host,
     engine: oneLine(item.engine, 40) || 'claude',
+    ...identityOf(item),
     source: 'waiting',
     kind: oneLine(item.kind === 'session' ? ask.kind : item.kind, 40) || 'decision',
     headline: oneLine(item.headline ?? ask.text, 600),
@@ -182,6 +184,7 @@ function workerOf(value: unknown): Worker | undefined {
     host,
     engine: oneLine(item.engine, 40) || 'claude',
     headline: oneLine(item.headline, 300),
+    ...identityOf(item),
     ...(item.statusStale === true ? { statusStale: true } : {}),
   }
 }
@@ -202,6 +205,46 @@ function hostOf(value: unknown): HostRow | undefined {
   }
 }
 
+/** The session's `identity` (contract 7): its current title and folder, when the daemon sent them. */
+function identityOf(item: Json): { title?: string; folder?: string } {
+  const identity = rec(item.identity)
+  const title = text(identity.title, 120)
+  const folder = text(identity.folder, 120)
+
+  return {
+    ...(title === undefined ? {} : { title }),
+    ...(folder === undefined ? {} : { folder }),
+  }
+}
+
+/** What a row is called on screen: the session's title when the daemon sent one, else its name. */
+export const titleOf = (row: { name: string; title?: string }): string => row.title ?? row.name
+
+/** `folder · host`, the second line every surface shows under a title. */
+export const placeOf = (row: { host: string; folder?: string }): string =>
+  [row.folder, row.host].filter(part => part !== undefined && part !== '').join(' · ')
+
+/** `attention` of `native.summary`, or undefined for a daemon that does not send it. */
+function attentionOf(value: unknown): Attention | undefined {
+  const block = rec(value)
+
+  if (typeof block.count !== 'number' || !Number.isFinite(block.count)) return undefined
+  const items = list(block.items)
+  const order = items
+    .map(item => rec(item))
+    .map(item => keyOf(oneLine(item.host, 120) || 'local', oneLine(item.id, 200)))
+  const since = text(block.oldestSince, 40)
+
+  return {
+    count: Math.max(0, Math.round(block.count)),
+    waiting: num(block.waiting),
+    stalled: num(block.stalled),
+    ...(since === undefined ? {} : { oldestSince: since }),
+    order,
+    ...(order.length >= 50 ? { isCut: true } : {}),
+  }
+}
+
 const defined = <T>(value: T | undefined): value is T => value !== undefined
 
 /** `native.summary`'s result as the mod keeps it. */
@@ -211,6 +254,7 @@ export function fleetOf(result: unknown, at: number): Fleet {
   const manager = rec(summary.manager)
   const hosts = list(summary.hosts).map(hostOf).filter(defined)
   const owner = text(summary.owner, 80)
+  const attention = attentionOf(summary.attention)
 
   return {
     at,
@@ -227,6 +271,7 @@ export function fleetOf(result: unknown, at: number): Fleet {
       up: manager.up === true,
       lastNoteAt: text(manager.lastNoteAt, 40) ?? null,
     },
+    ...(attention === undefined ? {} : { attention }),
     waiting: list(summary.waiting).map(needOf).filter(defined).slice(0, 40),
     working: list(summary.working).map(workerOf).filter(defined).slice(0, 60),
   }
@@ -259,6 +304,7 @@ export function rosterOf(result: unknown, at: number): Roster {
       name: oneLine(strip.name, 120) || id,
       host,
       engine: oneLine(strip.engine, 40) || 'claude',
+      ...identityOf(strip),
       lane: lane as Session['lane'],
       status: oneLine(strip.status, 40) || 'unknown',
       ...(since === undefined ? {} : { since }),
@@ -275,6 +321,7 @@ export function rosterOf(result: unknown, at: number): Roster {
   return {
     at,
     rows: rows.slice(0, 400),
+    total: rows.length,
     ...(managerHost === undefined ? {} : { managerHost }),
     ...(managerStatus === undefined ? {} : { managerStatus }),
   }
@@ -313,6 +360,7 @@ export function stallsOf(result: unknown, known: readonly Need[], roster?: Roste
         name: oneLine(stall.name, 120) || id,
         host,
         engine: oneLine(stall.engine, 40) || 'claude',
+        ...identityOf(stall),
         source: 'stall',
         kind: oneLine(stall.kind, 40) || 'stalled',
         headline: oneLine(stall.headline, 600),
@@ -346,6 +394,7 @@ export function stallsOf(result: unknown, known: readonly Need[], roster?: Roste
         name: oneLine(stall.name, 120) || id,
         host,
         engine: oneLine(stall.engine, 40) || 'claude',
+        ...identityOf(stall),
         source: 'stall',
         kind: oneLine(stall.kind, 40) || 'stalled',
         headline: oneLine(stall.text, 600),
@@ -548,11 +597,44 @@ export function signature(needs: readonly Need[]): string {
 const plural = (count: number, one: string, many: string): string =>
   `${count} ${count === 1 ? one : many}`
 
+/**
+ * How many sessions need the owner. The daemon's `attention.count` when it sends one (less this session itself when
+ * it is among them), never a number made here; else the waiting rows other than this session.
+ */
+export function needCount(fleet: Fleet, self: { id: string }): number {
+  const { attention } = fleet
+
+  if (attention === undefined) return fleet.waiting.filter(need => need.id !== self.id).length
+  const isSelf = fleet.waiting.some(need => need.id === self.id) || attention.order.some(key => key.endsWith(`|${self.id}`))
+
+  return Math.max(0, attention.count - (isSelf ? 1 : 0))
+}
+
+/** `rows` in the daemon's own order for `attention` (waiting first, then stalled, oldest first); others keep theirs, after. */
+export function byAttention(rows: readonly Need[], fleet: Fleet | null): Need[] {
+  const order = fleet?.attention?.order
+
+  if (order === undefined || order.length === 0) return [...rows]
+  const place = new Map(order.map((key, index) => [key, index]))
+
+  return rows
+    .map((row, index) => ({ row, index }))
+    .sort((a, b) => (place.get(a.row.key) ?? 1e6) - (place.get(b.row.key) ?? 1e6) || a.index - b.index)
+    .map(entry => entry.row)
+}
+
+/** How long ago the epoch time `at` was: "just now", "3m ago". */
+export function agoAt(at: number, now: number): string {
+  const words = ago(new Date(at).toISOString(), now)
+
+  return words === 'now' || words === '' ? 'just now' : `${words} ago`
+}
+
 /** The fleet in one line, for a command's answer and the widget. */
 export function headline(fleet: Fleet): string {
   const { waiting, working, idle, hosts } = fleet.totals
-  const needs =
-    waiting === 0 ? 'nothing needs you' : plural(waiting, 'needs you', 'need you')
+  const count = fleet.attention?.count ?? waiting
+  const needs = count === 0 ? 'nothing needs you' : plural(count, 'needs you', 'need you')
 
   return `${needs} · ${working} working · ${idle} idle · ${plural(hosts, 'host', 'hosts')}`
 }
@@ -564,6 +646,7 @@ export const targetOfNeed = (need: Need): Target => ({
   host: need.host,
   engine: need.engine,
   source: need.source,
+  ...(need.title === undefined ? {} : { title: need.title }),
   ...(need.tmux === undefined ? {} : { tmux: need.tmux }),
 })
 
@@ -574,6 +657,7 @@ export const targetOfSession = (row: Session | Worker): Target => ({
   host: row.host,
   engine: row.engine,
   source: 'session',
+  ...(row.title === undefined ? {} : { title: row.title }),
   ...('tmux' in row && row.tmux !== undefined ? { tmux: row.tmux } : {}),
   ...('cwd' in row && row.cwd !== undefined ? { cwd: row.cwd } : {}),
 })

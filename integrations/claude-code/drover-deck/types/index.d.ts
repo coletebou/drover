@@ -12,6 +12,20 @@ export type HostRow = {
   stale?: boolean
 }
 
+/**
+ * The daemon's own "needs you" number (`attention` of `native.summary`): sessions that wait plus work that stalled,
+ * one per session. `order` holds the keys of its items, waiting first, then stalled, oldest first inside each.
+ */
+export type Attention = {
+  count: number
+  waiting: number
+  stalled: number
+  oldestSince?: string
+  order: string[]
+  /** Whether `order` may be cut (the daemon lists at most 50). */
+  isCut?: boolean
+}
+
 /** One choice of a dialog a session shows. */
 export type Choice = { n: number; label: string; selected?: boolean }
 
@@ -46,6 +60,9 @@ export type Need = {
   headline: string
   since?: string
   tmux?: string
+  /** The session's title and folder, when the daemon sent its `identity`. */
+  title?: string
+  folder?: string
   /** How it is answered: one key on its dialog, a typed reply, an approval. */
   answer?: 'keys' | 'reply' | 'approval'
   question?: string
@@ -70,6 +87,8 @@ export type Worker = {
   host: string
   engine: string
   headline: string
+  title?: string
+  folder?: string
   /** Its registry says busy, but nothing has moved for a long while and its screen could not confirm it. */
   statusStale?: boolean
 }
@@ -82,6 +101,8 @@ export type Fleet = {
   totals: { waiting: number; working: number; idle: number; hosts: number }
   hosts: HostRow[]
   manager: { up: boolean; lastNoteAt?: string | null }
+  /** Present only when the daemon sends it; the count shown is then this one, never one made here. */
+  attention?: Attention
   waiting: Need[]
   working: Worker[]
 }
@@ -108,6 +129,8 @@ export type Session = {
   tmux?: string
   cwd?: string
   unread?: number
+  title?: string
+  folder?: string
   /** Its busy status may be stale (Drover could not confirm it on screen). */
   statusStale?: boolean
   /** Why Drover corrected a stale busy status to idle. */
@@ -118,6 +141,8 @@ export type Session = {
 export type Roster = {
   at: number
   rows: Session[]
+  /** How many sessions the daemon listed; `rows` holds at most 400 of them. */
+  total: number
   managerHost?: string
   managerStatus?: string
   error?: string
@@ -138,6 +163,8 @@ export type Target = {
   key: string
   id: string
   name: string
+  /** The session's current title, when the daemon sent one: what the detail view heads with. */
+  title?: string
   host: string
   engine: string
   source: NeedSource | 'session' | 'manager'

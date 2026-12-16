@@ -394,6 +394,7 @@ export const register: Register = (on, options) => {
       self: core.self,
       isPaneUp: core.isPaneUp,
       hasSurvey: e.props.hasSurvey,
+      now: await io.now(),
       onOpen: async need => {
         await io.open(true)
         await deck.syncPane(io)
@@ -409,6 +410,6 @@ export const register: Register = (on, options) => {
     if (!deck.options.hasMeter) return next(e)
     const core = await read($, coreState)
 
-    return meterTree($.ui.resolve(e), core.fleet, core.link, core.self, e.props.maxColumns) ?? next(e)
+    return meterTree($.ui.resolve(e), core.fleet, core.link, core.self, e.props.maxColumns, await $.clock.now()) ?? next(e)
   })
 }
