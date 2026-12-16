@@ -159,3 +159,23 @@ describe('the connection', () => {
     s.close();
   });
 });
+
+describe('the first state reaches a listener that reads its own stream handle', () => {
+  test('"connecting" is delivered after createStream returned, so `const s = createStream(...)` is usable inside onState', async () => {
+    const seen = []; const errors = []; const realError = console.error; console.error = (...a) => errors.push(a);
+    try {
+      const s = createStream({ url: '/api/stream', headers: () => ({}), fetchFn: () => new Promise(() => {}), onEvent() {}, onState: (st) => seen.push([st, typeof s.close]) });
+      assert.deepEqual(seen, [], 'nothing is delivered before the caller has the handle');
+      await Promise.resolve();
+      assert.deepEqual(seen, [['connecting', 'function']]);
+      assert.deepEqual(errors, [], 'no listener error (this threw "Cannot access s before initialization" in the web UI)');
+      s.close();
+    } finally { console.error = realError; }
+  });
+  test('a stream closed at once never reports "connecting"', async () => {
+    const seen = [];
+    const s = createStream({ url: '/api/stream', headers: () => ({}), fetchFn: () => new Promise(() => {}), onEvent() {}, onState: (st) => seen.push(st) });
+    s.close(); await Promise.resolve();
+    assert.ok(!seen.includes('connecting'));
+  });
+});

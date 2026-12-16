@@ -116,7 +116,9 @@ export function createStream({ url, headers = () => ({}), fetchFn, onEvent, onSt
     disarm();
     set('closed');
   }
-  try { onState?.('connecting', snapshot()); } catch (e) { console.error('stream state listener', e); }
+  // The first state goes out after this function returned: a listener that reads the handle it was given back
+  // (`const s = createStream(...)`, then `s` inside the listener) would otherwise run before `s` exists.
+  queueMicrotask(() => { if (!closed && state === 'connecting') { try { onState?.('connecting', snapshot()); } catch (e) { console.error('stream state listener', e); } } });
   run();
   return {
     close() {
