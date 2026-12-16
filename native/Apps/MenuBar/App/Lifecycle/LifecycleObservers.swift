@@ -7,7 +7,9 @@ import Network
 /// `LifecycleGate` (one reconnect for a burst of signals).
 @MainActor
 final class LifecycleObservers {
-    private var tokens: [NSObjectProtocol] = []
+    // nonisolated(unsafe) so deinit (nonisolated) can remove the observers; only touched on the main actor otherwise
+    // (the same pattern as HotkeyManager's refs).
+    nonisolated(unsafe) private var tokens: [NSObjectProtocol] = []
     private let monitor = NWPathMonitor()
 
     init(store: MenuBarStore) {
