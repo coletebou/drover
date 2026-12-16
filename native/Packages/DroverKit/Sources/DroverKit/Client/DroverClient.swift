@@ -232,7 +232,7 @@ public struct DroverClient: Sendable {
     /// `focus.get`: the session the owner last opened on any surface, or nil.
     public func focus() async throws -> Focus? {
         try requireMain("focus.get")
-        return try await call("focus.get", as: FocusState.self).focus
+        return try await call("focus.get", as: FocusEnvelope.self).focus
     }
 
     // MARK: features (the truth file's features)

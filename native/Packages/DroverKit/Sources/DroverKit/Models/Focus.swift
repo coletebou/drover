@@ -78,8 +78,9 @@ public struct Focus: Sendable, Hashable, Codable {
     }
 }
 
-/// `focus.get` result.
-public struct FocusState: Sendable, Hashable, Codable {
+/// `focus.get` result. Not named FocusState: SwiftUI has a property wrapper of that name, and a second public
+/// type made `@FocusState` ambiguous in every app file that imports DroverKit.
+public struct FocusEnvelope: Sendable, Hashable, Codable {
     public var focus: Focus?
     public init(focus: Focus? = nil) { self.focus = focus }
     private enum CodingKeys: String, CodingKey { case focus }

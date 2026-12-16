@@ -129,9 +129,9 @@ import Testing
         #expect(f.isFrom(.web) && !f.isFrom(.mac))
         #expect(f.names(id: "00000000-demo-4000-8000-000000000001", host: nil), "a missing host is local")
         #expect(!f.names(id: "00000000-demo-4000-8000-000000000001", host: "demo-box"))
-        let got: FocusState = try envelope("focus.get.json")
+        let got: FocusEnvelope = try envelope("focus.get.json")
         #expect(got.focus == f)
-        let empty: FocusState = try envelope("focus.get.empty.json")
+        let empty: FocusEnvelope = try envelope("focus.get.empty.json")
         #expect(empty.focus == nil)
         let sweep: SweepResult = try envelope("openclaw.sweep.json")
         #expect(sweep.sweepId == "sw-0000000000a1" && sweep.host == "demo-box" && sweep.requestedAt != nil)
@@ -308,8 +308,11 @@ import Testing
         #expect(SessionLabel.prompt(sessionTitle: nil, label: "work", identity: SessionIdentity(title: "I"), host: "h", cwd: nil).primary == "I")
     }
 
-    // MARK: client ops
+}
 
+// Its own suite, named ...ClientTests: it needs the URLProtocol mock, which the Linux run cannot use and skips by
+// that name (`swift test --skip ClientTests`, .github/workflows/build.yml). It runs in the Apple job.
+@Suite struct LatencyCohesionClientTests {
     @Test func clientSendsFocusAndSweepAsTheContractSays() async throws {
         let s = MockServer.session()
         let c = MockServer.client(scope: .main, session: s)
