@@ -192,6 +192,23 @@ describe('pure parts', () => {
     assert.equal(install.fillTokens('keep ${AWS_BEARER_TOKEN_BEDROCK} and {{X}} inside text', { X: 'y' }), 'keep ${AWS_BEARER_TOKEN_BEDROCK} and {{X}} inside text', 'whole strings only');
   });
 
+  test('the Skill Workshop setting is a plugin entry, and the config records the marker OpenClaw needs to honour it', async () => {
+    const template = JSON.parse(await readFile(install.loadProfile('default').config, 'utf8'));
+    assert.equal(template.skills?.workshop, undefined, 'OpenClaw 2026.11.33 rejects skills.workshop');
+    assert.equal(template.plugins.entries['skill-workshop'].config.autonomous.mode, 'off');
+    const vars = { ...install.loadProfile('default').vars, NODE: '/n/node', DROVER_BIN: '/h/.local/bin/drover', HOME: '/h' };
+    const view = install.roleView(install.loadRole('manager'), install.resolveScope({ scope: 'local', actor: 'manager-laptop', host: 'LAPTOP' }), 'LAPTOP');
+    // What the previous release left in the live file: meta without the marker. The rest of meta is kept as it is.
+    const live = { meta: { lastTouchedVersion: '2026.11.6', migrations: { modelPolicyAllowlist: true } } };
+    const c = install.renderConfig({ template, role: view, vars, live });
+    assert.deepEqual(c.meta, { lastTouchedVersion: '2026.11.6', migrations: { modelPolicyAllowlist: true, skillWorkshopPlugin: true } });
+    assert.equal(install.renderConfig({ template, role: view, vars }).meta.migrations.skillWorkshopPlugin, true, 'a first install too');
+    assert.deepEqual(live.meta.migrations, { modelPolicyAllowlist: true }, 'the live object is not edited');
+    // A template that says nothing about Workshop records no marker: OpenClaw's own migration stays in charge.
+    const bare = structuredClone(template); delete bare.plugins.entries['skill-workshop'];
+    assert.equal(install.renderConfig({ template: bare, role: view, vars, live }).meta.migrations.skillWorkshopPlugin, undefined);
+  });
+
   test('scope: flags, then the manifest, then a pre-scope role; every manager runs the same orders, filled per scope', async () => {
     assert.equal(install.renderTemplate('a{{#x}} X{{/x}}{{^x}} notX{{/x}} {{V}}', { x: true, V: 1 }), 'a X 1');
     assert.equal(install.renderTemplate('{{#x}}A{{#y}}B{{/y}}{{/x}}{{^x}}C{{/x}}', { x: true, y: false }), 'A');
@@ -380,7 +397,11 @@ function fakeHost(home) {
   const ok = (stdout = '') => ({ code: 0, stdout, stderr: '' });
   const cli = (argv, opts = {}) => {
     const a = argv.slice(1); const has = (...w) => w.every((x) => a.includes(x));
-    if (has('config', 'validate')) return ok('valid');
+    if (has('config', 'validate')) {
+      host.validated = [...(host.validated ?? []), opts.env?.OPENCLAW_CONFIG_PATH];
+      if (host.validateFails) return { code: 1, stdout: '', stderr: `Config needs correction: ${opts.env?.OPENCLAW_CONFIG_PATH}\n  - skills: Unrecognized key: "workshop"\n` };
+      return ok('valid');
+    }
     if (has('approvals', 'get') && host.approvalsReadFails) return { code: 1, stdout: '{"ok":false,"error":{"message":"Gateway not reachable (ETIMEDOUT)"}}', stderr: '' };
     if (has('approvals', 'get')) return ok(JSON.stringify(host.approvals ? { exists: true, file: host.approvals } : { exists: false }));
     if (has('doctor', '--fix') && host.doctorFails) return { code: 1, stdout: '', stderr: 'agent database migration failed' };
@@ -814,6 +835,29 @@ describe('setup in a sandbox', () => {
     assert.equal(by(await install.setup({}), 'secrets').action, 'unchanged');
     assert.equal(install.parseEnvFile(await readFile(L.env, 'utf8')).AWS_BEARER_TOKEN_BEDROCK, GOV);
     await rm(dir, { recursive: true, force: true });
+    done();
+  });
+
+  test('a config the new OpenClaw rejects stops setup before the launcher, the config or the service change', async () => {
+    const L = lay();
+    await install.setup({ scope: 'local', actor: 'manager-mac' });
+    assert.deepEqual(host.validated.slice(0, 2), [`${L.config}.candidate`, L.config], 'the candidate is checked first, then the file on disk');
+    // A hand edit setup would normally write back: a rejected run must leave even that alone.
+    const edited = JSON.parse(readFileSync(L.config, 'utf8')); edited.cron = { enabled: false };
+    await writeFile(L.config, JSON.stringify(edited, null, 2) + '\n');
+    const before = { launcher: readFileSync(L.launcher, 'utf8'), oc: readFileSync(L.oc, 'utf8'), config: readFileSync(L.config, 'utf8'), manifest: readFileSync(L.manifest, 'utf8') };
+    const restarts = restartCalls().length;
+    // A later release that refuses a key this config holds.
+    host.validateFails = true;
+    await assert.rejects(install.setup({}), (e) => {
+      assert.match(e.message, /rejects the config this setup would write, so nothing was changed/);
+      assert.match(e.message, /Unrecognized key: "workshop"/);
+      assert.ok(!e.message.includes('.candidate'), 'the message names the real config file');
+      return true;
+    });
+    assert.deepEqual({ launcher: readFileSync(L.launcher, 'utf8'), oc: readFileSync(L.oc, 'utf8'), config: readFileSync(L.config, 'utf8'), manifest: readFileSync(L.manifest, 'utf8') }, before);
+    assert.equal(existsSync(`${L.config}.candidate`), false, 'the candidate file is removed');
+    assert.equal(restartCalls().length, restarts, 'no restart');
     done();
   });
 

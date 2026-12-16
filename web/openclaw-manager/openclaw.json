@@ -280,6 +280,7 @@
     "enabled": true,
     "slots": { "memory": "memory-core" },
     "entries": {
+      "skill-workshop": { "enabled": true, "config": { "autonomous": { "mode": "off" } } },
       "amazon-bedrock": { "enabled": true, "config": { "discovery": { "enabled": false } } },
       "amazon-bedrock-mantle": { "enabled": true, "config": { "discovery": { "enabled": false } } },
       "exa": {
@@ -345,9 +346,5 @@
     }
   },
 
-  "cron": { "enabled": true },
-
-  "skills": {
-    "workshop": { "autonomous": { "mode": "off" } }
-  }
+  "cron": { "enabled": true }
 }

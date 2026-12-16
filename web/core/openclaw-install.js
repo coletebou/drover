@@ -424,6 +424,11 @@ export function applyUserSettings(config, settings) {
 export function renderConfig({ template, role, vars, live = null, settings = null }) {
   const c = fillTokens(structuredClone(template), { ACTOR: role.actor, ...vars });
   if (live) for (const p of OPENCLAW_OWNED) { const v = getPath(live, p); if (v !== undefined && getPath(c, p) === undefined) setPath(c, p, structuredClone(v)); }
+  // Skill Workshop is a bundled plugin from OpenClaw 2026.11.33 (its settings moved from skills.workshop to
+  // plugins.entries.skill-workshop), and OpenClaw honours that entry only in a config that records this marker:
+  // without it the entry counts as left over from the built-in era and is ignored, so learning would run at its
+  // default (auto) whatever the template says. meta is OpenClaw's own subtree, so the marker is set here.
+  if (getPath(c, ['plugins', 'entries', 'skill-workshop']) !== undefined) setPath(c, ['meta', 'migrations', 'skillWorkshopPlugin'], true);
   return applyUserSettings(c, settings).config;
 }
 
@@ -1197,6 +1202,17 @@ export async function setup({ role: name = 'manager', profile: profileName, over
   const saved = readUserSettings(lay);
   const { config, skipped } = applyUserSettings(renderConfig({ template, role: view, vars: { ...profile.vars, NODE: node.path, DROVER_BIN: lay.droverBin, HOME: lay.home }, live }), saved);
   if (Object.keys(saved).length) step('settings', skipped.length ? 'partly kept' : 'kept', `saved defaults ${Object.entries(saved).map(([k, v]) => `${k}=${v}`).join(', ')}${skipped.length ? `; left at the template: ${skipped.join(', ')}` : ''}`);
+  // Before anything live changes: the CLI this run installed must accept the config it is about to write. A new
+  // OpenClaw can reject a key the old one took (2026.11.33 dropped skills.workshop), and finding that out after the
+  // launcher already points at the new tree would leave the next restart with a config it refuses (2026-12-16).
+  if (!dryRun && existsSync(rt.mjs)) {
+    const candidate = `${lay.config}.candidate`;
+    await writeFile(candidate, JSON.stringify(config, null, 2) + '\n', { mode: 0o600 });
+    let v;
+    try { v = await _deps.tryRun(rt.node, [rt.mjs, 'config', 'validate'], { env: { ...cliEnv(lay, rt.node, { secrets: 'all', profile }), OPENCLAW_CONFIG_PATH: candidate }, cwd: lay.home, timeoutMs: 120_000 }); }
+    finally { await rm(candidate, { force: true }); }
+    if (v.code !== 0) throw new Error(`OpenClaw ${lock.version} rejects the config this setup would write, so nothing was changed (the gateway keeps running as it was): ${cliError(v, ['config', 'validate']).replaceAll(candidate, lay.config)}`);
+  }
   if (live && canonical(live) === canonical(config)) step('config', 'unchanged', lay.config);
   else {
     const paths = live ? diffPaths(live, config) : [];

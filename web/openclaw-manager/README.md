@@ -253,8 +253,10 @@ All four are hot-reload paths in OpenClaw 2026.10.1 (`docs/gateway/configuration
 for each and the unit was not restarted.
 
 ### Weekly skill review: off
-`skills.workshop.autonomous.mode` is `"off"` (schema values: `off`, `propose`, `auto`; default
-`auto`). `auto` runs the weekly `skill-collection-review` job and applies Workshop edits with the
+`plugins.entries.skill-workshop.config.autonomous.mode` is `"off"` (schema values: `off`, `propose`,
+`auto`; default `auto`). Until OpenClaw 2026.11.33 the setting was `skills.workshop.autonomous.mode`;
+that release made Skill Workshop a bundled plugin, rejects the old key, and reads the new entry only
+from a config that records `meta.migrations.skillWorkshopPlugin: true`, which setup writes. `auto` runs the weekly `skill-collection-review` job and applies Workshop edits with the
 normal file tools, which matters now that the manager can write in its workspace. After the change
 the gateway converged the system-owned job: `openclaw cron list --all --json` shows
 `skill-collection-review-main` with `enabled: false` and no `nextRunAtMs` (it was due
