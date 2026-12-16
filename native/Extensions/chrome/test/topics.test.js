@@ -16,7 +16,7 @@ test('the stream request names the topics, the token stays in the header', () =>
   assert.ok(!r.url.includes('token'));
   assert.equal(c.streamRequest().url, 'http://127.0.0.1:7338/api/stream');
   assert.equal(c.streamRequest({ topics: ['turn', 'bad topic', 'x&y=1'] }).url, 'http://127.0.0.1:7338/api/stream?topics=turn');
-  assert.deepEqual(PANEL_TOPICS, ['turn', 'manager', 'board']);
+  assert.deepEqual(PANEL_TOPICS, ['turn', 'manager', 'board', 'focus']);
 });
 
 test('routeEvent', () => {
@@ -25,6 +25,9 @@ test('routeEvent', () => {
   assert.equal(routeEvent('summary', 'not json', POPUP_TOPICS).kind, 'ignore');
   assert.equal(routeEvent('board', { strips: [] }, POPUP_TOPICS).kind, 'ignore', 'not asked for: a daemon that ignored topics');
   assert.equal(routeEvent('board', { strips: [] }, PANEL_TOPICS).kind, 'board');
+  assert.equal(routeEvent('focus', { id: 's1', host: 'box-a', source: 'web' }, PANEL_TOPICS).kind, 'focus');
+  assert.equal(routeEvent('focus', 'nope', PANEL_TOPICS).kind, 'ignore');
+  assert.equal(routeEvent('focus', { id: 's1' }, POPUP_TOPICS).kind, 'ignore', 'the popup does not ask for focus');
   assert.equal(routeEvent('turn', { id: 'manager', turn: { role: 'user' } }, PANEL_TOPICS).kind, 'turn');
   assert.equal(routeEvent('turn', { id: 'manager' }, PANEL_TOPICS).kind, 'ignore');
   assert.equal(routeEvent('manager', { phase: 'delta' }, POPUP_TOPICS).kind, 'manager');

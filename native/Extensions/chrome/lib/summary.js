@@ -9,6 +9,8 @@
 // Waiting items may also carry the dialog answer fields (answer, dialog, hash, keys: lib/answer.js).
 import { dialogFields } from './answer.js';
 import { normalizeApproval } from './approval.js';
+import { normalizeIdentity } from './identity.js';
+import { normalizeAttention } from './attention.js';
 
 // waiting[].kind is decision|question (a finished session is idle); notifications add more kinds.
 export const KINDS = Object.freeze(['decision', 'question']);
@@ -38,7 +40,53 @@ function sessionFlags(raw) {
     ...(raw.statusReconciled && typeof raw.statusReconciled === 'object'
       ? { statusReconciled: { from: str(raw.statusReconciled.from), why: str(raw.statusReconciled.why) } } : {}),
     ...(raw.headless === true ? { headless: true } : {}),
+    // Freshness and identity (native/CONTRACT.md): a strip of a host that did not answer is its last good read.
+    ...(raw.stale === true ? { stale: true } : {}),
+    ...(normalizeIdentity(raw.identity) ? { identity: normalizeIdentity(raw.identity) } : {}),
   };
+}
+
+/** A hosts[] row: counts, and the freshness fields (`stale`, `asOf`, `error`) when the daemon sends them. */
+function hostRow(h) {
+  return {
+    name: str(h.name, 120), up: h.up !== false, waiting: count(h.waiting), working: count(h.working), idle: count(h.idle),
+    ...(h.stale === true ? { stale: true } : {}),
+    ...(time(h.asOf) ? { asOf: time(h.asOf) } : {}),
+    ...(typeof h.error === 'string' && h.error ? { error: str(h.error, 300) } : {}),
+  };
+}
+
+/**
+ * The manager block. `host` is sticky on a new daemon (null only when none was ever seen); `reachable` false means
+ * its host did not answer the last read and `up`/`host` are the last known. Absent fields stay absent.
+ * @param {any} m @param {{ defaultHost?: string|null }} [o] what to say for a daemon that sends no `host` key at all
+ */
+function managerBlock(m, { defaultHost } = {}) {
+  const o = m && typeof m === 'object' ? m : {};
+  const hasHost = Object.prototype.hasOwnProperty.call(o, 'host');
+  const host = str(o.host, 120);
+  return {
+    up: Boolean(o.up),
+    lastNoteAt: time(o.lastNoteAt),
+    ...(host ? { host } : hasHost && defaultHost !== undefined ? { host: null } : {}),
+    ...(typeof o.status === 'string' && o.status ? { status: str(o.status, 40) } : {}),
+    ...(typeof o.reachable === 'boolean' ? { reachable: o.reachable } : {}),
+    ...(time(o.lastSeenAt) ? { lastSeenAt: time(o.lastSeenAt) } : {}),
+  };
+}
+
+/**
+ * What to show for the manager: `up`, `unreachable` (its host did not answer: keep the last known, retry), `down`,
+ * or `unknown` (a manager was never seen). `host` is where to send its ops ('' lets the daemon route).
+ * @param {{ up?: boolean, host?: string|null, reachable?: boolean }|null|undefined} m
+ */
+export function managerState(m) {
+  if (!m) return { state: 'none', host: '', label: '' };
+  const host = typeof m.host === 'string' && m.host !== 'local' ? m.host : '';
+  if (m.reachable === false) return { state: 'unreachable', host, label: `Manager host${host ? ` ${host}` : ''} unreachable, retrying` };
+  if (m.up) return { state: 'up', host, label: '' };
+  if (m.host === null) return { state: 'unknown', host: '', label: 'The manager has not been seen yet' };
+  return { state: 'down', host, label: 'The manager is not running' };
 }
 
 export const workingStrip = (strip) => strip?.lane === 'work';
@@ -94,7 +142,8 @@ export function normalizeSummary(raw) {
   const list = (v, state) => (Array.isArray(v) ? v.map((x) => session(x, state)).filter(Boolean) : []);
   const waiting = list(r.waiting, 'waiting');
   const working = list(r.working, 'working');
-  const hosts = Array.isArray(r.hosts) ? r.hosts.filter((h) => h && typeof h === 'object' && h.name).map((h) => ({ name: str(h.name, 120), up: h.up !== false, waiting: count(h.waiting), working: count(h.working), idle: count(h.idle) })) : [];
+  const hosts = Array.isArray(r.hosts) ? r.hosts.filter((h) => h && typeof h === 'object' && h.name).map(hostRow) : [];
+  const attention = normalizeAttention(r.attention);
   const t = r.totals && typeof r.totals === 'object' ? r.totals : {};
   const sum = (k) => hosts.reduce((a, h) => a + h[k], 0);
   return {
@@ -108,7 +157,8 @@ export function normalizeSummary(raw) {
       idle: Number.isFinite(t.idle) ? count(t.idle) : sum('idle'),
       hosts: Number.isFinite(t.hosts) ? count(t.hosts) : hosts.length,
     },
-    manager: { up: Boolean(r.manager?.up), lastNoteAt: time(r.manager?.lastNoteAt), ...(str(r.manager?.host, 120) ? { host: str(r.manager.host, 120) } : {}) },
+    manager: managerBlock(r.manager, { defaultHost: null }),
+    ...(attention ? { attention } : {}),
     ...(typeof r.owner === 'string' && r.owner.trim() ? { owner: str(r.owner.trim(), 120) } : {}),
   };
 }
@@ -145,10 +195,13 @@ export function normalizeBoard(raw) {
     };
   }).filter(Boolean);
   const m = r.manager && typeof r.manager === 'object' ? r.manager : null;
+  const attention = normalizeAttention(r.attention);
   return {
     generatedAt: time(r.generatedAt),
     strips,
-    manager: m ? { up: Boolean(m.up), host: str(m.host, 120) || 'local', status: str(m.status, 40) || null, lastNoteAt: time(m.lastNoteAt) } : null,
+    ...(Array.isArray(r.hosts) ? { hosts: r.hosts.filter((h) => h && typeof h === 'object' && h.name).map(hostRow) } : {}),
+    manager: m ? { ...managerBlock(m, { defaultHost: null }), host: Object.prototype.hasOwnProperty.call(m, 'host') && !str(m.host, 120) ? null : str(m.host, 120) || 'local', status: str(m.status, 40) || null } : null,
+    ...(attention ? { attention } : {}),
   };
 }
 

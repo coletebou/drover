@@ -63,8 +63,22 @@ export function createSseParser(onEvent) {
   };
 }
 
+/** Heartbeat limit: the daemon pings every 20 s, so 45 s of silence (not even a ping) means the stream is dead. */
+export const HEARTBEAT_MS = 45_000;
+
 /**
- * Keep an SSE connection open, reconnecting with jittered exponential backoff.
+ * What a failed stream status means: only a refused token or origin (401/403) is terminal, everything else
+ * (a 5xx, a 404 from a daemon that is restarting, a dropped connection) is transient and reconnects.
+ * @param {number} status @returns {'rejected'|'transient'}
+ */
+export function classifyStreamStatus(status) {
+  return status === 401 || status === 403 ? 'rejected' : 'transient';
+}
+
+/**
+ * Keep an SSE connection open, reconnecting with jittered exponential backoff (1 s doubling to 30 s, reset by an
+ * open stream). State callbacks: `retrying` carries `{ attempt, delayMs, reason }` (reason: `http-<status>`,
+ * `timeout`, `dropped` or `network`); `error` carries `{ status }` and only comes for 401/403, after which it stops.
  * @param {{ request: {url: string, init?: object}, fetch?: Function, onEvent: (event: string, data: any) => void,
  *   onState?: (state: 'connecting'|'open'|'retrying'|'error'|'closed', info?: object) => void,
  *   connectTimeoutMs?: number, heartbeatMs?: number, backoff?: {min: number, max: number}, random?: () => number, setTimer?: Function, clearTimer?: Function }} opts
@@ -72,7 +86,7 @@ export function createSseParser(onEvent) {
 export function connectStream({
   request, fetch: fetchImpl = globalThis.fetch, onEvent, onState = () => {},
   backoff = { min: 1000, max: 30000 }, random = Math.random, setTimer = setTimeout, clearTimer = clearTimeout,
-  connectTimeoutMs = 15_000, heartbeatMs = 50_000,
+  connectTimeoutMs = 15_000, heartbeatMs = HEARTBEAT_MS,
 }) {
   let closed = false;
   let ctrl = null;
@@ -83,12 +97,12 @@ export function connectStream({
 
   const state = (s, info) => { if (!closed) { try { onState(s, info); } catch { /* ignore */ } } };
 
-  function scheduleRetry() {
-    if (closed) return;
-    state('retrying');
+  function scheduleRetry(reason) {
     if (closed) return;
     const base = serverRetry ?? backoff.min;
     const delay = Math.round(Math.min(backoff.max, base * 2 ** attempt) * (0.5 + random() * 0.5));
+    state('retrying', { attempt: attempt + 1, delayMs: delay, reason });
+    if (closed) return;
     attempt += 1;
     retryTimer = setTimer(() => { retryTimer = null; run(); }, delay);
   }
@@ -101,22 +115,24 @@ export function connectStream({
     let reader;
     let cancelRead;
     let terminal = false;
+    let reason = 'network';
+    let silent = false;
     state('connecting');
     if (closed) return;
     const arm = (ms) => {
       if (watchdog !== null) clearTimer(watchdog);
-      watchdog = setTimer(() => controller.abort(), ms);
+      watchdog = setTimer(() => { silent = true; controller.abort(); }, ms);
     };
     try {
       arm(connectTimeoutMs);
       const res = await fetchImpl(request.url, { ...(request.init ?? {}), signal });
       if (closed || signal.aborted) return;
-      if (res.status === 401 || res.status === 403) {
+      if (classifyStreamStatus(res.status) === 'rejected') {
         terminal = true;
         state('error', { status: res.status });
         return;
       }
-      if (!res.ok || !res.body) return;
+      if (!res.ok || !res.body) { reason = `http-${res.status}`; return; }
 
       arm(heartbeatMs);
       state('open');
@@ -141,13 +157,14 @@ export function connectStream({
         parser.push(decoder.decode(value, { stream: true }));
       }
       parser.end();
+      reason = 'dropped';
     } catch { /* network error or abort */ }
     finally {
       if (watchdog !== null) clearTimer(watchdog);
       watchdog = null;
       if (cancelRead) signal.removeEventListener('abort', cancelRead);
       reader?.releaseLock();
-      if (!terminal) scheduleRetry();
+      if (!terminal) scheduleRetry(silent ? 'timeout' : reason);
     }
   }
 

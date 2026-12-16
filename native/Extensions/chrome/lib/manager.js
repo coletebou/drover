@@ -180,3 +180,64 @@ export function managerReduce(state, action) {
       return s;
   }
 }
+
+// ---- what the surface shows while a reply is due, and when it asks the daemon instead of waiting for the stream ----
+
+/** No `manager` event this long after sending (or after the last one): stop trusting the stream for this reply. */
+export const MANAGER_SILENT_MS = 20_000;
+/** Then read the transcript this often (a remote manager on a daemon from before relayed events). */
+export const MANAGER_POLL_MS = 3_000;
+
+/** "Thinking… 12 s" / "Writing… 12 s" while a reply is due (`ms` since the question was sent). */
+export function waitingText(ms, { streaming = false } = {}) {
+  const s = Math.max(0, Math.floor((ms ?? 0) / 1000));
+  return `${streaming ? 'Writing' : 'Thinking'}… ${s} s`;
+}
+
+/**
+ * Whether to read the manager's transcript now. With a live stream, only after it has been silent for 20 s; without
+ * one (or with it down), every 3 s. Always rate-limited to one read per 3 s, and only while a reply is due.
+ * @param {{ now: number, sentAt: number|null, lastEventAt: number, lastPollAt: number, live: boolean }} s
+ */
+export function catchUpDue({ now, sentAt, lastEventAt = 0, lastPollAt = 0, live }) {
+  if (sentAt == null) return false;
+  if (now - lastPollAt < MANAGER_POLL_MS - 100) return false;
+  if (!live) return true;
+  return now - Math.max(sentAt, lastEventAt) >= MANAGER_SILENT_MS;
+}
+
+/**
+ * A sweep progress event (`manager` topic, `type: "sweep"`) as a one-line note, in the contract's words:
+ * "Sweep requested", then "Sweep accepted by the manager". Never "is sweeping" before it is accepted.
+ * @returns {{ text: string, error: boolean, sweepId: string|null }|null} null for anything that is not a sweep event
+ */
+export function sweepNote(ev) {
+  if (!ev || ev.type !== 'sweep') return null;
+  const sweepId = typeof ev.sweepId === 'string' ? ev.sweepId : null;
+  switch (ev.phase) {
+    case 'requested': return { text: 'Sweep requested', error: false, sweepId };
+    case 'accepted': return { text: 'Sweep accepted by the manager', error: false, sweepId };
+    case 'failed': return { text: `Sweep failed${ev.error ? `: ${String(ev.error).slice(0, 200)}` : ''}`, error: true, sweepId };
+    default: return null;
+  }
+}
+
+/** The note for the answer to `openclaw.sweep` itself (the request was taken; acceptance comes later as events). */
+export function sweepRequested(res) {
+  return { text: 'Sweep requested', error: false, sweepId: typeof res?.sweepId === 'string' ? res.sweepId : null };
+}
+
+/**
+ * The words for a failed manager read or send. A "session not found" for the manager only means the daemon asked has
+ * no manager, which is a routing fact, not the truth: say what is known (the host is unknown, or unreachable).
+ * The daemon's own new messages ("the manager's host is not known yet", "manager host <name> is unreachable: ...")
+ * pass through as they are.
+ * @param {string} message @param {{ up?: boolean, host?: string|null, reachable?: boolean }|null} manager
+ */
+export function managerErrorText(message, manager) {
+  const text = String(message ?? '').trim();
+  if (!/session not found/i.test(text)) return text || 'The manager did not answer.';
+  if (manager?.reachable === false) return `Manager host${manager.host && manager.host !== 'local' ? ` ${manager.host}` : ''} unreachable, retrying`;
+  if (!manager || manager.host == null) return 'The manager\'s host is not known yet';
+  return 'The manager is not running on its host';
+}

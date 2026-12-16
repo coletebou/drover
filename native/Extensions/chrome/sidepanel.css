@@ -96,3 +96,23 @@ body.panel { min-width: 300px; max-width: 640px; margin: 0 auto; overflow: hidde
 .offscreen { position: fixed; left: -9999px; top: 0; opacity: 0; }
 
 .compose-status.warn { color: var(--amber); }
+
+/* Honest status: connection tone, needs-you line, follow note, loading skeletons (lib/freshness.js, lib/loadstate.js). */
+.conn[data-kind="error"], .conn[data-kind="rejected"] { color: var(--brick); }
+.conn[data-kind="reconnecting"], .conn[data-kind="stale"] { color: var(--amber); }
+.sp-retry { padding: 1px 8px; font-size: var(--fs-0); }
+.sp-attn, .sp-follow { display: flex; align-items: center; gap: 6px; font-size: var(--fs-1); color: var(--ink-2); }
+.sp-attn-text, .sp-follow-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sp-attn { color: var(--amber); }
+.sp-attn button, .sp-follow button { padding: 1px 8px; font-size: var(--fs-0); flex: none; }
+.log-empty.loading { display: flex; flex-direction: column; align-items: stretch; gap: 8px; width: 100%; }
+.skeleton { display: flex; flex-direction: column; gap: 8px; }
+.skeleton i { display: block; height: 12px; border-radius: 6px; background: var(--bg-4); animation: pulse 1.2s ease-in-out infinite; }
+.skeleton i:nth-child(2) { width: 80%; }
+.skeleton i:nth-child(3) { width: 55%; }
+.pr-statusrow { display: flex; align-items: center; gap: 6px; }
+.pr-statusrow .pr-status { flex: 1; }
+.pr-status.warn { color: var(--amber); }
+.pr-retry { padding: 1px 8px; font-size: var(--fs-0); flex: none; }
+.pr-title { font-family: var(--serif); color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pr-empty.loading { display: flex; flex-direction: column; gap: 8px; }

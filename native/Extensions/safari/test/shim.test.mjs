@@ -251,9 +251,17 @@ test('fetch proxy: ambiguous failures of read-only ops may use the network', asy
   const res = await t.ctx.fetch(`${BASE}/api/op/native.summary`, { method: 'POST', body: '{}' });
   assert.equal(await res.text(), 'real');
   // The compact board and the manager's reads (UX overhaul) are reads too.
-  for (const op of ['native.board', 'sessions.get', 'openclaw.threads', 'prompts.list', 'prompts.status', 'features.list', 'features.get', 'tmux.windows', 'tmux.captureMany', 'hermes.status']) {
+  for (const op of ['native.board', 'sessions.get', 'openclaw.threads', 'prompts.list', 'prompts.status', 'features.list', 'features.get', 'tmux.windows', 'tmux.captureMany', 'hermes.status', 'focus.get']) {
     const r = await t.ctx.fetch(`${BASE}/api/op/${op}`, { method: 'POST', body: '{}' });
     assert.equal(await r.text(), 'real', op);
+  }
+});
+
+test('fetch proxy: focus.set is a write: proxied natively, never replayed over the network', async () => {
+  for (const error of ['native-timeout', 'native-no-answer', 'network']) {
+    const t = setup({ reply: (m) => (m.type === 'config' ? NATIVE_CONFIG : { ok: false, error }) });
+    await assert.rejects(t.ctx.fetch(`${BASE}/api/op/focus.set`, { method: 'POST', body: '{"id":"demo-build","host":"local","source":"safari"}' }), (e) => e.name === 'TypeError', error);
+    assert.equal(t.fetchCalls.length, 0, error);
   }
 });
 

@@ -31,6 +31,42 @@ panel to `turn`, `manager` and `board`, and the service worker to `summary` and 
 (`GET /api/stream?topics=...`); the alarm poll is the fallback. A daemon from before these events still works:
 the pages fall back to refreshing on its events, and without dialog keys a row offers Reply and Open.
 
+### Truthful status, loading and cohesion
+
+Each of these degrades to the old behaviour when the daemon lacks the field, op or event (native/CONTRACT.md).
+
+- **"Live" is only said when it is true** (`lib/freshness.js`, `connectionState`): the stream is open, the last
+  request succeeded and the data is under 60 s old. Otherwise the header says "Reconnecting…", "Last updated
+  2 min ago", "Polling" (a stream that never opened), or the failing request's own error with Retry. A host that
+  did not answer is shown "last known 3 min ago" (`hosts[].stale/asOf`), and its rows carry a Last known badge.
+- **The stream** (`lib/stream-health.js`, `lib/sse.js`, `bg/stream.js`): only a 401/403 is "Token rejected: pair
+  again" (retried after 5 minutes, or at once after a settings change); everything else reconnects with backoff
+  (1 s doubling to 30 s, reset on success); no ping for 45 s is a dead stream. The service worker reconnects on
+  every wake, not only on the alarm. Board and summary events fire only on change, so while live the panel and
+  popup re-read every 30 s to keep "Live" honest.
+- **Loading** (`lib/loadstate.js`): panels read settings, summary, board and focus in parallel, show a skeleton and
+  "Loading… N s" after 3 s, and tell "loading" from "nothing here". The side panel caches the last good board
+  and transcript in `chrome.storage.session` (`lib/panel-cache.js`, cleared when the connection changes) and paints
+  them at once on reopen, then refreshes. A cached board hides the answer card until it is fresh.
+- **Timeouts and errors** (`lib/api.js`): reads 20 s, long ops longer (`sessions.message` 60 s, `launch.*` 90 s);
+  the error names the op ("prompts.list did not answer in time (20 s)") and Retry is offered. Prompts renders
+  the rows that answered, names the hosts that did not (`perHost`/`partial`), and keeps the last good list when a
+  refresh fails.
+- **Identity** (`lib/identity.js`): one name everywhere, the session title else the label, then `folder · host`
+  (board rows, the session header, Prompts rows).
+- **Attention** (`lib/attention.js`): the badge and the waiting count use the daemon's `attention.count` (tooltip
+  and header split waiting / stalled); stalled items are listed in a Stalled section. Without the field it is the
+  waiting total, as before.
+- **Focus** (`lib/focus.js`): the side panel follows `focus` events from other surfaces (select, scroll,
+  "Following web: <name>", Stop following / Resume) and calls `focus.set` with source `chrome` when you pick a
+  session. A fresh focus (under 10 minutes) is applied at start-up when you have no explicit target.
+- **Manager chat** (`lib/manager.js`): your message shows at once with an elapsed timer; streamed `manager` deltas
+  fill the reply, with a polling fallback 20 s after the last event (then every 3 s). An unknown or unreachable
+  manager host is said as such, never "session not found". Sweep says "Sweep requested", then "Sweep accepted by
+  the manager" (or the failure), and passes the manager's host.
+- **Session picker**: the list is rebuilt only when its content changes and never while the dropdown is open
+  (the old rebuild under an open select made picks do nothing); with no target it shows "Choose a session".
+
 ## Install
 
 1. Open `chrome://extensions`.
@@ -94,6 +130,8 @@ node --test                      # all tests (or: node --test test/*.test.js)
 node tools/fake-daemon.mjs       # synthetic daemon on a local port, prints its URL and a fake token
 node tools/make-icons.mjs        # regenerate icons/*.png
 ```
+
+The pure modules added for latency and cohesion are listed above; their tests are `freshness`, `stream-health`, `loadstate`, `focus`, `identity-attention`, `manager-wait`, `panel-cache` and `timeouts` in `test/`. The fake daemon does not yet serve `focus.*`, `attention` or stale hosts.
 
 The fake daemon (`--port 7399` by default) prints `token: test-token-not-secret`. That token is fake, not a secret. It serves the fixtures in `test/fixtures` (and `prompts.*` from the shared `native/Fixtures`, `prompts.list` filtered by `who` (or an older client's `via`), `q`, `before` and `limit`, `prompts.mark` tracked in-memory), answers `sessions.answer` (refusing a stale hash) and `native.board`, filters the stream by `?topics=` and streams a `wait: false` manager reply as `manager` and `turn` events.
 It also answers pairing: for each request it prints the `curl` command that approves the code (the stand-in for

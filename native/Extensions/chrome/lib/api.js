@@ -3,7 +3,18 @@
 // header and never appears in an error message, a URL or a log line.
 
 export const STREAM_PATH = '/api/stream';
-const DEFAULT_TIMEOUT_MS = 15_000;
+/** Reads (and everything not listed below) give up after this: a daemon that has not answered in 20 s is not answering. */
+export const READ_TIMEOUT_MS = 20_000;
+const DEFAULT_TIMEOUT_MS = READ_TIMEOUT_MS;
+/** Ops that legitimately take longer (they wait on another machine, an agent or a sync). Everything else is a read. */
+const LONG_OPS = Object.freeze({
+  'sessions.message': 60_000, 'sessions.answer': 30_000, 'tmux.answer': 30_000, 'launch.start': 90_000, 'launch.run': 90_000,
+  'prompts.sync': 90_000, 'search.semantic': 45_000, 'search.grepFleet': 45_000, 'search.fleet': 45_000,
+});
+/** The deadline for an op by name (ms): 20 s for a read, longer for the long ops. A call's own `timeoutMs` wins. */
+export function opTimeoutMs(name, base = READ_TIMEOUT_MS) {
+  return Math.max(LONG_OPS[name] ?? 0, base);
+}
 
 /** Error kinds the UI knows how to explain. */
 export const ErrorKind = Object.freeze({
@@ -24,6 +35,7 @@ export class ApiError extends Error {
     this.kind = kind;
     this.status = extra.status ?? null;
     this.op = extra.op ?? null;
+    this.timeout = extra.timeout === true;
   }
 }
 
@@ -66,7 +78,7 @@ export function createClient({ baseUrl, token, fetch: fetchImpl = globalThis.fet
    */
   async function op(name, args = {}, o = {}) {
     if (!/^[a-zA-Z.]+$/.test(name)) throw new ApiError(ErrorKind.BAD_RESPONSE, `Bad op name.`, { op: name });
-    return jsonRequest(`/api/op/${name}`, { body: args ?? {}, ...o, label: name });
+    return jsonRequest(`/api/op/${name}`, { body: args ?? {}, ...o, timeoutMs: o.timeoutMs ?? opTimeoutMs(name, timeoutMs), label: name });
   }
 
   async function jsonRequest(path, { body, signal, timeoutMs: deadline = timeoutMs, label } = {}) {
@@ -88,7 +100,8 @@ export function createClient({ baseUrl, token, fetch: fetchImpl = globalThis.fet
           droverTimeoutMs: deadline, // consumed by Safari's native fetch proxy
         });
       } catch {
-        throw new ApiError(ErrorKind.UNREACHABLE, ctrl.signal.aborted && !signal?.aborted ? `${origin} did not answer in time.` : `Cannot reach ${origin}.`, { op: label });
+        const timedOut = ctrl.signal.aborted && !signal?.aborted;
+        throw new ApiError(ErrorKind.UNREACHABLE, timedOut ? `${label || origin} did not answer in time (${Math.round(deadline / 1000)} s).` : `Cannot reach ${origin}.`, { op: label, timeout: timedOut });
       }
       return await parseEnvelope(res, label);
     } finally {

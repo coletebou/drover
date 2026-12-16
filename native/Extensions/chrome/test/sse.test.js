@@ -107,7 +107,7 @@ function timers() {
   const t = { calls: [], cleared: [], watchdogs: [], clearedWatchdogs: [] };
   t.setTimer = (cb, delay) => {
     const h = { cb, delay };
-    const storage = delay === 15_000 || delay === 50_000 ? t.watchdogs : t.calls;
+    const storage = delay === 15_000 || delay === 45_000 ? t.watchdogs : t.calls;
     storage.push(h);
     return h;
   };
@@ -301,7 +301,7 @@ test('a ping re-arms the heartbeat, a silent stream retries, and the next stream
   ctl.enqueue(enc.encode(': ping\n\n'));
   await until(() => tm.clearedWatchdogs.includes(first));
   assert.deepEqual(events, []);
-  assert.equal(tm.watchdogs.at(-1).delay, 50_000);
+  assert.equal(tm.watchdogs.at(-1).delay, 45_000);
   tm.watchdogs.at(-1).cb();
   await until(() => tm.calls.length === 1);
   assert.equal(cancelled, true);

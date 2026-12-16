@@ -2,6 +2,7 @@
 import { sessionKey } from './summary.js';
 import { safeMessage } from './api.js';
 import { ago, KIND_LABEL } from './text.js';
+import { hostFreshness } from './freshness.js';
 
 /**
  * @param {{at:number, data:any, error:any}|null} entry the stored summary entry
@@ -16,7 +17,8 @@ export function boardModel(entry, now = Date.now()) {
     ? [...data.waiting].sort((a, b) => since(a) - since(b)).map((s) => ({ ...s, key: sessionKey(s), ago: ago(s.since, now), kindLabel: KIND_LABEL[s.kind] ?? 'Waiting' }))
     : [];
   const working = data ? data.working.map((s) => ({ ...s, key: sessionKey(s) })) : [];
-  const hosts = data ? data.hosts.map((h) => ({ name: h.name, up: h.up, label: h.up ? '' : 'offline' })) : [];
+  // A host that did not answer keeps its last good rows: it is listed as "last known 3 min ago", not as current.
+  const hosts = data ? data.hosts.map((h) => { const f = hostFreshness(h, now); return { name: h.name, up: h.up, stale: f.stale, error: f.error, label: f.label }; }) : [];
   const idle = {
     total: data?.totals.idle ?? 0,
     byHost: data ? data.hosts.filter((h) => h.idle > 0).map((h) => ({ name: h.name, idle: h.idle })) : [],
@@ -75,15 +77,18 @@ export function replyTone(state) {
 
 /**
  * What the side panel's poll tick reads. The transcript every `every` ms (slower while live turns stream in); the
- * board only while the stream is down, since then nothing pushes it and new waiting sessions, keys and screen hashes
- * would never show. A board older than `staleAfter` that cannot be read again gives way to the summary.
+ * board every `boardEvery` while the stream is down (nothing pushes it then, so new waiting sessions, keys and screen
+ * hashes would never show) and every `liveBoardEvery` while it is up. The stream pushes a board only when it
+ * CHANGES, so on a quiet fleet the payload on screen would age past the 60 s a "Live" label allows; the slow read
+ * keeps it honest and doubles as a probe that the daemon answers. A board older than `staleAfter` that cannot be
+ * read again gives way to the summary.
  * @returns {{ transcript: boolean, board: boolean, dropBoard: boolean }}
  */
-export function panelPoll({ now, live, streaming, lastTranscript, lastBoard, boardFailedAt = 0, every = 5000, liveEvery = 15000, boardEvery = 10000, staleAfter = 60000 }) {
+export function panelPoll({ now, live, streaming, lastTranscript, lastBoard, boardFailedAt = 0, every = 5000, liveEvery = 15000, boardEvery = 10000, liveBoardEvery = 30000, staleAfter = 60000 }) {
   const slack = 100;
   return {
     transcript: now - lastTranscript >= (live && streaming ? liveEvery : every) - slack,
-    board: !live && now - lastBoard >= boardEvery - slack,
+    board: now - lastBoard >= (live ? liveBoardEvery : boardEvery) - slack,
     dropBoard: !live && boardFailedAt > lastBoard && now - lastBoard >= staleAfter,
   };
 }

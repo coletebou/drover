@@ -297,7 +297,7 @@
   const READ_OPS = new Set(['fleet.summary', 'native.summary', 'native.notifications', 'native.board', 'sessions.list',
     'sessions.get', 'sessions.transcript', 'sessions.lastReply', 'openclaw.threads', 'openclaw.status', 'openclaw.feed',
     'tmux.capture', 'tmux.windows', 'tmux.captureMany', 'host.list', 'events.state', 'events.tail',
-    'prompts.list', 'prompts.status', 'features.list', 'features.get', 'hermes.status']);
+    'prompts.list', 'prompts.status', 'features.list', 'features.get', 'hermes.status', 'focus.get']);
   const ROUTES = { '/api/approvals': 'GET', '/api/approvals/answer': 'POST' };
 
   if (cfg.proxyApi && typeof g.fetch === 'function') {

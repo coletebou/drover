@@ -15,6 +15,8 @@ export const SESSION = Object.freeze({
   DRAFT: 'draft',              // { host, id, name, text, at }: context menu hand-off to the side panel
   PANEL_TARGET: 'panelTarget', // { host, id, name, engine }: the session the side panel shows
   PANEL_MODE: 'panelMode',     // 'chat' | 'prompts': which section the side panel shows
+  PANEL_FOLLOW: 'panelFollow', // false when the owner stopped the panel following other surfaces' focus
+  PANEL_CACHE: 'panelCache',   // the panel's last good board and transcript (lib/panel-cache.js), so it paints at once
   NOTIF_ERROR: 'notifError',   // last native delivery error, if any
   NOTIF_DIALOGS: 'notifDialogs', // { [notificationId]: { id, host, hash, keys, at } }: what a dialog alert's buttons answer
 });

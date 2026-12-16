@@ -1,6 +1,7 @@
 // The side panel's Prompts section, its pure half: the prompts.list arguments, merging pages by id, the rows a list
 // draws, the status line, and finding the board strip of a prompt's session. No chrome.* and no DOM.
 // Record shape: native/CONTRACT.md "Ops added 2026-11-21" (docs/specs/2026-11-21-cohesion-overhaul.md "Record").
+import { promptIdentity } from './identity.js';
 
 /** Prompts asked for per page: a side panel shows recent ones, the web UI has the rest. */
 export const PANEL_PAGE = 50;
@@ -85,11 +86,33 @@ export const VIA_LABEL = Object.freeze({
  */
 export function promptRow(p, { now = Date.now(), utc = false } = {}) {
   const via = p.from ? `from ${p.from}` : (VIA_LABEL[p.via] ?? String(p.via ?? ''));
-  const meta = [fmtTime(p.ts, now, { utc }), p.host ?? '', p.engine ?? '', p.project ?? '', via].filter(Boolean).join(' · ');
+  // One identity per session (lib/identity.js): when the daemon names the session (`sessionTitle`, `identity`) the
+  // row says what the board says, title on top and `folder · host` beside the time. Otherwise: what it always showed.
+  const who = promptIdentity(p);
+  const named = who.hasIdentity;
+  const meta = named
+    ? [fmtTime(p.ts, now, { utc }), who.secondary, p.engine ?? '', via].filter(Boolean).join(' · ')
+    : [fmtTime(p.ts, now, { utc }), p.host ?? '', p.engine ?? '', p.project ?? '', via].filter(Boolean).join(' · ');
   return {
-    id: p.id, meta, text: String(p.text ?? ''), when: p.ts, cwd: p.cwd ?? null, fromSink: Boolean(p.source),
+    id: p.id, meta, title: named ? who.primary : '', text: String(p.text ?? ''), when: p.ts, cwd: p.cwd ?? null, fromSink: Boolean(p.source),
     mine: p.mine === true, marked: p.marked === true,
   };
+}
+
+/**
+ * Which hosts did not answer a prompts.list (`partial: true`, `perHost[]` rows with `ok: false`)? The rows that came
+ * back are shown at once either way; this only names who is missing so the panel can say so and offer a retry.
+ * @returns {{ partial: boolean, missing: {host: string, error: string}[], text: string }}
+ */
+export function promptsCoverage(res) {
+  const rows = Array.isArray(res?.perHost) ? res.perHost : [];
+  const missing = rows.filter((r) => r && r.ok === false).map((r) => ({ host: String(r.host ?? r.route ?? r.name ?? 'a host'), error: typeof r.error === 'string' ? r.error.slice(0, 200) : '' }));
+  const partial = res?.partial === true || missing.length > 0;
+  const names = missing.map((m) => m.host);
+  const text = !partial ? '' : names.length
+    ? `${names.length === 1 ? `${names[0]} did not answer` : `${names.length} hosts did not answer (${names.slice(0, 4).join(', ')}${names.length > 4 ? ', …' : ''})`}`
+    : 'Some hosts did not answer';
+  return { partial, missing, text };
 }
 
 /**

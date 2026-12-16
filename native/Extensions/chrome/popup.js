@@ -1,14 +1,19 @@
 // The popup: the manager first (ask, the reply streaming in, quick prompts), then what waits on you with the
-// dialog's own keys, then what works, then idle totals. Live over SSE (topics summary, alerts, manager, turn)
-// while open; the service worker's poll is the fallback.
+// dialog's own keys, what is stalled, then what works, then idle totals. Live over SSE (topics summary, alerts,
+// manager, turn) while open; the service worker's poll is the fallback. "Live" is only said when it is true
+// (lib/freshness.js): the stream is open, the last read worked and the data is under a minute old.
 import { h, render } from './ui/dom.js';
 import { boardModel, replyState, replyTone, deliveryError } from './lib/board.js';
 import { sessionUrl, boardUrl } from './lib/links.js';
 import { LOCAL, SESSION, normalizeSettings, connectionChanged } from './lib/settings.js';
 import { plural } from './lib/text.js';
-import { normalizeSummary, normalizeBoard, isOwner, engineLabel } from './lib/summary.js';
+import { normalizeSummary, normalizeBoard, isOwner, engineLabel, managerState } from './lib/summary.js';
 import { answerPlan, pressKey } from './lib/answer.js';
-import { managerInit, managerReduce, managerBusy, lastExchange, MANAGER_ID } from './lib/manager.js';
+import { managerInit, managerReduce, managerBusy, lastExchange, MANAGER_ID, sweepNote, sweepRequested, managerErrorText } from './lib/manager.js';
+import { connectionState, hostFreshness } from './lib/freshness.js';
+import { identityOf } from './lib/identity.js';
+import { attentionCount, attentionSplit, stalledItems, ATTENTION_LABEL } from './lib/attention.js';
+import { streamInit, streamReduce } from './lib/stream-health.js';
 import { POPUP_TOPICS, routeEvent, honoursTopics } from './lib/topics.js';
 import { connectStream } from './lib/sse.js';
 import { getClient } from './ext/client.js';
@@ -34,6 +39,9 @@ const answers = new Map(); // key -> { pressing?, message?, error?, hash?, at }
 let answersSupported = true;
 let origin = null;
 let live = false;
+let sh = streamInit();
+let headSig = '';          // what the header said last: redrawn only when its words change
+let lastAuto = 0;
 let legacy = false;
 let sse = null;
 let mgr = managerInit();
@@ -84,16 +92,38 @@ async function refresh() {
 function totalsLine(m) {
   const t = m.totals;
   const part = (n, label, cls) => [h('span', { class: `n state-${cls}` }, String(n)), ` ${label}`];
-  return h('p', { class: 'totals' }, part(t.waiting, 'waiting', 'waiting'), ' · ', part(t.working, 'working', 'working'), ' · ', part(t.idle, 'idle', 'idle'));
+  // The first number is the daemon's `attention.count` (waiting lane plus stalled work) when it sends one, with the
+  // split beside it; a daemon without it gives the waiting total, as before.
+  const need = attentionCount(entry?.data);
+  const split = attentionSplit(entry?.data);
+  const first = entry?.data?.attention ? [part(need, need === 1 ? 'needs you' : 'need you', 'waiting'), split ? h('span', { class: 'row-meta', title: split }, ` (${split})`) : null] : part(t.waiting, 'waiting', 'waiting');
+  return h('p', { class: 'totals' }, first, ' · ', part(t.working, 'working', 'working'), ' · ', part(t.idle, 'idle', 'idle'));
+}
+
+function connInfo() {
+  return connectionState({
+    now: Date.now(),
+    streamExpected: Boolean(sse),
+    streamOpen: live,
+    streamEverOpen: sh.everOpen,
+    rejected: Boolean(sh.rejected),
+    failure: entry?.error ? { message: entry.error.message } : null,
+    loaded: Boolean(entry?.data || entry?.error),
+    generatedAt: entry?.data?.generatedAt,
+    receivedAt: entry?.at,
+    hosts: entry?.data?.hosts,
+  });
 }
 
 function renderHeader() {
   const m = boardModel(entry);
+  const c = connInfo();
+  headSig = `${c.kind}|${c.label}|${c.detail}`;
   const target = m.waiting[0] ?? m.working[0] ?? null;
   render(headerEl,
     h('div', { class: 'pop-head-row' },
       h('h1', {}, 'Drover'),
-      h('span', { class: 'conn', title: live ? 'Updates stream in' : 'Checking every few seconds' }, h('span', { class: `dot ${live ? 'idle' : ''}`, 'aria-hidden': 'true' }), live ? 'Live' : 'Polling'),
+      h('span', { class: 'conn', 'data-kind': c.kind, title: [c.detail, c.live ? 'Updates stream in' : ''].filter(Boolean).join('. ') }, h('span', { class: `dot ${{ ok: 'idle', warn: 'waiting', err: 'error', idle: '' }[c.tone] ?? ''}`, 'aria-hidden': 'true' }), c.label),
       h('span', { class: 'spacer' }),
       h('button', { type: 'button', class: 'ghost icon', onclick: refresh, disabled: refreshing, 'aria-label': 'Refresh', title: 'Refresh now' }, '↻'),
       hasPanel ? h('button', { type: 'button', class: 'ghost', onclick: () => panelFor(target) }, 'Side panel') : null,
@@ -101,7 +131,7 @@ function renderHeader() {
       h('button', { type: 'button', class: 'ghost', onclick: openPrompts, title: 'Your prompts' }, 'Prompts'),
       h('button', { type: 'button', onclick: () => hasPanel ? openWeb(null) : panelFor(target) }, 'Open Drover')),
     m.status === 'ok' || m.status === 'stale' ? totalsLine(m) : null,
-    h('div', { class: 'status-line', 'aria-live': 'polite', role: 'status' }, refreshing ? 'Refreshing' : live ? '' : (m.updated === 'now' ? 'Updated just now' : m.updated ? `Updated ${m.updated} ago` : '')));
+    h('div', { class: 'status-line', 'aria-live': 'polite', role: 'status' }, refreshing ? 'Refreshing' : c.live ? '' : c.kind === 'rejected' ? h('button', { type: 'button', class: 'ghost', onclick: openOptions }, 'Pair again') : (c.detail || (m.updated === 'now' ? 'Updated just now' : m.updated ? `Updated ${m.updated} ago` : ''))));
 }
 
 /** Open the native panel inside the click gesture and let storage finish before closing the popup. */
@@ -162,14 +192,18 @@ function openManager() { return panelFor(managerTarget()); }
 
 function renderManager() {
   const m = entry?.data?.manager ?? null;
-  const up = Boolean(m?.up);
+  // Up, unreachable (its host did not answer: last known state, keep trying), down, or never seen.
+  const ms = managerState(m);
+  const unreachable = ms.state === 'unreachable';
+  const up = Boolean(m?.up) || unreachable;
   const busy = managerBusy(mgr);
   managerEl.hidden = !entry?.data;
   const { question, reply } = lastExchange(mgr);
-  mgrStatusEl.textContent = !up ? 'not running' : busy ? (reply?.streaming ? 'writing' : mgr.sending ? 'sending' : 'thinking') : '';
-  mgrStatusEl.className = `mgr-status${!up ? ' down' : busy ? ' busy' : ''}`;
+  mgrStatusEl.textContent = unreachable ? 'host unreachable' : !up ? 'not running' : busy ? (reply?.streaming ? 'writing' : mgr.sending ? 'sending' : 'thinking') : '';
+  mgrStatusEl.className = `mgr-status${!up || unreachable ? ' down' : busy ? ' busy' : ''}`;
   const parts = [];
-  if (!up) parts.push(h('p', { class: 'muted' }, 'The manager is not running. Open it to see its status.'));
+  if (unreachable) parts.push(h('p', { class: 'muted', role: 'status' }, `${ms.label}. The last conversation stays here.`));
+  else if (!up) parts.push(h('p', { class: 'muted' }, ms.state === 'unknown' ? 'No manager has been seen yet. Open it to see its status.' : 'The manager is not running. Open it to see its status.'));
   if (question) parts.push(h('p', { class: 'mgr-q' }, h('span', { class: 'who' }, question.actor && !isOwner(question.actor, entry?.data?.owner) && question.actor !== myActor ? `${question.actor}:` : 'You:'), ' ', question.text));
   if (reply) {
     if (reply.role === 'system') parts.push(h('p', { class: 'mgr-err', role: 'alert' }, reply.text));
@@ -185,11 +219,11 @@ function renderManager() {
   mgrNoteEl.className = `mgr-note${mgrNote?.error ? ' err' : ''}`;
 }
 
-function note(text, error = false) {
+function note(text, error = false, ms = 4000) {
   mgrNote = { text, error };
   renderManager();
   const mine = mgrNote;
-  setTimeout(() => { if (mgrNote === mine) { mgrNote = null; renderManager(); } }, 4000);
+  setTimeout(() => { if (mgrNote === mine) { mgrNote = null; renderManager(); } }, ms);
 }
 
 async function ask(raw) {
@@ -209,7 +243,7 @@ async function ask(raw) {
     mgr = managerReduce(mgr, { type: 'sent', res });
   } catch (e) {
     if (mine !== generation) return;
-    mgr = managerReduce(mgr, { type: 'fail', message: e?.message || 'Could not send.' });
+    mgr = managerReduce(mgr, { type: 'fail', message: managerErrorText(e?.message, entry?.data?.manager) || 'Could not send.' });
     if (!askInput.value.trim()) askInput.value = text;
   }
   renderManager();
@@ -222,10 +256,12 @@ async function sweep() {
     const { client, settings } = await getClient();
     const host = await managerHostArg(client);
     if (mine !== generation) return;
-    await client.op('openclaw.sweep', { actor: settings.actor, ...host });
+    // The manager's host goes with it (the daemon would route a bare call too, but may be unsure on a restart).
+    const res = await client.op('openclaw.sweep', { actor: settings.actor, ...host });
     if (mine !== generation) return;
-    note('Sweep requested. The manager\'s notes land in its feed.');
-  } catch (e) { if (mine === generation) note(e?.message || 'That did not work.', true); }
+    // Requested, not "sweeping": the manager's gateway accepting it comes later as a `manager` event.
+    note(sweepRequested(res).text, false, 8000);
+  } catch (e) { if (mine === generation) note(managerErrorText(e?.message, entry?.data?.manager) || 'That did not work.', true, 8000); }
 }
 
 async function readManager() {
@@ -292,12 +328,13 @@ function waitingRow(s) {
   // A key went to this very screen: hold the buttons back until the board shows what came next.
   const blocked = Boolean(s.hash && blockedHashes.get(s.key) === s.hash);
   const open = openKey === s.key;
+  const who = identityOf(s);
   return h('li', { class: `row wait${open ? ' open' : ''}`, 'data-key': s.key },
     h('div', { class: 'row-main' },
       h('div', { class: 'row-top' },
         h('span', { class: 'dot waiting', 'aria-hidden': 'true' }),
-        h('span', { class: 'title' }, s.name),
-        h('span', { class: 'row-meta' }, `${s.host}${s.ago ? ` · ${s.ago}` : ''}`), sessionBadges(s)),
+        h('span', { class: 'title' }, who.primary),
+        h('span', { class: 'row-meta' }, `${who.secondary}${s.ago ? ` · ${s.ago}` : ''}`), sessionBadges(s)),
       s.approval ? approvalFor(s) : h('div', { class: 'row-q' }, plan.question || s.headline || s.kindLabel),
       plan.mode === 'keys' && !s.approval ? answerButtons(plan, { disabled: blocked, busy: st?.pressing ?? null, onPress: (k) => press(s, k) }) : null,
       answerStatus(st),
@@ -312,6 +349,7 @@ function sessionBadges(s) {
   return [
     h('span', { class: 'engine-badge' }, engineLabel(s.engine)),
     s.statusStale ? h('span', { class: 'stale-badge', title: 'The reported status may be out of date' }, 'Stale') : null,
+    s.stale ? h('span', { class: 'stale-badge', title: 'This host did not answer: the last known state' }, 'Last known') : null,
     s.unread ? h('span', { class: 'row-meta' }, `${s.unread} unread`) : null,
   ];
 }
@@ -328,13 +366,27 @@ function approvalFor(s) {
 }
 
 function workingRow(s) {
+  const who = identityOf(s);
   return h('li', { class: 'row work', 'data-key': s.key },
     h('button', { type: 'button', class: 'row-btn', onclick: () => panelFor(s), title: 'Open chat' },
       h('div', { class: 'row-top' },
         h('span', { class: 'dot working', 'aria-hidden': 'true' }),
-        h('span', { class: 'title' }, s.name),
-        h('span', { class: 'row-meta' }, `${s.host}`), sessionBadges(s)),
+        h('span', { class: 'title' }, who.primary),
+        h('span', { class: 'row-meta' }, who.secondary), sessionBadges(s)),
       s.headline ? h('div', { class: 'row-head' }, s.headline) : null));
+}
+
+/** A session the daemon says needs the owner although nothing is waiting on a dialog (a held message, unsent input, unfinished work). */
+function stalledRow(i) {
+  const who = identityOf(i);
+  const key = `${i.host}\u0000${i.id}`;
+  return h('li', { class: 'row stalled', 'data-key': key },
+    h('button', { type: 'button', class: 'row-btn', onclick: () => panelFor(i), title: 'Open chat' },
+      h('div', { class: 'row-top' },
+        h('span', { class: 'dot waiting', 'aria-hidden': 'true' }),
+        h('span', { class: 'title' }, who.primary),
+        h('span', { class: 'row-meta' }, who.secondary), h('span', { class: 'engine-badge' }, engineLabel(i.engine))),
+      h('div', { class: 'row-head' }, [ATTENTION_LABEL[i.kind], i.headline].filter(Boolean).join(': '))));
 }
 
 function replyBox(s) {
@@ -411,22 +463,25 @@ function renderBody() {
   for (const [key, hash] of blockedHashes) if (!m.waiting.some((s) => s.key === key && s.hash === hash)) blockedHashes.delete(key);
   if (m.status === 'error' || m.status === 'stale') {
     const opts = OPTION_KINDS.includes(m.error?.kind);
-    const msg = m.status === 'stale' ? `Last update failed: ${m.error.message}` : m.error.message;
+    const msg = m.status === 'stale' ? `Last update failed: ${m.error.message}${m.updated ? ` (showing data from ${m.updated === 'now' ? 'just now' : `${m.updated} ago`})` : ''}` : m.error.message;
     parts.push(h('div', { class: 'notice error', role: 'alert' }, msg,
       h('div', { class: 'notice-actions' }, opts ? h('button', { type: 'button', onclick: openOptions }, 'Open options') : h('button', { type: 'button', onclick: refresh }, 'Retry'))));
   }
   if (m.status === 'empty') {
-    parts.push(h('p', { class: 'empty' }, 'Loading'));
+    parts.push(h('div', { class: 'empty loading', role: 'status' }, h('div', { class: 'skeleton', 'aria-hidden': 'true' }, h('i'), h('i'), h('i')), h('p', {}, loadingText())));
   } else if (m.status !== 'error') {
     if (m.waiting.length) parts.push(section('waiting', 'Waiting on you', m.waiting.length, h('ul', { class: 'rows' }, m.waiting.map(waitingRow))));
-    else parts.push(h('p', { class: 'empty' }, 'Nothing is waiting on you.'));
+    const stalled = stalledItems(entry?.data);
+    if (stalled.length) parts.push(section('waiting', 'Stalled', stalled.length, h('ul', { class: 'rows' }, stalled.map(stalledRow))));
+    if (!m.waiting.length && !stalled.length) parts.push(h('p', { class: 'empty' }, 'Nothing is waiting on you.'));
     // The manager has its own box above.
     const working = m.working.filter((s) => s.id !== MANAGER_ID);
     if (working.length) parts.push(section('working', 'Working', working.length, h('ul', { class: 'rows' }, working.map(workingRow))));
-    const offline = m.hosts.filter((x) => !x.up);
+    // A host that did not answer is listed with how old its rows are, not silently dropped or shown as current.
+    const offline = m.hosts.filter((x) => !x.up || x.stale);
     parts.push(section('idle', 'Idle', m.idle.total, h('div', { class: 'idle-list' },
       m.idle.byHost.map((x) => h('span', {}, `${x.name} ${x.idle}`)),
-      offline.map((x) => h('span', {}, `${x.name} `, h('span', { class: 'offline' }, x.label))),
+      offline.map((x) => h('span', { title: x.error ?? '' }, `${x.name} `, h('span', { class: 'offline' }, x.label || 'offline'))),
       !m.idle.byHost.length && !offline.length ? h('span', {}, plural(m.idle.total, 'session')) : null)));
   }
   render(bodyEl, parts);
@@ -436,6 +491,13 @@ function renderBody() {
 }
 
 function renderAll() { renderHeader(); renderManager(); renderBody(); }
+
+/** "Loading…", and after 3 s with the seconds so far (the first read of a slow daemon is not an empty popup). */
+const openedAt = Date.now();
+function loadingText() {
+  const s = Math.floor((Date.now() - openedAt) / 1000);
+  return s >= 3 ? `Loading… ${s} s` : 'Loading…';
+}
 
 // Rerender on new summaries without wiping drafts (they live in `drafts`).
 function snapshotDraft() {
@@ -456,11 +518,15 @@ function onStreamEvent(name, data) {
       renderAll();
       if (!historyLoaded && entry.data.manager.up) { historyLoaded = true; readManager(); }
       break;
-    case 'manager':
+    case 'manager': {
       lastMgrEvent = Date.now();
+      // Sweep progress ("requested", "accepted by the manager", "failed") is a note, not a reply.
+      const sw = sweepNote(r.data);
+      if (sw) { note(sw.text, sw.error, 8000); break; }
       mgr = managerReduce(mgr, { type: 'stream', data: r.data });
       renderManager();
       break;
+    }
     case 'turn':
       if (r.data.id === MANAGER_ID) { lastMgrEvent = Date.now(); mgr = managerReduce(mgr, { type: 'turn', data: r.data }); renderManager(); }
       break;
@@ -490,10 +556,12 @@ async function startStream() {
       request: client.streamRequest({ topics: POPUP_TOPICS }),
       fetch: globalThis.fetch.bind(globalThis),
       onEvent: onStreamEvent,
-      onState: (state) => {
+      onState: (state, info) => {
+        if (mine !== generation) return;
         const was = live;
-        live = state === 'open';
-        if (was !== live) { renderHeader(); if (!live && managerBusy(mgr)) startCatchUp(); }
+        sh = streamReduce(sh, state, info);
+        live = sh.phase === 'open';
+        if (was !== live) { renderHeader(); if (!live && managerBusy(mgr)) startCatchUp(); if (live) refresh(); }
       },
     });
   } catch { live = false; renderHeader(); }
@@ -506,6 +574,9 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (!connectionChanged(change.oldValue, change.newValue)) { renderManager(); return; }
   generation++;
   sse?.close();
+  sse = null;
+  live = false;
+  sh = streamInit();
   entry = null;
   openKey = null;
   origin = null;
@@ -540,5 +611,21 @@ getClient().then(({ settings }) => { myActor = settings.actor; renderManager(); 
 renderAll();
 refresh().then(() => { if (!historyLoaded && entry?.data?.manager?.up) { historyLoaded = true; readManager(); } });
 startStream();
-// The fallback while the stream is down (the service worker polls on its own alarm too).
-setInterval(() => { if (!document.hidden && !live) refresh(); }, 20_000);
+// The fallback while the stream is down (the service worker polls on its own alarm too). While it is up, the stream
+// pushes a summary only when it changes, so a quiet fleet is read again every 30 s: that keeps the data under the
+// minute a "Live" label allows and shows at once when the daemon stops answering.
+setInterval(() => {
+  if (document.hidden) return;
+  const now = Date.now();
+  const age = entry?.at ? now - entry.at : Infinity;
+  if (live ? age >= 30_000 : now - lastAuto >= 20_000) { lastAuto = now; refresh(); }
+}, 5000);
+// Seconds on a slow first load, and "Last updated 2 min ago" aging: the header is redrawn only when its words change,
+// so a click on one of its buttons is never swallowed by a rebuild.
+setInterval(() => {
+  if (document.hidden) return;
+  const c = connInfo();
+  const sig = `${c.kind}|${c.label}|${c.detail}`;
+  if (sig !== headSig) renderHeader();
+  if (!entry?.data) renderBody();
+}, 1000);

@@ -66,12 +66,15 @@ test('replyState transitions', () => {
   assert.equal(replyState(s, { type: 'edit' }), s);
 });
 
-test('panelPoll: the board is read on the poll only while the stream is down', async () => {
+test('panelPoll: the board is read every 10 s while the stream is down and every 30 s while it is up', async () => {
   const { panelPoll } = await import('../lib/board.js');
   const base = { now: 100_000, lastTranscript: 0, lastBoard: 0 };
   assert.deepEqual(panelPoll({ ...base, live: false, streaming: false }), { transcript: true, board: true, dropBoard: false });
-  // Live: board events keep it current; the transcript is read less often while turns stream in.
-  assert.deepEqual(panelPoll({ ...base, live: true, streaming: true }), { transcript: true, board: false, dropBoard: false });
+  // Live: board events keep it current; the transcript is read less often while turns stream in. The stream only
+  // pushes a board when it changes, so a quiet fleet is re-read every 30 s to keep the data under the 60 s "Live" limit.
+  assert.deepEqual(panelPoll({ ...base, live: true, streaming: true }), { transcript: true, board: true, dropBoard: false });
+  assert.equal(panelPoll({ ...base, live: true, streaming: true, lastBoard: 90_000 }).board, false);
+  assert.equal(panelPoll({ ...base, live: true, streaming: true, lastBoard: 65_000 }).board, true);
   assert.equal(panelPoll({ ...base, live: true, streaming: true, lastTranscript: 90_000 }).transcript, false);
   assert.equal(panelPoll({ ...base, live: true, streaming: false, lastTranscript: 90_000 }).transcript, true);
   // Down: the board every 10 s, not on every tick.

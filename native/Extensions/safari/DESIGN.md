@@ -134,7 +134,7 @@ Runs in the background worker and every extension page. `const CFG = /*__DROVER_
   reject with `TypeError("Failed to fetch")` and are never replayed, so a mutation cannot run twice; only the
   read-only ops (`fleet.summary`, `native.summary`, `native.notifications`, `native.board`, `sessions.list`, `sessions.get`,
   `sessions.transcript`, `sessions.lastReply`, `openclaw.threads`, `openclaw.status`, `openclaw.feed`, `tmux.capture`,
-  `host.list`, `events.state`, `events.tail`) may then fall back to the real fetch. `sessions.answer` is a mutation:
+  `host.list`, `events.state`, `events.tail`, `prompts.list`, `focus.get`, and the others in `READ_OPS`) may then fall back to the real fetch. `sessions.answer` is a mutation:
   never replayed. An aborted `signal`
   (before or during the native call) rejects with a `DOMException` `AbortError`.
   Everything else (including `/api/stream` SSE) goes straight to the real fetch.

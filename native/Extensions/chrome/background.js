@@ -25,6 +25,10 @@ chrome.runtime.onInstalled.addListener(async (details) => {
 
 chrome.runtime.onStartup.addListener(() => { tick(); });
 
+// A sleeping MV3 worker takes its stream with it. This file runs again every time the worker wakes (for the alarm,
+// a message, a notification click), so reconnect here instead of waiting for the next alarm.
+ensureStream(streamHandlers);
+
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm?.name === ALARM) { pollOnce().catch(() => {}); ensureStream(streamHandlers); }
 });
@@ -50,7 +54,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
   // Start removing server-scoped state before the new poll can return.
   const cleared = Promise.all([
     resetNotificationCursor(),
-    chrome.storage.session.remove([SESSION.PANEL_TARGET, SESSION.DRAFT]),
+    chrome.storage.session.remove([SESSION.PANEL_TARGET, SESSION.DRAFT, SESSION.PANEL_CACHE]),
   ]);
   const fresh = pollOnce({ fresh: true });
   Promise.all([cleared, fresh]).then(() => ensureStream(streamHandlers)).catch(() => {});
