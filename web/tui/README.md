@@ -214,6 +214,22 @@ line. Threads need a current daemon (an old one answers on main). Without `tmux.
 a placeholder, so the input box is left out whole); without `sessions.lastReply` a tile with no pane shows the
 board's own lines; without `prompts.list` Prompts says the daemon predates the prompt spool.
 
+## The same words on every surface (`cohesion.js`)
+
+Pure helpers the views share, each falling back to what the TUI showed before when the daemon sends none of the new
+fields. Attention: the tab bar and Lanes show `attention.count` from `native.board` (with the split, "7 need you · 2
+waiting · 5 stalled"), never a count made here; an older daemon gets the waiting lane, worded as before. Freshness: "live"
+only while the stream is open, the last read worked and the payload is under a minute old; else "reconnecting" or "last
+updated 3 min ago", the last good rows stay, and a host that did not answer is named ("box-a: last known 3 min ago",
+its strips dimmed). Identity: a session's title, then `folder · host` (the daemon's `identity`, `sessionTitle` on a prompt
+row, else the row's own fields) in Lanes, Sessions, Prompts and the manager's waiting strip. Focus: opening a session calls
+`focus.set` (source `tui`); a `focus` event from another surface shows "Opened in mac: <name> (Ctrl-O jumps)" in the bottom
+bar and never moves the TUI by itself. The manager view waits (up to 5 s) for the first board before its first read, says
+"connecting to the manager…", keeps its conversation when the manager's host stops answering ("Manager host box-a
+unreachable, retrying"), shows the sent message at once with a live elapsed time, streams `manager` deltas, polls the
+transcript every 3 s when no event comes within 20 s, and words `/sweep` as "Sweep requested", then "Sweep accepted by the
+manager". A 401 re-reads the token file and retries once.
+
 ## The popup
 
 `drover manager popup` runs `tmux display-popup -E` on the client (with `-s` and `-S` set to the colour `terminal`
@@ -231,6 +247,17 @@ straight in the popup. Invoked from inside a manager session it detaches instead
 name tmux takes as it is keeps its session name; one that had to change carries a hash of the exact name, so two
 threads never share a session, and each session records its thread (`@drover-thread`): a popup refuses to attach to
 a session that holds another thread (or, for a thread other than main, one from before the mark).
+
+A session is attached only when it runs the manager. The TUI sets `@drover-tui-pid` on its session to its own pid when
+it starts; the popup reads, per session, `#{pane_dead}`, `#{pane_pid}`, `#{pane_current_command}`,
+`#{pane_start_command}` and that option, and treats the manager as live only when the pid is alive and is the pane's
+process or runs under it (`ps -o ppid=` walk; a recycled pid is not under a new pane). tmux-resurrect restores a manager
+session as a pane running `cat <old screen>; exec zsh`, with the session's options but without the TUI: that, a dead
+pane, or a pid that is gone is repaired in place (`set-option -u @drover-tui-pid`, `respawn-pane -k` with the same
+argv and `-e` environment a new session gets, then the options again) and then attached; `drover manager popup
+--dry-run` prints the plan with `repair` naming why. A session with no marker at all (a TUI from before it existed) is
+judged by what its pane runs. The thread check above applies to a live session only; a repaired one is re-marked for the
+thread asked for. Keeping the sessions out of resurrect's save files: `skills/drover-manager/SKILL.md`.
 
 tmux 3.7c expands no formats in display-popup's command or its `-e` values, so the command resolves the client,
 pane, window and socket itself and passes literals; the binding's `run-shell` expands `#{client_name}` and

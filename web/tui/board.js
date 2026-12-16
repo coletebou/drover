@@ -42,7 +42,19 @@ export function boardOrder(strips) {
 /** A board ({ strips, hosts, totals, manager }) from a native.board result. */
 export function fromNativeBoard(r) {
   const strips = boardOrder((r?.strips ?? []).map((s) => ({ ...s, headline: s.headline ?? s.tail?.[0] ?? '' })));
-  return { strips, hosts: r?.hosts ?? [], totals: r?.totals ?? totalsOf(strips), manager: r?.manager ?? null, generatedAt: r?.generatedAt ?? null, source: 'native.board' };
+  return { strips, hosts: r?.hosts ?? [], totals: r?.totals ?? totalsOf(strips), manager: r?.manager ?? null, attention: r?.attention ?? null, generatedAt: r?.generatedAt ?? null, source: 'native.board' };
+}
+
+/**
+ * A batch of alerts as one toast [text, style] (or null): needs-you, held and error ones, never test or muted ones.
+ * One reads as it always did; several say how many and show the newest, so a burst is not mistaken for one.
+ */
+export function alertToast(items) {
+  const fresh = (items ?? []).filter((a) => a && !a.test && !a.muted && (a.category === 'needs-you' || a.category === 'held' || a.category === 'error'));
+  const a = fresh.at(-1);
+  if (!a) return null;
+  const one = `${a.category === 'error' ? 'error' : 'needs you'}: ${oneLine(a.title ?? a.name ?? '')}${a.body ? `: ${oneLine(a.body)}` : ''}`;
+  return [fresh.length > 1 ? `${fresh.length} new, latest ${one}` : one, fresh.some((x) => x.category === 'error') ? 'err' : 'wait'];
 }
 
 /** The same board from fleet.summary, for a daemon without native.board. notifies: sessionId -> latest ask. */

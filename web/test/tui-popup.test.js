@@ -8,12 +8,16 @@ import { existsSync, readFileSync, writeFileSync, symlinkSync, mkdirSync, lstatS
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { spawnSync, spawn } from 'node:child_process';
-import { parsePopupArgs, popupPlan, popupStyles, POPUP_STYLE, sessionFor, isManagerSession, socketOf, keysSnippet, conflicts, freeKeys, parseKeysArgs, configFile, configTargetProblem, writeAtomic, keysCli } from '../tui/popup.js';
+import { parsePopupArgs, popupPlan, managerState, pidUnder, PID_OPTION, popupStyles, POPUP_STYLE, sessionFor, isManagerSession, socketOf, keysSnippet, conflicts, freeKeys, parseKeysArgs, configFile, configTargetProblem, writeAtomic, keysCli } from '../tui/popup.js';
 import { startFakeDaemon, CAPTURE } from '../tui/test-support/fake-daemon.js';
 import { hasTmux, scratch, testEnv, server, waitFor } from '../tui/test-support/tmux-harness.js';
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'drover');
 const facts = (extra = {}) => ({ client: '/dev/ttys001', clientSession: 'work', origin: { session: 'work', windowId: '@12', paneId: '%40', label: 'work:3 editor' }, sessionExists: false, clientSize: { w: 200, h: 50 }, command: ['/node', '/drover'], socket: '/tmp/tmux-1/default', env: { DROVER_STATE: '/s', HOME: '/h' }, ...extra });
+
+// An existing session whose pane runs the manager TUI (marker alive under the pane), or one tmux-resurrect restored.
+const liveSession = (extra = {}) => ({ sessionExists: true, sessionThread: 'main', sessionPane: { dead: false, pid: 4100, command: 'node', start: '/node /drover tui --manager --from %40' }, tuiPid: 4100, tuiAlive: true, ...extra });
+const restoredSession = (extra = {}) => ({ sessionExists: true, sessionThread: null, sessionPane: { dead: false, pid: 5200, command: 'zsh', start: "cat '/h/.tmux/resurrect/pane_contents/x'; exec /bin/zsh" }, tuiPid: null, tuiAlive: false, ...extra });
 
 test('popup args: sizes, thread names, one way to pick a thread', () => {
   assert.deepEqual(parsePopupArgs([]), { width: '85%', height: '80%' });
@@ -51,9 +55,12 @@ test('the shared manager: created detached at the popup size, options set, then 
     ['set-option', '-t', '=drover-manager:', '@drover-from', '%40'],
   ]);
   assert.deepEqual(p.popup, ['display-popup', '-c', '/dev/ttys001', '-E', '-w', '85%', '-h', '80%', '-T', ' drover manager · shared ', 'env', '-u', 'TMUX', 'tmux', '-S', '/tmp/tmux-1/default', 'new-session', '-A', '-s', 'drover-manager', ...env, ...tui]);
-  const again = popupPlan(parsePopupArgs([]), facts({ sessionExists: true, sessionThread: 'main' }));
-  assert.deepEqual(again.before.map((s) => s.slice(0, 4).join(' ')), ['set-option -t =drover-manager: status', 'set-option -t =drover-manager: key-table', 'set-option -t =drover-manager: @drover-from'], 'an existing manager is set up again (an older one had root keys) and told where it was opened from');
-  assert.equal(popupPlan(parsePopupArgs([]), facts({ sessionExists: true, sessionThread: null })).action, 'popup', 'a shared session from before the mark ran main');
+  const again = popupPlan(parsePopupArgs([]), facts(liveSession()));
+  assert.deepEqual(again.before.map((s) => s.slice(0, 4).join(' ')), ['set-option -t =drover-manager: status', 'set-option -t =drover-manager: key-table', 'set-option -t =drover-manager: @drover-from'], 'a live manager is set up again (an older one had root keys), told where it was opened from, and otherwise untouched');
+  assert.equal(again.repair, undefined);
+  const old = popupPlan(parsePopupArgs([]), facts(liveSession({ sessionThread: null })));
+  assert.equal(old.action, 'popup', 'a shared session from before the mark ran main');
+  assert.equal(old.repair, undefined);
 });
 
 test('the popup takes the terminal\'s colors, not tmux 3.8\'s grey theme, where the server knows -s and -S', () => {
@@ -66,15 +73,73 @@ test('the popup takes the terminal\'s colors, not tmux 3.8\'s grey theme, where 
   assert.ok(!popupPlan(parsePopupArgs([]), facts({ version: '3.2a' })).popup.includes('bg=terminal,fg=terminal'), 'an older server would refuse the flags');
 });
 
-test('a manager session is reused only for the thread it holds', () => {
+test('a live manager session is reused only for the thread it holds', () => {
   const s = sessionFor('ops.a');
-  assert.throws(() => popupPlan(parsePopupArgs(['--thread', 'ops.a']), facts({ sessionExists: true, sessionThread: 'ops_a' })), new RegExp(`${s} holds thread ops_a, not ops.a; end it \\(tmux kill-session -t =${s}\\)`));
-  assert.throws(() => popupPlan(parsePopupArgs(['--thread', 'ops']), facts({ sessionExists: true, sessionThread: null })), /holds a manager from an older drover, not ops/);
-  assert.throws(() => popupPlan(parsePopupArgs([]), facts({ sessionExists: true, sessionThread: 'win-@3' })), /holds thread win-@3, not main/);
-  const ok = popupPlan(parsePopupArgs(['--thread', 'ops.a']), facts({ sessionExists: true, sessionThread: 'ops.a' }));
+  assert.throws(() => popupPlan(parsePopupArgs(['--thread', 'ops.a']), facts(liveSession({ sessionThread: 'ops_a' }))), new RegExp(`${s} holds thread ops_a, not ops.a; end it \\(tmux kill-session -t =${s}\\)`));
+  assert.throws(() => popupPlan(parsePopupArgs(['--thread', 'ops']), facts(liveSession({ sessionThread: null }))), /holds a manager from an older drover, not ops/);
+  assert.throws(() => popupPlan(parsePopupArgs([]), facts(liveSession({ sessionThread: 'win-@3' }))), /holds thread win-@3, not main/);
+  const ok = popupPlan(parsePopupArgs(['--thread', 'ops.a']), facts(liveSession({ sessionThread: 'ops.a' })));
   assert.deepEqual([ok.session, ok.before.map((x) => x[0])], [s, ['set-option', 'set-option', 'set-option']]);
   const made = popupPlan(parsePopupArgs(['--thread', 'ops.a']), facts());
   assert.deepEqual(made.before[1], ['set-option', '-t', `=${s}:`, '@drover-thread', 'ops.a'], 'a new session is marked with its thread');
+});
+
+test('managerState: the marked pid alive under the pane is the proof; a restored shell, a dead pane or a gone pid is not', () => {
+  assert.deepEqual(managerState(liveSession()), { live: true });
+  assert.match(managerState(restoredSession()).why, /runs zsh, not the manager, as after a tmux restore/);
+  assert.match(managerState(restoredSession({ tuiPid: 31337 })).why, /manager \(pid 31337\) is not running in it; the pane runs zsh/, 'the options came back with the session, the process did not');
+  assert.match(managerState(liveSession({ sessionPane: { dead: true, pid: 4100, command: 'node', start: '' } })).why, /pane is dead/);
+  assert.match(managerState(liveSession({ tuiAlive: false })).why, /not running in it/, 'a marker whose pid is gone, in a pane that still runs something');
+  assert.match(managerState(liveSession({ sessionPane: null })).why, /could not be read/);
+  const marker = (command, start) => liveSession({ tuiPid: null, tuiAlive: false, sessionPane: { dead: false, pid: 1, command, start } });
+  assert.deepEqual(managerState(marker('node', '"/node" "/drover" tui --manager --from %4')), { live: true }, 'a TUI from before the marker is judged by what its pane runs');
+  assert.equal(managerState(marker('-zsh', '"/node" "/drover" tui --manager')).live, false, 'a shell, even one started as the manager, is not it');
+  assert.equal(managerState(marker('node', 'sleep 600')).live, false);
+});
+
+test('a session that is not running the manager is repaired in place, never attached as it is', () => {
+  const env = ['-e', 'DROVER_TUI_POPUP=shared', '-e', 'DROVER_TUI_SESSION=drover-manager', '-e', 'DROVER_STATE=/s'];
+  const tui = ['/node', '/drover', 'tui', '--manager', '--from', '%40'];
+  // The case seen on a real machine: tmux-resurrect restored drover-manager as `cat <screen>; exec zsh`, key-table and all.
+  const p = popupPlan(parsePopupArgs([]), facts(restoredSession()));
+  assert.equal(p.action, 'popup');
+  assert.match(p.repair, /runs zsh, not the manager/);
+  assert.deepEqual(p.before, [
+    ['set-option', '-u', '-t', '=drover-manager:', PID_OPTION],
+    ['respawn-pane', '-k', '-t', '=drover-manager:', ...env, ...tui],
+    ['set-option', '-t', '=drover-manager:', '@drover-thread', 'main'],
+    ['set-option', '-t', '=drover-manager:', 'status', 'off'],
+    ['set-option', '-t', '=drover-manager:', 'key-table', 'drover-manager'],
+    ['set-option', '-t', '=drover-manager:', '@drover-from', '%40'],
+  ]);
+  assert.ok(!p.before.some((x) => ['new-session', 'kill-session'].includes(x[0])), 'the session and its window stay');
+  assert.match(p.popup.join(' '), /new-session -A -s drover-manager /, 'the popup attaches to it afterwards');
+  // A dead pane (remain-on-exit), a marker whose process is gone, and a thread mark that belongs to another conversation.
+  assert.match(popupPlan(parsePopupArgs([]), facts(liveSession({ sessionPane: { dead: true, pid: 9, command: 'node', start: '' } }))).repair, /dead/);
+  assert.match(popupPlan(parsePopupArgs([]), facts(liveSession({ tuiAlive: false }))).repair, /not running in it/);
+  const other = popupPlan(parsePopupArgs([]), facts(restoredSession({ sessionThread: 'win-@3' })));
+  assert.ok(other.repair && other.before.some((x) => x[0] === 'set-option' && x[3] === '@drover-thread' && x[4] === 'main'), 'a stale session is re-marked for the thread asked for: nothing of it is kept');
+  // The per-window session (--independent) is repaired the same way, with its own thread and session name.
+  const ind = popupPlan(parsePopupArgs(['--independent']), facts(restoredSession({ sessionThread: 'win-@12' })));
+  const name = sessionFor('win-@12');
+  assert.equal(ind.session, name);
+  assert.deepEqual(ind.before.map((x) => x[0]), ['set-option', 'respawn-pane', 'set-option', 'set-option', 'set-option', 'set-option']);
+  assert.ok(ind.before.every((x) => x.includes(`=${name}:`)));
+  assert.ok(ind.before[1].includes('--thread') && ind.before[1].includes('win-@12'));
+  assert.ok(ind.before[1].includes('DROVER_TUI_POPUP=independent'));
+  assert.equal(popupPlan(parsePopupArgs(['--thread', 'ops']), facts(liveSession({ sessionThread: 'ops' }))).repair, undefined);
+  assert.equal(popupPlan(parsePopupArgs(['--fresh']), facts(restoredSession())).session, null, '--fresh never looks at a session');
+});
+
+test('pidUnder: the pid itself or a descendant of the pane process; a gone pid, a recycled one elsewhere in the tree, or nonsense is not', async () => {
+  const parents = { 10: 5, 5: 2, 2: 1 };
+  const ps = async (pid) => parents[pid] ?? null;
+  assert.equal(await pidUnder(5, 5, ps), true);
+  assert.equal(await pidUnder(10, 5, ps), true, 'under a wrapper shell');
+  assert.equal(await pidUnder(10, 99, ps), false, 'a recycled pid that runs under something else');
+  assert.equal(await pidUnder(77, 5, ps), false, 'gone');
+  for (const bad of [0, 1, NaN, 'x', null]) assert.equal(await pidUnder(bad, 5, ps), false);
+  assert.equal(await pidUnder(10, 0, ps), false);
 });
 
 test('keys --install never writes through a symlink, and writes atomically', async () => {
@@ -287,5 +352,76 @@ describe('real tmux: the bindings open, hide and reopen the manager; /look captu
     } finally {
       inner.run(['unbind-key', '-n', 'M-s']); inner.run(['unbind-key', '-n', 'M-h']);
     }
+  });
+});
+
+// The case seen on a real machine: tmux-resurrect restored the manager's session as a pane running
+// `cat <old screen>; exec zsh`, with its options. Real tmux, a real TUI on a fake daemon: the plan from the CLI's own
+// facts repairs it (respawn-pane), the TUI then marks its pid, and the next plan reuses that session untouched.
+describe('real tmux: a manager session tmux-resurrect restored as a shell is repaired, a live one is reused', { skip: hasTmux ? false : 'tmux is not installed here' }, () => {
+  let s, daemon, srv;
+  before(async () => {
+    s = scratch();
+    daemon = await startFakeDaemon();
+    daemon.writeState(s.p('state'));
+    srv = server(`drover-tui-test-${process.pid}-rs`, testEnv(s));
+    assert.equal(srv.run(['-f', '/dev/null', 'new-session', '-d', '-s', 'work', '-x', '150', '-y', '42', '-n', 'editor', 'sleep', '600']).status, 0);
+  });
+  after(async () => { srv?.kill(); await daemon?.close(); s?.rm(); });
+  const plan = (...args) => {
+    const r = spawnSync(process.execPath, [BIN, 'manager', 'popup', '--dry-run', '--from', '%0', ...args], { env: srv.paneEnv('%0'), encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  const opt = (session, name) => srv.run(['show-options', '-t', `=${session}:`, '-qv', name]).stdout.trim();
+  const pane = (session, f) => srv.run(['list-panes', '-t', `=${session}:`, '-F', `#{${f}}`]).stdout.trim();
+  const restore = (session, thread) => {
+    // What tmux-resurrect makes: a shell that first prints the saved screen, in a session that still has its options.
+    assert.equal(srv.run(['new-session', '-d', '-s', session, '-x', '150', '-y', '42', `printf 'the old screen\\n'; exec sh`]).status, 0);
+    srv.run(['set-option', '-t', `=${session}:`, '@drover-thread', thread]);
+    srv.run(['set-option', '-t', `=${session}:`, '@drover-tui-pid', '999999']);
+    srv.run(['set-option', '-t', `=${session}:`, 'key-table', 'drover-manager']);
+  };
+  const apply = (p) => { for (const step of p.before) assert.equal(srv.run(step).status, 0, `tmux ${step.join(' ')}`); };
+
+  for (const [what, args, session, thread] of [['the shared manager', [], 'drover-manager', 'main'], ['a window\'s own manager', ['--independent'], sessionFor('win-@0'), 'win-@0']]) {
+    test(`${what}: a restored shell is repaired in place, then reused untouched`, async () => {
+      restore(session, thread);
+      const first = plan(...args);
+      assert.match(first.repair, /not running in it|not the manager/, JSON.stringify(first.repair));
+      assert.equal(first.before[1][0], 'respawn-pane');
+      apply(first);
+      // The TUI is what the pane runs now, and says so: its own pid, alive under the pane's process.
+      await waitFor(() => /^\d+$/.test(opt(session, '@drover-tui-pid')) && opt(session, '@drover-tui-pid') !== '999999' || null, { what: `the TUI to mark ${session}` });
+      assert.equal(pane(session, 'pane_dead'), '0');
+      assert.equal(opt(session, '@drover-thread'), thread);
+      assert.equal(opt(session, 'status'), 'off');
+      await waitFor(() => srv.capture(`=${session}:`).includes(`thread ${thread}`) || null, { what: `the manager TUI on screen in ${session}\n${srv.capture(`=${session}:`)}` });
+      assert.ok(!srv.capture(`=${session}:`).includes('exec sh'));
+      // Reused: the plan has no repair, and applying it leaves the same process in the pane.
+      const pid = pane(session, 'pane_pid');
+      const again = plan(...args);
+      assert.equal(again.repair, undefined, JSON.stringify(again));
+      assert.ok(!again.before.some((x) => x[0] === 'respawn-pane' || x[0] === 'new-session'));
+      apply(again);
+      assert.equal(pane(session, 'pane_pid'), pid, 'the live manager was not restarted');
+      assert.equal(pane(session, 'pane_dead'), '0');
+    });
+  }
+
+  test('a session whose manager exited and left a dead pane is repaired, and the owner\'s other sessions are never touched', async () => {
+    const session = sessionFor('ops');
+    assert.equal(srv.run(['new-session', '-d', '-s', session, '-x', '150', '-y', '42', 'sleep', '600']).status, 0);
+    srv.run(['set-option', '-w', '-t', `=${session}:`, 'remain-on-exit', 'on']);
+    srv.run(['set-option', '-t', `=${session}:`, '@drover-thread', 'ops']);
+    process.kill(Number(pane(session, 'pane_pid')), 'SIGKILL');
+    await waitFor(() => pane(session, 'pane_dead') === '1' || null, { what: 'the pane to die' });
+    const before = srv.run(['list-sessions', '-F', '#{session_name} #{session_windows}']).stdout.split('\n').filter((l) => l && !l.startsWith(session)).sort();
+    const p = plan('--thread', 'ops');
+    assert.match(p.repair, /dead/);
+    apply(p);
+    await waitFor(() => pane(session, 'pane_dead') === '0' && /^\d+$/.test(opt(session, '@drover-tui-pid')) || null, { what: 'a living manager' });
+    const after = srv.run(['list-sessions', '-F', '#{session_name} #{session_windows}']).stdout.split('\n').filter((l) => l && !l.startsWith(session)).sort();
+    assert.deepEqual(after, before, 'no other session was created, killed or changed');
   });
 });

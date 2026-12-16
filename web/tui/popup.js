@@ -11,6 +11,13 @@
 //        second client of the owner's server, and a root binding such as Alt+s = switch-client -n moved that client
 //        off the manager onto another session, drawn inside the manager's frame. Unbound keys go to the TUI; the
 //        prefix still works, so prefix + g still hides it.
+//        A session that exists is attached to only when it is running the manager TUI: the TUI marks its session with its
+//        pid (@drover-tui-pid, set when it starts) and the plan checks that pid is alive and under the pane's process.
+//        tmux-resurrect brings a manager session back as a pane running `cat <old screen>; exec zsh`: the options come
+//        back or are re-made by this popup, the TUI does not. Such a session (or a dead pane, or a shell) is repaired:
+//        respawn-pane -k puts the manager command into that same pane and the options are set again. Nothing is attached
+//        to a shell. tmux-resurrect has no per-session exclude; the post-save-layout hook in skills/drover-manager keeps
+//        manager sessions out of its save files.
 // keys   The tmux.conf snippet: prefix + g toggles the shared manager, prefix + G opens this window's own (M and N
 //        are often taken already: prefix + M is a common mouse toggle).
 //        --install writes it to ~/.config/drover/manager.tmux.conf and source-files it into the running server.
@@ -30,6 +37,9 @@ import { fileURLToPath } from 'node:url';
 export const SHARED = 'drover-manager';
 /** The key table of every manager session: empty, so the owner's root bindings never act on the popup's client. */
 export const KEY_TABLE = 'drover-manager';
+/** The session option the TUI sets to its own pid when it starts in a popup session: the positive sign it is alive. */
+export const PID_OPTION = '@drover-tui-pid';
+const SHELLS = new Set(['sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'tcsh', 'csh', 'nu']);
 const THREAD = /^[A-Za-z0-9_.:@%-]{1,64}$/;
 const SIZE = /^\d{1,3}%?$/;
 const KEY = /^[A-Za-z0-9]$|^[CM]-[A-Za-z0-9]$/;
@@ -97,8 +107,11 @@ function innerSize(spec, total) { const n = spec.endsWith('%') ? Math.floor((tot
 /**
  * What popup does, from the facts gathered about tmux: { action: 'detach', argv } to hide a manager whose binding
  * was pressed inside it, or { action: 'popup', thread, session, before: [tmux argv...], popup: argv } to show one.
- * facts: { client, clientSession, origin: { paneId, windowId, label }, sessionExists, clientSize: { w, h },
- * command: [node, drover], socket, env, version (the server's tmux) }.
+ * facts: { client, clientSession, origin: { paneId, windowId, label }, sessionExists, sessionThread, sessionPane,
+ * tuiPid, tuiAlive, clientSize: { w, h }, command: [node, drover], socket, env, version (the server's tmux) }.
+ * For an existing session: sessionPane { dead, pid, command, start } is what its pane runs, tuiPid the pid in its
+ * @drover-tui-pid, tuiAlive whether that pid is alive and is, or runs under, the pane's process (managerState).
+ * A session that is not running the manager is repaired in place (plan.repair is why), never attached as it is.
  */
 export function popupPlan(o, f) {
   if (isManagerSession(f.clientSession)) {
@@ -115,27 +128,53 @@ export function popupPlan(o, f) {
   const box = ['-E', '-w', o.width, '-h', o.height, '-T', title, ...(popupStyles(f.version) ? POPUP_STYLE : [])];
   if (o.fresh) return { action: 'popup', thread, session: null, mode: 'fresh', before: [], popup: ['display-popup', ...where, ...box, ...tui] };
   const session = sessionFor(thread);
-  // A session is reused only for its own thread (@drover-thread, set when it starts). One without the mark comes
-  // from an older drover: the shared one ran main, another one cannot be trusted to.
-  if (f.sessionExists) {
+  // A session is reused only when it runs the manager TUI, and only for its own thread (@drover-thread, set when it
+  // starts). One without the mark comes from an older drover: the shared one ran main, another one cannot be trusted to.
+  // One that does not run the TUI (tmux-resurrect's `cat ...; exec zsh`, a dead pane, a shell) is repaired instead.
+  const state = f.sessionExists ? managerState(f) : null;
+  const repair = state && !state.live ? state.why : null;
+  if (state?.live) {
     const holds = f.sessionThread || (thread === 'main' ? 'main' : null);
     if (holds !== thread) throw new Error(`tmux session ${session} holds ${holds ? `thread ${holds}` : 'a manager from an older drover'}, not ${thread}; end it (tmux kill-session -t =${session}) and open it again`);
   }
   const env = [['DROVER_TUI_POPUP', mode], ['DROVER_TUI_SESSION', session], ...PASS_ENV.filter((k) => f.env?.[k] !== undefined && f.env[k] !== '').map((k) => [k, f.env[k]])];
   const envArgs = env.flatMap(([k, v]) => ['-e', `${k}=${v}`]);
   const before = [];
+  const target = `=${session}:`;
   // Created here, detached and at the popup's size, so its options are set before anything attaches.
   if (!f.sessionExists) {
     before.push(['new-session', '-d', '-s', session, '-x', String(innerSize(o.width, f.clientSize?.w ?? 160)), '-y', String(innerSize(o.height, f.clientSize?.h ?? 45)), ...envArgs, ...tui]);
-    before.push(['set-option', '-t', `=${session}:`, '@drover-thread', thread]);
+    before.push(['set-option', '-t', target, '@drover-thread', thread]);
+  } else if (repair) {
+    // The same pane gets the manager again: the stale marker goes first, the new TUI sets its own pid when it starts.
+    before.push(['set-option', '-u', '-t', target, PID_OPTION]);
+    before.push(['respawn-pane', '-k', '-t', target, ...envArgs, ...tui]);
+    before.push(['set-option', '-t', target, '@drover-thread', thread]);
   }
-  before.push(['set-option', '-t', `=${session}:`, 'status', 'off']);
-  before.push(['set-option', '-t', `=${session}:`, 'key-table', KEY_TABLE]);
-  before.push(['set-option', '-t', `=${session}:`, '@drover-from', f.origin.paneId]);
+  before.push(['set-option', '-t', target, 'status', 'off']);
+  before.push(['set-option', '-t', target, 'key-table', KEY_TABLE]);
+  before.push(['set-option', '-t', target, '@drover-from', f.origin.paneId]);
   // Inside the popup: a nested client of the same server (TMUX unset allows it), attaching, or creating the
   // session if it went away in between.
   const inner = ['env', '-u', 'TMUX', 'tmux', ...sock, 'new-session', '-A', '-s', session, ...envArgs, ...tui];
-  return { action: 'popup', thread, session, mode, before, popup: ['display-popup', ...where, ...box, ...inner] };
+  return { action: 'popup', thread, session, mode, ...(repair ? { repair } : {}), before, popup: ['display-popup', ...where, ...box, ...inner] };
+}
+
+/**
+ * Whether an existing manager session is running the manager TUI: { live: true } or { live: false, why }. The TUI marks
+ * its session with its pid (@drover-tui-pid): that pid alive under the pane's process is the proof. A pane restored by
+ * tmux-resurrect copies a session's name and options but not its process, so its marker names a pid that is gone (or
+ * none) and the pane runs a shell. Only a session with no marker at all (a TUI from before the marker) is judged by
+ * what its pane runs: not dead, not a shell, started as `tui --manager`.
+ */
+export function managerState(f) {
+  const p = f.sessionPane;
+  if (!p) return { live: false, why: 'its pane could not be read' };
+  if (p.dead) return { live: false, why: 'its pane is dead' };
+  if (f.tuiPid) return f.tuiAlive ? { live: true } : { live: false, why: `the manager (pid ${f.tuiPid}) is not running in it; the pane runs ${p.command || 'something else'}, as after a tmux restore` };
+  const shell = SHELLS.has(path.basename(String(p.command ?? '').replace(/^-/, '')));
+  if (!shell && /\btui\b/.test(p.start ?? '') && /--manager\b/.test(p.start ?? '')) return { live: true };
+  return { live: false, why: `its pane runs ${p.command || 'a shell'}, not the manager, as after a tmux restore` };
 }
 
 /** The command that starts drover here: this node and this bin/drover, so a session never depends on PATH. */
@@ -252,6 +291,35 @@ async function gatherFacts(o, env) {
   return f;
 }
 
+/** Whether pid is alive and is root or runs under it (a walk up its parents: a recycled pid is never under a new pane). */
+export async function pidUnder(pid, root, ps = psParent) {
+  let cur = Number(pid); const top = Number(root);
+  if (!Number.isInteger(cur) || cur <= 1 || !Number.isInteger(top) || top <= 1) return false;
+  for (let hops = 0; hops < 12 && cur > 1; hops++) {
+    if (cur === top) return true;
+    const parent = await ps(cur);
+    if (parent == null) return false;
+    cur = parent;
+  }
+  return false;
+}
+function psParent(pid) {
+  return new Promise((resolve) => execFile('ps', ['-o', 'ppid=', '-p', String(pid)], { timeout: 4000 }, (err, out) => { const n = Number(String(out).trim()); resolve(err || !Number.isInteger(n) ? null : n); }));
+}
+
+/** What an existing session holds, into the facts: its thread, what its pane runs, and whether its TUI is alive. */
+async function gatherSession(f, session, env) {
+  f.sessionExists = (await tmuxRun(['has-session', '-t', `=${session}`], env)).code === 0;
+  if (!f.sessionExists) return;
+  const opt = async (name) => (await tmuxRun(['show-options', '-t', `=${session}:`, '-qv', name], env)).out.trim() || null;
+  f.sessionThread = await opt('@drover-thread');
+  const r = await tmuxRun(['list-panes', '-t', `=${session}:`, '-F', fmt('pane_dead', 'pane_pid', 'pane_current_command', 'pane_start_command')], env);
+  const [dead, pid, command, ...start] = r.code === 0 ? r.out.split('\n')[0].split('\t') : [];
+  f.sessionPane = r.code === 0 && dead !== undefined ? { dead: dead === '1', pid: Number(pid) || null, command: command ?? '', start: start.join('\t') } : null;
+  f.tuiPid = Number(await opt(PID_OPTION)) || null;
+  f.tuiAlive = Boolean(f.tuiPid && f.sessionPane && !f.sessionPane.dead && await pidUnder(f.tuiPid, f.sessionPane.pid));
+}
+
 export async function popupCli(argv, { env = process.env, log = (s) => process.stdout.write(s), err = (s) => process.stderr.write(s) } = {}) {
   let o; try { o = parsePopupArgs(argv); } catch (e) { err(`drover manager popup: ${e.message}\n`); return 2; }
   const say = o.quiet ? () => {} : log;
@@ -260,8 +328,7 @@ export async function popupCli(argv, { env = process.env, log = (s) => process.s
   let f; try { f = await gatherFacts(o, env); } catch (e) { return fail(e.message); }
   if (!isManagerSession(f.clientSession) && !o.fresh) {
     const thread = o.independent ? `win-${f.origin.windowId}` : o.thread ?? 'main';
-    f.sessionExists = (await tmuxRun(['has-session', '-t', `=${sessionFor(thread)}`], env)).code === 0;
-    if (f.sessionExists) f.sessionThread = (await tmuxRun(['show-options', '-t', `=${sessionFor(thread)}:`, '-qv', '@drover-thread'], env)).out.trim() || null;
+    await gatherSession(f, sessionFor(thread), env);
   }
   let plan; try { plan = popupPlan(o, f); } catch (e) { return fail(e.message); }
   if (o.dryRun) { log(`${JSON.stringify(plan, null, 2)}\n`); return 0; }
@@ -276,6 +343,7 @@ export async function popupCli(argv, { env = process.env, log = (s) => process.s
   }
   const code = await openPopup(plan.popup, env);
   if (code !== null && code !== 0) return fail(`tmux display-popup exited with ${code}`);
+  if (plan.repair) say(`repaired ${plan.session}: ${plan.repair}; the manager is running in it again\n`);
   say(`${plan.mode === 'fresh' ? 'a fresh manager' : `the ${plan.mode} manager (${plan.session})`} is open over ${f.origin.label}${plan.thread !== 'main' ? `, thread ${plan.thread}` : ''}\n`);
   return 0;
 }

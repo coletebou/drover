@@ -8,7 +8,8 @@ import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { Screen } from './screen.js';
 import { colorDepth, hoverOf } from './style.js';
-import { fromNativeBoard, fromFleet, pressKey, replyPlan, stripKey, messageToast, notSentText } from './board.js';
+import { fromNativeBoard, fromFleet, pressKey, replyPlan, stripKey, messageToast, notSentText, alertToast } from './board.js';
+import { attentionOf, attentionText, freshnessOf, foreignFocus, focusHint, identityOf } from './cohesion.js';
 import { ManagerView, COMMANDS } from './views/manager.js';
 import { BoardView } from './views/board.js';
 import { SessionView } from './views/session.js';
@@ -18,7 +19,7 @@ import { WallView } from './views/wall.js';
 import { SpaceView } from './views/space.js';
 import { PromptsView } from './views/prompts.js';
 import { Help, Palette, Prompt } from './views/overlays.js';
-import { KEY_TABLE } from './popup.js';
+import { KEY_TABLE, PID_OPTION } from './popup.js';
 import { block, setHomes, hintKey, hitAt } from './ui.js';
 import { strWidth, truncate, oneLine } from './width.js';
 import { osc52 } from './term.js';
@@ -26,7 +27,7 @@ import { WORKSPACES, ALIASES, cloneWorkspaces, resolveView, placePlugin, namesOf
 
 export { WORKSPACES, ALIASES, resolveView };
 
-export const TOPICS = ['board', 'alerts', 'turn', 'manager', 'mutation'];
+export const TOPICS = ['board', 'alerts', 'turn', 'manager', 'mutation', 'focus'];
 // What an older daemon needs instead (it ignores topics and sends everything; these are the ones read).
 const FALLBACK_TOPICS = ['fleet', 'alerts', 'turn', 'mutation', 'notify'];
 const WORD_MOVES = new Set(['M-b', 'M-f']);
@@ -37,10 +38,15 @@ export class App {
   constructor({ client, term, opts = {}, env = process.env, stateDir }) {
     this.client = client; this.term = term; this.opts = opts; this.env = env; this.stateDir = stateDir;
     this.popup = env.DROVER_TUI_POPUP || null; this.popupSession = env.DROVER_TUI_SESSION || null;
-    this.caps = { board: null, answer: null, managerAsync: null, topics: null };
+    this.caps = { board: null, answer: null, managerAsync: null, topics: null, focus: null };
     this.board = { strips: [], hosts: [], totals: {}, manager: null, source: null, loading: true, error: null };
     this.live = 'connecting'; this.liveWhy = ''; this.frontHost = null; this.host = 'local'; this.hosts = [];
     this.notifies = {}; this.finished = {}; this.lastFleet = null;
+    // The session another surface (the web UI, the Mac app, the Deck) opened last: offered as a jump, never taken (focus.set).
+    this.remoteFocus = null;
+    // Resolves when the first board has arrived or failed to: a view that must know where things are (the manager's host)
+    // waits for it, bounded, before its first read, instead of asking whichever daemon is nearest.
+    this.boardReady = new Promise((r) => { this.boardIsReady = r; });
     this.toastMsg = null; this.modal = null; this.overlay = null; this.dirty = false; this.drawTimer = null; this.lastDraw = 0;
     // What the last frame drew on the tab bar, the sub-tab row and the footer that a click can press: [{ x0, x1, run, g }].
     this.tabHits = []; this.subHits = []; this.footHits = [];
@@ -96,13 +102,19 @@ export class App {
       this.#tmux(['set-option', '-t', `=${this.popupSession}:`, 'status', 'off']).catch(() => {});
       this.#tmux(['set-option', '-t', `=${this.popupSession}:`, 'key-table', KEY_TABLE]).catch(() => {});
       this.#tmux(['set-option', '-t', `=${this.popupSession}:`, '@drover-thread', this.opts.thread ?? 'main']).catch(() => {});
+      // The proof this session runs a live manager: popup.js attaches only to a session whose marked pid is alive under
+      // its pane, so a pane tmux-resurrect restored as a shell (with these options copied) is repaired, not attached.
+      this.#tmux(['set-option', '-t', `=${this.popupSession}:`, PID_OPTION, String(process.pid)]).catch(() => {});
     }
     this.boardTimer = setInterval(() => this.loadBoard(), 30_000);   // the stream carries changes; this is the safety net
     this.boardTimer.unref?.();
+    // Data ages without any event: redraw now and then so "live" turns into "last updated 2 min ago" on its own.
+    this.ageTimer = setInterval(() => this.invalidate(), 10_000);
+    this.ageTimer.unref?.();
   }
   quit(code = 0) {
     for (const v of [...this.views.values(), this.overlay]) v?.hide?.();
-    this.stream?.close(); clearInterval(this.boardTimer);
+    this.stream?.close(); clearInterval(this.boardTimer); clearInterval(this.ageTimer);
     for (const t of this.animations.values()) clearInterval(t.timer);
     if (this.histTimer) this.#flushHistory();   // a sub-view picked or a line sent just before q is kept
     this.term.stop();
@@ -148,6 +160,7 @@ export class App {
       case 'notify': if (d?.sessionId) { this.notifies[d.sessionId] = d; if (this.lastFleet) this.setBoard(fromFleet(this.lastFleet, { notifies: this.notifies, finished: this.finished })); } break;
       case 'alerts': this.#alerts(d?.items ?? []); this.refreshBoardSoon(1200); break;
       case 'mutation': this.refreshBoardSoon(1500); break;
+      case 'focus': this.#focused(d); break;
       default: break;
     }
     for (const v of this.views.values()) v.onEvent?.(type, d);
@@ -155,13 +168,36 @@ export class App {
     this.invalidate();
   }
   #alerts(items) {
-    const fresh = items.filter((a) => !a.test && !a.muted && (a.category === 'needs-you' || a.category === 'held' || a.category === 'error'));
-    const a = fresh.at(-1);
-    if (a) this.toast(`${a.category === 'error' ? 'error' : 'needs you'}: ${oneLine(a.title ?? a.name ?? '')}${a.body ? `: ${oneLine(a.body)}` : ''}`, a.category === 'error' ? 'err' : 'wait', 8000);
+    const t = alertToast(items);
+    if (t) this.toast(t[0], t[1], 8000);
     for (const x of items) if (x?.sessionId && (x.category === 'finished' || x.ask?.kind === 'finished')) this.finished[x.sessionId] = { ts: x.ts, body: x.body ?? '', ask: x.ask ?? null };
+  }
+  /** Another surface opened a session (focus event): remember it for the status line; this TUI never moves on its own. */
+  #focused(d) {
+    const f = foreignFocus(d, { own: 'tui' });
+    if (!f) return;
+    const open = this.overlay?.target;
+    if (open && (open.sessionId ?? open.id) === f.id) return;   // already looking at it
+    this.remoteFocus = f; this.invalidate();
+  }
+  /** Ctrl-O: open the session another surface focused. */
+  jumpToFocus() {
+    const f = this.remoteFocus; if (!f) return false;
+    this.remoteFocus = null;
+    const s = this.board.strips.find((x) => (x.sessionId ?? x.id) === f.id && (!f.host || f.host === 'local' || x.host === f.host || (x.host === 'local' && f.host === this.frontHost)));
+    if (s) this.openStrip(s); else this.openSession({ kind: 'session', id: f.id, sessionId: f.id, host: f.host === this.frontHost ? 'local' : f.host, name: f.name });
+    return true;
+  }
+  /** Tell the daemon which session the owner opened (focus.set), so the other surfaces can offer it. Best effort. */
+  #announce(target) {
+    const id = target.sessionId ?? (target.kind === 'session' ? target.id : null);
+    if (!id || this.caps.focus === false) return;
+    this.client.call('focus.set', { id, host: target.host ?? 'local', source: 'tui', ...(target.name ? { name: oneLine(String(target.name)).slice(0, 120) } : {}) }, { timeoutMs: 5000 })
+      .catch((e) => { if (e.unknownOp) this.caps.focus = false; });
   }
   setBoard(b) {
     this.board = { ...b, loading: false, error: null, at: Date.now() };
+    this.boardIsReady();
     // Views that read from where the board says things are (the manager's host) hear of every board, polled or streamed.
     for (const v of this.views.values()) v.onBoard?.();
     this.overlay?.onBoard?.();
@@ -179,7 +215,7 @@ export class App {
       this.lastFleet = f;
       this.setBoard(fromFleet(f, { notifies: this.notifies, finished: this.finished }));
       if (!this.notifiesAsked) { this.notifiesAsked = true; this.client.call('events.state', { keys: ['notifies'] }, { timeoutMs: 90_000 }).then((st) => { this.notifies = { ...(st?.notifies ?? {}), ...this.notifies }; if (this.lastFleet) this.setBoard(fromFleet(this.lastFleet, { notifies: this.notifies, finished: this.finished })); }, () => {}); }
-    } catch (e) { this.board = { ...this.board, loading: false, error: e.message }; this.invalidate(); }
+    } catch (e) { this.board = { ...this.board, loading: false, error: e.message }; this.boardIsReady(); this.invalidate(); }   // the last good board stays, and says so
     finally { this.boardBusy = false; }
   }
   refreshBoardSoon(ms = 600, { toast = false } = {}) {
@@ -238,6 +274,7 @@ export class App {
     this.overlay?.hide();
     this.overlay = new SessionView(this, target);
     this.overlay.show();
+    this.#announce(target);
     this.invalidate();
   }
   closeOverlay() { this.overlay?.hide(); this.overlay = null; this.front().show?.({ back: true }); this.invalidate(); }
@@ -327,7 +364,7 @@ export class App {
   palette() { this.modal = new Palette(this, this.#commands()); this.invalidate(); }
   #helpSections() {
     const ws = (id) => { const i = this.workspaces.findIndex((w) => w.id === id); const w = this.workspaces[i]; return `${i + 1} ${w.title}${w.subs.length > 1 ? ` (${w.subs.map((x) => x.title).join(' · ')})` : ''}`; };
-    const out = [['Everywhere', [['1-7', 'a workspace (when not typing): it shows the sub-view it showed last'], ['< >  S-← S-→', 'previous / next sub-view of the workspace'], ['Tab / Shift-Tab', 'next / previous workspace (in a session: its tabs)'], [': or Ctrl-P', 'command palette: any workspace, sub-view (old names too), host, thread, action'], ['?  F1', 'this help'], ['Esc', 'back (close a session, leave a text box)'], ['q', this.popup ? 'hide the manager (it keeps running)' : 'quit'], ['Ctrl-C', `clear the text box, else ${this.popup ? 'hide' : 'quit'}`], ['Ctrl-L', 'redraw'], ['Ctrl-Z', 'suspend']]]];
+    const out = [['Everywhere', [['1-7', 'a workspace (when not typing): it shows the sub-view it showed last'], ['< >  S-← S-→', 'previous / next sub-view of the workspace'], ['Tab / Shift-Tab', 'next / previous workspace (in a session: its tabs)'], [': or Ctrl-P', 'command palette: any workspace, sub-view (old names too), host, thread, action'], ['?  F1', 'this help'], ['Esc', 'back (close a session, leave a text box)'], ['q', this.popup ? 'hide the manager (it keeps running)' : 'quit'], ['Ctrl-C', `clear the text box, else ${this.popup ? 'hide' : 'quit'}`], ['Ctrl-O', 'open the session another surface (web, Mac app, Deck) just opened, when the bar offers it'], ['Ctrl-L', 'redraw'], ['Ctrl-Z', 'suspend']]]];
     out.push(['Mouse', [['click', 'a workspace, a sub-view, a row, a strip, a tile, a session tab, a key hint'], ['click again', 'open it (Enter); on a dialog option or key: press it'], ['hover', 'highlights what is under the pointer and previews it in the bottom bar (it never selects)'], ['wheel', 'scroll (it never selects a strip)'], ['Shift-drag', 'select text in most terminals'], ['palette', `Mouse: ${this.term.mouse === false ? 'on' : 'off'}`]]]);
     out.push([ws('manager'), [['Enter', 'send'], ['Ctrl-J, Alt-Enter', 'new line'], ['↑ ↓', 'history'], ['PgUp PgDn', 'scroll the conversation'], ['Esc then w', 'answer what waits (←→ choose, digits Enter Esc press)'], ...COMMANDS.map(([c, a, d]) => [`${c}${a ? ` ${a}` : ''}`, d])]]);
     out.push([ws('agents'), [['', 'one agent selected across Lanes, List, Windows, Wall and Space'], ['Lanes j k', 'select a strip (answer keys work only on a strip you selected in Lanes)'], ['Lanes 1-9 Enter Esc', 'answer the selected waiting strip (sessions.answer, guarded by the screen hash)'], ['Enter / o', 'open the session'], ['r', 'reply with a message'], ['/', 'filter'], ['R', 'refresh'], ['List, Windows [ ]', 'previous / next host (a: live or all, agents only)'], ['Wall ←↓↑→ hjkl', 'move between tiles; + - density; z or a second click zooms, Esc unzooms'], ['Wall f / c', 'f: Active, Live, All; / filters; c: the panes as they are (input box, status line) and back'], ['Space', 'the fleet in 3D']]]);
@@ -353,8 +390,9 @@ export class App {
     items.push({ label: 'Manager: status', run: () => { this.go('manager'); m.status(); } });
     items.push({ label: 'Manager: model and effort (DEFAULT vs EFFECTIVE)', hint: '/settings, /model, /effort', run: () => { this.go('manager'); m.command('/settings'); } });
     items.push({ label: 'Manager: look at the window I came from', run: () => { this.go('manager'); m.lookAt(null); } });
-    for (const s of this.board.strips.slice(0, 80)) items.push({ label: `Open ${oneLine(s.name)}`, hint: `${s.lane === 'wait' ? 'waiting' : s.lane === 'work' ? 'working' : 'idle'} · ${s.host === 'local' ? this.frontHost ?? 'local' : s.host}`, run: () => this.openStrip(s) });
+    for (const s of this.board.strips.slice(0, 80)) items.push({ label: `Open ${identityOf(s).primary}`, hint: `${s.lane === 'wait' ? 'waiting' : s.lane === 'work' ? 'working' : 'idle'} · ${s.host === 'local' ? this.frontHost ?? 'local' : s.host}`, run: () => this.openStrip(s) });
     for (const x of ['local', ...this.hosts.map((y) => y.name).filter((n) => n !== 'local')]) items.push({ label: `Host ${this.hostLabel(x)}`, hint: 'for Agents › List and Windows', run: () => { this.host = x; const v = this.front(); if (v.def?.perHost) v.show({ hostChange: true }); this.toast(`host ${this.hostLabel(x)}`, 'dim', 1500); } });
+    if (this.remoteFocus) items.push({ label: `Jump to ${oneLine(this.remoteFocus.name)}`, hint: `opened in ${this.remoteFocus.source} · Ctrl-O`, run: () => this.jumpToFocus() });
     items.push({ label: 'Refresh the board', run: () => this.refreshBoardSoon(0, { toast: true }) });
     items.push({ label: 'Redraw the screen', run: () => { this.screen.invalidate(); this.invalidate(); } });
     items.push({ label: this.term.mouse === false ? 'Mouse: on (click, hover and scroll in the TUI)' : 'Mouse: off (leave it to the terminal: select text, its own scrolling)', run: () => { this.term.setMouse?.(this.term.mouse === false); this.toast(`mouse ${this.term.mouse === false ? 'off' : 'on'}`, 'dim', 1500); } });
@@ -379,6 +417,7 @@ export class App {
     if (ev.id === 'C-l') { this.screen.invalidate(); this.invalidate(); return; }
     if (ev.id === 'C-z' && !this.popup) { this.term.suspend(); return; }
     if (ev.id === 'C-p') { this.palette(); return; }
+    if (ev.id === 'C-o' && this.remoteFocus) { this.jumpToFocus(); this.invalidate(); return; }
     if (ev.id === 'f1') { this.help(); return; }
     if (v.key(ev)) { this.invalidate(); return; }
     if (ev.id === 'tab' || ev.id === 'S-tab') { this.cycleWorkspace(ev.id === 'tab' ? 1 : -1); return; }
@@ -465,11 +504,15 @@ export class App {
     const tabs = this.workspaces.map((w, i) => ({ id: w.id, text: ` ${digitOf(i) ? `${digitOf(i)} ` : ''}${w.title} ` }));
     if (this.overlay) tabs.push({ id: 'session', text: ` ▸ ${truncate(this.overlay.title, 28)} ` });
     const active = this.overlay ? tabs.length - 1 : this.ws;
-    const w = this.board.totals?.waiting ?? 0;
-    const live = this.live === 'open' ? ['live', 'barOk'] : this.live === 'reconnecting' ? ['reconnecting', 'barWait'] : this.live === 'unauthorized' ? ['token rejected', 'barErr'] : [this.live, 'barDim'];
+    // The number is the daemon's own (attention), the live word says what is true of the data (freshness): live only
+    // while the stream is open, the last read worked and the payload is young; else reconnecting or how old.
+    const att = attentionOf(this.board);
+    const fr = freshnessOf(this.board, { stream: this.live });
+    const live = { live: ['live', 'barOk'], reconnecting: ['reconnecting', 'barWait'], unauthorized: ['token rejected', 'barErr'], stale: [fr.text, 'barWait'], loading: [fr.text, 'barDim'] }[fr.state] ?? [fr.text, 'barDim'];
     // Any daemon but the usual local one is named, so a TUI pointed elsewhere (--url, DROVER_STATE) says so.
     const where = this.client.base?.host && this.client.base.host !== '127.0.0.1:7337' ? ` ${this.client.base.host} ` : '';
-    const right = [[` ${live[0]} `, live[1]], [where, 'barWait'], [w ? ` ${w} waiting ` : ' 0 waiting ', w ? 'barWait' : 'barDim'], [this.popup ? ` ${this.popup} manager ` : '', 'barDim']];
+    const attWord = attentionText(att, { split: cols >= 120 });
+    const right = [[` ${live[0]} `, live[1]], [where, 'barWait'], [` ${attWord} `, att.count ? 'barWait' : 'barDim'], [this.popup ? ` ${this.popup} manager ` : '', 'barDim']];
     const head = [[' drover ', 'tabOn']];
     const room = cols - strWidth(' drover ') - right.reduce((s, [t]) => s + strWidth(t), 0) - 2;
     // Narrow: the tabs lose their trailing space (one space still parts them) before any is scrolled out of view.
@@ -525,7 +568,10 @@ export class App {
     const left = (this.modal ? this.modal.hints() : v.hints?.()) ?? [];
     const t = this.toastMsg && this.toastMsg.until > Date.now() ? this.toastMsg : null;
     // With no toast, what is under the pointer is previewed on the right (a prompt's text, a strip's last line).
-    const preview = !t && !this.modal ? oneLine(v.hoverPreview?.() ?? '') : '';
+    const hover = !t && !this.modal ? oneLine(v.hoverPreview?.() ?? '') : '';
+    // Another surface opened a session: say so, with the key that jumps there (never moves this TUI by itself).
+    const fh = !t && !hover && !this.modal ? focusHint(this.remoteFocus) : null;
+    const preview = hover || (fh ? `${fh}  (Ctrl-O jumps)` : '');
     const rw = t ? Math.min(strWidth(t.text) + 2, Math.max(20, Math.floor(cols * 0.6))) : preview ? Math.min(strWidth(preview) + 2, Math.max(20, Math.floor(cols * 0.45))) : 0;
     const lw = rw ? Math.max(0, cols - rw - 1) : cols;
     // A hint's key and its words press that key when clicked (only hints that name one key: not j/k or 1-9); under
@@ -542,7 +588,7 @@ export class App {
     const leftSegs = laid.map((l) => [l.x, over && l.g === over.g ? hoverOf(l.style) : l.style]);
     if (!t && !preview) { this.footHits = hits; return { segs: [[' ', 'bar'], ...leftSegs], bg: 'bar' }; }
     const pad = [' '.repeat(Math.max(0, lw - used)), 'bar'];
-    if (!t) { this.footHits = hits; return { segs: [[' ', 'bar'], ...leftSegs, pad, [` ${truncate(preview, rw - 2)} `, 'barDim']], bg: 'bar' }; }
+    if (!t) { this.footHits = hits; return { segs: [[' ', 'bar'], ...leftSegs, pad, [` ${truncate(preview, rw - 2)} `, fh ? 'barWait' : 'barDim']], bg: 'bar' }; }
     const st = { ok: 'barOk', err: 'barErr', wait: 'barWait' }[t.style] ?? 'bar';
     hits.push({ x0: lw, x1: cols, g: 'toast', run: () => { this.toastMsg = null; } });   // a click on a toast dismisses it
     this.footHits = hits;

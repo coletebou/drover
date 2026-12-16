@@ -11,6 +11,7 @@ import { chatItems, chatRows, keyHints } from '../chat.js';
 import { answerKeys, pressDrawn } from '../board.js';
 import { rule, hints, block, keepVisible, hintKey, spansOf, hitAt } from '../ui.js';
 import { truncate, oneLine, sanitize } from '../width.js';
+import { attentionOf, managerStatus, identityOf } from '../cohesion.js';
 import { parseSettingsCommand, settingsOp, settingsReply, completeSettingsArg, SETTINGS_USAGE, SETTINGS_COMMAND_WORDS } from '../../ui/manager-commands.js';
 
 const THREAD = /^[A-Za-z0-9_.:@%-]{1,64}$/;   // the daemon's thread names (core/openclaw.js THREAD_RE)
@@ -27,6 +28,17 @@ const COMMANDS = [
   ['/help', '', 'these commands and the keys'],
 ];
 
+/** The first transcript read waits this long for the first board (it names the manager's host), then goes anyway. */
+export const BOARD_WAIT_MS = 5000;
+/** A send with no `manager` event after this long is followed by transcript reads (an older host that does not stream). */
+export const STREAM_QUIET_MS = 20_000;
+export const POLL_MS = 3000;
+/** Retry delays for a first read that failed (the manager's host was not known or did not answer). */
+const RETRY_MS = [2000, 4000, 8000, 15_000];
+
+/** Seconds as "12 s" or "1 min 5 s". */
+export const elapsedText = (ms) => { const s = Math.max(0, Math.floor(ms / 1000)); return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${s % 60} s`; };
+
 export class ManagerView {
   constructor(app, { thread = 'main', from = null } = {}) {
     this.app = app; this.id = 'manager'; this.title = 'Manager';
@@ -35,37 +47,92 @@ export class ManagerView {
     // shown: the strip the last frame drew at the top, and what it drew of it (the hash a press must carry).
     this.focus = 'input'; this.top = 0; this.follow = true; this.waitKey = null; this.shown = null;
     this.from = from; this.look = null; this.loaded = false; this.loading = false; this.lastLayout = null;
+    // lastHost: where the manager was last seen (a board that loses it must not send reads to the wrong daemon).
+    // wait: the reply being awaited { id, since, gotEvent }; polling it from the transcript when no event comes.
+    this.lastHost = null; this.retries = 0; this.retryTimer = null; this.wait = null; this.tick = null; this.pollTimer = null; this.sweeps = new Map();
   }
   get thread() { return this.convo.thread; }
   get inputActive() { return this.focus === 'input'; }
-  get host() { const h = this.app.board.manager?.host; return h && h !== 'local' && h !== this.app.frontHost ? { host: h } : {}; }
+  get host() { const h = this.app.board.manager?.host ?? this.lastHost; return h && h !== 'local' && h !== this.app.frontHost ? { host: h } : {}; }
   get hostKey() { return this.host.host ?? 'local'; }
 
-  show() { if (!this.loaded) this.load(); }
+  show() { if (!this.loaded) this.load(); else if (this.convo.awaiting) { this.#keepWatching(); this.load(); } }
+  hide() { clearTimeout(this.retryTimer); this.retryTimer = null; this.#stopTimers(); }
+  /** Where the manager is, from the board: "connecting", "up", "down", or "unreachable" (contract 3, cohesion.js). */
+  managerState() { return managerStatus(this.app.board); }
+
   async load() {
     if (this.loading) return; this.loading = true;
-    const asked = this.hostKey; this.askedHost = asked;
+    let asked = this.hostKey;
     try {
+      // The first read waits (bounded) for the first board: it names the manager's host, and a read made before it goes
+      // to the nearest daemon, which may have no manager. "connecting to the manager…" is shown meanwhile.
+      if (!this.loaded && this.app.board.loading) {
+        this.connecting = true; this.app.invalidate();
+        await Promise.race([this.app.boardReady ?? Promise.resolve(), new Promise((r) => { const t = setTimeout(r, BOARD_WAIT_MS); t.unref?.(); })]);
+        this.connecting = false;
+      }
+      asked = this.hostKey; this.askedHost = asked;
       const r = await this.app.client.call('sessions.transcript', { id: 'manager', thread: this.thread, limit: 200, ...this.host });
-      this.convo.load(r?.turns ?? []); this.loaded = true; this.error = null;
-    } catch (e) { this.error = e.message; }
+      this.convo.load(r?.turns ?? []); this.loaded = true; this.error = null; this.retries = 0;
+      // A reply still awaited that the read does not hold yet: keep the placeholder (an older host never streams it).
+      if (this.wait) { if (this.convo.replied(this.wait.id)) this.#stopWatching(); else this.convo.ensurePending(this.wait.id); }
+    } catch (e) { this.error = e.message; if (!this.loaded) this.#retryLater(); }   // what is on screen stays
     finally {
-      this.loading = false; this.app.invalidate();
+      this.loading = false; this.connecting = false; this.app.invalidate();
       if (this.hostKey !== asked) this.load();   // the board named another host while this read was out
     }
+  }
+  /** A first read that failed (host not known yet, host not answering): try again with a growing pause, until it works. */
+  #retryLater() {
+    if (this.retryTimer) return;
+    this.retryTimer = setTimeout(() => { this.retryTimer = null; if (!this.loaded) this.load(); }, RETRY_MS[Math.min(this.retries++, RETRY_MS.length - 1)]);
+    this.retryTimer.unref?.();
   }
   /**
    * The board changed (App.setBoard). A read made before it named the manager's host, or of another host, went to the
    * wrong daemon (a front with no manager of its own answers "session not found"): read again where the manager is.
+   * A read that failed is read again once the board says the manager answers.
    */
-  onBoard() { if (this.askedHost !== undefined && this.askedHost !== this.hostKey && !this.loading) return this.load(); }
+  onBoard() {
+    const m = this.app.board.manager;
+    if (m?.host) this.lastHost = m.host;
+    if (this.loading) return;
+    if (this.askedHost !== undefined && this.askedHost !== this.hostKey) return this.load();
+    if (this.error && this.managerState().kind === 'up') return this.load();
+  }
 
   // ------------------------------------------------------------ events
   onEvent(type, d) {
-    if (type === 'manager') { if (this.convo.stream(d)) this.app.invalidate(); }
-    else if (type === 'turn' && d?.id === 'manager') { if (this.convo.server({ ...d.turn, thread: d.thread ?? d.turn?.thread ?? 'main' })) this.app.invalidate(); }
+    if (type === 'manager') {
+      if (d?.type === 'sweep') { this.#sweepEvent(d); return; }
+      if (this.wait && (d?.thread ?? 'main') === this.thread && (!d?.inReplyTo || d.inReplyTo === this.wait.id)) { this.wait.gotEvent = true; clearInterval(this.pollTimer); this.pollTimer = null; }
+      if (this.convo.stream(d)) { if (this.wait && this.convo.replied(this.wait.id)) this.#stopWatching(); this.app.invalidate(); }
+    }
+    else if (type === 'turn' && d?.id === 'manager') { if (this.convo.server({ ...d.turn, thread: d.thread ?? d.turn?.thread ?? 'main' })) { if (this.wait && this.convo.replied(this.wait.id)) this.#stopWatching(); this.app.invalidate(); } }
     else if (type === 'hello' && this.loaded) this.load();   // reconnected: what streamed while away is in the transcript
   }
+
+  // ------------------------------------------------------------ waiting for a reply
+  /** A message went out and its reply is awaited: a one-second tick for the elapsed time, and polling when nothing streams. */
+  #watch(id) {
+    this.wait = { id, since: this.wait?.id === id ? this.wait.since : Date.now(), gotEvent: false };
+    this.#keepWatching();
+  }
+  #keepWatching() {
+    if (!this.wait) { const id = this.convo.awaiting; if (!id) return; this.wait = { id, since: Date.now(), gotEvent: false }; }
+    if (!this.tick) { this.tick = setInterval(() => { if (!this.convo.awaiting) this.#stopWatching(); this.app.invalidate(); this.#maybePoll(); }, 1000); this.tick.unref?.(); }
+    this.#maybePoll();
+  }
+  /** No `manager` event within STREAM_QUIET_MS of sending: read the transcript every POLL_MS (an older host that does not relay). */
+  #maybePoll() {
+    const w = this.wait;
+    if (!w || w.gotEvent || this.pollTimer || Date.now() - w.since < STREAM_QUIET_MS) return;
+    this.pollTimer = setInterval(() => { if (!this.loading) this.load(); }, POLL_MS);
+    this.pollTimer.unref?.();
+  }
+  #stopWatching() { this.wait = null; this.#stopTimers(); this.app.invalidate(); }
+  #stopTimers() { clearInterval(this.tick); clearInterval(this.pollTimer); this.tick = null; this.pollTimer = null; }
 
   // ------------------------------------------------------------ sending
   async submit(text) {
@@ -81,6 +148,7 @@ export class ManagerView {
       const r = await this.app.client.call('sessions.message', { id: 'manager', text: full, wait: false, thread: this.thread, ...this.host }, { timeoutMs: 16 * 60_000 });
       if (r?.pending) this.app.caps.managerAsync = true; else if (typeof r?.reply === 'string') this.app.caps.managerAsync = false;
       this.convo.sent(key, r ?? {});
+      if (r?.pending !== false && typeof r?.reply !== 'string' && r?.event) this.#watch(r.event);
     } catch (e) { this.convo.failed(key, e.message); if (look) this.look = look; }
     finally { clearTimeout(slow); this.app.invalidate(); }
   }
@@ -96,11 +164,7 @@ export class ManagerView {
       }
       case '/threads': return this.threads();
       case '/look': return this.lookAt(arg || null);
-      case '/sweep': {
-        try { await this.app.client.call('openclaw.sweep', { ...this.host }); this.convo.system('the manager is sweeping; its notes land in the truth file (Events) as it goes'); }
-        catch (e) { this.convo.system(`sweep: ${e.message}`, 'err'); }
-        return;
-      }
+      case '/sweep': return this.sweep();
       case '/status': return this.status();
       case '/model': case '/effort': case '/think': case '/thinking': case '/settings': return this.settings(line);
       case '/board': this.app.go('board'); return;
@@ -108,6 +172,30 @@ export class ManagerView {
       case '/quit': this.app.quit(); return;
       default: this.convo.system(`unknown command ${cmd}; /help lists them`, 'err');
     }
+  }
+
+  /**
+   * /sweep: ask the manager to sweep now. The daemon answers { sweepId, host } and broadcasts manager events (requested,
+   * accepted, failed); "accepted" is the manager's gateway taking it, so nothing says it is sweeping before that.
+   */
+  async sweep() {
+    try {
+      const r = await this.app.client.call('openclaw.sweep', { ...this.host });
+      if (r?.sweepId) this.#sweepEvent({ type: 'sweep', phase: 'requested', sweepId: r.sweepId, host: r.host ?? this.host.host, at: r.requestedAt });
+      else this.convo.system('Sweep requested; its notes land in the truth file (Events) as the manager works');
+    } catch (e) { this.convo.system(`sweep: ${e.message}`, 'err'); }
+  }
+  /** A sweep notice (SSE `manager` { type: 'sweep' }): one line per phase, once per sweep. */
+  #sweepEvent(d) {
+    const seen = d.sweepId ? this.sweeps.get(d.sweepId) ?? new Set() : new Set();
+    if (seen.has(d.phase)) return;
+    seen.add(d.phase); if (d.sweepId) this.sweeps.set(d.sweepId, seen);
+    const where = d.host ? ` on ${d.host}` : '';
+    if (d.phase === 'requested') this.convo.system(`Sweep requested${where}${d.sweepId ? ` (${d.sweepId})` : ''}`);
+    else if (d.phase === 'accepted') this.convo.system(`Sweep accepted by the manager${where}; its notes land in the truth file (Events) as it works`);
+    else if (d.phase === 'failed') this.convo.system(`Sweep failed${where}: ${d.error ?? 'the manager did not take it'}`, 'err');
+    else return;
+    this.app.invalidate();
   }
 
   async switchThread(name) {
@@ -200,6 +288,8 @@ export class ManagerView {
   }
 
   // ------------------------------------------------------------ keys
+  /** Whether the board has named where the manager is (so "session not found" would be a real answer, not a wrong guess). */
+  hostKnown() { return Boolean(this.app.board.manager?.host ?? this.lastHost); }
   waiting() { return this.app.board.strips.filter((s) => s.lane === 'wait'); }
   clearInput() { if (this.focus === 'input' && !this.composer.empty) { this.composer.clear(); return true; } if (this.look) { this.look = null; this.convo.system('dropped the attached window'); return true; } return false; }
 
@@ -306,10 +396,12 @@ export class ManagerView {
     const i = sel ? list.findIndex((x) => x.key === this.waitKey) : list.length ? 0 : -1;
     const s = i >= 0 ? list[i] : null;
     this.shown = s ? { key: s.key, strip: s } : null;
-    if (!list.length && !sel) out.push([[' nothing waits on you', 'dim'], ...(this.app.board.error ? [[`  (board: ${this.app.board.error})`, 'err']] : [])]);
+    // The daemon's own number says more than the waiting lane: work that stalled needs the owner too (attention).
+    const att = attentionOf(this.app.board);
+    if (!list.length && !sel) out.push([[' nothing waits on you', 'dim'], ...(att.stalled ? [[` · ${att.stalled} stalled (Agents › Lanes)`, 'wait']] : []), ...(this.app.board.error ? [[`  (board: ${this.app.board.error}; showing the last read)`, 'err']] : [])]);
     else if (!s) out.push([['▌', 'accent'], [' the strip you picked is no longer waiting', 'wait'], [list.length ? `; ${list.length} still waiting, ←→ picks one` : '; nothing else waits on you', 'dim']], [['▌', 'accent'], ['  w goes back to typing', 'dim']]);
     else {
-      out.push([[sel ? '▌' : ' ', 'accent'], [`${list.length} waiting `, 'waitBold'], [list.length > 1 ? `${i + 1}/${list.length} ` : '', 'dim'], [s.name, 'bold'], [`  ${s.host === 'local' ? this.app.frontHost ?? 'local' : s.host}  `, 'dim'], [truncate(oneLine(s.dialog?.question ?? s.ask?.text ?? s.headline ?? ''), Math.max(10, width - 40)), null]]);
+      out.push([[sel ? '▌' : ' ', 'accent'], [`${list.length} waiting `, 'waitBold'], [list.length > 1 ? `${i + 1}/${list.length} ` : '', 'dim'], [identityOf(s).primary, 'bold'], [`  ${identityOf(s, { frontHost: this.app.frontHost }).secondary}  `, 'dim'], [truncate(oneLine(s.dialog?.question ?? s.ask?.text ?? s.headline ?? ''), Math.max(10, width - 40)), null]]);
       const keys = answerKeys(s);
       // Each segment with the key a click on it means: an option's number and label press that digit, a key hint's
       // key and words press that key (the separators nothing).
@@ -326,7 +418,8 @@ export class ManagerView {
       out.push(row);
     }
     const waitRows = out.length;
-    out.push(rule(width, `manager · thread ${this.thread}`, 'dim', this.app.board.manager ? (this.app.board.manager.up ? 'up' : 'down') : ''));
+    const mgr = this.managerState();
+    out.push(rule(width, `manager · thread ${this.thread}`, mgr.kind === 'unreachable' ? 'wait' : 'dim', mgr.kind === 'connecting' || mgr.kind === 'unknown' ? '' : mgr.text));
     // The composer: up to a third of the screen.
     const inputW = Math.max(10, width - 3);
     const L = this.composer.layout(inputW);
@@ -338,11 +431,20 @@ export class ManagerView {
     // The conversation (bounded while the owner reads the bottom of it; scrolled up, what they read stays).
     if (this.follow) this.convo.prune();
     const items = chatItems(this.convo.chatTurns());
-    const pending = this.convo.turns.find((t) => t.role === 'assistant' && t.pending && !t.text);
+    const pending = this.convo.turns.find((t) => t.role === 'assistant' && t.pending);
     const footer = [];
-    if (pending) footer.push([], [[' ', null], [' ● ', 'mgr'], [pending.waiting === 'blocking' ? 'waiting for the reply (this daemon answers when the manager is done)' : 'the manager is thinking…', 'dim']]);
-    if (this.error) footer.push([[' ', null], [`could not read the conversation: ${this.error}`, 'err']]);
-    if (!items.length && !pending) footer.push([[' ', null], [this.loading ? 'reading the conversation…' : 'Ask the manager anything: who is waiting on me, what is devbox doing, start an agent on…', 'dim']]);
+    if (pending) {
+      const since = this.wait?.since ?? (Date.parse(pending.ts ?? '') || null);
+      const t = since ? ` ${elapsedText(Date.now() - since)}` : '';
+      const polling = this.wait && !this.wait.gotEvent && since && Date.now() - since >= STREAM_QUIET_MS;
+      footer.push([], [[' ', null], [' ● ', 'mgr'], [pending.text ? `replying…${t}` : pending.waiting === 'blocking' ? `waiting for the reply${t} (this daemon answers when the manager is done)` : `the manager is thinking…${t}${polling ? ' · checking for the reply every 3 s' : ''}`, 'dim']]);
+    }
+    // Where the manager is: its host not answering is said, and the conversation stays; a failed read is said as it is.
+    if (mgr.kind === 'unreachable') footer.push([[' ', null], [`${mgr.text}. Showing the last conversation read; you can still write.`, 'wait']]);
+    const err = this.error && !(this.connecting) && !(mgr.kind === 'connecting') ? this.error : null;
+    if (err && !(this.loaded === false && /session not found/i.test(err) && !this.hostKnown())) footer.push([[' ', null], [`${this.loaded ? 'could not refresh the conversation' : 'could not read the conversation'}: ${err}${this.retryTimer ? ' (retrying)' : ''}`, 'err']]);
+    const emptyText = this.connecting || mgr.kind === 'connecting' ? 'connecting to the manager…' : this.loading ? 'reading the conversation…' : !this.loaded && this.error ? (mgr.kind === 'unreachable' ? `${mgr.text}.` : 'reaching the manager…') : 'Ask the manager anything: who is waiting on me, what is devbox doing, start an agent on…';
+    if (!items.length && !pending) footer.push([[' ', null], [emptyText, 'dim']]);
     const { rows } = chatRows(items, width, { names: { you: 'you', assistant: 'manager' }, footer });
     const total = rows.length;
     const max = Math.max(0, total - chatH);

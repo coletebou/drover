@@ -6,6 +6,8 @@
 // that predates async replies answers sessions.message with the reply itself; that lands the same way.
 // Pure; tests in test/tui-manager.test.js.
 
+// The phases a `manager` stream event can have for a reply; anything else (a sweep notice, a future kind) is not a reply.
+const PHASES = new Set(['start', 'delta', 'done', 'error']);
 let seq = 0;
 const nextKey = () => `local-${++seq}`;
 const msOf = (ts) => (typeof ts === 'number' ? (ts < 1e11 ? ts * 1000 : ts) : Date.parse(ts ?? '') || 0);
@@ -108,7 +110,7 @@ export class Convo {
 
   /** A `manager` stream event: { thread, turnId, inReplyTo, phase, delta?, text?, error? }. */
   stream(ev) {
-    if (!ev || (ev.thread ?? 'main') !== this.thread) return false;
+    if (!ev || (ev.thread ?? 'main') !== this.thread || ev.type === 'sweep' || !PHASES.has(ev.phase)) return false;
     let i = this.#replyIndex(ev);
     if (i >= 0 && !this.turns[i].pending && ev.phase !== 'error') return false;   // already final
     if (i < 0) {
@@ -139,6 +141,22 @@ export class Convo {
     this.turns = [...this.turns.slice(0, cut).filter((t) => t.pending || t.sending), ...this.turns.slice(cut)];
     this.version++;   // no onChange: the view prunes while drawing
     return true;
+  }
+
+  /** The id of a user message whose reply is still awaited (the newest), or null. Reads the pending placeholder. */
+  get awaiting() { const p = this.turns.findLast((t) => t.role === 'assistant' && t.pending); return p ? p.inReplyTo ?? p.localFor ?? null : null; }
+
+  /** Whether a final reply (or a failure that stands in for it) to this message is on hand. */
+  replied(inReplyTo) { return this.turns.some((t) => t.role !== 'user' && t.inReplyTo === inReplyTo && !t.pending); }
+
+  /**
+   * A transcript read while a reply is awaited that does not hold it yet (an older host that never streams): keep the
+   * placeholder so "thinking" does not vanish while the manager is still working.
+   */
+  ensurePending(inReplyTo, turnId = null) {
+    if (!inReplyTo || this.replied(inReplyTo) || this.#replyIndex({ inReplyTo, turnId }) >= 0) return false;
+    this.turns.push({ key: nextKey(), role: 'assistant', text: '', ts: new Date().toISOString(), pending: true, inReplyTo, turnId, waiting: 'stream' });
+    this.#touch(); return true;
   }
 
   /** A reply is in flight. */

@@ -14,6 +14,7 @@ import { title, kv } from './tables.js';
 import { stripFor } from '../board.js';
 import { ago, tilde } from '../ui.js';
 import { wrap, oneLine, sanitize } from '../width.js';
+import { identityOf } from '../cohesion.js';
 
 /** The six filters, in cycling order; who prompts.list/prompts.local take (never via). */
 export const FILTERS = ['mine', 'manager', 'agents', 'programs', 'not-mine', 'all'];
@@ -21,6 +22,8 @@ export const FILTER_LABEL = { mine: 'Mine', manager: 'Manager', agents: 'Agents'
 const WHO_DESC = { mine: 'what you sent', manager: 'sent to the fleet manager', agents: 'agents to agents', programs: 'launched or run by a program', 'not-mine': 'not yours', all: 'every turn' };
 export const PAGE = 200;
 export const LIVE_MS = 5000;
+/** The daemon asks each host with a short deadline and answers partial: the client never waits minutes for a list. */
+export const PROMPTS_TIMEOUT_MS = 20_000;
 const VIA_STYLE = { typed: null, queued: 'work', peer: 'mgr', agent: 'mgr', manager: 'accent', drover: 'accent', headless: 'dim', sdk: 'dim' };
 
 /**
@@ -36,14 +39,16 @@ export const PROMPTS = {
     { title: 'when', w: 5, align: 'right', get: (r) => [ago(r.ts), 'dim'] },
     { title: 'host', w: 12, get: (r) => [r.host ?? '', 'dim'] },
     { title: 'engine', w: 7, get: (r) => [r.engine ?? '', 'dim'] },
-    { title: 'project', w: 14, get: (r) => [r.project ?? '', 'accent'] },
+    // The session's current title when the daemon resolves it (sessionTitle), else the folder it ran in, as before.
+    { title: 'session', w: 16, get: (r, v) => [identityOf(r, { frontHost: v.app.frontHost, fallback: r.project }).primary, 'accent'] },
     { title: 'via', w: 8, get: (r) => [r.via ?? '', VIA_STYLE[r.via] ?? 'dim'] },
     { title: 'text', flex: 1, get: (r) => oneLine(r.text ?? '') },
   ],
-  text: (r) => [r.text, r.project, r.host, r.engine, r.cwd, r.label, r.via, r.session].join(' '),
+  text: (r) => [r.text, r.sessionTitle, r.project, r.host, r.engine, r.cwd, r.label, r.via, r.session].join(' '),
   preview: (r) => oneLine(r.text ?? ''),
   detail: (r, w) => {
-    const out = [title(r.project || r.session?.slice(0, 8) || 'prompt', `${r.engine ?? ''} · ${r.via ?? ''} · ${r.host ?? ''}`), []];
+    const who = identityOf(r, { fallback: r.project || r.session?.slice(0, 8) || 'prompt' });
+    const out = [title(who.primary, `${r.engine ?? ''} · ${r.via ?? ''} · ${who.secondary || r.host || ''}`), []];
     const mine = r.mine !== false;
     out.push(...kv([['when', r.ts ? new Date(r.ts).toLocaleString() : null], ['session', r.session], ['cwd', r.cwd ? tilde(r.cwd) : null], ['label', r.label], ['mine', `${mine ? 'yes' : 'no'}${r.marked ? ' (marked)' : ''}`], ['actor', r.actor], ['route', typeof r.route === 'object' ? JSON.stringify(r.route) : r.route], ['id', r.id]], w));
     out.push([]);
@@ -98,7 +103,7 @@ export class PromptsView extends TableView {
     const keep = this.selected()?.id ?? null;
     const args = this.args({ before: more ? this.rowsAll.at(-1)?.id : null });
     try {
-      const r = await this.app.client.call('prompts.list', args, { timeoutMs: 60_000 });
+      const r = await this.app.client.call('prompts.list', args, { timeoutMs: PROMPTS_TIMEOUT_MS });
       const got = Array.isArray(r?.prompts) ? r.prompts : [];
       let rows;
       if (more) rows = mergeById(this.rowsAll, got);
@@ -108,7 +113,10 @@ export class PromptsView extends TableView {
       if (!live) this.more = typeof r?.more === 'boolean' ? r.more : got.length >= PAGE;
       this.data = { ...r, prompts: rows }; this.rowsAll = rows; this.at = Date.now(); this.asked = args.q ?? '';
       if (keep) { const i = this.visible().findIndex((x) => x.id === keep); if (i >= 0) this.sel = i; }
-    } catch (e) { this.error = e.unknownOp ? 'this daemon does not know prompts.list (it predates the prompt spool)' : e.message; }
+    } catch (e) {
+      // The rows already read stay on screen, and the head says the list is old (R reads it again).
+      this.error = e.unknownOp ? 'this daemon does not know prompts.list (it predates the prompt spool)' : this.rowsAll.length ? `could not refresh (${e.message}): showing the last list, R retries` : e.message;
+    }
     finally { this.loading = false; this.lastLoad = Date.now(); this.app.invalidate(); }
     if (this.again) { const a = this.again; this.again = false; return this.load({ more: a === 'more', live: a === 'live' }); }
   }
@@ -133,8 +141,9 @@ export class PromptsView extends TableView {
   meta() {
     const d = this.data ?? {};
     const down = (d.perHost ?? []).filter((x) => x.ok === false).map((x) => x.host);
+    const missing = down.length ? `${down.length} host${down.length === 1 ? '' : 's'} did not answer: ${down.join(', ')} (R retries)` : d.partial ? 'a host did not answer (R retries)' : '';
     const n = this.visible().length;
-    return `${n}${d.total != null ? ` of ${d.total}` : ''} prompts, ${WHO_DESC[this.who] ?? this.who}, newest first${this.hostFilter ? ` on ${this.hostFilter}` : ' on every host'}${this.asked ? ` matching "${this.asked}"` : ''}${down.length ? ` · not answering: ${down.join(', ')}` : ''}${this.more ? ' · j past the end reads more' : ''}${this.loading && this.data ? ' · reading…' : ''}`;
+    return `${n}${d.total != null ? ` of ${d.total}` : ''} prompts, ${WHO_DESC[this.who] ?? this.who}, newest first${this.hostFilter ? ` on ${this.hostFilter}` : ' on every host'}${this.asked ? ` matching "${this.asked}"` : ''}${missing ? ` · ${missing}` : ''}${this.more ? ' · j past the end reads more' : ''}${this.loading && this.data ? ' · reading…' : ''}`;
   }
 
   key(ev) {
@@ -196,7 +205,7 @@ export class PromptsView extends TableView {
     const host = hostOf(r, this.app);
     const s = stripFor(this.app.board?.strips, { host, sessionId: r.session }, this.app.frontHost);
     if (s) { this.app.openStrip(s); return; }
-    this.app.openSession({ kind: 'session', id: r.session, host, engine: r.engine, name: r.project || r.session.slice(0, 8) });
+    this.app.openSession({ kind: 'session', id: r.session, host, engine: r.engine, name: identityOf(r, { fallback: r.project || r.session.slice(0, 8) }).primary });
   }
 
   /** A new agent with this prompt: confirm or edit the text, pick the host and engine, then launch.start. */

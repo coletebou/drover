@@ -44,7 +44,7 @@ describe('drover tui against a current daemon', { skip: hasTmux ? false : 'tmux 
     assert.match(s, /1 waiting/);
     assert.match(s, /Do you want to proceed\?/);
     assert.match(s, /Enter approve \(1\)/);
-    assert.ok(c.daemon.callsOf('stream').some((x) => x.args.topics === 'board,alerts,turn,manager,mutation'), 'subscribed with the TUI topics');
+    assert.ok(c.daemon.callsOf('stream').some((x) => x.args.topics === 'board,alerts,turn,manager,mutation,focus'), 'subscribed with the TUI topics');
   });
 
   test('a message to the manager goes out async on thread main, and the streamed reply lands once', async () => {
@@ -168,7 +168,7 @@ describe('drover tui against a current daemon', { skip: hasTmux ? false : 'tmux 
     // Prompts: newest first, the detail with the verbatim text; hovering a row previews it in the bottom bar.
     c.tmux.keys('t', 'Escape'); c.tmux.keys('t', '3');
     s = await c.until((x) => x.includes('Prompts · Mine') && x.includes('Keep the old API:'), 'Prompts with the detail');
-    assert.match(s, /when host\s+engine\s+project\s+via\s+text/);
+    assert.match(s, /when host\s+engine\s+session\s+via\s+text/);
     assert.ok(c.daemon.callsOf('prompts.list').some((x) => x.args.who === 'mine'), 'Mine asks for what a person sent');
     const row = at(s, 'write the release notes (#2)');
     c.tmux.move('t', row.x, row.y);

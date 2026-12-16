@@ -43,7 +43,7 @@ test('the list: prompts.list with who=mine, newest first, its columns, the verba
   assert.ok(v.rowsAll.every((r) => r.mine === true), 'peer, agent and program turns are not Mine');
   assert.ok(v.rowsAll.every((r, i, l) => !i || Date.parse(l[i - 1].ts) >= Date.parse(r.ts)), 'newest first');
   const rows = v.render(170, 40).map(rowText);
-  assert.match(rows[2], /when\s+host\s+engine\s+project\s+via\s+text/);
+  assert.match(rows[2], /when\s+host\s+engine\s+session\s+via\s+text/);
   assert.match(rows[3], /1m fakehost\s+claude\s+demo\s+typed\s+Make the demo parser keep line numbers/);
   const detail = rows.join('\n');
   assert.match(detail, /Keep the old API:/, 'the text with its line breaks');

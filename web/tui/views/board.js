@@ -10,6 +10,7 @@ import { LANES, answerKeys, pressDrawn } from '../board.js';
 import { answerCardRows, keyHints } from '../chat.js';
 import { rule, hints, block, keepVisible, sideBySide, ago, tilde } from '../ui.js';
 import { fit, truncate, oneLine, padStart, wrap } from '../width.js';
+import { attentionOf, attentionText, freshnessOf, identityOf, hostStateText, ageText } from '../cohesion.js';
 
 const DOT = { wait: 'wait', work: 'work', idle: 'idle' };
 const EMPTY = { wait: 'Nothing waits on you.', work: 'No one is working.', idle: 'Nothing idle.' };
@@ -102,17 +103,19 @@ export class BoardView {
     const rows = []; const index = [];
     const list = this.strips();
     const nameW = Math.max(10, Math.min(28, Math.floor(width * 0.24)));
-    const hostW = Math.max(6, Math.min(16, Math.floor(width * 0.13)));
+    // folder · host: the one identity every surface shows under a session's title (cohesion.js identityOf).
+    const hostW = Math.max(6, Math.min(30, Math.floor(width * 0.22)));
     for (const [lane, title] of LANES) {
       const items = list.filter((s) => s.lane === lane);
       rows.push([[` ${title}`, lane === 'wait' ? 'waitBold' : 'bold'], [items.length ? ` ${items.length}` : '', 'dim']]); index.push(null);
       if (!items.length) { rows.push([['   ' + EMPTY[lane], 'dim']]); index.push(null); }
       for (const s of items) {
         const on = s.key === this.selKey; const armed = on && this.isArmed();
-        const host = s.host === 'local' ? this.app.frontHost ?? 'local' : s.host;
-        const dot = s.status === 'dead' ? 'err' : s.faded ? 'dim' : DOT[s.lane];
+        const who = identityOf(s, { frontHost: this.app.frontHost });
+        const old = s.faded || s.stale;   // faded: not recently active; stale: its host did not answer, this is the last good read
+        const dot = s.status === 'dead' ? 'err' : old ? 'dim' : DOT[s.lane];
         const head = oneLine(s.dialog?.question ?? s.ask?.text ?? s.headline ?? '');
-        const segs = [[armed ? '▌' : on ? '▹' : ' ', 'accent'], [s.lane === 'work' ? '◐ ' : '● ', dot], [fit(oneLine(s.name), nameW), s.faded ? 'dim' : on ? 'bold' : null], [' ', null], [fit(host, hostW), 'dim'], [' ', null], [fit(s.engine ?? '', 7), 'dim'], [padStart(ago(s.since), 4), 'dim'], ['  ', null], [head, s.lane === 'wait' ? 'wait' : 'dim']];
+        const segs = [[armed ? '▌' : on ? '▹' : ' ', 'accent'], [s.lane === 'work' ? '◐ ' : '● ', dot], [fit(who.primary, nameW), old ? 'dim' : on ? 'bold' : null], [' ', null], [fit(who.secondary, hostW), 'dim'], [' ', null], [fit(s.engine ?? '', 7), 'dim'], [padStart(ago(s.since), 4), 'dim'], ['  ', null], [head, s.lane === 'wait' ? 'wait' : 'dim']];
         // Selected here: the selection band. Carried from another view: hollow. Under the pointer: the hover tint.
         rows.push(armed ? { segs, bg: 'sel' } : s.key === this.hoverKey ? { segs, bg: 'hover' } : segs); index.push(s.key);
       }
@@ -121,15 +124,30 @@ export class BoardView {
     return { rows, index };
   }
 
+  /** " (3 min ago)" for a host's last good read, from the board's hosts; "" when it is not known. */
+  #hostAge(host) {
+    const h = (this.app.board.hosts ?? []).find((x) => x.name === host);
+    const t = Date.parse(h?.asOf ?? '');
+    return Number.isFinite(t) ? ` (${ageText(Date.now() - t)})` : '';
+  }
+
   #detailRows(s, width) {
     if (!s) {
       const t = this.app.board.totals ?? {};
       const out = [[[' Select an agent with j/k', 'dim']], [], [[` ${t.waiting ?? 0} waiting, ${t.working ?? 0} working, ${t.idle ?? 0} idle`, null]]];
-      for (const h of this.app.board.hosts ?? []) out.push([[`  ${h.up === false ? '○' : '●'} `, h.up === false ? 'err' : 'idle'], [fit(h.name === 'local' ? this.app.frontHost ?? 'local' : h.name, 18), null], [`${h.waiting ?? 0} waiting  ${h.working ?? 0} working  ${h.idle ?? 0} idle`, 'dim'], [h.error ? `  ${truncate(oneLine(h.error), 40)}` : h.stale ? '  last inventory' : '', 'err']]);
+      const now = Date.now();
+      for (const h of this.app.board.hosts ?? []) {
+        const asOf = Date.parse(h.asOf ?? '');
+        const state = h.stale ? hostStateText({ name: h.name, stale: true, ageMs: Number.isFinite(asOf) ? now - asOf : NaN }).replace(/^[^:]*: /, '') : '';
+        out.push([[`  ${h.up === false ? '○' : '●'} `, h.up === false ? 'err' : 'idle'], [fit(h.name === 'local' ? this.app.frontHost ?? 'local' : h.name, 18), null], [`${h.waiting ?? 0} waiting  ${h.working ?? 0} working  ${h.idle ?? 0} idle`, 'dim'], [h.error ? `  ${truncate(oneLine(h.error), 40)}` : '', 'err'], [state ? `  ${state}` : '', 'wait']]);
+      }
       return out;
     }
+    const who = identityOf(s, { frontHost: this.app.frontHost, withWindow: true });
     const host = s.host === 'local' ? this.app.frontHost ?? 'local' : s.host;
-    const out = [[[` ${oneLine(s.name)}`, 'bold'], [`  ${s.engine ?? ''} on ${host}`, 'dim']]];
+    const out = [[[` ${who.primary}`, 'bold'], [`  ${s.engine ?? ''} on ${host}`, 'dim']]];
+    if (who.folder || who.window) out.push([[` ${[who.folder, who.window].filter(Boolean).join(' · ')}`, 'dim']]);
+    if (s.stale) out.push([[` this host did not answer: this is its last known state${this.#hostAge(s.host)}`, 'wait']]);
     out.push([[` ${s.lane === 'wait' ? (s.ask?.label ?? 'waiting on you') : s.lane === 'work' ? 'working' : s.status === 'dead' ? 'dead' : 'idle'}`, s.lane === 'wait' ? 'waitBold' : s.lane === 'work' ? 'work' : 'idle'], [s.since ? `  since ${ago(s.since)} ago` : '', 'dim']]);
     out.push([]);
     if (!this.isArmed()) out.push([[' selected in another view: Enter or a click picks it here, then its keys answer', 'dim']], []);
@@ -146,8 +164,13 @@ export class BoardView {
   render(width, height) {
     const b = this.app.board;
     const t = b.totals ?? {};
-    const meta = b.loading && !b.strips.length ? 'reading the fleet…' : `${t.waiting ?? 0} waiting · ${t.working ?? 0} working · ${t.idle ?? 0} idle on ${b.hosts?.length ?? t.hosts ?? 0} hosts${b.source === 'fleet.summary' ? ' (fleet.summary: this daemon has no native.board)' : ''}${b.error ? ` · ${b.error}` : ''}`;
-    const head = [[' Lanes  ', 'bold'], [meta, b.error ? 'err' : 'dim'], ...(this.filtering || this.filter ? [['   filter: ', 'dim'], [this.filter, 'accent'], [this.filtering ? '▍' : '', 'accent']] : [])];
+    const att = attentionOf(b);
+    const fr = freshnessOf(b, { stream: this.app.live });
+    // The number is the daemon's (attention); what is old is said so, with the last good rows kept below it.
+    const meta = b.loading && !b.strips.length && !b.error ? 'reading the fleet…' : `${attentionText(att)} · ${t.working ?? 0} working · ${t.idle ?? 0} idle on ${b.hosts?.length ?? t.hosts ?? 0} hosts${b.source === 'fleet.summary' ? ' (fleet.summary: this daemon has no native.board)' : ''}`;
+    const old = fr.state === 'stale' ? `  ·  ${fr.text}${b.error ? `: ${oneLine(b.error)}` : ''}` : fr.state === 'reconnecting' ? '  ·  reconnecting…' : '';
+    const lost = fr.staleHosts.map((x) => hostStateText(x)).join('  ·  ');
+    const head = [[' Lanes  ', 'bold'], [meta, 'dim'], [old, 'wait'], ...(lost ? [[`  ·  ${truncate(lost, Math.max(10, width - 70))}`, 'wait']] : []), ...(this.filtering || this.filter ? [['   filter: ', 'dim'], [this.filter, 'accent'], [this.filtering ? '▍' : '', 'accent']] : [])];
     const { rows, index } = this.#listRows(width >= 110 ? Math.floor(width * 0.56) : width);
     const s = this.selected();
     this.drawn = s && this.isArmed() ? { key: s.key, strip: s } : null;

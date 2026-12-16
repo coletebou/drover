@@ -8,6 +8,7 @@ import { clock } from '../chat.js';
 import { spawn } from 'node:child_process';
 import { Prompt } from './overlays.js';
 import { stripFor, stripKey } from '../board.js';
+import { identityOf } from '../cohesion.js';
 
 /** Open a URL in this machine's browser (the TUI's machine, wherever the daemon is). */
 export function openUrl(url, app) {
@@ -55,6 +56,7 @@ const updatedOf = (s) => s.statusUpdatedAt ?? s.updatedAt ?? s.mtime ?? s.starte
 
 // The strip a Sessions or Tmux row is, so the agent selected there is the one selected in Lanes, Wall and Space.
 const agentOfSession = (s, v) => stripKey(stripFor(v.app.board?.strips, { host: v.host, sessionId: s.sessionId ?? s.threadId ?? s.id, tmux: s.tmux }, v.app.frontHost));
+const sessionStrip = (s, v) => stripFor(v.app.board?.strips, { host: v.host, sessionId: s.sessionId ?? s.threadId ?? s.id, tmux: s.tmux }, v.app.frontHost);
 const agentOfWindow = (w, v) => stripKey(stripFor(v.app.board?.strips, { host: v.host, sessionId: w.agent?.sessionId, tmux: w.target }, v.app.frontHost));
 // A search hit's kind that is also the engine its session is opened as (an openclaw hit opens the manager's view).
 const SEARCH_ENGINES = new Set(['claude', 'codex', 'openclaw', 'antigravity', 'hermes', 'cursor']);
@@ -70,7 +72,8 @@ export const TABLES = [
     meta: (d, v) => `${v.visible().length} ${v.state.all ? 'sessions, live and recent' : 'live sessions'}${d?.codexError ? ` · codex: ${d.codexError}` : ''}`,
     columns: [
       { title: 'engine', w: 8, get: (s) => [s.kind === 'headless' ? 'headless' : s.engine, 'dim'] },
-      { title: 'name', flex: 2, get: (s) => nameOf(s) },
+      // The title the board shows for this session now (its strip's identity), else the row's own name.
+      { title: 'name', flex: 2, get: (s, v) => identityOf(sessionStrip(s, v) ?? s, { frontHost: v.app.frontHost, fallback: nameOf(s) }).primary },
       // (stale): a busy the daemon could not confirm on screen; (fixed): a stale busy it corrected to idle.
       { title: 'state', w: 13, get: (s) => [s.live ? `${s.status}${s.statusStale ? ' (stale)' : s.statusReconciled ? ' (fixed)' : ''}` : 'on disk', s.live ? (s.statusStale ? 'dim' : stateStyle(s.status)) : 'dim'] },
       { title: 'directory', flex: 1, get: (s) => [tilde(s.cwd), 'dim'] },

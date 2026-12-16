@@ -42,6 +42,13 @@ showing it). It returns at once and the popup stays up; the user closes it with 
 - Each open records the window it came from on the session (`@drover-from`). `/look` in the manager captures the
   last 60 lines of that window and sends them with the next message, naming the window.
 - Pressed inside a manager session, the popup command detaches instead: one key opens and hides it.
+- The popup attaches only to a session that is running the manager. The TUI marks its session with its pid
+  (`@drover-tui-pid`); if that pid is not alive under the session's pane, or the pane is dead or runs a shell, the
+  popup repairs the session first: `respawn-pane -k` puts the manager command into the same pane and the session's
+  options are set again (`@drover-thread`, `status off`, `key-table`, `@drover-from`). This is what happens after
+  tmux-resurrect restores a manager session: it brings back the session and its old screen
+  (`cat <saved screen>; exec zsh`) but not the TUI. `drover manager popup --dry-run` shows the plan, with `repair`
+  naming why. Nothing else is touched: no other session, no other window.
 
 ## In the manager view
 
@@ -80,6 +87,20 @@ replaces a tmux default binding but refuses one somebody chose, unless `--force`
 It never edits `~/.tmux.conf` (it may be a link into a dotfiles repo). To keep the binding across tmux restarts,
 the user adds `source-file -q ~/.config/drover/manager.tmux.conf` to their tmux.conf. Do not edit it unless they ask.
 
+## Keeping manager sessions out of tmux-resurrect
+
+Restored manager sessions are repaired on their next open (above), so this is optional tidiness. tmux-resurrect has no
+per-session exclude, but its `post-save-layout` hook gets the layout file it just wrote, so the sessions can be dropped
+from it. A script the user keeps with their tmux config (`$1` is the file):
+
+    #!/bin/sh
+    f=$1; [ -f "$f" ] || exit 0
+    awk -F'\t' '($1=="pane" || $1=="window") && $2 ~ /^drover-manager(-|$)/ {next} {print}' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+
+and in tmux.conf `set -g @resurrect-hook-post-save-layout 'sh /path/to/that-script'`. (`@resurrect-hook-post-save-all`
+is a different hook that runs after the layout and pane contents are saved; the layout hook is the one that can still
+change what is restored.) Never do this for the user without being asked: it is their tmux config.
+
 ## Troubleshooting
 
 - "not inside tmux": run it from a tmux pane, or pass `--client` (a name from `tmux list-clients`).
@@ -88,6 +109,9 @@ the user adds `source-file -q ~/.config/drover/manager.tmux.conf` to their tmux.
   have their own key table, so this no longer happens; for one started earlier, `tmux switch-client -c <client> -t
   =drover-manager` puts it back (`tmux list-clients` names the popup's client: the one on another session with a
   small size), and `tmux set-option -t =drover-manager: key-table drover-manager` (or reopening it) stops it.
+- The popup showed a shell, an old screen, or typing `i` went to zsh: a manager session restored by tmux-resurrect (or
+  whose manager exited). Current drover repairs it on the next open; on an older one `tmux kill-session -t
+  =drover-manager` and open it again.
 - The popup opens and closes at once: the TUI exited. `drover tui` in a terminal shows why (the daemon is down:
   `drover status`; the token: `~/.local/state/drover/token`).
 - The tab bar names the daemon when it is not the local `127.0.0.1:7337`: check `--url` and `DROVER_STATE`.

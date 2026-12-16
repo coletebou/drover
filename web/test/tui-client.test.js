@@ -72,3 +72,43 @@ test('ops: result, an "unknown op" a client can detect, 401, and a token sent on
     assert.ok(seen.every((r) => !r.url.includes('tok')), 'the token never rides in a URL');
   } finally { c.close(); srv.close(); }
 });
+
+test('a rotated token: a 401 re-reads the token file and retries once (ops and the stream), never printing it', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'drover-tui-rot-'));
+  let accepted = 'old-token'; const seen = [];
+  const srv = createServer((req, res) => {
+    seen.push(req.url);
+    if (req.headers.authorization !== `Bearer ${accepted}`) { res.writeHead(401, { 'content-type': 'application/json' }); res.end('{"error":"unauthorized"}'); return; }
+    if (req.url.startsWith('/api/stream')) { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.write('event: hello\ndata: {"host":"h"}\n\n'); return; }
+    res.end(JSON.stringify({ ok: true, result: { who: 'ok' } }));
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  try {
+    writeFileSync(path.join(dir, 'daemon.json'), JSON.stringify({ url: `http://127.0.0.1:${srv.address().port}` }));
+    writeFileSync(path.join(dir, 'token'), 'old-token\n');
+    const c = new Client(daemonTarget({ stateDir: dir }));
+    assert.deepEqual(await c.call('x.y'), { who: 'ok' });
+    // The daemon's token changes and the file is rewritten: the next call fails once, re-reads, and goes through.
+    accepted = 'new-token-9'; writeFileSync(path.join(dir, 'token'), 'new-token-9\n');
+    assert.deepEqual(await c.call('x.y'), { who: 'ok' });
+    assert.equal(seen.length, 3, 'ok, 401, retry ok: one extra request');
+    // A token that is still wrong is a 401 the caller sees (one retry only, and nothing about the value in it).
+    accepted = 'newer'; const e = await c.call('x.y').catch((x) => x);
+    assert.equal(e.status, 401); assert.ok(!/new-token|old-token|newer/.test(e.message));
+    assert.equal(seen.length, 4, 'the file holds the token already in use: no retry, no loop');
+    // The stream: rejected, the file now holds the right token, so it reconnects and opens.
+    writeFileSync(path.join(dir, 'token'), 'newer\n');
+    const states = [];
+    const s = c.stream({ topics: ['board'], onEvent: () => {}, onState: (st) => states.push(st) });
+    await new Promise((r) => setTimeout(r, 1500));
+    s.close(); c.close();
+    assert.deepEqual([states[0], states.at(-1)], ['reconnecting', 'open'], `the stream recovered by itself: ${states}`);
+    // And one whose file never changes says so instead of retrying forever.
+    accepted = 'rotated-again';
+    const c2 = new Client(daemonTarget({ stateDir: dir })); const st2 = [];
+    const s2 = c2.stream({ onEvent: () => {}, onState: (st) => st2.push(st) });
+    await new Promise((r) => setTimeout(r, 600));
+    s2.close(); c2.close();
+    assert.deepEqual(st2, ['unauthorized']);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});

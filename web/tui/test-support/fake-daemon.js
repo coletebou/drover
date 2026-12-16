@@ -32,7 +32,18 @@ export function promptRecords(n = 230) {
 // A pane line with colours, as tmux capture-pane -e gives it (SGR only).
 export const COLOR_PANE = '\x1b[1;32m✓\x1b[0m 3 passing\n\x1b[31m✗ 1 failing\x1b[0m: parser keeps line numbers\n\x1b[38;5;208m$\x1b[0m npm test\n';
 
+// What a test changes about the world the board reports (cohesion fields of the server contract): attention, the hosts
+// block (stale hosts with asOf), the manager block (reachable, lastSeenAt). Absent: the board as before.
+const world = {};
 function board() {
+  const b = boardBase();
+  if (world.attention) b.attention = world.attention;
+  if (world.hosts) b.hosts = world.hosts;
+  if (world.strips) { b.strips = world.strips; b.totals = { waiting: world.strips.filter((x) => x.lane === 'wait').length, working: world.strips.filter((x) => x.lane === 'work').length, idle: world.strips.filter((x) => x.lane === 'idle').length, hosts: 2 }; }
+  if (world.manager) b.manager = { ...b.manager, ...world.manager };
+  return b;
+}
+function boardBase() {
   return {
     generatedAt: now(),
     hosts: [{ name: 'local', up: true, waiting: 1, working: 1, idle: 1 }, { name: 'box-a', up: false, waiting: 0, working: 0, idle: 0, error: 'ssh: connect timed out' }],
@@ -74,7 +85,8 @@ export async function startFakeDaemon({ token = 'test-token', mode = 'new', port
   const manager = { main: [] };
   let seq = 0;
   const emit = (type, data) => { for (const c of streams) if (!c.topics || c.topics.has(type)) c.res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`); };
-  const unknown = new Set(old ? ['native.board', 'sessions.answer', 'openclaw.threads', 'prompts.list', 'tmux.captureMany', 'openclaw.settings', 'openclaw.settings.set', 'openclaw.settings.reset'] : []);
+  for (const k of Object.keys(world)) delete world[k];
+  const unknown = new Set(old ? ['focus.set', 'focus.get', 'native.board', 'sessions.answer', 'openclaw.threads', 'prompts.list', 'tmux.captureMany', 'openclaw.settings', 'openclaw.settings.set', 'openclaw.settings.reset'] : []);
   const prompts = promptRecords();
   const marks = new Map();   // id -> true | false, from prompts.mark; absent = automatic (MINE_VIA)
   const mineOf = (p) => (marks.has(p.id) ? marks.get(p.id) : MINE_VIA.has(p.via));
@@ -168,7 +180,16 @@ export async function startFakeDaemon({ token = 'test-token', mode = 'new', port
     'events.tail': () => [{ id: 'e1', ts: ago(60), host: 'fakehost', actor: 'owner', type: 'note', about: 'demo', text: 'a synthetic note' }],
     'openclaw.status': () => ({ configured: true, host: 'fakehost', actor: 'manager-test', unit: { active: 'active', uptimeSec: 7200 }, gateway: { up: true, url: 'http://127.0.0.1:1' }, health: { ok: true }, model: { primary: 'fake/manager' }, automations: {}, cost: { todayUsd: 0.12 }, wal24h: { notes: 3, pins: 1, chats: 2 } }),
     'openclaw.threads': () => Object.entries(manager).map(([thread, turns]) => ({ thread, turns: turns.length, lastTs: turns.at(-1)?.ts ?? null, lastText: turns.at(-1)?.text ?? '' })),
-    'openclaw.sweep': () => ({ ok: true }),
+    // The sweep contract: an id back at once, then `manager` events (requested, accepted). A daemon without ids answers { ok: true }.
+    'openclaw.sweep': () => {
+      if (old || world.sweepWithoutId) return { ok: true };
+      const sweepId = `sw-${++seq}`; const at = now();
+      setTimeout(() => emit('manager', { type: 'sweep', phase: 'requested', sweepId, host: 'fakehost', at }), 20);
+      setTimeout(() => emit('manager', { type: 'sweep', phase: 'accepted', sweepId, host: 'fakehost', at: now() }), 200);
+      return { ok: true, queued: 'sweep now', sweepId, requestedAt: at, host: 'fakehost' };
+    },
+    'focus.set': ({ id, host, source, name }) => { world.focus = { id, host, name: name ?? null, source, at: now() }; emit('focus', world.focus); return { ok: true, focus: world.focus }; },
+    'focus.get': () => ({ focus: world.focus ?? null }),
     'openclaw.settings': ({ thread = 'main' }) => settingsView(thread),
     'openclaw.settings.set': (a) => settingsSet(a),
     'openclaw.settings.reset': ({ thread = 'main', scope = 'session' }) => { if (scope === 'default') Object.assign(defaults, { model: 'fake/manager', effort: 'max' }); else delete overrides[thread]; return settingsView(thread, { ok: true }); },
@@ -211,7 +232,7 @@ export async function startFakeDaemon({ token = 'test-token', mode = 'new', port
   await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
   const url = `http://127.0.0.1:${server.address().port}/`;
   return {
-    url, token, calls, emit, prompts,
+    url, token, calls, emit, prompts, world,
     callsOf: (op) => calls.filter((c) => c.op === op),
     /** Write daemon.json and the token into a state dir, as `drover serve` would. */
     writeState(dir) { mkdirSync(dir, { recursive: true, mode: 0o700 }); writeFileSync(path.join(dir, 'daemon.json'), JSON.stringify({ pid: process.pid, url })); writeFileSync(path.join(dir, 'token'), `${token}\n`, { mode: 0o600 }); },

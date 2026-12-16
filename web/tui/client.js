@@ -31,18 +31,35 @@ export function daemonTarget({ url, stateDir }) {
   if (!existsSync(tokenFile)) throw new Error(`no token at ${tokenFile} (the daemon writes it on its first start)`);
   const token = readFileSync(tokenFile, 'utf8').trim();
   if (!token) throw new Error(`${tokenFile} is empty`);
-  return { url: u, token };
+  return { url: u, token, tokenFile };
 }
 
 export class Client {
-  constructor({ url, token }) {
-    this.base = url; this.token = token;
+  /** tokenFile: where to read the token again when the daemon rejects it (it was rotated, or the daemon was reset). */
+  constructor({ url, token, tokenFile = null }) {
+    this.base = url; this.token = token; this.tokenFile = tokenFile;
     this.mod = url.protocol === 'https:' ? https : http;
     this.agent = new this.mod.Agent({ keepAlive: true, maxSockets: 12 });
   }
 
-  /** One HTTP request; resolves { status, body } (body as text). */
-  request(rel, { method = 'GET', body, timeoutMs = 30_000 } = {}) {
+  /**
+   * Read the token file again: true when it holds another token than the one in use (now the one in use). A rotated
+   * token is picked up without restarting the TUI; the value is never printed or put in a message.
+   */
+  refreshToken() {
+    if (!this.tokenFile) return false;
+    try { const t = readFileSync(this.tokenFile, 'utf8').trim(); if (t && t !== this.token) { this.token = t; return true; } } catch { /* unreadable: keep the one in use */ }
+    return false;
+  }
+
+  /** One HTTP request; resolves { status, body } (body as text). A 401 re-reads the token file and retries once with a new token. */
+  async request(rel, opts = {}) {
+    const r = await this.#request(rel, opts);
+    if (r.status === 401 && this.refreshToken()) return this.#request(rel, opts);
+    return r;
+  }
+
+  #request(rel, { method = 'GET', body, timeoutMs = 30_000 } = {}) {
     return new Promise((resolve, reject) => {
       const headers = { authorization: `Bearer ${this.token}`, accept: 'application/json', 'user-agent': 'drover-tui/1' };
       if (body !== undefined) { headers['content-type'] = 'application/json'; headers['content-length'] = Buffer.byteLength(body); }
@@ -92,11 +109,11 @@ export class Client {
    * A stream silent for 75 s (the daemon pings every 20) is presumed dead and reopened.
    */
   stream({ topics = [], onEvent, onState = () => {} }) {
-    let closed = false, req = null, retryTimer = null, idle = null, delay = 1000;
+    let closed = false, req = null, retryTimer = null, idle = null, headerTimer = null, delay = 1000, reauthed = false;
     const rel = `api/stream${topics.length ? `?topics=${topics.map(encodeURIComponent).join(',')}` : ''}`;
     const retry = (why) => {
       if (closed || retryTimer) return;
-      clearTimeout(idle); req?.destroy(); req = null;
+      clearTimeout(idle); clearTimeout(headerTimer); req?.destroy(); req = null;
       onState('reconnecting', why);
       retryTimer = setTimeout(() => { retryTimer = null; connect(); }, delay);
       delay = Math.min(delay * 2, 15_000);
@@ -106,9 +123,15 @@ export class Client {
       const parser = createSseParser((type, data) => onEvent(type, data));
       const headers = { authorization: `Bearer ${this.token}`, accept: 'text/event-stream', 'user-agent': 'drover-tui/1' };
       req = this.mod.request(new URL(rel, this.base), { headers, agent: false }, (res) => {
-        if (res.statusCode === 401) { closed = true; res.resume(); onState('unauthorized', 'the daemon rejected the token'); return; }
+        clearTimeout(headerTimer);
+        if (res.statusCode === 401) {
+          res.resume();
+          // A rotated token: read it again and reconnect once; a second refusal with the same answer is final.
+          if (!reauthed && this.refreshToken()) { reauthed = true; retry('the token was rotated'); delay = 1000; return; }
+          closed = true; onState('unauthorized', 'the daemon rejected the token'); return;
+        }
         if (res.statusCode !== 200) { res.resume(); retry(`HTTP ${res.statusCode}`); return; }
-        delay = 1000; onState('open');
+        delay = 1000; reauthed = false; onState('open');
         const alive = () => { clearTimeout(idle); idle = setTimeout(() => retry('the stream went quiet'), 75_000); idle.unref?.(); };
         alive();
         res.setEncoding('utf8');
@@ -117,10 +140,12 @@ export class Client {
         res.on('error', (e) => retry(e.message));
       });
       req.on('error', (e) => retry(e.code === 'ECONNREFUSED' ? 'the daemon is not answering' : e.message));
+      // A daemon that accepts the connection and never answers (stopped, wedged): do not wait for the 75 s idle timer.
+      headerTimer = setTimeout(() => retry('the daemon did not answer the stream request'), 15_000); headerTimer.unref?.();
       req.end();
     };
     connect();
-    return { close() { closed = true; clearTimeout(retryTimer); clearTimeout(idle); req?.destroy(); } };
+    return { close() { closed = true; clearTimeout(retryTimer); clearTimeout(idle); clearTimeout(headerTimer); req?.destroy(); } };
   }
 
   close() { this.agent.destroy(); }
