@@ -2025,6 +2025,12 @@ async function wal(op, args, { ok, ms, error, result }) {
 
 /** A write: recorded in the truth file wherever it runs. */
 export const isWrite = (op) => isMutating(op) || Boolean(INVALIDATES[op]);
+/**
+ * A manager turn was announced (its own, or relayed from the host that runs it): the cached thread list is now wrong.
+ * A send with wait: false returns, and drops that cache, before the reply exists, so the list read while the reply
+ * was streaming said busy and was served again after it finished: clients showed "answering" on a finished thread.
+ */
+export function noteProgress(event, data) { if (event === 'turn' && data?.id === 'manager') cache.invalidate('openclaw.threads'); }
 
 /**
  * Run an op the way every front must: a write (a mutating op, or one that drops cache entries) is recorded in the

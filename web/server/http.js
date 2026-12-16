@@ -8,7 +8,7 @@ import path, { dirname } from 'node:path';
 import { envvar } from '../core/envvars.js';
 import { stateDir } from '../core/paths.js';
 import { fileURLToPath } from 'node:url';
-import { dispatch, dispatchCached, OPS, cache, notifier, askContextFor } from '../core/api.js';
+import { dispatch, dispatchCached, OPS, cache, notifier, askContextFor, noteProgress } from '../core/api.js';
 import { router as askRouter } from '../core/ask/router.js';
 import { isHub as isAskHub, HUB_ONLY_OPS, hubOnlyRefusal, pageOwner } from '../core/ask/ops.js';
 import * as delegates from '../core/delegates.js';
@@ -289,9 +289,9 @@ export async function startServer({ port = 7337, bind = '127.0.0.1' } = {}) {
   markPromptsDaemon();
   // Manager replies outlive their request here (sessions.message wait: false), and stream to SSE as they arrive.
   openclaw.markDaemon();
-  openclaw.onProgress(({ event, data }) => broadcast(event, data));
+  openclaw.onProgress(({ event, data }) => { noteProgress(event, data); broadcast(event, data); });
   // A manager on another host: its notices arrive over that host's rpc link (core/remote.js RELAYED) and go to the same clients.
-  onRemoteEvent(({ event, data }) => broadcast(event, data));
+  onRemoteEvent(({ event, data }) => { noteProgress(event, data); broadcast(event, data); });
   // The session the owner opened on one surface, told to the others (core/focus.js).
   onFocus((f) => broadcast('focus', f));
   // It outlives its answers, so it serves a stale read at once and refreshes it behind (the CLI reads it again first).

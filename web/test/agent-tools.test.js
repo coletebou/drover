@@ -147,3 +147,19 @@ describe('sessions.waitReply', () => {
     assert.equal(calls[0].op, 'sessions.waitReply'); assert.equal(calls[0].args.timeoutSec, mcp.MCP_WAIT_MAX_SEC); assert.ok(calls[0].args.seenBy);
   });
 });
+
+describe('the cached manager thread list follows the manager\'s turns', () => {
+  test('a manager turn drops it, so a finished reply is not read as still answering; other events and sessions leave it', async () => {
+    const { cache, noteProgress } = await import('../core/api.js');
+    let reads = 0;
+    const read = () => cache.get(cache.keyFor('openclaw.threads', {}), async () => [{ thread: 'main', busy: ++reads === 1 }], { ttl: 60_000, persist: false });
+    assert.equal((await read()).value[0].busy, true);
+    assert.equal((await read()).value[0].busy, true, 'served from the cache while nothing changed');
+    noteProgress('manager', { id: 'manager', phase: 'delta' });
+    noteProgress('turn', { id: 'some-other-session' });
+    assert.equal(reads, 1);
+    noteProgress('turn', { id: 'manager', thread: 'main' });
+    assert.equal((await read()).value[0].busy, false, 'read again after the reply turn');
+    assert.equal(reads, 2);
+  });
+});
