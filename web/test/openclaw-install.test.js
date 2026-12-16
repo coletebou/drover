@@ -42,9 +42,9 @@ describe('pure parts', () => {
 
   test('the committed lockfile pins openclaw with its engines; the tree directory is version + lock hash', () => {
     const l = install.lockInfo();
-    assert.equal(l.version, '2026.11.6');
+    assert.equal(l.version, '2026.11.33');
     assert.equal(l.engines, '>=24.16.0 <25 || >=26.1.0');
-    assert.match(l.dirName, /^2026\.11\.6-[0-9a-f]{12}$/, 'version and lock hash; no patch set (npm\/patches.json is empty)');
+    assert.match(l.dirName, /^2026\.11\.33-[0-9a-f]{12}$/, 'version and lock hash; no patch set (npm\/patches.json is empty)');
     assert.deepEqual(l.patches, [], 'the heartbeat-thinking patch is gone: the sweep\'s thinking level is a native automation field now');
   });
 
@@ -558,7 +558,7 @@ describe('setup in a sandbox', () => {
     assert.ok(host.calls.some((c) => c.includes('automations add --name sweep --declaration-key drover:manager:sweep --cron */5 * * * * --tz UTC --session isolated') && c.endsWith('--no-deliver --json')));
     assert.ok(host.calls.some((c) => c.includes('automations add --name fleet-digest --declaration-key drover:manager:fleet-digest --cron 0 7 * * * --tz UTC --session isolated') && c.endsWith('--no-deliver --json')));
     const m = install.readManifest(L);
-    assert.deepEqual([m.role, m.profile, m.overlay, m.actor, m.openclaw.version, m.node.version, m.node.path], ['manager', 'default', null, 'manager', '2026.11.6', 'v24.21.0', nodePath]);
+    assert.deepEqual([m.role, m.profile, m.overlay, m.actor, m.openclaw.version, m.node.version, m.node.path], ['manager', 'default', null, 'manager', '2026.11.33', 'v24.21.0', nodePath]);
     assert.deepEqual(m.scope, { hosts: 'all', exclude: ['laptop'], digest: true });
     assert.equal(m.openclaw.mjs, path.join(home, '.local', 'share', 'drover', 'openclaw', install.lockInfo().dirName, 'node_modules', 'openclaw', 'openclaw.mjs'));
     assert.deepEqual(install.runtimeFor(L), { node: nodePath, mjs: m.openclaw.mjs, from: 'manifest' });
