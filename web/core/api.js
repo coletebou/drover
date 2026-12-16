@@ -1739,7 +1739,8 @@ export function dispatch(op, args = {}) {
 }
 
 // ---- the fleet manager lives on one host, and its ops find it
-const MANAGER_SESSION_OPS = new Set(['sessions.message', 'sessions.transcript', 'sessions.get', 'sessions.lastReply', 'sessions.answer', 'sessions.seen']);
+// Not sessions.seen: it marks a Grok bot's thread read and takes no other id, so it must reach its own check and say so.
+const MANAGER_SESSION_OPS = new Set(['sessions.message', 'sessions.transcript', 'sessions.get', 'sessions.lastReply', 'sessions.answer']);
 /** An op for the fleet manager: any openclaw.* op, or a session op on its id ("manager", "openclaw"). */
 export function isManagerOp(op, args) {
   if (typeof op !== 'string') return false;

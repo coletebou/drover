@@ -94,7 +94,8 @@ test('summary events go to the clients that ask for them', async () => {
   try {
     const [s] = await c.waitFor('summary');
     // owner: the actor the owner's clients write as (core/owner.js), so an app shows their turns as "you".
-    assert.deepEqual(Object.keys(s.data).sort(), ['generatedAt', 'hosts', 'manager', 'owner', 'totals', 'waiting', 'working']);
+    // attention: the one needs-you number every surface shows (waiting plus stalled), added 2026-12-16.
+    assert.deepEqual(Object.keys(s.data).sort(), ['attention', 'generatedAt', 'hosts', 'manager', 'owner', 'totals', 'waiting', 'working']);
     assert.ok(!c.got.some((g) => g.event === 'board'));
   } finally { c.close(); }
 });

@@ -120,7 +120,10 @@ export class Store {
     // chunks_hash that visits every chunk's table row for its role and ts: random reads across the whole file, 9.6 s
     // cold and 0.8 s warm on an 800 MB index, once or twice every pass. This index holds exactly what the question
     // needs (hash, ts, only embeddable rows), so it is one sequential index read and no table rows.
-    const want = `CREATE INDEX ${EMBED_INDEX} ON chunks(hash, ts) WHERE ${EMBEDDABLE_ROW}`;
+    // role is a column too, although the index only holds embeddable rows: the questions repeat the role test, and an
+    // SQLite that does not drop a test the partial index already implies (the one in Node 24) went back to the table
+    // row for role on every entry. With role in the index the plan is the same on every version.
+    const want = `CREATE INDEX ${EMBED_INDEX} ON chunks(hash, ts, role) WHERE ${EMBEDDABLE_ROW}`;
     const have = this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?").get(EMBED_INDEX)?.sql;
     if (have !== want) { if (have) this.db.exec(`DROP INDEX ${EMBED_INDEX};`); this.db.exec(`${want};`); }
     if (!this.getMeta('schema')) this.setMeta('schema', String(SCHEMA));
