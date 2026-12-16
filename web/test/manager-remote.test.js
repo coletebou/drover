@@ -17,6 +17,12 @@ const BIN = fileURLToPath(new URL('../bin/drover', import.meta.url));
 const tmp = await mkdtemp(path.join(tmpdir(), 'drover-mgr-remote-'));
 // The front: no manager of its own, and one known peer.
 process.env.HOME = path.join(tmp, 'front');
+// No real Codex here: on a machine that has one, the front would start `codex app-server` under this throwaway home
+// and its files would still be landing while the home is removed. A stand-in that exits at once is what CI has anyway.
+const bin = path.join(tmp, 'bin');
+await mkdir(bin, { recursive: true });
+await writeFile(path.join(bin, 'codex'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+process.env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
 process.env.DROVER_STATE = path.join(tmp, 'front', 'state');
 process.env.DROVER_DOTFILES = path.join(tmp, 'front', 'dotfiles');
 process.env.DROVER_EVENTS = path.join(tmp, 'front', 'dotfiles', 'claude', 'drover-events.jsonl');
@@ -129,6 +135,9 @@ test('across a real rpc hop: wait:false answers when the message is recorded, an
   assert.equal(mgr.at(-1).text, 'manager here: status please');
   const doneAt = Date.now() - t0;
   assert.ok(doneAt - pendingAt >= 250, `the call answered before the reply ended (pending at ${pendingAt} ms, done at ${doneAt} ms)`);
+  // The reply turn is its own notice, sent right after "done": wait for it (on a slow runner "done" was read first
+  // and the turn was still in the pipe).
+  await until(() => heard.some((e) => e.event === 'turn' && e.data.turn.role === 'assistant'), 'the reply turn');
   const turns = heard.filter((e) => e.event === 'turn').map((e) => e.data.turn.role);
   assert.deepEqual(turns, ['user', 'assistant']);
   // The transcript on that host has both turns, read through the same routing.
