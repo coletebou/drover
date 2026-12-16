@@ -186,7 +186,8 @@ describe('pure parts', () => {
     assert.equal(install.renderConfig({ template, role: install.roleView(role, install.resolveScope({ scope: 'local', actor: 'manager', host: 'h' }), 'h'), vars: { ...vars, CLIPROXY_API_KEY: 'EXAMPLE_loopback_literal' } }).models.providers.cliproxy.apiKey, 'EXAMPLE_loopback_literal');
     const { CLIPROXY_API_KEY: _key, ...noKey } = vars;
     assert.throws(() => install.renderConfig({ template, role: install.roleView(role, install.resolveScope({ scope: 'local', actor: 'manager', host: 'h' }), 'h'), vars: noKey }), /token \{\{CLIPROXY_API_KEY\}\} has no value/, 'a profile without it fails setup, not the gateway');
-    for (const c of [fleet, mac]) { assert.deepEqual(c.meta, live.meta); assert.deepEqual(c.wizard, live.wizard); assert.deepEqual(c.agents.entries, { main: {} }); }
+    // meta is OpenClaw's, kept as the live file has it, plus the one marker setup records (the Skill Workshop test below).
+    for (const c of [fleet, mac]) { assert.deepEqual(c.meta, { ...live.meta, migrations: { skillWorkshopPlugin: true } }); assert.deepEqual(c.wizard, live.wizard); assert.deepEqual(c.agents.entries, { main: {} }); }
     assert.equal(fleet.agents.defaults.thinkingDefault, 'max', 'agents.defaults is not OpenClaw-owned: everything else comes from the template, not the live file');
     assert.throws(() => install.fillTokens({ a: '{{NOPE}}' }, {}), /token \{\{NOPE\}\} has no value/);
     assert.equal(install.fillTokens('keep ${AWS_BEARER_TOKEN_BEDROCK} and {{X}} inside text', { X: 'y' }), 'keep ${AWS_BEARER_TOKEN_BEDROCK} and {{X}} inside text', 'whole strings only');
@@ -617,7 +618,7 @@ describe('setup in a sandbox', () => {
     assert.equal(by(r3, 'config').detail, '1 path: agents.defaults.thinkingDefault');
     const after = JSON.parse(await readFile(L.config, 'utf8'));
     assert.equal(after.agents.defaults.thinkingDefault, 'max');
-    assert.deepEqual([after.meta.migrations, after.wizard, after.agents.entries], [{ x: true }, { lastRunCommand: 'doctor' }, { main: {} }]);
+    assert.deepEqual([after.meta.migrations, after.wizard, after.agents.entries], [{ x: true, skillWorkshopPlugin: true }, { lastRunCommand: 'doctor' }, { main: {} }]);
     assert.equal(by(r3, 'AGENTS.md').action, 'updated');
     assert.ok(readdirSync(L.workspace).some((f) => f.startsWith('AGENTS.md.bak-')), 'the hand edit is kept as a backup');
     assert.ok(readdirSync(L.state).some((f) => f.startsWith('openclaw.json.bak-')));
