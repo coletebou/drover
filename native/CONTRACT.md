@@ -167,7 +167,8 @@ an older daemon sees the fields missing and shows what it showed before.
 **Freshness.** A host whose read failed keeps its last good rows. `fleet.summary` hosts, and `hosts[]` in
 `native.summary` / `native.board`, carry `stale: true`, `asOf` (ISO, when the rows were read) and `error`
 (`up` is false). Board strips of such a host carry `stale: true`, as do summary `waiting[]` / `working[]`
-items. A client says "live" only when its stream is open (or its last poll worked), its last request did not
+items. A host that answered is `stale` only when its rows are more than 60 s old (`asOf`); a row being refreshed
+behind the answer is not, so a healthy host does not read "last known" between two polls. A client says "live" only when its stream is open (or its last poll worked), its last request did not
 fail and its data is under 60 s old; otherwise it says what is true (connecting, reconnecting, "last updated
 N ago", not answering) and keeps the last good data on screen. `asOf` advances with every good read, so `board`
 and `summary` events arrive at least once per fleet read (about 20 s) while anyone listens. `fleet.summary`

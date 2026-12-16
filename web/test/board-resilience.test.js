@@ -165,6 +165,31 @@ describe('attention: one needs-you number', () => {
   });
 });
 
+describe('a host is stale only when its rows are old or its read failed', () => {
+  const swr = { hit: true, stale: true, refreshing: true };   // what the cache says of any row past its 15 s time
+  const hostOf = (built, name) => built.hosts.find((h) => h.name === name);
+  test('a cached row being refreshed behind the answer is not stale: the board and the summary agree', () => {
+    const fleet = { hosts: [{ ...goodRow('box-a', [sess('s1', 'one')], NOW - 20_000), cache: swr }] };
+    for (const built of [buildBoard(fleet, [], { now: NOW }), buildSummary(fleet, [], { now: NOW })]) {
+      assert.equal(hostOf(built, 'box-a').stale, undefined);
+      assert.equal(hostOf(built, 'box-a').asOf, iso(NOW - 20_000), 'its read time is still sent');
+    }
+  });
+  test('the same row more than a minute old is stale, and so is one with no read time', () => {
+    const old = { hosts: [{ ...goodRow('box-a', [sess('s1', 'one')], NOW - native.STALE_AFTER_MS - 1000), cache: swr }] };
+    assert.equal(hostOf(buildBoard(old, [], { now: NOW }), 'box-a').stale, true);
+    assert.equal(hostOf(buildSummary(old, [], { now: NOW }), 'box-a').stale, true);
+    const undated = { hosts: [{ host: 'box-b', ok: true, sessions: [], windows: [], cache: swr }] };
+    assert.equal(hostOf(buildBoard(undated, [], { now: NOW }), 'box-b').stale, true);
+  });
+  test('a failed read and the inventory file are stale whatever their age', () => {
+    const failed = failedHostRow('box-a', goodRow('box-a', [sess('s1', 'one')], NOW - 5000), { error: 'box-a: sessions.list timed out', ms: 25_000, now: NOW });
+    assert.equal(hostOf(buildBoard({ hosts: [failed] }, [], { now: NOW }), 'box-a').stale, true);
+    const inventory = { host: 'box-c', ok: false, sessions: [], windows: [], error: 'down', fallback: { ts: iso(NOW - 3000) } };
+    assert.equal(hostOf(buildSummary({ hosts: [inventory] }, [], { now: NOW }), 'box-c').stale, true);
+  });
+});
+
 describe('identity: one name for a session everywhere', () => {
   test('title, the folder (never the path), host, and the window on the board only', () => {
     const st = { name: 'Tidy the release notes', id: 'abc12345', cwd: '/Users/x/code/demo-app/', tmux: 'work:3' };

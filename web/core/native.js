@@ -128,8 +128,18 @@ const stallItems = (hs) => (hs.stalls ?? []).map((it) => ({
   id: it.sessionId ?? it.id, name: clean(it.name ?? String(it.id ?? '').slice(0, 8), 80), host: hs.host, engine: it.engine ?? 'claude',
   kind: it.kind, since: toIso(it.since), headline: headline(noPaths(it.text ?? '')),
 }));
-/** A host row's freshness: stale (its rows are a last good read, or the inventory file) and asOf (when they were read). */
-const hostAge = (hs) => ({ ...(hs.stale || hs.cache?.stale || hs.fallback ? { stale: true } : {}), ...(toIso(hs.asOf ?? hs.fallback?.ts ?? hs.ts) ? { asOf: toIso(hs.asOf ?? hs.fallback?.ts ?? hs.ts) } : {}) });
+/**
+ * A host row's freshness: asOf (when its rows were read) and stale. Stale means the rows are a last good read (that
+ * host did not answer this time), the inventory file, or a cached row more than STALE_AFTER_MS old. A cached row
+ * being refreshed behind the answer is not stale: that is every read past the 15 s cache time, and marking it made
+ * healthy hosts read "last known" on and off (seen on a loaded machine, 2026-12-16).
+ */
+export const STALE_AFTER_MS = 60_000;
+const hostAge = (hs, now = Date.now()) => {
+  const asOf = toIso(hs.asOf ?? hs.fallback?.ts ?? hs.ts);
+  const old = hs.cache?.stale && (!asOf || now - Date.parse(asOf) > STALE_AFTER_MS);
+  return { ...(hs.stale || hs.fallback || old ? { stale: true } : {}), ...(asOf ? { asOf } : {}) };
+};
 
 const YN = /\(y\/n\)|\[Y\/n\]|\[y\/N\]/i;
 const OWN_KEYS = /^(?:[1-9]|Enter|Escape|Space|y|n)$/;
@@ -252,7 +262,7 @@ export function buildSummary(fleet, alerts = [], { now = Date.now(), managerLast
     // Stalled work (fleet.summary stalls, ui/stalls.js), path-free: what it is, whose, since when, and the text to read.
     if (withStalled) for (const it of hs.stalls ?? []) stalled.push({ kind: it.kind, id: it.sessionId ?? it.id, name: clean(it.name ?? String(it.id ?? '').slice(0, 8), 80), host: hs.host, engine: it.engine ?? 'claude', since: toIso(it.since), minutes: it.minutes ?? null, headline: headline(it.text ?? (it.kind === 'unfinished' ? `ended without "${it.done}"` : '')), ...(it.kind === 'unfinished' ? { ended: Boolean(it.ended) } : {}) });
     stallAll.push(...stallItems(hs));
-    hosts.push({ name: hs.host, up: hs.ok !== false, ...counts, ...hostAge(hs), ...(hs.error ? { error: clean(noPaths(hs.error), 200) } : {}) });
+    hosts.push({ name: hs.host, up: hs.ok !== false, ...counts, ...hostAge(hs, now), ...(hs.error ? { error: clean(noPaths(hs.error), 200) } : {}) });
   }
   waiting.sort((a, b) => (a.since === null) - (b.since === null) || (a.since && b.since ? Date.parse(a.since) - Date.parse(b.since) : 0));
   const newestManager = alerts.filter((a) => a?.category === 'manager').reduce((m, a) => Math.max(m, ms(a.ts)), 0);
@@ -351,7 +361,7 @@ export function buildBoard(fleet, alerts = [], { now = Date.now(), managerLastNo
       strips.push(strip);
     }
     stallAll.push(...stallItems(hs));
-    hosts.push({ name: hs.host, up: hs.ok !== false, ...counts, ...(hs.error ? { error: clean(hs.error, 200) } : {}), ...hostAge(hs) });
+    hosts.push({ name: hs.host, up: hs.ok !== false, ...counts, ...(hs.error ? { error: clean(hs.error, 200) } : {}), ...hostAge(hs, now) });
   }
   // Each strip's time is read once: a comparator that parses two dates per comparison held the loop on a long board.
   const at = new Map(strips.map((x) => [x, x.since ? Date.parse(x.since) : 0]));
