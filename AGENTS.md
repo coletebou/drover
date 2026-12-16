@@ -58,13 +58,17 @@ cd native/Extensions/safari && node --test test/*.test.mjs  # Safari extension
 cd native/Packages/DroverKit && swift test --skip ClientTests --skip GlueTests   # portable native logic (needs Swift 6.4)
 native/script/typecheck.sh <macos|ios|watchos> <paths>      # native typecheck without an Xcode license
 claude plugin validate integrations/claude-code/drover-deck   # the Claude Code mod: what loads, and its type errors
-claude plugin test integrations/claude-code/drover-deck       # its suite (needs the claude CLI; not in CI)
+claude plugin test integrations/claude-code/drover-deck       # its suite (needs the claude CLI; CI runs it in the web job)
 ```
 
 - **The full gate is `.github/workflows/build.yml`**, on every push and pull request: the web/daemon suite,
   both extension suites, `swift-linux` (DroverKit), and `apple` (unsigned Xcode builds, hosted on a public
-  repo, gated behind `DROVER_MAC_RUNNER` on a private one). Trigger it on a branch with
-  `gh workflow run build.yml --ref <branch>`, watch with `gh run watch <id> --exit-status`.
+  repo, gated behind `DROVER_MAC_RUNNER` on a private one). A run skips what the change cannot break: the
+  native jobs when it touches neither `native/` nor `build.yml`, and everything on a push to master whose
+  commit already passed on a branch (so push the branch, wait for green, then fast-forward master). Something
+  outside `native/` that the native jobs come to read has to be added to the `changes` job's path pattern.
+  Trigger a full run on a branch with `gh workflow run build.yml --ref <branch>` (a manual run skips nothing),
+  watch with `gh run watch <id> --exit-status`.
 - `signed.yml` (manual only, needs signing secrets) and `screenshots.yml` (manual or on `screenshots/**`
   pushes) are separate — don't run them without being asked.
 

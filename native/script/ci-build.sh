@@ -1,8 +1,15 @@
 #!/usr/bin/env bash
 # CI entry point for the macOS runner: DroverKit tests, the apps' logic suites (menu bar, macOS, iOS, watchOS),
 # project generation, one unsigned build per scheme, chrome extension tests. Keeps going after a failure and exits non-zero at the end if anything failed.
+# ci-build.sh [all|tests|mac|ios]: all (the default) runs everything; the other three are the same work in parts
+# that can run side by side: tests (every suite, no Xcode project), mac (the macOS schemes), ios (the iOS and
+# watchOS schemes).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+part=${1:-all}
+case "$part" in all|tests|mac|ios) ;; *) echo "usage: ci-build.sh [all|tests|mac|ios]" >&2; exit 2 ;; esac
+want() { [ "$part" = all ] || [ "$part" = "$1" ]; }
 
 failed=()
 summary=()
@@ -11,6 +18,7 @@ record() { # name status
   [ "$2" = "ok" ] || [ "$2" = "skipped" ] || failed+=("$1")
 }
 
+if want tests; then
 echo "== swift test (DroverKit)"
 if swift test --package-path Packages/DroverKit; then record "DroverKit tests" ok; else record "DroverKit tests" FAIL; fi
 
@@ -34,7 +42,9 @@ logic_suite() { # name script
 logic_suite "macOS logic tests" Apps/macOS/tools/test.sh
 logic_suite "iOS logic tests" Apps/iOS/Tests/run-logic-tests.sh
 logic_suite "watchOS logic tests" Apps/watchOS/Tests/run-logic-tests.sh
+fi
 
+if want mac || want ios; then
 echo "== generate project"
 script/generate.sh
 
@@ -63,9 +73,12 @@ for entry in json.load(sys.stdin):
     watchos*)  dest="generic/platform=watchOS" ;;
     *) echo "== $scheme: unknown platform '$platform'"; record "$scheme" "FAIL (platform)"; continue ;;
   esac
+  # Each scheme belongs to one part: the macOS ones to mac, the iOS and watchOS ones to ios.
+  case "$platform" in macosx*) want mac || continue ;; *) want ios || continue ;; esac
   echo "== build $scheme ($dest)"
   log=$(mktemp)
-  flags=(CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" -skipPackagePluginValidation)
+  # No index store: nothing reads it after a CI build, and writing it costs compile time.
+  flags=(CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" COMPILER_INDEX_STORE_ENABLE=NO -skipPackagePluginValidation)
   if xcodebuild build -project "$PROJECT" -scheme "$scheme" -destination "$dest" "${flags[@]}" >"$log" 2>&1; then
     record "$scheme ($dest)" ok
   else
@@ -77,7 +90,9 @@ for entry in json.load(sys.stdin):
   fi
   rm -f "$log"
 done <<< "$schemes"
+fi
 
+if want tests; then
 echo "== chrome extension tests"
 if [ -d Extensions/chrome/test ] && command -v node >/dev/null; then
   if node --test 'Extensions/chrome/test/**/*.test.js'; then record "chrome tests" ok; else record "chrome tests" FAIL; fi
@@ -85,9 +100,10 @@ else
   echo "no Extensions/chrome/test (or no node), skipping"
   record "chrome tests" skipped
 fi
+fi
 
 echo
-echo "== summary"
+echo "== summary ($part)"
 printf '%s\n' "${summary[@]}"
 if [ "${#failed[@]}" -gt 0 ]; then
   echo "FAILED: ${failed[*]}"

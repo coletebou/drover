@@ -4,6 +4,8 @@
 # The macOS job needs an Xcode with Swift 6 (Xcode 16+); it selects the newest Xcode on the runner.
 # No secrets and no signing: builds are unsigned (see native/script/ci-build.sh; signed builds: signed.yml).
 # Actions are pinned by commit SHA (Dependabot keeps them current, .github/dependabot.yml).
+# What a run skips (job "changes" decides): the native jobs (swift-linux, apple) when the change touches neither
+# native/ nor this file, and every job on a push to master whose commit already passed on a branch push.
 name: build
 
 on:
@@ -15,15 +17,72 @@ on:
 permissions:
   contents: read
 
+# A newer push to a branch cancels that branch's older run. On master each commit gets a group of its own, so no
+# push to master is ever cancelled (or dropped while queued) by the next one.
 concurrency:
-  group: build-${{ github.ref }}
+  group: build-${{ github.ref == 'refs/heads/master' && github.sha || github.ref }}
   cancel-in-progress: true
 
 jobs:
+  # Decides what this run needs. native: the change touches native/ or this workflow (compared with master for a
+  # branch or pull request, with the previous master commit for a push to master; anything it cannot compare
+  # counts as touching it). dup: a push to master of a commit that already has a successful push run of this
+  # workflow, which is what fast-forwarding a green branch produces. git, curl and sed only: the private runners
+  # have no sudo.
+  changes:
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted", "linux", "arm64", "drover"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      native: ${{ steps.scope.outputs.native }}
+      dup: ${{ steps.scope.outputs.dup }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          native=true; dup=false; base=
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) base=$(git merge-base "origin/$BASE_REF" HEAD 2>/dev/null || true) ;;
+            push)
+              if [ "$GITHUB_REF" = refs/heads/master ]; then
+                if git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then base=$BEFORE; fi
+              else
+                base=$(git merge-base origin/master HEAD 2>/dev/null || true)
+              fi ;;
+          esac
+          if [ -n "$base" ]; then
+            files=$(git diff --name-only "$base" HEAD)
+            # A here-string, not a pipe: with pipefail, grep -q leaving early could fail the pipe on a long list.
+            if ! grep -qE '^(native/|\.github/workflows/build\.yml$)' <<< "$files"; then native=false; fi
+            echo "compared with $base: $(grep -c . <<< "$files" || true) files changed"
+          else
+            echo "nothing to compare with: running everything"
+          fi
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/master ]; then
+            passed=$(curl -fsS --max-time 20 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs?head_sha=$GITHUB_SHA&status=success&event=push&per_page=1" \
+              | sed -n 's/.*"total_count": *\([0-9][0-9]*\).*/\1/p' | head -n 1) || passed=
+            if [ "${passed:-0}" -gt 0 ]; then dup=true; fi
+          fi
+          echo "native=$native dup=$dup"
+          { echo "native=$native"; echo "dup=$dup"; } >> "$GITHUB_OUTPUT"
+
   # The Drover tests and the extension tests. Drover is written for Node 24 (on Node 22, 9 tests cancel). tmux is
   # installed so the real-tmux launch tests run instead of skipping. Private: our self-hosted ARM Linux runners (label drover,
   # user gha, tmux already installed, no sudo).
   web:
+    needs: changes
+    if: ${{ needs.changes.outputs.dup != 'true' }}
     runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted", "linux", "arm64", "drover"]') || 'ubuntu-24.04' }}
     timeout-minutes: 20
     steps:
@@ -58,6 +117,8 @@ jobs:
   # The portable native logic only: Apple frameworks, URLProtocol mocking and live streaming need the macOS job below.
   # Public: the Swift 6.4 container on hosted Ubuntu. Private: our ARM Linux runners, Swift 6.4 in /opt/swift.
   swift-linux:
+    needs: changes
+    if: ${{ needs.changes.outputs.dup != 'true' && needs.changes.outputs.native == 'true' }}
     runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted", "linux", "arm64", "drover"]') || 'ubuntu-24.04' }}
     container: ${{ !github.event.repository.private && 'swift:6.4.1-noble' || '' }}
     timeout-minutes: 20
@@ -76,8 +137,16 @@ jobs:
   # Hosted macOS is free on a public repository and billed at 10x on a private one. Public: hosted macos-15 on every
   # push and pull request. Private: a self-hosted Mac (label drover-mac, repository variable DROVER_MAC_RUNNER "on"),
   # master and manual runs only; without one the job is skipped rather than queued.
+  # Public: three parts side by side (ci-build.sh tests | mac | ios), since the whole script in one job is the
+  # longest thing in this workflow by far. Private: one job that runs all of it, because there is one Mac.
   apple:
-    if: ${{ !github.event.repository.private || (vars.DROVER_MAC_RUNNER == 'on' && (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/master')) }}
+    name: apple (${{ matrix.part }})
+    needs: changes
+    if: ${{ needs.changes.outputs.dup != 'true' && needs.changes.outputs.native == 'true' && (!github.event.repository.private || (vars.DROVER_MAC_RUNNER == 'on' && (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/master'))) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(github.event.repository.private && '["all"]' || '["tests", "mac", "ios"]') }}
     runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted", "macOS", "drover-mac"]') || 'macos-15' }}
     timeout-minutes: 45
     steps:
@@ -86,6 +155,7 @@ jobs:
           persist-credentials: false
 
       - name: Install xcodegen
+        if: ${{ matrix.part != 'tests' }}
         run: brew install xcodegen
 
       - name: Select newest Xcode
@@ -102,4 +172,4 @@ jobs:
           package-manager-cache: false
 
       - name: Build and test
-        run: native/script/ci-build.sh
+        run: native/script/ci-build.sh ${{ matrix.part }}
