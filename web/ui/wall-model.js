@@ -150,3 +150,24 @@ export function keyedSlot({ make, dispose = () => {}, sig = (item) => item?.key 
     drop: release,
   };
 }
+
+/**
+ * A tile's memory of its pane after one capture. A capture that failed keeps the last good lines, marked stale (the
+ * tile dims them and says how old they are and what went wrong) instead of blanking: a hiccup on the link is not an
+ * empty screen. `lines` are the parsed lines for a good capture (the caller parses only when the text changed).
+ */
+export function nextCapture(was, c, { lines = [], state = null, now = Date.now() } = {}) {
+  const ok = c?.ok !== false && typeof c?.text === 'string';
+  if (ok) return { ok: true, text: c.text, lines, state, error: null, at: now, goodAt: now, plain: Boolean(c.plain), stale: false };
+  const error = c?.error ?? 'capture failed';
+  if (was?.lines?.length) return { ...was, ok: false, stale: true, error, at: now };   // goodAt stays: it is how old the text is
+  return { ok: false, text: '', lines: [], state, error, at: now, goodAt: null, plain: false, stale: false };
+}
+
+/** "last capture 12 s ago: ssh: timed out" for a stale tile, else null. */
+export function staleNote(cap, now = Date.now()) {
+  if (!cap?.stale) return null;
+  const s = Math.max(0, Math.round((now - (cap.goodAt ?? now)) / 1000));
+  const age = s < 90 ? `${s} s` : s < 5400 ? `${Math.round(s / 60)} min` : `${Math.round(s / 3600)} h`;
+  return `last capture ${age} ago: ${String(cap.error ?? 'it failed').slice(0, 120)}`;
+}

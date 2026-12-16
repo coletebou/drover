@@ -6,11 +6,14 @@
 // place too (one button per option). Click a strip for the drawer; j/k move, Enter opens, m talks to the manager.
 // This is Agents › Lanes: the selected strip is the one Agents › List, Windows, Wall and Space share (ctx.selected());
 // one carried in from them is marked, never answered: the keys row acts only on a click on its own buttons.
-import { h, clear, engine, ago, dot, empty, loading, fmtTime, plural } from '../dom.js';
+import { h, clear, engine, ago, dot, empty, loading, fmtTime, fmtAgo, plural } from '../dom.js';
 import { mountManagerChat } from '../manager-chat.js';
 import { answerModel, pressKey, pressedLabel, pressApproval, oneTap, approvalToast } from '../answer-model.js';
 import { mdText } from '../markdown.js';
 import { receiptText, approvalText } from '../chat-model.js';
+import { splitText, attentionRows } from '../attention.js';
+import { staleHosts, viewMeta } from '../freshness.js';
+import { identityOf } from '../identity.js';
 
 const LANES = [
   { id: 'wait', title: 'Waiting on you', hint: 'a dialog is open or the agent stopped and asked', none: 'Nothing needs you.' },
@@ -22,7 +25,7 @@ const ms = (v) => (v == null ? 0 : typeof v === 'number' ? (v < 1e11 ? v * 1000 
 
 /** What a strip shows, as one string: an unchanged signature keeps its element. */
 function stripSig(s) {
-  return JSON.stringify([s.lane, s.faded, s.name, s.engine, s.status, ms(s.since), s.host, s.tmux, s.windowName, s.ask?.label, s.ask?.text, s.finished?.ts, s.tail, s.hash, s.keys, s.dialog?.options?.map((o) => [o.n, o.label, o.selected]), s.unread, s.approval?.id, s.moreApprovals]);
+  return JSON.stringify([s.lane, s.faded, s.stale, s.identity, s.name, s.engine, s.status, ms(s.since), s.host, s.tmux, s.windowName, s.ask?.label, s.ask?.text, s.finished?.ts, s.tail, s.hash, s.keys, s.dialog?.options?.map((o) => [o.n, o.label, o.selected]), s.unread, s.approval?.id, s.moreApprovals]);
 }
 
 /** One line of the board's recent-events feed. */
@@ -62,11 +65,14 @@ export default {
     // An approval request answered from here is Sent while the board still shows that request (it goes on the next read).
     const sentFor = (s) => { const x = sent.get(s.key); return Boolean(x && Date.now() - x.at < SENT_MS && (x.approval ? x.approval === s.approval?.id : (x.hash && x.hash === s.hash) || x.words === dialogWords(s))); };
     const meta = h('span', { class: 'muted small', id: 'board-meta' }, 'loading');
-    const head = h('div', { class: 'view-head' }, h('h1', null, 'Lanes'), meta, h('span', { class: 'spacer' }), h('span', { class: 'muted small board-keys' }, 'j k move, enter open, m manager'));
+    const attnBtn = h('button', { class: 'chip attn-chip', type: 'button', hidden: true, 'aria-expanded': 'false', title: 'Everything that needs you: waiting on a dialog or question, and stalled work', onclick: () => { attnEl.open = !attnEl.open; } });
+    const attnEl = h('details', { class: 'attn card', hidden: true });
+    let loadError = null; let loaded = false;
+    const head = h('div', { class: 'view-head' }, h('h1', null, 'Lanes'), meta, attnBtn, h('span', { class: 'spacer' }), h('span', { class: 'muted small board-keys' }, 'j k move, enter open, m manager'));
     const lanesEl = h('div', { class: 'board' });
     const foot = h('div', { class: 'board-foot' });
     const dockEl = h('aside', { class: 'mgr-dock', 'aria-label': 'Manager' });
-    const wrap = h('div', { class: 'board-wrap' }, h('div', { class: 'board-main' }, head, lanesEl, foot), dockEl);
+    const wrap = h('div', { class: 'board-wrap' }, h('div', { class: 'board-main' }, head, attnEl, lanesEl, foot), dockEl);
     root.append(wrap);
     const laneEls = {};
     for (const l of LANES) {
@@ -95,7 +101,8 @@ export default {
         built += reconcile(l.id, items);
       }
       paintMeta(vis);
-      ctx.setCount('board', vis.filter((s) => s.lane === 'wait').length || null);
+      paintAttention();
+      ctx.setCount('board', (ctx.attention?.() ?? { count: 0, waiting: 0, stalled: 0, items: [] }).count || null);
       // A selection carried in from another Agents view: in sight on the first paint, nothing more.
       if (firstPaint && selected) requestAnimationFrame(() => lanesEl.querySelector(`.strip[aria-selected="true"]`)?.scrollIntoView({ block: 'nearest' }));
       firstPaint = false;
@@ -124,26 +131,62 @@ export default {
     function paintMeta(vis) {
       const b = ctx.state.board;
       const hosts = b ? b.hosts.map((x) => ({ name: x.ui ?? x.name, ok: x.up !== false, stale: x.stale })) : (ctx.state.fleet?.hosts ?? []).map((x) => ({ name: x.host, ok: x.ok, stale: x.fallback }));
-      const down = hosts.filter((x) => !x.ok);
-      const when = lastMeta?.fromClient ? 'from this browser, refreshing' : lastMeta?.age > 2000 ? `read ${Math.round(lastMeta.age / 1000)}s ago${lastMeta.refreshing ? ', refreshing' : ''}` : 'live';
-      meta.textContent = `${plural(vis.length, 'agent')} on ${plural(hosts.filter((x) => x.ok).length, 'host')}${down.length ? `, ${down.map((x) => x.name + (x.stale ? ' (last inventory)' : '')).join(', ')} unreachable` : ''}, ${when}`;
+      const old = staleHosts(b, ctx.boardAt?.() || null);
+      const oldNames = new Set(old.map((x) => x.name));
+      const down = hosts.filter((x) => !x.ok && !oldNames.has(x.name));
+      // How old this is (freshness.js): "updated 12 s ago", or what the last failed refresh said while the last good rows stay.
+      const at = ctx.boardAt?.() || null;
+      const when = loadError ? viewMeta({ at, error: loadError }) : at ? viewMeta({ at }) : loaded ? '' : 'loading';
+      meta.textContent = `${plural(vis.length, 'agent')} on ${plural(hosts.filter((x) => x.ok || oldNames.has(x.name)).length, 'host')}${old.length ? `; ${old.map((x) => x.text).join('; ')}` : ''}${down.length ? `, ${down.map((x) => x.name + (x.stale ? ' (last inventory)' : '')).join(', ')} unreachable` : ''}${when ? `, ${when}` : ''}`;
+      meta.classList.toggle('stale', Boolean(loadError || old.length));
+    }
+    /** "Needs you": the server's count and its split, and the list of items (stalled work included), each opening its session. */
+    let attnSig = '';
+    function paintAttention() {
+      const a = (ctx.attention?.() ?? { count: 0, waiting: 0, stalled: 0, items: [] });
+      const rows = attentionRows(a);
+      attnBtn.hidden = !a.count;
+      attnBtn.textContent = a.count ? `${a.count} need you${a.stalled ? ` · ${splitText(a)}` : ''}` : '';
+      const show = Boolean(rows.length) && (a.stalled > 0 || a.fromServer);
+      attnEl.hidden = !show;
+      if (!show) { attnSig = ''; return; }
+      const sig = JSON.stringify([a.count, a.waiting, a.stalled, rows.map((r) => [r.id, r.host, r.kind, r.since, r.headline, r.identity])]);
+      if (sig === attnSig) return;
+      attnSig = sig;
+      if (a.stalled > 0 && !attnEl.dataset.touched) attnEl.open = true;
+      attnEl.ontoggle = () => { attnEl.dataset.touched = '1'; };
+      clear(attnEl);
+      attnEl.append(h('summary', null, h('b', null, `Needs you: ${a.count}`), h('span', { class: 'muted small' }, `  ${splitText(a)}${a.oldestSince ? `, oldest ${fmtAgo(a.oldestSince, { short: false })}` : ''}`)));
+      for (const r of rows) {
+        const idn = identityOf(r, { frontHost: ctx.frontHost?.(), window: true });
+        attnEl.append(h('div', { class: `row attn-row${r.stalled ? ' stalled' : ''}`, role: 'button', tabindex: 0, title: idn.tooltip,
+          onclick: () => openItem(r), onkeydown: (e) => { if (e.key === 'Enter') openItem(r); } },
+        engine(r.engine), h('div', { class: 'main-col' }, h('div', { class: 'l1' }, h('b', { class: 'trunc' }, idn.primary), h('span', { class: `mark attn-kind${r.stalled ? ' stalled' : ''}` }, r.kindLabel)), h('div', { class: 'l2' }, [idn.secondary, r.headline].filter(Boolean).join('  ·  '))),
+        r.since ? ago(r.since) : null));
+      }
+    }
+    function openItem(r) {
+      const s = ctx.strips().find((x) => (x.sessionId === r.id || x.id === r.id) && (x.host ?? 'local') === (r.host ?? 'local'));
+      if (s) { open(s); return; }
+      ctx.open({ kind: 'session', id: r.id, host: r.host ?? 'local', engine: r.engine, name: r.identity?.title ?? r.name });
     }
     function strip(s, isNew) {
       const color = s.lane === 'wait' ? 'amber' : s.lane === 'work' ? 'steel' : s.status === 'dead' ? 'brick' : 'moss';
       // A dialog answered from here shows its question; the pane's footer ("Esc to cancel") is the buttons now.
       const keys = s.lane === 'wait' ? keysRow(s) : null;
       const tail = keys ? [s.ask?.text ?? s.dialog?.question].filter(Boolean) : (s.tail?.length ? s.tail : s.aiGist ? [s.aiGist] : s.tail);
+      const idn = identityOf(s, { frontHost: ctx.frontHost?.(), window: true });
       const el = h('article', {
-        class: `strip ${color}${s.faded ? ' faded' : ''}${isNew && s.lane === 'wait' ? ' new' : ''}${busy.has(s.key) ? ' sending' : ''}`, tabindex: 0, 'data-key': s.key,
+        class: `strip ${color}${s.faded ? ' faded' : ''}${s.stale ? ' stale' : ''}${isNew && s.lane === 'wait' ? ' new' : ''}${busy.has(s.key) ? ' sending' : ''}`, tabindex: 0, 'data-key': s.key,
         // Hover shows the strip's last line whole (the tail clips at three).
-        'data-peek': `${s.name}: ${(s.ask?.text ?? s.aiGist ?? s.tail?.filter(Boolean).at(-1) ?? s.status ?? '').toString().split('\n').filter(Boolean).at(-1) ?? ''}`,
+        'data-peek': `${idn.primary}: ${(s.ask?.text ?? s.aiGist ?? s.tail?.filter(Boolean).at(-1) ?? s.status ?? '').toString().split('\n').filter(Boolean).at(-1) ?? ''}`,
         onclick: () => open(s), onkeydown: (e) => { if (e.key === 'Enter' && e.target === el) open(s); },
       },
-      h('div', { class: 'title' }, engine(s.engine), h('span', { class: 'name', title: s.cwd ?? '' }, s.name), s.status === 'busy' || s.lane === 'work' ? dot('busy', { pulse: true }) : null,
+      h('div', { class: 'title' }, engine(s.engine), h('span', { class: 'name', title: idn.tooltip }, idn.primary), s.status === 'busy' || s.lane === 'work' ? dot('busy', { pulse: true }) : null,
         // A Grok bot's replies the owner has not read yet (read receipts): opening its chat reads them.
         s.unread ? h('span', { class: 'unread', title: `${plural(s.unread, 'reply', 'replies')} you have not read; open the chat to read them` }, `${s.unread} unread`) : null),
       h('span', { class: 'age', title: s.since ? new Date(ms(s.since)).toLocaleString() : '' }, s.since ? ago(s.since) : ''),
-      h('div', { class: 'where' }, [s.host !== 'local' ? s.host : null, s.tmux, s.windowName && s.windowName !== s.name ? s.windowName : null].filter(Boolean).join('  ')),
+      h('div', { class: 'where' }, [idn.secondary, s.windowName && s.windowName !== s.name && s.windowName !== idn.primary ? s.windowName : null, s.stale ? 'last known' : null].filter(Boolean).join('  ')),
       s.ask ? h('div', { class: 'ask-label' }, s.ask.label) : s.finished ? h('div', { class: 'ask-label quiet' }, 'finished') : null,
       // An approval's question is read whole (its buttons answer all of it): never clipped like a pane's tail.
       tail?.length ? h('div', { class: s.answer === 'approval' ? 'tail whole' : 'tail' }, tail.join('\n')) : null,
@@ -213,13 +256,19 @@ export default {
     async function load(quiet = false) {
       try {
         if (ctx.state.boardOp !== false) {
-          await ctx.swr('native.board', {}, (r, m) => { if (!alive) return; ctx.setBoard?.(r); render(m); }, { host: 'local' });
+          await ctx.swr('native.board', {}, (r, m) => { if (!alive) return; loadError = null; loaded = true; ctx.setBoard?.(r, m); render(m); }, { host: 'local' });
           return;
         }
         // A daemon without the compact board: the fleet summary, and the Notification-hook asks from the truth file.
         ctx.callQuiet('events.state', { keys: ['notifies'] }, { host: 'local' }).then((st) => { ctx.state.notifies = { ...(st?.notifies ?? {}), ...(ctx.state.notifies ?? {}) }; render(); }).catch(() => {});
-        await ctx.swr('fleet.summary', {}, (r, m) => { if (!alive || !r?.hosts) return; ctx.setFleet?.(r); render(m); }, { host: 'local' });
-      } catch (e) { if (!quiet && !ctx.strips().length) { lanesEl.querySelector('.pending')?.remove(); lanesEl.append(empty('Could not read the fleet', e.message)); } }
+        await ctx.swr('fleet.summary', {}, (r, m) => { if (!alive || !r?.hosts) return; loadError = null; loaded = true; ctx.setFleet?.(r); render(m); }, { host: 'local' });
+      } catch (e) {
+        // A refresh that fails keeps the last good lanes on screen and says so; only a first read with nothing to show is an error page.
+        loadError = e.message;
+        if (!alive) return;
+        if (!ctx.strips().length) { if (!loaded) { lanesEl.querySelector('.pending')?.remove(); lanesEl.querySelector('.empty.load-failed')?.remove(); lanesEl.append(h('div', { class: 'empty load-failed' }, h('b', null, 'Could not read the fleet'), e.message, ' ', h('button', { class: 'btn sm', type: 'button', onclick: () => { lanesEl.querySelector('.load-failed')?.remove(); lanesEl.append(loading('Reading the fleet')); load(); } }, 'Try again'))); } }
+        else paintMeta(visible());
+      }
     }
     let soon = null;
     function refreshSoon(delay) { clearTimeout(soon); soon = setTimeout(() => load(true), delay); }
@@ -292,10 +341,11 @@ export default {
 
     load(); renderFoot();
     render();
-    const timer = setInterval(() => load(true), 60_000);   // the stream carries the updates; this is the safety net
+    const timer = setInterval(() => load(true), 60_000);
+    const ageTimer = setInterval(() => { if (lastMeta !== null || ctx.boardAt?.()) paintMeta(visible()); }, 5000);   // the age keeps counting   // the stream carries the updates; this is the safety net
     let footTimer = null;
     return {
-      destroy() { alive = false; clearInterval(timer); clearTimeout(soon); clearTimeout(footTimer); ro.disconnect(); offDock(); offStore(); offSel(); dock?.destroy(); document.removeEventListener('drover:answered', onAnswered); },
+      destroy() { alive = false; clearInterval(timer); clearInterval(ageTimer); clearTimeout(soon); clearTimeout(footTimer); ro.disconnect(); offDock(); offStore(); offSel(); dock?.destroy(); document.removeEventListener('drover:answered', onAnswered); },
       search(v) { q = v; render(); },
       sse(type, data) {
         if (type === 'board' || (type === 'fleet' && data?.hosts && !ctx.state.board)) render({ age: 0 });

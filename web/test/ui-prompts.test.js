@@ -2,7 +2,7 @@
 // board strip a prompt's session is, and the status line. Synthetic records in the spec's shape.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { listArgs, markArgs, mergePrompts, stripForPrompt, statusLine, firstLine, FILTERS, FILTER_LABEL } from '../ui/prompts-model.js';
+import { listArgs, markArgs, mergePrompts, stripForPrompt, statusLine, firstLine, coverageNote, FILTERS, FILTER_LABEL } from '../ui/prompts-model.js';
 
 const P = (id, ts, extra = {}) => ({ v: 1, id, ts, host: 'box-a', engine: 'claude', session: 's1', cwd: '~/code/app', project: 'app', label: 'work', via: 'typed', mine: true, marked: false, text: 'verbatim prompt', ...extra });
 
@@ -48,4 +48,14 @@ test('status line and first line', () => {
   assert.equal(s, '3 prompts, newest 3m ago; personal synced 4m ago, work: push failed, sealed not synced yet');
   assert.equal(firstLine('\n\n  first\nsecond'), 'first');
   assert.equal(firstLine('x'.repeat(200), 10), 'xxxxxxxxx…');
+});
+
+test('coverage: which hosts did not answer, the kept list, a failed refresh', () => {
+  assert.equal(coverageNote({}), null);
+  assert.equal(coverageNote({ down: [{ host: 'box-a', error: 'timed out' }] }), '1 host did not answer: box-a (timed out). Its prompts come from the last sync.');
+  assert.match(coverageNote({ down: [{ host: 'box-a' }, { host: 'box-b' }] }), /^2 hosts did not answer: box-a, box-b\. Their prompts/);
+  assert.match(coverageNote({ partial: true }), /Some hosts did not answer in time/);
+  assert.equal(coverageNote({ error: 'the daemon did not answer in 20 s', goodAgo: '3 min' }), 'Could not refresh prompts: the daemon did not answer in 20 s. Showing the list from 3 min ago.');
+  assert.match(coverageNote({ cacheStale: true, cacheAgeMs: 12_000 }), /Showing a saved list from 12 s ago; reading every host again/);
+  assert.equal(coverageNote({ down: [{ host: 'x' }], error: 'boom' }).startsWith('Could not refresh'), true, 'a failed refresh outranks coverage');
 });

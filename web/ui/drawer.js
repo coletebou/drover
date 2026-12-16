@@ -29,6 +29,8 @@ import { answerCard } from './answer.js';
 import { answerModel, readScreen, screenHash } from './answer-model.js';
 import { owner } from './owner.js';
 import { sendMessage } from './send-message.js';
+import { identityOf } from './identity.js';
+import { appUrl } from './focus.js';
 
 // Outside a dialog the key row is the keys that move a session along; a dialog brings its own (answer card).
 const KEYS = [['Enter', 'Enter'], ['Escape', 'Esc'], ['C-c', '^C'], ['Up', '↑'], ['Down', '↓']];
@@ -595,12 +597,16 @@ export class Drawer {
     clear(this.el);
     const s = t.session ?? {}; const w = t.window ?? {};
     const status = this.statusLabel();
-    const sub = [this.hostLabel() !== this.ctx.state.frontHost ? this.hostLabel() : null, t.tmux ?? w.target, shortPath(s.cwd ?? w.cwd, 60), s.sessionId ? s.sessionId.slice(0, 8) : null].filter(Boolean).join('   ');
+    // The session's one identity (identity.js): the board's strip when it has it, so the title here is the title there.
+    const idn = identityOf(this.strip() ?? { name: t.name, id: t.id, host: t.host, cwd: s.cwd ?? w.cwd, tmux: t.tmux ?? w.target }, { frontHost: this.ctx.state.frontHost, window: true });
+    const sub = [idn.secondary, shortPath(s.cwd ?? w.cwd, 60), s.sessionId ? s.sessionId.slice(0, 8) : null].filter(Boolean).join('   ');
+    const appLink = appUrl(s.sessionId ?? s.threadId ?? t.sessionId ?? (t.kind === 'session' ? t.id : null), t.host, this.ctx.state.frontHost);
     const sid = s.sessionId ?? s.threadId ?? t.sessionId ?? (t.kind === 'session' ? t.id : null);
     const head = h('div', { class: 'drawer-head' },
-      h('div', { class: 'title' }, t.engine ? engine(t.engine) : null, h('h2', null, t.name ?? t.id), h('span', { class: 'mark' }, status ? [dot(status, { pulse: status === 'busy' }), status, this.#statusNote()] : null), s.startedAt ? h('span', { class: 'muted small' }, 'since ', ago(s.startedAt)) : null),
+      h('div', { class: 'title' }, t.engine ? engine(t.engine) : null, h('h2', { title: idn.tooltip }, idn.primary === 'session' ? (t.name ?? t.id) : idn.primary), h('span', { class: 'mark' }, status ? [dot(status, { pulse: status === 'busy' }), status, this.#statusNote()] : null), s.startedAt ? h('span', { class: 'muted small' }, 'since ', ago(s.startedAt)) : null),
       h('div', { class: 'actions' },
         sid ? copyButton(sid, 'Copy id', { title: `Copy the session id ${sid}` }) : null,
+        appLink && t.engine !== 'openclaw' ? h('a', { class: 'btn sm quiet', href: appLink, title: 'Open this session in the Drover app (drover:// link)' }, 'Open in app') : null,
         this.windowTarget() ? btn('Terminal', () => this.#openTerminal(), { cls: 'sm quiet', title: 'Open a real terminal attached to this window' }) : null,
         btn('Mute', (e) => this.#muteMenu(e.currentTarget), { cls: 'sm quiet', title: 'Mute alerts from this session, its tmux session or its host' }),
         !this.ctx.solo ? btn('Pop out', () => this.popOut(), { cls: 'sm quiet', title: 'Open this drawer in its own window (p)' }) : null,

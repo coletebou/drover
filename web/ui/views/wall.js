@@ -11,12 +11,13 @@
 // Click selects (the selection Lanes, List, Windows and Space share), a second click or z zooms, Enter or a double
 // click opens the drawer, Esc unzooms, arrows or h j k l move, + and - change the density, f steps the scope.
 // Nothing here answers a dialog: that takes the drawer or a click on the strip in Lanes.
-import { h, clear, append, ago, empty, loading, plural, seg, shortPath } from '../dom.js';
+import { h, clear, append, ago, empty, loading, plural, seg } from '../dom.js';
 import { parseAnsi } from '../ansi.js';
 import { paneContent, keepsShape, hangingIndent, lastText } from '../pane-content.js';
 import { renderMarkdown } from '../markdown.js';
 import { readButton } from '../read-button.js';
-import { wallTiles, densityGrid, capturePlan, moveIndex, runStyle, fitLines, tailText, stateWord, repliesDue, replyText, keyedSlot, SCOPES, DENSITY_MIN, DENSITY_MAX } from '../wall-model.js';
+import { identityOf } from '../identity.js';
+import { wallTiles, nextCapture, staleNote, densityGrid, capturePlan, moveIndex, runStyle, fitLines, tailText, stateWord, repliesDue, replyText, keyedSlot, SCOPES, DENSITY_MIN, DENSITY_MAX } from '../wall-model.js';
 
 const DENSITY_KEY = 'drover.wall.density', SCOPE_KEY = 'drover.wall.scope';
 const REFRESH_MS = 2000, ZOOM_MS = 1000, LINES = 60, ZOOM_LINES = 200, OLD_DAEMON_PANES = 8;
@@ -125,7 +126,7 @@ export default {
         keep.add(s.key);
         let n = nodes.get(s.key);
         if (!n) { n = tile(s); nodes.set(s.key, n); io.observe(n.el); }
-        const sig = JSON.stringify([s.lane, s.name, s.host, s.engine, ms(s.since), s.tmux, s.faded, s.status]);
+        const sig = JSON.stringify([s.lane, s.identity, s.name, s.host, s.engine, ms(s.since), s.tmux, s.faded, s.status, s.stale]);
         if (n.sig !== sig) { n.sig = sig; paintHead(n, s); n.drawn = null; }
         n.el.setAttribute('aria-selected', ctx.selected() === s.key ? 'true' : 'false');
         const want = prev ? prev.nextSibling : grid.firstChild;
@@ -154,19 +155,20 @@ export default {
     function paintHead(n, s) {
       const [color, label] = LANE[s.lane] ?? ['', s.lane ?? ''];
       n.el.className = `wall-tile lane-${s.lane ?? 'idle'}${s.faded ? ' faded' : ''}`;
-      n.el.setAttribute('aria-label', `${s.name}, ${label}${s.host !== 'local' ? `, on ${s.host}` : ''}`);
+      const idn = identityOf(s, { frontHost: ctx.frontHost?.() });
+      n.el.setAttribute('aria-label', `${idn.primary}, ${label}${s.host !== 'local' ? `, on ${s.host}` : ''}`);
       clear(n.head);
       append(n.head, [h('span', { class: `dot ${color === 'amber' ? 'wait' : color === 'steel' ? 'busy' : 'idle'}`, 'aria-hidden': 'true' }),
-        h('span', { class: 'wall-name trunc', title: s.cwd ?? '' }, s.name),
-        s.host !== 'local' ? h('span', { class: 'wall-host trunc' }, s.host) : null,
-        s.cwd ? h('span', { class: 'wall-cwd trunc', title: s.cwd }, shortPath(s.cwd, 40)) : null,
+        h('span', { class: 'wall-name trunc', title: idn.tooltip }, idn.primary),
+        idn.secondary ? h('span', { class: 'wall-host trunc', title: s.cwd ?? '' }, idn.secondary) : null,
         h('span', { class: 'spacer' }),
         h('span', { class: `wall-age${stateWord(s) === 'failed' || stateWord(s) === 'dead' ? ' bad' : ''}` }, stateWord(s), s.since ? ' ' : null, s.since ? ago(s.since) : null)]);
     }
     /** What a tile shows: the pane's kept lines, else the agent's last reply (Markdown), else the board's own lines. */
     function shown(s) {
       const c = caps.get(s.key);
-      if (c?.ok && c.lines.length) return { kind: 'pane', lines: c.lines, plain: c.plain, peek: lastText(c.lines) };
+      // A pane that could not be captured just now keeps its last good lines, dimmed, with their age and the error.
+      if (c?.lines?.length && (c.ok || c.stale)) return { kind: 'pane', lines: c.lines, plain: c.plain, peek: lastText(c.lines), stale: c.stale ? staleNote(c) : null };
       const said = replies.get(s.key)?.text?.trim();
       if (said) return { kind: 'said', text: said, peek: lastOf(said) };
       const own = tailText(s);
@@ -177,12 +179,14 @@ export default {
       el.classList.toggle('from-board', v.kind === 'board');
       el.classList.toggle('said', v.kind === 'said');
       el.classList.toggle('plain', Boolean(v.plain));
+      el.classList.toggle('stale', Boolean(v.stale));
       if (v.kind === 'pane') paintLines(el, v.lines, maxLines); else paintSaid(el, v.text, v.kind === 'said');
+      if (v.stale) el.append(h('div', { class: 'wall-stale-note', role: 'status' }, v.stale));
     }
     function paintScreen(s, n) {
       const c = caps.get(s.key);
       const v = shown(s);
-      const drawn = `${fit}|${v.kind}|${v.kind === 'pane' ? c.text : v.text}`;
+      const drawn = `${fit}|${v.kind}|${v.stale ?? ''}|${v.kind === 'pane' ? c.text : v.text}`;
       if (n.drawn === drawn) return;
       n.drawn = drawn;
       paintShown(n.screen, v, fit);
@@ -239,11 +243,11 @@ export default {
       const [color, label] = LANE[s.lane] ?? ['', ''];
       zoomEl.className = `wall-zoom lane-${s.lane ?? 'idle'}`;
       const bar = zoomBar.get(s);
-      const sig = JSON.stringify([s.key, s.lane, s.name, s.host, s.tmux]);
+      const sig = JSON.stringify([s.key, s.lane, s.identity, s.name, s.host, s.tmux]);
       if (sig !== zoomInfoSig || bar.nodes.some((n) => n.parentNode !== zHead)) {
         zoomInfoSig = sig;
         for (const c of [...zHead.childNodes]) if (!bar.nodes.includes(c)) c.remove();
-        zHead.prepend(...[h('span', { class: `dot ${color === 'amber' ? 'wait' : color === 'steel' ? 'busy' : 'idle'}`, 'aria-hidden': 'true' }), h('strong', null, s.name), h('span', { class: 'muted small' }, [label, s.host !== 'local' ? s.host : null, s.tmux].filter(Boolean).join('  ')),
+        zHead.prepend(...[h('span', { class: `dot ${color === 'amber' ? 'wait' : color === 'steel' ? 'busy' : 'idle'}`, 'aria-hidden': 'true' }), h('strong', null, identityOf(s, { frontHost: ctx.frontHost?.() }).primary), h('span', { class: 'muted small' }, [label, identityOf(s, { frontHost: ctx.frontHost?.(), window: true }).secondary].filter(Boolean).join('  ')),
           h('span', { class: 'spacer' })]);
         for (const n of bar.nodes) if (n.parentNode !== zHead) zHead.append(n);
       }
@@ -264,9 +268,9 @@ export default {
       const s = tiles.find((x) => (x.host ?? 'local') === host && x.tmux === c.target); if (!s) return;
       const ok = c.ok !== false && typeof c.text === 'string'; const was = caps.get(s.key);
       const state = c.screen?.state ?? s.screen ?? null;
-      // The same text again (most refreshes): the lines parsed from it stand.
+      // The same text again (most refreshes): the lines parsed from it stand. A failed capture keeps the last good lines (nextCapture).
       const lines = !ok ? [] : was?.ok && was.text === c.text && was.state === state ? was.lines : paneContent(parseAnsi(c.text, { maxLines: ZOOM_LINES, maxCols: 400 }), { state }).lines;
-      caps.set(s.key, { ok, text: c.text ?? '', lines, state, error: c.error ?? null, at: Date.now(), plain: Boolean(c.plain) });
+      caps.set(s.key, nextCapture(was, c, { lines, state }));
     }
     async function captureHost(host, targets, lines) {
       if (!oldDaemon.has(host)) {
@@ -320,9 +324,16 @@ export default {
 
     // ------------------------------------------------------------ data: the board, read once if nothing has yet
     if (!ctx.state.board && !ctx.state.fleet) {
-      const loadBoard = ctx.state.boardOp !== false ? ctx.swr('native.board', {}, (r) => { if (alive) ctx.setBoard?.(r); }, { host: 'local' })
+      const loadBoard = ctx.state.boardOp !== false ? ctx.swr('native.board', {}, (r, m) => { if (alive) ctx.setBoard?.(r, m); }, { host: 'local' })
         : ctx.swr('fleet.summary', {}, (r) => { if (alive && r?.hosts) ctx.setFleet?.(r); }, { host: 'local' });
-      loadBoard.catch((e) => { if (alive && !tiles.length) { grid.querySelector('.pending')?.remove(); grid.append(empty('Could not read the fleet', e.message)); } });
+      const readBoard = () => (ctx.state.boardOp !== false ? ctx.swr('native.board', {}, (r, m) => { if (alive) ctx.setBoard?.(r, m); }, { host: 'local' })
+        : ctx.swr('fleet.summary', {}, (r) => { if (alive && r?.hosts) ctx.setFleet?.(r); }, { host: 'local' }));
+      const failed = (e) => {
+        if (!alive || tiles.length) return;
+        grid.querySelector('.pending')?.remove(); grid.querySelector(':scope > .empty')?.remove();
+        grid.append(h('div', { class: 'empty' }, h('b', null, 'Could not read the fleet'), e.message, ' ', h('button', { class: 'btn sm', type: 'button', onclick: () => { grid.querySelector(':scope > .empty')?.remove(); grid.append(loading('Reading the fleet')); readBoard().catch(failed); } }, 'Try again')));
+      };
+      loadBoard.catch(failed);
     }
     const offBoard = ctx.onBoard(() => render());
     const offSel = ctx.onSelect((k) => { for (const [key, n] of nodes) n.el.setAttribute('aria-selected', key === k ? 'true' : 'false'); });

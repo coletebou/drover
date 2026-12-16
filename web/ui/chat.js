@@ -41,12 +41,15 @@ export class ChatView {
       prev = n.el;
     }
     for (const [k, n] of this.nodes) if (!keep.has(k)) { n.el.remove(); this.nodes.delete(k); }
-    this.tail.replaceChildren(...(items.length || !empty ? [] : [empty]), ...(working ? [h('div', { class: 'working' }, h('span', { class: 'dot busy pulse', 'aria-hidden': 'true' }), workingText)] : []));
+    this.workingEl = working ? h('div', { class: 'working' }, h('span', { class: 'dot busy pulse', 'aria-hidden': 'true' }), h('span', { class: 'working-text' }, workingText)) : null;
+    this.tail.replaceChildren(...(items.length || !empty ? [] : [empty]), ...(this.workingEl ? [this.workingEl] : []));
     this.el.append(this.tail);
     // A reply that streams is rebuilt per delta: a screen reader hears it once it is whole.
     this.el.setAttribute('aria-busy', items.some((i) => i.pending) ? 'true' : 'false');
     return built;
   }
+  /** Change the working line's words in place (a live elapsed timer) without rebuilding anything else. */
+  setWorkingText(text) { const t = this.workingEl?.querySelector('.working-text'); if (t && t.textContent !== text) t.textContent = text; }
   #viewSig(it) {
     if (it.kind === 'tools') return `${this.open.has(it.key) ? 1 : 0}${it.calls.map((c) => (this.full.has(c.key) ? 1 : 0)).join('')}`;
     return this.full.has(it.key) ? 'full' : '';

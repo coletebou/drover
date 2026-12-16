@@ -91,9 +91,9 @@ export class ManagerUI {
     const b = this.btn; if (!b) return;
     const s = this.store.state();
     clear(b);
-    b.append(...[h('span', { class: `dot ${s === 'busy' ? 'busy pulse' : s === 'up' ? 'lilac' : s === 'down' ? 'dead' : ''}`, 'aria-hidden': 'true' }), h('span', { class: 'mgr-btn-label' }, 'Manager'), this.unread ? h('span', { class: 'mgr-unread', 'aria-label': 'new reply' }) : null, h('kbd', null, 'm')].filter(Boolean));
+    b.append(...[h('span', { class: `dot ${s === 'busy' ? 'busy pulse' : s === 'up' ? 'lilac' : s === 'down' ? 'dead' : s === 'unreachable' ? 'wait' : ''}`, 'aria-hidden': 'true' }), h('span', { class: 'mgr-btn-label' }, 'Manager'), this.unread ? h('span', { class: 'mgr-unread', 'aria-label': 'new reply' }) : null, h('kbd', null, 'm')].filter(Boolean));
     b.setAttribute('aria-pressed', this.overlay ? 'true' : 'false');
-    b.title = `The fleet manager (m): ${s === 'busy' ? 'answering' : s}${this.unread ? '; a new reply' : ''}`;
+    b.title = `The fleet manager (m): ${s === 'busy' ? 'answering' : s === 'unreachable' ? 'host unreachable, retrying' : s}${this.unread ? '; a new reply' : ''}`;
   }
 }
 

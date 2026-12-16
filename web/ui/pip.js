@@ -9,6 +9,7 @@
 // rendered by this module from the same strips the board uses.
 import { h, clear, engine, ago, btn, empty } from './dom.js';
 import { waitingStrips, finishedStrips } from './strips.js';
+import { identityOf } from './identity.js';
 import { answerModel, pressKey, pressedLabel, announceAnswered, pressApproval, oneTap, approvalToast } from './answer-model.js';
 import { sendMessage } from './send-message.js';
 
@@ -57,7 +58,7 @@ export function mountWaiting(root, ctx, { compact = true, onOpen } = {}) {
     const m = answerModel(s);
     const isDialog = m?.mode === 'keys' && (s.tmux || s.id);
     const card = h('article', { class: `pip-item strip amber${busy.has(s.key) ? ' faded' : ''}` },
-      h('div', { class: 'title' }, engine(s.engine), h('span', { class: 'name' }, s.name), h('span', { class: 'spacer' }), s.since ? h('span', { class: 'age' }, ago(s.since)) : null),
+      h('div', { class: 'title' }, engine(s.engine), h('span', { class: 'name', title: identityOf(s).tooltip }, identityOf(s).primary), h('span', { class: 'muted small' }, identityOf(s).secondary), h('span', { class: 'spacer' }), s.since ? h('span', { class: 'age' }, ago(s.since)) : null),
       h('div', { class: 'where' }, [s.host !== 'local' ? s.host : null, s.tmux].filter(Boolean).join('  ')),
       s.ask ? h('div', { class: 'ask-label' }, s.ask.label) : null,
       h('div', { class: s.answer === 'approval' ? 'tail whole' : 'tail' }, s.ask?.text || s.question || (s.tail ?? []).join('\n')));
@@ -95,7 +96,7 @@ export function mountWaiting(root, ctx, { compact = true, onOpen } = {}) {
     if (done.length) {
       list.append(h('div', { class: 'pip-sub' }, h('h3', null, 'Finished'), h('span', { class: 'muted small' }, 'no question pending')));
       for (const s of done.slice(0, 12)) list.append(h('article', { class: 'pip-item strip moss quiet' },
-        h('div', { class: 'title' }, engine(s.engine), h('span', { class: 'name' }, s.name), h('span', { class: 'spacer' }), h('span', { class: 'age' }, ago(s.finished.ts))),
+        h('div', { class: 'title' }, engine(s.engine), h('span', { class: 'name', title: identityOf(s).tooltip }, identityOf(s).primary), h('span', { class: 'muted small' }, identityOf(s).secondary), h('span', { class: 'spacer' }), h('span', { class: 'age' }, ago(s.finished.ts))),
         h('div', { class: 'tail' }, s.finished.text || 'finished'),
         h('div', { class: 'pip-acts' }, btn('Open', () => onOpen?.(s), { cls: 'sm quiet' }))));
     }

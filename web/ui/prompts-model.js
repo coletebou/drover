@@ -59,3 +59,20 @@ export function statusLine(st) {
 
 /** The first line of a prompt for a one-line preview (hover, a toast). */
 export function firstLine(text, max = 160) { const t = String(text ?? '').trim().split('\n').find((l) => l.trim()) ?? ''; return t.length > max ? t.slice(0, max - 1) + '…' : t; }
+
+/**
+ * What to tell the owner about the list on screen, or null when nothing is wrong: hosts that did not answer in time
+ * ("2 hosts did not answer: box-a (timed out), box-b"), a refresh that failed while the last good list stays, or a
+ * cached answer that is being read again. Never hides rows: the caller shows it beside them with a Retry.
+ * down: perHost rows with ok:false ({ host, error }); goodAgo: how old the rows on screen are, as words.
+ */
+export function coverageNote({ down = [], partial = false, error = null, cacheStale = false, cacheAgeMs = 0, goodAgo = null } = {}) {
+  if (error) return `Could not refresh prompts: ${error}.${goodAgo ? ` Showing the list from ${goodAgo} ago.` : ''}`;
+  if (down.length) {
+    const names = down.map((x) => `${x.host}${x.error ? ` (${x.error})` : ''}`).join(', ');
+    return `${down.length} host${down.length === 1 ? '' : 's'} did not answer: ${names}. ${down.length > 1 ? 'Their' : 'Its'} prompts come from the last sync.`;
+  }
+  if (partial) return 'Some hosts did not answer in time. Their prompts come from the last sync.';
+  if (cacheStale) return `Showing a saved list${cacheAgeMs > 1000 ? ` from ${Math.round(cacheAgeMs / 1000)} s ago` : ''}; reading every host again.`;
+  return null;
+}

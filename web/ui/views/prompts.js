@@ -11,9 +11,12 @@
 // decided it). New turns and writes refresh the top, at most every few seconds. The status line is prompts.status
 // (records, newest, each sink's last sync or error); Sync now is prompts.sync. Pure half: prompts-model.js.
 import { h, clear, engine, fmtTime, fmtAgo, empty, loading, debounce, copyBtn, btn, seg, kv, shortPath, plural } from '../dom.js';
-import { listArgs, markArgs, mergePrompts, promptHost, stripForPrompt, statusLine, firstLine, FILTERS, FILTER_LABEL, PAGE } from '../prompts-model.js';
+import { listArgs, markArgs, mergePrompts, promptHost, stripForPrompt, statusLine, firstLine, coverageNote, FILTERS, FILTER_LABEL, PAGE } from '../prompts-model.js';
+import { promptIdentity } from '../identity.js';
+import { ageWords } from '../freshness.js';
 
 const LIVE_MS = 4000;
+const LIST_TIMEOUT_MS = 20_000;   // prompts.list asks every host with its own short deadline; the page never waits longer than this
 const unknownOp = (e) => /unknown op/i.test(e?.message ?? '');
 const VIA_LABEL = { typed: 'typed', queued: 'queued', drover: 'via Drover', manager: 'to the manager', headless: 'launch', sdk: 'a program', peer: 'from an agent', agent: 'from an agent' };
 const SCOPE_DESC = {
@@ -29,7 +32,7 @@ function promptsView({ id, label, scope }) {
   return {
     id, label, scope,
     mount(root, ctx, params) {
-      let alive = true; let list = []; let done = false; let busy = false; let sel = null; let supported = true; let seq = 0;
+      let alive = true; let list = []; let done = false; let busy = false; let sel = null; let supported = true; let seq = 0; let goodAt = 0; let staleTimer = null;
       const F = { q: params[0] ?? '', host: '', engine: '', label: '', scope };
       const statusEl = h('span', { class: 'muted small prompts-status' });
       const syncBtn = btn('Sync now', () => sync(), { cls: 'sm', title: 'Scan transcripts now, then push every sink (prompts.sync)' });
@@ -73,8 +76,12 @@ function promptsView({ id, label, scope }) {
         return null;
       }
       function row(p) {
+        const idn = promptIdentity(p, { frontHost: ctx.state.frontHost, strip: stripOf(p) });
         const el = h('div', { class: 'prompt-row', role: 'option', tabindex: 0, 'data-id': p.id, 'aria-selected': p.id === sel ? 'true' : 'false', 'data-peek': String(p.text ?? '').slice(0, 900), onclick: () => choose(p.id), onkeydown: (e) => { if (e.key === 'Enter') choose(p.id); } },
-          h('div', { class: 'prompt-meta' }, markEl(p), h('time', { datetime: p.ts, title: new Date(p.ts).toLocaleString() }, fmtTime(p.ts)), h('span', { class: 'prompt-host' }, p.host ?? ''), engine(p.engine), p.project ? h('span', { class: 'prompt-project trunc', title: p.cwd ?? '' }, p.project) : null, p.via && p.via !== 'typed' ? h('span', { class: `prompt-via via-${p.via}` }, VIA_LABEL[p.via] ?? p.via) : null),
+          h('div', { class: 'prompt-meta' }, markEl(p), h('time', { datetime: p.ts, title: new Date(p.ts).toLocaleString() }, fmtTime(p.ts)), engine(p.engine),
+            // The session's own identity (identity.js): the title it shows on the board, then folder · host.
+            h('span', { class: 'prompt-who trunc', title: idn.tooltip }, h('b', null, idn.primary), idn.secondary ? h('span', { class: 'muted' }, `  ${idn.secondary}`) : null),
+            p.via && p.via !== 'typed' ? h('span', { class: `prompt-via via-${p.via}` }, VIA_LABEL[p.via] ?? p.via) : null),
           h('div', { class: 'prompt-text clamp2' }, p.text ?? ''));
         return el;
       }
@@ -87,38 +94,49 @@ function promptsView({ id, label, scope }) {
         sentinel.textContent = done ? `${plural(list.length, 'prompt')}, the oldest is ${fmtAgo(list.at(-1).ts, { short: false }).replace(/ ago$/, '')} old` : 'loading older prompts as you scroll';
       }
       async function fetchPage(before) {
-        const r = await ctx.callQuiet('prompts.list', listArgs({ ...F, before }), { host: 'local' });
+        const r = await ctx.callQuiet('prompts.list', listArgs({ ...F, before }), { host: 'local', timeoutMs: LIST_TIMEOUT_MS });
         const page = r?.prompts ?? [];
-        return { page, hasMore: typeof r?.more === 'boolean' ? r.more : page.length >= PAGE, down: (r?.perHost ?? []).filter((x) => x && x.ok === false) };
+        return { page, hasMore: typeof r?.more === 'boolean' ? r.more : page.length >= PAGE, down: (r?.perHost ?? []).filter((x) => x && x.ok === false), partial: Boolean(r?.partial), cache: ctx.cacheMeta?.('prompts.list', 'local') ?? null };
       }
-      function paintCoverage(down) {
-        notice.hidden = !down.length;
-        notice.textContent = down.length ? `${down.map((x) => `${x.host}${x.error ? ` (${x.error})` : ''}`).join(', ')} did not answer: ${down.length > 1 ? 'their' : 'its'} prompts come from the last sync.` : '';
+      /**
+       * What did not come with the rows (prompts-model.js coverageNote): hosts that did not answer in time, a failed
+       * refresh while the last good list stays, or a cached answer being refreshed. Always with a Retry; never a spinner.
+       */
+      function paintCoverage(down, { error = null, cache = null, partial = false } = {}) {
+        const note = coverageNote({ down, partial, error, cacheStale: Boolean(cache?.stale), cacheAgeMs: cache?.ageMs ?? cache?.age ?? 0, goodAgo: goodAt ? ageWords(Date.now() - goodAt) : null });
+        notice.hidden = !note;
+        clear(notice);
+        if (note) notice.append(note, ' ', h('button', { class: 'btn sm', type: 'button', onclick: () => reload() }, 'Retry'));
+        clearTimeout(staleTimer);
+        // The daemon answered from its cache and is reading the hosts again: look once more shortly.
+        if (note && cache?.stale && !error) staleTimer = setTimeout(() => { if (alive && !busy) refreshTop(); }, 3000);
       }
       // Re-observe after painting. A short page may leave the sentinel in view and never cross the threshold again.
       function watchMore() { io.unobserve(sentinel); if (!done && list.length) io.observe(sentinel); }
       async function reload() {
         const my = ++seq; busy = true;
         try {
-          const { page, hasMore, down } = await fetchPage();
+          const { page, hasMore, down, cache, partial } = await fetchPage();
           if (!alive || my !== seq) return;
-          supported = true; list = mergePrompts(page); done = !hasMore;
-          paintCoverage(down);
+          supported = true; list = mergePrompts(page); done = !hasMore; goodAt = Date.now();
+          paintCoverage(down, { cache, partial });
           if (sel && !list.some((p) => p.id === sel)) sel = null;
           fillLabels(); paint(); drawDetail(); watchMore();
         } catch (e) {
           if (!alive || my !== seq) return;
           if (unknownOp(e)) { supported = false; paint(); syncBtn.disabled = true; return; }
-          clear(listEl); listEl.append(empty('Could not read prompts', e.message));
+          // A refresh that fails keeps the last good list and says so; with nothing to show it is an error with a retry.
+          if (list.length) { paintCoverage([], { error: e.message }); return; }
+          clear(listEl); listEl.append(h('div', { class: 'empty' }, h('b', null, 'Could not read prompts'), e.message, ' ', h('button', { class: 'btn sm', type: 'button', onclick: () => { clear(listEl); listEl.append(loading('Reading prompts')); reload(); } }, 'Try again')));
         } finally { if (my === seq) busy = false; }
       }
       async function more() {
         if (busy || done || !list.length || !supported) return;
         busy = true; const my = seq;
         try {
-          const { page, hasMore, down } = await fetchPage(list.at(-1).id);
+          const { page, hasMore, down, cache } = await fetchPage(list.at(-1).id);
           if (!alive || my !== seq) return;
-          paintCoverage(down);
+          paintCoverage(down, { cache });
           const before = list.length;
           const cursor = list.at(-1).id;
           list = mergePrompts(list, page); done = !hasMore || list.at(-1).id === cursor;
@@ -134,14 +152,15 @@ function promptsView({ id, label, scope }) {
         if (busy || !supported) return;
         const my = seq;
         try {
-          const { page, hasMore, down } = await fetchPage();
+          const { page, hasMore, down, cache, partial } = await fetchPage();
           if (!alive || my !== seq) return;
-          paintCoverage(down);
+          goodAt = Date.now();
+          paintCoverage(down, { cache, partial });
           const before = list[0]?.id;
           if (!list.length) done = !hasMore;
           list = mergePrompts(page, list);
           if (list[0]?.id !== before) { const y = root.scrollTop; paint(); root.scrollTop = y; watchMore(); }
-        } catch { /* the next event tries again */ }
+        } catch (e) { if (alive && list.length) paintCoverage([], { error: e.message }); /* the next event tries again */ }
       }
       const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) more(); }, { root, rootMargin: '300px 0px' });
 
@@ -159,11 +178,12 @@ function promptsView({ id, label, scope }) {
         const p = list.find((x) => x.id === sel);
         if (!p) { detail.append(h('div', { class: 'muted small prompt-hint' }, 'Pick a prompt to read it whole. Hover one for a preview; y copies the selected one, n launches an agent with it.')); return; }
         const s = stripOf(p);
+        const pid = promptIdentity(p, { frontHost: ctx.state.frontHost, strip: s, window: true });
         const isMine = p.mine !== false;
         detail.append(
           h('div', { class: 'prompt-detail-head' },
             h('button', { class: 'btn sm quiet prompt-back', type: 'button', onclick: () => choose(null) }, '← List'),
-            engine(p.engine), h('strong', null, p.project ?? p.host ?? ''), h('span', { class: 'spacer' }),
+            engine(p.engine), h('strong', { title: pid.tooltip }, pid.primary), pid.secondary ? h('span', { class: 'muted small' }, pid.secondary) : null, h('span', { class: 'spacer' }),
             copyBtn(p.text ?? '', 'Copy'),
             btn('Open session', () => { if (s) ctx.open({ kind: s.kind, id: s.id, host: s.host, engine: s.engine, name: s.name, tmux: s.tmux, sessionId: s.sessionId }); }, { cls: 'sm', disabled: !s, title: s ? `Open ${s.name} in the drawer` : 'That session is not on the board now' }),
             btn('Launch with this prompt', () => launchWith(p), { cls: 'sm', title: 'Fleet › Launch, with this prompt (and its folder) filled in' }),
@@ -200,7 +220,7 @@ function promptsView({ id, label, scope }) {
       let liveAt = 0; let liveTimer = null;
       const statusTimer = setInterval(() => { if (!document.hidden) status(); }, 60_000);
       return {
-        destroy() { alive = false; io.disconnect(); clearTimeout(liveTimer); clearInterval(statusTimer); },
+        destroy() { alive = false; io.disconnect(); clearTimeout(liveTimer); clearTimeout(staleTimer); clearInterval(statusTimer); },
         search(v) { if (v === F.q) return; F.q = v; qIn.value = v; reload(); },
         params(p) { const q = p[0] ?? ''; if (q !== F.q) { F.q = q; qIn.value = q; reload(); } },
         probe() { fillHosts(); },

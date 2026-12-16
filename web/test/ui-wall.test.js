@@ -1,6 +1,6 @@
 // The Wall's pure half (ui/wall-model.js): tile order, the scopes, state words, density, the capture plan (one call per host, panes on
 // screen only), keyboard movement, and how a parsed pane run is styled (validated colors only). Synthetic strips.
-import { test } from 'node:test';
+import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { wallTiles, inScope, isHelper, stateWord, wantsReply, repliesDue, replyText, REPLY_MS, REPLY_MAX, SCOPES, RECENT_MS, densityGrid, capturePlan, moveIndex, runStyle, fitLines, tailText, CAPTURE_MAX } from '../ui/wall-model.js';
 import { parseAnsi } from '../ui/ansi.js';
@@ -118,4 +118,26 @@ test('keyedSlot: the zoomed header\'s controls are built once per tile, not on e
   assert.equal(disposed.length, 3, 'dropping twice releases once');
   assert.equal(slot.current(), null);
   assert.equal(slot.get(a) === first, false, 'after a drop the next get builds again');
+});
+
+// A failed capture keeps the last good pane, dimmed and labelled (wall-model.js nextCapture / staleNote).
+import { nextCapture, staleNote } from '../ui/wall-model.js';
+describe('a failed capture keeps what was last read', () => {
+  test('success replaces; failure keeps the lines and marks them stale with their age and the error', () => {
+    const good = nextCapture(null, { ok: true, text: 'hello' }, { lines: ['hello'], state: 'idle', now: 1000 });
+    assert.equal(good.ok, true); assert.equal(good.stale, false); assert.equal(good.goodAt, 1000);
+    const bad = nextCapture(good, { ok: false, error: 'ssh: timed out' }, { now: 13_000 });
+    assert.deepEqual([bad.ok, bad.stale, bad.lines, bad.goodAt, bad.error], [false, true, ['hello'], 1000, 'ssh: timed out']);
+    assert.equal(staleNote(bad, 13_000), 'last capture 12 s ago: ssh: timed out');
+    assert.equal(staleNote(bad, 1000 + 200_000), 'last capture 3 min ago: ssh: timed out');
+    const bad2 = nextCapture(bad, { ok: false, error: 'again' }, { now: 20_000 });
+    assert.equal(bad2.goodAt, 1000, 'the text keeps its own age through repeated failures');
+    const back = nextCapture(bad2, { ok: true, text: 'new' }, { lines: ['new'], now: 30_000 });
+    assert.equal(back.stale, false); assert.equal(staleNote(back, 30_000), null);
+  });
+  test('a failure with nothing read before stays an error, not a stale pane', () => {
+    const c = nextCapture(null, { ok: false, error: 'no such window' }, { now: 5 });
+    assert.deepEqual([c.ok, c.stale, c.lines, c.error], [false, false, [], 'no such window']);
+    assert.equal(staleNote(c, 9), null);
+  });
 });

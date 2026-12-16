@@ -1,7 +1,7 @@
 // The manager conversation as one component, mounted wherever the manager shows: the board's dock, the popup
 // (m, or the header button), the Manager view, a floating window. Every mount reads the same store
 // (manager-model.js), so the thread, the draft and a reply in flight are the same in all of them.
-import { h, clear, fmtTime, plural } from './dom.js';
+import { h, clear, fmtTime, fmtAgo, plural } from './dom.js';
 import { ChatView, atBottom } from './chat.js';
 import { chatItems } from './chat-model.js';
 import { MAIN, THREAD_RE } from './manager-model.js';
@@ -17,11 +17,12 @@ function lastLookedAt() {
 export const QUICK = [
   { label: 'Who is waiting on me?', text: () => 'Who is waiting on me?' },
   { label: 'What finished since I last looked?', text: () => { const at = lastLookedAt(); return `What finished since I last looked${at ? ` (at ${at})` : ''}?`; } },
-  { label: 'Sweep now', sweep: true, title: 'Ask the manager to sweep the fleet now (openclaw.sweep)' },
+  { label: 'Sweep now', sweep: true, title: 'Ask the manager to sweep the fleet now (openclaw.sweep, sent to the manager\'s host)' },
   { label: 'Status of every machine', text: () => 'Status of every machine?' },
 ];
-const STATE_LABEL = { busy: 'answering', up: 'up', down: 'down', unknown: 'connecting' };
-const STATE_DOT = { busy: 'busy pulse', up: 'idle', down: 'dead', unknown: '' };
+const STATE_LABEL = { busy: 'answering', up: 'up', down: 'down', unknown: 'connecting', unreachable: 'host unreachable' };
+const STATE_DOT = { busy: 'busy pulse', up: 'idle', down: 'dead', unknown: '', unreachable: 'wait pulse' };
+const secs = (ms) => `${Math.floor(ms / 1000)} s`;
 
 /**
  * Mount the manager into root. variant: 'dock' | 'popup' | 'view' | 'pip' | 'solo'.
@@ -48,14 +49,20 @@ export function mountManagerChat(root, ctx, { store, variant = 'dock', onClose, 
     onCollapse ? h('button', { class: 'btn sm quiet mgr-collapse', type: 'button', 'aria-label': 'Collapse the manager', title: 'Collapse', onclick: () => onCollapse() }, 'Hide') : null,
     onClose ? h('button', { class: 'btn sm quiet', type: 'button', title: 'Close (Esc). The draft stays.', onclick: () => onClose() }, 'Close', h('kbd', null, 'esc')) : null);
   const head = h('header', { class: 'mgr-head' }, h('div', { class: 'mgr-title' }, h('span', { class: 'engine openclaw', title: 'OpenClaw fleet manager' }, 'OC'), h('h2', null, 'Manager'), stateEl, hostEl), actions);
-  const el = h('section', { class: `mgr mgr-${variant}`, 'aria-label': 'Manager' }, head, body, quick, form);
+  // The manager's host did not answer the last read: the conversation stays (it is the last known), and so does the composer.
+  const notice = h('div', { class: 'notice mgr-notice', role: 'status', hidden: true });
+  const el = h('section', { class: `mgr mgr-${variant}`, 'aria-label': 'Manager' }, head, body, notice, quick, form);
   root.append(el);
 
   // ------------------------------------------------------------ render
   function paintState() {
     const s = store.state();
-    clear(stateEl); stateEl.append(h('span', { class: `dot ${STATE_DOT[s]}`, 'aria-hidden': 'true' }), STATE_LABEL[s]);
-    stateEl.title = s === 'down' ? (store.conv().error ?? 'The manager is not answering') : s === 'busy' ? 'A reply is on its way' : '';
+    const el0 = store.elapsedMs();
+    clear(stateEl); stateEl.append(h('span', { class: `dot ${STATE_DOT[s]}`, 'aria-hidden': 'true' }), STATE_LABEL[s], s === 'busy' && el0 != null ? ` ${secs(el0)}` : '');
+    stateEl.title = s === 'down' ? (store.conv().error ?? 'The manager is not answering') : s === 'busy' ? 'A reply is on its way' : s === 'unreachable' ? 'The manager\'s host did not answer; what is shown is the last known' : '';
+    const unreachable = s === 'unreachable';
+    notice.hidden = !unreachable;
+    if (unreachable) notice.textContent = `Manager host${store.host === 'local' ? (store.boardHost ? ` ${store.boardHost}` : '') : ` ${store.host}`} unreachable, retrying${store.status.lastSeenAt ? `. Last seen ${fmtAgo(store.status.lastSeenAt, { short: false })}.` : '.'} ${/unreachable/i.test(store.conv().error ?? '') ? store.conv().error : 'The conversation below is the last known; sending will say honestly if it fails.'}`;
     hostEl.textContent = store.host === 'local' ? '' : `on ${store.host}`;
     const c = store.status.cost;
     costEl.textContent = c ? `$${c.usd.toFixed(2)} today` : '';
@@ -86,11 +93,14 @@ export function mountManagerChat(root, ctx, { store, variant = 'dock', onClose, 
     if (c.error) return h('div', { class: 'empty mgr-empty' }, h('b', null, c.error), store.host === 'local' ? 'Pick the manager\'s host in the Manager console.' : '');
     return h('div', { class: 'empty mgr-empty' }, h('b', null, store.thread === MAIN ? 'Ask the manager about the fleet' : `Thread ${store.thread}`), 'It sees every session on every machine and answers here. Try a question below; Enter sends, Shift+Enter adds a line.');
   }
+  // A reply in flight shows how long it has been: "the manager is thinking… 12 s" until text streams in, then the state mark counts.
+  const thinkingText = () => { const e = store.elapsedMs(); return e == null ? 'the manager is thinking' : `the manager is thinking… ${secs(e)}`; };
+  const clock = setInterval(() => { if (!alive || store.elapsedMs() == null) return; chat.setWorkingText(thinkingText()); paintState(); }, 1000);
   let lastRenderMs = 0;
   function paintTurns() {
     const t0 = performance.now();
     const stick = atBottom(body);
-    chat.update(chatItems(store.turns()), { working: store.busy() && !store.turns().some((t) => t.pending), workingText: 'the manager is thinking', empty: emptyNode() });
+    chat.update(chatItems(store.turns()), { working: store.busy() && !store.turns().some((t) => t.pending), workingText: thinkingText(), empty: emptyNode() });
     if (stick) body.scrollTop = body.scrollHeight;
     lastRenderMs = performance.now() - t0;
     ctx.perf?.('manager.render', lastRenderMs);
@@ -121,7 +131,7 @@ export function mountManagerChat(root, ctx, { store, variant = 'dock', onClose, 
     catch (e) { ctx.toast(`Manager: ${e.message}`, 'error'); }
   }
   async function sweep() {
-    try { await store.sweep(); ctx.toast('The manager is sweeping; its notes land in the feed', 'ok', 5000); }
+    try { await store.sweep(); ctx.toast('Sweep requested', 'ok', 4000); }
     catch (e) { ctx.toast(`Sweep: ${e.message}`, 'error'); }
   }
 
@@ -143,7 +153,7 @@ export function mountManagerChat(root, ctx, { store, variant = 'dock', onClose, 
     el,
     focus() { ta.focus(); const n = ta.value.length; ta.setSelectionRange(n, n); },
     refresh() { paintAll(); },
-    destroy() { alive = false; off(); el.remove(); },
+    destroy() { alive = false; clearInterval(clock); off(); el.remove(); },
     get lastRenderMs() { return lastRenderMs; },
   };
 }

@@ -144,7 +144,7 @@ describe('threads, hosts, drafts', () => {
     const { store, calls } = rig({ answers: { 'openclaw.sweep': { ok: true, queued: 'sweep now' } } });
     await store.sweep();
     assert.equal(calls[0].op, 'openclaw.sweep');
-    assert.match(store.turns()[0].text, /sweep now/);
+    assert.match(store.turns()[0].text, /^Sweep requested/, 'the contract wording (Sweep requested), never "is sweeping" before the manager accepts');
   });
 });
 

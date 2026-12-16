@@ -16,6 +16,9 @@ import * as badge from './badge.js';
 import { openWaitingWindow, mountWaiting } from './pip.js';
 import { openMenu } from './menu.js';
 import { normalizeBoard, currentStrips, waitingStrips, stripFor, liveCount } from './strips.js';
+import { attentionOf, splitText } from './attention.js';
+import { liveStatus, staleHosts } from './freshness.js';
+import { focusArgs, focusOffer, focusUnsupported } from './focus.js';
 import { ManagerStore, popHash, parsePopHash } from './manager-model.js';
 import { ManagerUI } from './manager-ui.js';
 import { mountManagerChat } from './manager-chat.js';
@@ -65,7 +68,9 @@ $('theme').addEventListener('click', () => { const cur = localStorage.getItem(TH
 window.addEventListener('storage', (e) => { if (e.key === THEME_KEY && e.newValue) applyTheme(e.newValue); });
 
 // board: the daemon's compact board (native.board, `board` events); boardOp: whether this daemon has it (null: not asked yet).
-const state = { snapshot: null, frontHost: null, hosts: [], probe: new Map(), fleet: null, board: null, boardOp: null, counts: {}, notifies: {}, finished: {} };
+// boardAt: when the board on screen was read (this browser's clock; a copy from sessionStorage is as old as it was), the
+// freshness rule's input (freshness.js). streamInfo: the event stream's state ({ state, lastEventAt, ... }).
+const state = { snapshot: null, frontHost: null, hosts: [], probe: new Map(), fleet: null, board: null, boardAt: 0, boardOp: null, counts: {}, notifies: {}, finished: {}, streamInfo: null };
 /** Latest finished alert per session (its excerpt shows on idle strips and in the waiting window's quieter list). */
 function rememberFinished(list) { for (const a of list) if (a?.sessionId && (a.category === 'finished' || a.ask?.kind === 'finished') && !a.test) { const prev = state.finished[a.sessionId]; if (!prev || prev.ts < a.ts) state.finished[a.sessionId] = { ts: a.ts, body: a.body ?? a.message ?? '', ask: a.ask ?? null, name: a.name ?? a.sessionName ?? null, host: a.host ?? a.hostname ?? null, target: a.target ?? a.tmuxTarget ?? null }; } }
 let current = null; let stream = null; let pendingStream = null; let streamTopics = null;
@@ -177,11 +182,20 @@ const ctx = {
   open: (target) => {
     if (isManagerTarget(target)) return ctx.manager.show({ host: target.host });
     const s = stripFor(state, target); if (s) ctx.select(s.key);
+    announceFocus(target);
     return drawer.open(target);
   },
   closeDrawer: () => drawer.close(),
   drawerTarget: () => drawer.target,
   setCount(viewId, n) { state.counts[viewId] = n; paintCounts(); },
+  /** The server's "needs you" (attention.js): { count, waiting, stalled, items }; today's waiting count on an older daemon. */
+  attention: () => attentionOf(state),
+  /** When the board on screen was read, in ms (freshness.js); 0 before the first read. */
+  boardAt: () => state.boardAt,
+  /** The event stream's state: { state: 'connecting'|'open'|'reconnecting'|'closed', lastEventAt, ... }, or null. */
+  streamInfo: () => state.streamInfo,
+  /** The drover:// link that opens a session in the native app (focus.js appUrl). */
+  frontHost: () => state.frontHost,
   showShortcuts: () => showShortcuts(),
   openPip: () => openPip(),
   /** Every strip the board shows (the daemon's compact board, else built from the fleet summary). */
@@ -282,16 +296,19 @@ function stepView(dir) { const r = routeNow; if (!r) return; const next = stepSu
 function drawHosts() {
   clear(hostStrip);
   const cur = api.getHost();
+  // Hosts the daemon could not read just now keep their last good rows, marked stale: say how old (freshness.js).
+  const stale = new Map(staleHosts(state.board, state.boardAt || null).map((x) => [x.name, x]));
   for (const hst of state.hosts) {
     const p = hst.name === 'local' ? { up: true } : state.probe.get(hst.name);
     const st = p ? (p.up ? 'up' : 'down') : '';
     const live = liveCount(state, hst.name);
     const direct = api.peerFor(hst.name);
+    const old = stale.get(hst.name) ?? stale.get(hst.name === 'local' ? state.frontHost : hst.name);
     hostStrip.append(h('button', {
-      class: 'host', type: 'button', 'aria-pressed': hst.name === cur ? 'true' : 'false',
-      title: (hst.name === 'local' ? 'this machine' : p ? (p.up ? `${hst.name}: reachable, ${p.ms} ms` : `${hst.name}: ${p.error ?? 'unreachable'}`) : `${hst.name}: not probed yet`) + (direct ? ' (direct peer)' : '') + (live != null ? `; ${live} live agents` : ''),
+      class: `host${old ? ' stale' : ''}`, type: 'button', 'aria-pressed': hst.name === cur ? 'true' : 'false',
+      title: (hst.name === 'local' ? 'this machine' : p ? (p.up ? `${hst.name}: reachable, ${p.ms} ms` : `${hst.name}: ${p.error ?? 'unreachable'}`) : `${hst.name}: not probed yet`) + (direct ? ' (direct peer)' : '') + (live != null ? `; ${live} live agents${old ? ' (last known)' : ''}` : '') + (old ? `\n${old.text}` : ''),
       onclick: () => ctx.setHost(hst.name),
-    }, dot(st), hst.name === 'local' ? hst.display : hst.name, direct ? h('span', { class: 'n' }, 'direct') : null, live != null ? h('span', { class: 'n' }, String(live)) : null));
+    }, dot(st), hst.name === 'local' ? hst.display : hst.name, direct ? h('span', { class: 'n' }, 'direct') : null, old ? h('span', { class: 'n stale-n' }, 'old') : null, live != null ? h('span', { class: 'n' }, String(live)) : null));
   }
   // Compact select for narrow screens (CSS swaps which one is visible).
   clear(hostSelect);
@@ -307,10 +324,10 @@ $('palBtn').addEventListener('click', () => palette.open(''));
 function drawAlertsBtn() {
   const b = $('bell'); if (!b) return;
   const on = notifier.settings.master !== false;
-  const n = waitingStrips(state).length;
+  const a = attentionOf(state); const n = a.count;
   clear(b);
-  b.append(h('span', { class: `dot ${on ? (n ? 'wait' : 'idle') : ''}`, 'aria-hidden': 'true' }), h('span', { class: 'bell-label' }, on ? (n ? `${n} waiting` : 'alerts') : 'alerts off'), ...(n ? [h('span', { class: 'bell-n' }, String(n))] : []));
-  b.title = `Alerts are ${on ? 'on' : 'off'}${n ? `; ${n} waiting on you` : ''}. Click for the quick menu.`;
+  b.append(h('span', { class: `dot ${on ? (n ? 'wait' : 'idle') : ''}`, 'aria-hidden': 'true' }), h('span', { class: 'bell-label' }, on ? (n ? (a.stalled ? `${n} need you` : `${n} waiting`) : 'alerts') : 'alerts off'), ...(n ? [h('span', { class: 'bell-n' }, String(n))] : []));
+  b.title = `Alerts are ${on ? 'on' : 'off'}${n ? `; ${splitText(a)} on you` : ''}. Click for the quick menu.`;
   b.setAttribute('aria-pressed', on ? 'true' : 'false');
 }
 $('bell').addEventListener('click', (e) => {
@@ -333,7 +350,7 @@ $('bell').addEventListener('click', (e) => {
   ], { label: 'Alerts and window' });
 });
 function updateBadge() {
-  const n = waitingStrips(state).length;
+  const n = attentionOf(state).count;
   badge.setCount(notifier.settings.master === false ? 0 : n, notifier.settings.badge ?? {});
   drawAlertsBtn();
   // Who waits on you is the Agents workspace's count wherever you are, not only while Lanes is on screen.
@@ -363,14 +380,15 @@ async function loadBoard() {
     const t0 = performance.now();
     const r = await api.call('native.board', {}, { host: 'local' });
     perfMark('board.fetch', performance.now() - t0);
-    setBoard(r); state.boardOp = true;
+    setBoard(r); state.boardOp = true; paintLive();
   } catch (e) { if (/unknown op/i.test(e.message)) state.boardOp = false; }
 }
 function frontName() { return state.frontHost ?? state.hosts.find((x) => x.name === 'local')?.display ?? null; }
-function setBoard(raw) {
+/** meta.age: a copy of the board that is that old (a read from this browser's sessionStorage, or the daemon's cache). */
+function setBoard(raw, meta) {
   const b = normalizeBoard(raw, frontName());
   if (!b) return;
-  state.board = b;
+  state.board = b; state.boardAt = Date.now() - Math.max(0, Number(meta?.age) || 0);
   if (b.manager) managerStore.onBoard(b.manager);
   drawHosts(); updateBadge();
 }
@@ -481,7 +499,7 @@ setInterval(() => { if (botAuthEl.childElementCount) drawBotAuth(); }, 10_000);
 // ---------------------------------------------------------------- SSE
 // The stream carries only what this page uses (?topics=, older daemons ignore it and send everything): the compact
 // `board` instead of the full `fleet` when the daemon has it, `snapshot` only for a view that asks (Tmux, Sessions).
-const BASE_TOPICS = ['probe', 'turn', 'manager', 'mutation', 'notify', 'alerts', 'settings', 'pair', 'botauth'];
+const BASE_TOPICS = ['probe', 'turn', 'manager', 'mutation', 'notify', 'alerts', 'settings', 'pair', 'botauth', 'focus'];
 function topicsFor(view) {
   const t = new Set(BASE_TOPICS);
   if (state.boardOp !== false) t.add('board');
@@ -490,17 +508,28 @@ function topicsFor(view) {
   if (SOLO === 'pop') t.add('snapshot');
   return [...t].sort().join(',');
 }
-function setLive(s) {
-  liveEl.firstElementChild.className = `dot ${s === 'open' ? 'up' : s === 'reconnecting' ? 'wait pulse' : 'down'}`;
-  liveText.textContent = s === 'open' ? `live${state.frontHost ? ' on ' + state.frontHost : ''}` : s === 'reconnecting' ? 'reconnecting' : 'offline';
+// The header says "live" only while the stream is open, requests work and the board is current (freshness.js liveStatus);
+// otherwise what is true: "reconnecting…", "last updated 2 min ago". Repainted every 5 s so the age keeps counting.
+function paintLive() {
+  const st = liveStatus({ stream: state.streamInfo, failing: api.requestHealth.failing, board: state.board, receivedAt: state.boardAt || null, frontHost: state.frontHost });
+  liveEl.firstElementChild.className = `dot ${st.level === 'ok' ? 'up' : st.level === 'warn' ? 'wait pulse' : st.level === 'pending' ? 'wait pulse' : 'down'}`;
+  liveText.textContent = st.text;
+  liveEl.title = st.title + (st.stale.length ? `\n${st.stale.join('\n')}` : '');
+  liveEl.dataset.live = st.live ? 'true' : 'false';
+  liveEl.setAttribute('role', 'status');
 }
+setInterval(paintLive, 5000);
+api.onRequestHealth(() => paintLive());
+window.addEventListener('online', () => { stream?.kick?.(); pendingStream?.kick?.(); });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { stream?.kick?.(); paintLive(); } });
 const seenAlerts = new Set();
 function handle(type, data) {
   if (type === 'pair') drawPairing();
   if (type === 'botauth') drawBotAuth();
   if (type === 'snapshot') { state.snapshot = data; if (!state.board) updateBadge(); }
-  if (type === 'fleet') { state.fleet = data; drawHosts(); if (!state.board) updateBadge(); }
-  if (type === 'board') setBoard(data);
+  if (type === 'fleet') { state.fleet = data; if (!state.board) state.boardAt = Date.now(); drawHosts(); if (!state.board) updateBadge(); }
+  if (type === 'board') { setBoard(data); paintLive(); }
+  if (type === 'focus') offerFocus(data);
   if (type === 'probe' && Array.isArray(data)) { for (const p of data) state.probe.set(p.host, p); drawHosts(); }
   if (type === 'notify' && data?.sessionId) { state.notifies[data.sessionId] = data; updateBadge(); }
   if (type === 'alerts' && Array.isArray(data?.items)) {
@@ -530,12 +559,18 @@ function connectStream({ force = false } = {}) {
       hellos++;
       state.frontHost = data?.host ?? state.frontHost;
       if (s === pendingStream) { stream?.close(); stream = s; streamTopics = want; pendingStream = null; }
-      setLive('open'); drawPairing(); drawBotAuth();
+      paintLive(); drawPairing(); drawBotAuth();
       if (hellos > 1) { managerStore.resync(); drawer.resync?.(); }   // back after a drop: events may be missing
     }
     if (s !== stream) return;
     handle(type, data);
-  }, (st) => { if (s === stream) setLive(st); }, { topics: want });
+  }, (st, info = {}) => {
+    if (s === stream || (s === pendingStream && st === 'open')) state.streamInfo = { state: st, ...info };
+    if (s === stream) {
+      paintLive();
+      if (info.status === 401 && st === 'closed') { api.setToken(''); showTokenGate('The server rejected the stored token.'); }
+    }
+  }, { topics: want });
   s.topics = want;
   if (!stream) { stream = s; streamTopics = want; } else pendingStream = s;
 }
@@ -548,7 +583,7 @@ function showTokenGate(msg) {
   main.append(h('form', { class: 'gate', onsubmit: async (e) => { e.preventDefault(); const t = input.value.trim(); if (!t) return; api.setToken(t); await boot(); } },
     h('h1', null, 'Drover'),
     h('p', null, msg || 'This browser has no API token yet.'),
-    h('p', { class: 'muted small' }, 'Run "drover open" on the daemon host. It opens a URL ending in #token=… that stores the token here and then removes it from the address bar. Or paste the token from ~/.local/state/drover/token.'),
+    h('p', { class: 'muted small' }, 'Run "drover open" on the daemon host. It opens a link that signs this browser in and then removes the code from the address bar. Or paste the token from ~/.local/state/drover/token.'),
     h('div', { class: 'toolbar' }, input, h('button', { class: 'btn primary', type: 'submit' }, 'Use token'))));
   input.focus();
 }
@@ -692,9 +727,40 @@ async function loadPluginViews() {
   }
 }
 
+// ---------------------------------------------------------------- focus handoff (focus.js)
+// Opening a session here tells the daemon (focus.set, source "web"); the other surfaces follow or offer it. A session
+// another surface just opened is offered here, never taken: a small bar that jumps there when pressed.
+let focusOp = true; let lastFocusKey = ''; let lastFocusAt = 0;
+function announceFocus(target) {
+  if (!focusOp || SOLO) return;
+  const args = focusArgs(target, state.frontHost);
+  if (!args) return;
+  const key = `${args.host}|${args.id}`;
+  if (key === lastFocusKey && Date.now() - lastFocusAt < 2000) return;
+  lastFocusKey = key; lastFocusAt = Date.now();
+  api.call('focus.set', args, { host: 'local', timeoutMs: 5000 }).catch((e) => { if (focusUnsupported(e)) focusOp = false; /* an older daemon, or the daemon is busy: opening still works */ });
+}
+let offerEl = null; let offerTimer = null;
+function offerFocus(ev) {
+  if (SOLO) return;
+  const offer = focusOffer(ev, { current: drawer.target, frontHost: state.frontHost });
+  if (!offer) return;
+  clearTimeout(offerTimer); offerEl?.remove();
+  offerEl = h('div', { class: 'focus-offer', role: 'status' },
+    h('span', { class: 'focus-text' }, offer.text),
+    h('button', { class: 'btn sm primary', type: 'button', onclick: () => { offerEl?.remove(); offerEl = null; ctx.open(offer.target); } }, 'Jump there'),
+    h('button', { class: 'btn sm quiet', type: 'button', 'aria-label': 'Dismiss', onclick: () => { offerEl?.remove(); offerEl = null; } }, '×'));
+  document.body.append(offerEl);
+  offerTimer = setTimeout(() => { offerEl?.remove(); offerEl = null; }, 15_000);
+}
+
 async function boot() {
   const act = takeActionFromHash();
+  // A one-time #code= from `drover open` is taken out of the address bar and redeemed for the token (api.js).
+  const redeemed = await api.takeCodeFromHash();
   api.takeTokenFromHash();
+  if (redeemed && !redeemed.ok && !api.getToken()) return showTokenGate(redeemed.error);
+  if (redeemed && !redeemed.ok) setTimeout(() => toast(redeemed.error, 'error', 10_000), 400);
   if (!api.getToken()) return showTokenGate();
   await loadPluginViews();
   if (wakeLock.supported && localStorage.getItem(WAKE_KEY) === '1') wakeLock.set(true);
@@ -711,7 +777,8 @@ async function boot() {
   drawAlertsBtn();
   if (act?.action) setTimeout(() => notifier.handleAction(act.action, act.data ?? {}, act.reply ?? undefined), 300);
 }
-export function setFleet(f) { state.fleet = f; drawHosts(); updateBadge(); }
+export function setFleet(f) { state.fleet = f; if (!state.board) state.boardAt = Date.now(); drawHosts(); updateBadge(); paintLive(); }
 ctx.setFleet = setFleet;
 ctx.setBoard = setBoard;
+ctx.paintLive = () => paintLive();
 boot();

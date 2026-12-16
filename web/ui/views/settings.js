@@ -13,6 +13,7 @@ import * as sounds from '../sounds.js';
 import * as speech from '../speech.js';
 import * as dictation from '../dictation.js';
 import * as api from '../api.js';
+import { perfLines, connectionLines } from '../diagnostics.js';
 
 const LOCAL = { host: 'local' };
 
@@ -51,7 +52,32 @@ export default {
       meta.textContent = N.meta.updated ? `saved in the truth file, last change ${fmtTime(N.meta.updated)} by ${N.meta.by ?? '?'}` : 'defaults (nothing changed yet)';
       clear(grid);
       historyEl = historyCard();
-      grid.append(deviceCard(), alertsCard(S), scopesCard(S), mutesCard(S), speechCard(S), dictationCard(S), ...(api.hasOp('mrs.authors') ? [mrCard(S)] : []), peersCard(S), historyEl);
+      grid.append(deviceCard(), diagnosticsCard(), alertsCard(S), scopesCard(S), mutesCard(S), speechCard(S), dictationCard(S), ...(api.hasOp('mrs.authors') ? [mrCard(S)] : []), peersCard(S), historyEl);
+    }
+
+    // ------------------------------------------------------------ diagnostics
+    // Is it slow, and where: the stream and request health from this page, and daemon.perf from the daemon (event loop
+    // p99, the slowest ops). The daemon half appears only when the daemon has the op.
+    function diagnosticsCard() {
+      const body = h('div', { class: 'diag' });
+      const draw = (perf, error) => {
+        clear(body);
+        for (const line of connectionLines({ stream: ctx.streamInfo?.(), health: api.requestHealth })) body.append(h('p', { class: 'small' }, line));
+        if (!api.hasOp('daemon.perf')) { body.append(h('p', { class: 'muted small' }, 'This daemon does not report its own timings yet.')); return; }
+        if (error) { body.append(h('p', { class: 'muted small' }, `daemon.perf: ${error}`)); return; }
+        const p = perfLines(perf);
+        if (!p) { body.append(h('p', { class: 'muted small' }, 'Reading the daemon…')); return; }
+        if (p.loop) body.append(h('p', { class: 'small' }, p.loop));
+        if (p.stalls.length) body.append(h('details', null, h('summary', { class: 'small' }, `${p.stalls.length} recent event-loop stalls`), ...p.stalls.map((t) => h('div', { class: 'muted small mono' }, t))));
+        if (p.slow.length) body.append(h('div', { class: 'small' }, h('b', null, 'Slowest ops'), ...p.slow.map((o) => h('div', { class: 'mono small' }, o.text))));
+      };
+      const read = async () => {
+        draw(null);
+        if (!api.hasOp('daemon.perf')) return;
+        try { draw(await ctx.callQuiet('daemon.perf', {}, LOCAL)); } catch (e) { if (alive) draw(null, e.message); }
+      };
+      read();
+      return section('Diagnostics', 'The event stream and requests as this page sees them, and what the daemon says about its own speed.', body, h('div', { class: 'toolbar' }, btn('Refresh', () => read(), { cls: 'sm quiet' })));
     }
 
     // ------------------------------------------------------------ device

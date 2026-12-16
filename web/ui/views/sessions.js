@@ -85,7 +85,7 @@ export default {
           notice.hidden = !r?.codexError; notice.textContent = r?.codexError ? `Codex threads unavailable: ${r.codexError}` : '';
           render();
         });
-      } catch (e) { if (alive && mine === seq && !quiet && !sessions.length) { clear(wrap); wrap.append(empty('Could not list sessions', e.message)); } }
+      } catch (e) { if (alive && mine === seq && !quiet && !sessions.length) { clear(wrap); wrap.append(h('div', { class: 'empty' }, h('b', null, 'Could not list sessions'), e.message, ' ', h('button', { class: 'btn sm', type: 'button', onclick: () => load() }, 'Try again'))); } }
     }
     load();
     // A session named in the address opens; one carried in as the shared selection is only marked.

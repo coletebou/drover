@@ -14,6 +14,8 @@ export function normalizeBoard(b, frontHost) {
     // A window strip's id is its session's when the window runs one; the drawer and lanes.js address a window by target.
     strips: b.strips.map((s) => ({ ...s, host: ui(s.host), ...(s.kind === 'window' && s.tmux ? { id: s.tmux, sessionId: s.sessionId ?? (s.id !== s.tmux ? s.id : null) } : { sessionId: s.sessionId ?? s.id }), tail: Array.isArray(s.tail) ? s.tail : s.headline ? [s.headline] : [], question: s.ask?.text ?? s.dialog?.question ?? null })),
     manager: b.manager ? { ...b.manager, host: b.manager.host ? ui(b.manager.host) : null } : null,
+    // The server's "needs you" (attention.js): its items name hosts as the daemon does too.
+    ...(b.attention && typeof b.attention === 'object' ? { attention: { ...b.attention, items: Array.isArray(b.attention.items) ? b.attention.items.map((i) => ({ ...i, host: ui(i?.host) })) : [] } } : {}),
   };
 }
 

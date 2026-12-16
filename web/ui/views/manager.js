@@ -5,9 +5,10 @@
 // activity, install and egress checks), actions (Sweep now, traces, how to open
 // the full dashboard) and the manager's recent truth-file feed. The gateway token
 // is never fetched or shown here.
-import { h, clear, btn, kv, ago, fmtTime, empty, loading, plural } from '../dom.js';
+import { h, clear, btn, kv, ago, fmtTime, fmtAgo, empty, loading, plural } from '../dom.js';
 import { copyButton } from '../clip.js';
 import { mountManagerChat, threadLine } from '../manager-chat.js';
+import { sweepText } from '../manager-model.js';
 
 const fmtUp = (s) => (s == null ? '' : s < 3600 ? `${Math.round(s / 60)} min` : s < 172800 ? `${(s / 3600).toFixed(1)} h` : `${Math.round(s / 86400)} days`);
 
@@ -21,8 +22,10 @@ export default {
     fill();
     const sweepBtn = btn('Sweep now', async () => {
       sweepBtn.disabled = true; sweepBtn.firstChild.textContent = 'Asking…';
-      try { await ctx.call('openclaw.sweep', {}, { host }); ctx.toast('The manager is sweeping; its notes land in the feed', 'ok', 5000); setTimeout(() => loadFeed(true), 15_000); }
-      catch { /* toasted */ } finally { sweepBtn.disabled = false; sweepBtn.firstChild.textContent = 'Sweep now'; }
+      // Through the store, so the op goes to the manager's host and the conversation gets the same "Sweep requested" line
+      // (then "accepted by the manager" from its events) as the chat chip.
+      try { await store.sweep(); ctx.toast('Sweep requested', 'ok', 4000); loadFeed(true); }
+      catch (e) { ctx.toast(`Sweep: ${e.message}`, 'error'); } finally { sweepBtn.disabled = false; sweepBtn.firstChild.textContent = 'Sweep now'; }
     }, { cls: 'sm primary', title: 'openclaw system event "sweep now" --mode now' });
     const head = h('div', { class: 'view-head' }, h('h1', null, 'Manager'), h('span', { class: 'muted small' }, 'OpenClaw manager on'), hostSel, h('span', { class: 'spacer' }),
       sweepBtn, btn('Pop out', () => ctx.manager.popOut(), { cls: 'sm', title: 'Float the conversation above every app' }), btn('Refresh', () => { load(true); loadFeed(true); store.refreshThreads(); }, { cls: 'sm quiet' }));
@@ -46,7 +49,7 @@ export default {
       for (const t of rows) threadsEl.append(h('div', { class: `row${t.thread === store.thread ? ' current' : ''}`, role: 'button', tabindex: 0, 'aria-current': t.thread === store.thread ? 'true' : null, onclick: () => store.setThread(t.thread), onkeydown: (e) => { if (e.key === 'Enter') store.setThread(t.thread); } },
         h('span', { class: 'mono small' }, t.thread), h('div', { class: 'main-col' }, h('div', { class: 'l1' }, h('span', { class: 'trunc' }, t.lastText || 'nothing said yet')), h('div', { class: 'l2' }, threadLine(t))), t.busy ? h('span', { class: 'mark' }, h('span', { class: 'dot busy pulse', 'aria-hidden': 'true' }), 'answering') : null));
     }
-    const offStore = store.on((what) => { if (!alive) return; if (what === 'threads' || what === 'thread') paintThreads(); if (what === 'host' && store.host !== host) { host = store.host; fill(); st = null; feedItems = null; paint(); load(); loadFeed(); } });
+    const offStore = store.on((what) => { if (!alive) return; if (what === 'sweep') loadFeed(true); if (what === 'status') paint(); if (what === 'threads' || what === 'thread') paintThreads(); if (what === 'host' && store.host !== host) { host = store.host; fill(); st = null; feedItems = null; paint(); load(); loadFeed(); } });
     paintThreads();
 
     // ---- model and effort (openclaw.settings*, core/manager-settings.js): DEFAULT vs EFFECTIVE for the conversation shown,
@@ -94,6 +97,7 @@ export default {
     function paint() {
       clear(statusEl);
       statusEl.append(h('div', { class: 'set-head' }, h('h2', null, 'Status'), h('p', { class: 'muted small' }, `openclaw.status on ${host}`)));
+      if (store.status.reachable === false) statusEl.append(h('p', { class: 'notice' }, `Manager host${host === 'local' ? '' : ` ${host}`} unreachable, retrying. What is shown is the last known${store.status.lastSeenAt ? `; last seen ${fmtAgo(store.status.lastSeenAt, { short: false })}` : ''}.`));
       if (!st) { statusEl.append(loading('Asking the manager host')); }
       else if (st.error) statusEl.append(empty('Could not read the manager status', st.error));
       else if (!st.configured) statusEl.append(empty('No manager on this host', st.reason));
@@ -146,7 +150,7 @@ export default {
       else if (!feedItems.length) feedEl.append(empty('Nothing from the manager yet'));
       else {
         const tl = h('div', { class: 'timeline' });
-        for (const e of feedItems) tl.append(h('div', { class: 'tl' }, h('time', { title: e.ts }, fmtTime(e.ts)), h('span', { class: 'type' }, e.type === 'message' && e.to === 'manager' ? 'to it' : e.type), h('span', { class: 'what' }, e.to && e.to !== 'manager' ? h('span', { class: 'muted' }, `to ${e.to}: `) : null, e.text)));
+        for (const e of feedItems) tl.append(e.kind === 'sweep' ? h('div', { class: 'tl sweep' }, h('time', { title: e.ts ?? e.at }, fmtTime(e.ts ?? e.at)), h('span', { class: 'type' }, 'sweep'), h('span', { class: 'what' }, sweepText(e.phase, { error: e.error }), e.host ? h('span', { class: 'muted small' }, `  on ${e.host}`) : null)) : h('div', { class: 'tl' }, h('time', { title: e.ts }, fmtTime(e.ts)), h('span', { class: 'type' }, e.type === 'message' && e.to === 'manager' ? 'to it' : e.type), h('span', { class: 'what' }, e.to && e.to !== 'manager' ? h('span', { class: 'muted' }, `to ${e.to}: `) : null, e.text)));
         feedEl.append(tl);
       }
     }
@@ -157,7 +161,7 @@ export default {
     }
     async function loadFeed(fresh = false) {
       try { feedItems = await ctx.callQuiet('openclaw.feed', { limit: 80, ...(fresh ? { fresh: true } : {}) }, { host }); }
-      catch (e) { feedItems = []; ctx.toast(`openclaw.feed: ${e.message}`, 'error'); }
+      catch (e) { if (feedItems === null) feedItems = []; ctx.toast(`openclaw.feed: ${e.message}`, 'error'); }   // a failed refresh keeps the rows already read
       if (alive) paint();
     }
     paint(); load(); loadFeed(); store.refreshThreads();
