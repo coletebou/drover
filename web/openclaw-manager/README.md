@@ -23,6 +23,7 @@ drover manager roles                       # the roles this checkout and the ove
 drover manager profiles                    # the profiles this checkout and the overlay define
 drover manager status                      # service, gateway, health, automations, cost, install, checks (egress; linger on Linux)
 drover manager check --live                # egress check against the profile, plus the gateway's TCP peers
+drover manager eval --levels low,high,default   # same questions at several thinking levels: reply times, graded answers
 drover manager uninstall [--purge]         # --purge also deletes state, memory and secrets
 ```
 
@@ -111,6 +112,30 @@ How it takes effect (checked against OpenClaw 2026.10.1's docs and gateway sourc
   `drover manager status` does not count the saved choice as drift. If `config set` refuses, the saved file is put back.
 - Nothing is restarted. Nothing here prints a token, a base URL or a key: the catalog shows each model's name,
   reasoning flag and efforts only.
+
+### Measuring a level before choosing it: `drover manager eval`
+
+`drover manager eval` asks the manager the same questions at several thinking levels and prints, per level, how
+many it answered, how many fact answers were right, and the median and worst time to the first text and to the
+end of the reply. It runs through the daemon, so it works from any machine that reaches the manager's host.
+
+- Each level runs in a conversation of its own (thread `eval-<run>-<level>`) with a conversation override, cleared
+  when the run ends, also when it fails. The defaults and the `main` conversation are never touched. The eval
+  threads stay in the manager's thread list afterwards.
+- `default` is a level too: no override, the manager as installed. Put it beside the others to see what the
+  default really costs. A default the model does not offer is lowered by OpenClaw without a word (`max` on a model
+  that stops at `high` runs at `high`), while the same level as an override is refused; a refused level is
+  reported as skipped with the gateway's reason and the rest still run.
+- Built-in questions: a bare acknowledgement and a sum with no tools (the floor), two facts about the machine the
+  eval runs from (sessions waiting there, its daemon's commit) graded against this daemon read just before and
+  after each question, and one judgement question that is timed and never graded. The facts name one machine on
+  purpose: the manager answers from its own host's board, and two hosts' boards need not list the same machines,
+  so a fleet-wide count has no single right answer. `--questions FILE` takes your own: `[{ "key": "...", "text": "...", "expect": "regex" }]`
+  (no `expect`: timed only).
+- `--levels a,b,c` (default `low,medium,high,default`), `--timeout SEC` per question (default 240), `--out FILE`
+  for the full result as JSON, `--json` to print that instead of the table. Exit 1 when nothing answered.
+- One question at a time, one trial each: read the numbers as an indication. Every question is a real manager turn
+  on the manager's model plan.
 
 ## One role, a scope per install, and profiles
 

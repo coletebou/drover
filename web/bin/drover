@@ -104,6 +104,9 @@ const help = `drover: browser control plane for the agent fleet
   drover manager profiles [--overlay DIR]                     the profiles this checkout and the overlay define
   drover manager status                                       the manager here: service, gateway, health, automations, cost, install, checks
   drover manager check [--live]                               egress check against the install profile (--live adds the gateway's TCP peers)
+  drover manager eval [--levels low,medium,high,default] [--questions FILE] [--timeout SEC] [--out FILE] [--json]
+                                                            ask the manager the same questions at several thinking levels, time the replies
+                                                            and grade the fact answers against this daemon; each level on a thread of its own
   drover manager popup [--independent | --thread T] [--fresh] [--width 85%] [--height 80%] [--client C]
                                                             float the manager TUI over this tmux window (one shared manager; --independent: this window's own)
   drover manager keys [--install] [--key M] [--independent-key N] [--force]
@@ -464,6 +467,7 @@ async function main() {
         const lines = help.split('\n'); const from = lines.findIndex((l) => l.startsWith('  drover manager setup')); const to = lines.findIndex((l) => l.startsWith('  drover manager uninstall'));
         process.stdout.write(lines.slice(from, to + 1).join('\n') + '\n'); return;
       }
+      if (sub === 'eval') { process.exitCode = await managerEvalCli(); return; }
       if (sub === 'popup' || sub === 'keys') { const { managerCli } = await import(path.join(ROOT, 'tui', 'popup.js')); process.exitCode = await managerCli(sub, argv.slice(2)); return; }
       const inst = await import(path.join(ROOT, 'core', 'openclaw-install.js'));
       const oc = await import(path.join(ROOT, 'core', 'openclaw.js'));
@@ -483,7 +487,7 @@ async function main() {
       if (sub === 'status') { print(await oc.status()); return; }
       if (sub === 'check') { const r = await oc.check({ live: has('live') }); print(r); if (r.ok === false) process.exitCode = 1; return; }
       if (sub === 'uninstall') { print(await inst.uninstall({ purge: has('purge'), dryRun: has('dry-run') })); return; }
-      throw new Error('usage: drover manager setup [--role R] [--profile P] [--overlay DIR] [--dry-run] | roles | profiles | status | check [--live] | uninstall [--purge]');
+      throw new Error('usage: drover manager setup [--role R] [--profile P] [--overlay DIR] [--dry-run] | roles | profiles | status | check [--live] | eval [--levels L1,L2] | uninstall [--purge]');
     }
     case 'import-legacy': { const ev = await import(path.join(ROOT, 'core', 'events.js')); console.log(JSON.stringify(await ev.importLegacyFeatureLog())); return; }
     case 'import-survey': {
@@ -682,6 +686,37 @@ async function readSecret(prompt) {
   const answer = await new Promise((resolve) => rl.question('', resolve));
   rl.close(); process.stdout.write('\n');
   return answer.trim();
+}
+
+/**
+ * drover manager eval: the same questions at several thinking levels (core/manager-eval.js), through the running
+ * daemon, which routes them to the manager's host. Prints one line per answer as it lands, then the table.
+ * Exit 1 when nothing answered.
+ */
+async function managerEvalCli() {
+  const ev = await import(path.join(ROOT, 'core', 'manager-eval.js'));
+  const { Client, daemonTarget } = await import(path.join(ROOT, 'tui', 'client.js'));
+  const client = new Client(daemonTarget({ url: flag('url'), stateDir: STATE_DIR }));
+  const json = has('json');
+  const levels = (flag('levels') ?? ev.DEFAULT_LEVELS.join(',')).split(',').map((s) => s.trim()).filter(Boolean);
+  const questions = flag('questions') ? ev.questionsFrom(JSON.parse(await readFile(flag('questions'), 'utf8'))) : ev.QUESTIONS;
+  const timeoutMs = Math.max(5, Number(flag('timeout', '240')) || 240) * 1000;
+  const say = (line) => { if (!json) console.log(line); };
+  let stream = null;
+  const result = await ev.runEval({
+    levels, questions, timeoutMs,
+    op: (name, args) => client.call(name, args, { timeoutMs: 120_000 }),
+    subscribe: (onManager) => {
+      stream = client.stream({ topics: ['manager'], onEvent: (type, data) => { if (type !== 'manager') return; try { onManager(JSON.parse(data)); } catch { /* not ours */ } } });
+      return () => stream.close();
+    },
+    onNote: (n) => say(`[setup] ${n}`),
+    onRow: (r) => say(`[${r.q}] ${r.level}: ${r.error ? r.error : `first text ${r.firstMs === null ? '-' : (r.firstMs / 1000).toFixed(1)} s, done ${(r.doneMs / 1000).toFixed(1)} s${r.correct === null ? '' : r.correct ? ', correct' : ', WRONG'}`}`),
+  });
+  client.agent?.destroy?.();
+  if (flag('out')) await writeFile(flag('out'), JSON.stringify(result, null, 1) + '\n');
+  if (json) console.log(JSON.stringify(result, null, 2)); else console.log(`\n${ev.formatReport(result)}`);
+  return result.rows.some((r) => !r.error) ? 0 : 1;
 }
 
 /**
