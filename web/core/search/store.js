@@ -30,7 +30,10 @@ const SCHEMA = 1;
 export const sha1 = (s) => createHash('sha1').update(String(s)).digest('hex');
 /** Chunk roles indexed for keyword search only (no vector): what an agent ran, one line per tool call. */
 export const KEYWORD_ONLY = ['command'];
-const EMBEDDABLE = `COALESCE(c.role, '') NOT IN (${KEYWORD_ONLY.map((r) => `'${r}'`).join(', ')})`;
+const EMBEDDABLE_ROW = `COALESCE(role, '') NOT IN (${KEYWORD_ONLY.map((r) => `'${r}'`).join(', ')})`;
+const EMBEDDABLE = EMBEDDABLE_ROW.replace('role', 'c.role');
+/** The partial index behind the embed backlog (#migrate). Its WHERE is EMBEDDABLE_ROW, so it follows KEYWORD_ONLY. */
+const EMBED_INDEX = 'chunks_embed';
 /** Failure marks newer than this keep a chunk out of the backfill; older ones get another try. */
 const failedSince = () => new Date(Date.now() - 86400_000).toISOString();
 
@@ -113,6 +116,13 @@ export class Store {
       this.db.exec("ALTER TABLE reflections ADD COLUMN checkout TEXT; UPDATE reflections SET cwd = NULL; UPDATE chunks SET cwd = NULL WHERE kind = 'reflection';");
       if (this.getMeta('reflections_day')) this.setMeta('reflections_day', '');
     }
+    // The embed backlog (pending, pendingCount) asks "which embeddable chunk texts have no vector yet". Through
+    // chunks_hash that visits every chunk's table row for its role and ts: random reads across the whole file, 9.6 s
+    // cold and 0.8 s warm on an 800 MB index, once or twice every pass. This index holds exactly what the question
+    // needs (hash, ts, only embeddable rows), so it is one sequential index read and no table rows.
+    const want = `CREATE INDEX ${EMBED_INDEX} ON chunks(hash, ts) WHERE ${EMBEDDABLE_ROW}`;
+    const have = this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?").get(EMBED_INDEX)?.sql;
+    if (have !== want) { if (have) this.db.exec(`DROP INDEX ${EMBED_INDEX};`); this.db.exec(`${want};`); }
     if (!this.getMeta('schema')) this.setMeta('schema', String(SCHEMA));
   }
 
@@ -348,12 +358,32 @@ export class Store {
    * would multiply the backfill on CPU-only boxes for little gain in meaning.
    */
   pending(limit = 64) {
-    return this.#p(`SELECT c.hash AS hash, c.text AS text, COALESCE(s.title, c.title) AS title, c.kind AS kind, MAX(c.ts) AS ts
-      FROM chunks c LEFT JOIN vecs v ON v.hash = c.hash LEFT JOIN sources s ON s.path = c.path
-      WHERE v.hash IS NULL AND ${EMBEDDABLE} AND c.hash NOT IN (SELECT hash FROM embed_failed WHERE at > ?)
-      GROUP BY c.hash ORDER BY ts DESC LIMIT ?`).all(failedSince(), limit);
+    // Nothing was pending and nothing was written since (no new chunk, no dropped vector): still nothing. Failure
+    // marks expire a day after they were set, so an empty answer is trusted for ten minutes at most.
+    const rev = this.#rev();
+    if (this._idle && this._idle.rev === rev && Date.now() - this._idle.at < 600_000) return [];
+    // Step one reads only the backlog index and the vectors' key; step two fetches the text of the (at most `limit`)
+    // rows it chose: per hash the newest embeddable row, which is the row the grouped query took its text from.
+    const rows = this.#p(`SELECT p.hash AS hash, c.text AS text, COALESCE(s.title, c.title) AS title, c.kind AS kind, p.ts AS ts
+      FROM (SELECT c.hash AS hash, MAX(c.ts) AS ts
+              FROM chunks c LEFT JOIN vecs v ON v.hash = c.hash
+             WHERE v.hash IS NULL AND ${EMBEDDABLE} AND c.hash NOT IN (SELECT hash FROM embed_failed WHERE at > ?)
+             GROUP BY c.hash ORDER BY ts DESC LIMIT ?) p
+      JOIN chunks c ON c.id = (SELECT id FROM chunks WHERE hash = p.hash AND ${EMBEDDABLE_ROW} ORDER BY ts DESC LIMIT 1)
+      LEFT JOIN sources s ON s.path = c.path
+      ORDER BY p.ts DESC`).all(failedSince(), limit);
+    this._idle = rows.length ? null : { rev, at: Date.now() };
+    return rows;
   }
-  pendingCount() { return this.#p(`SELECT COUNT(DISTINCT c.hash) AS n FROM chunks c LEFT JOIN vecs v ON v.hash = c.hash WHERE v.hash IS NULL AND ${EMBEDDABLE} AND c.hash NOT IN (SELECT hash FROM embed_failed WHERE at > ?)`).get(failedSince()).n; }
+  pendingCount() {
+    if (this._idle && this._idle.rev === this.#rev() && Date.now() - this._idle.at < 600_000) return 0;
+    return this.#p(`SELECT COUNT(DISTINCT c.hash) AS n FROM chunks c LEFT JOIN vecs v ON v.hash = c.hash WHERE v.hash IS NULL AND ${EMBEDDABLE} AND c.hash NOT IN (SELECT hash FROM embed_failed WHERE at > ?)`).get(failedSince()).n;
+  }
+  /**
+   * Changes when this file's rows do: this connection's own writes (total_changes) and any other connection's
+   * (data_version). What an answer that costs a scan (pending, stats) is remembered against.
+   */
+  #rev() { return `${this.#p('SELECT total_changes() AS n').get().n}:${this.#p('PRAGMA data_version').get().data_version}`; }
   /** A chunk the model would not embed (it failed alone, after retries): skipped for a day (a 500 may be transient), and cleared on a model change. */
   markEmbedFailed(hash, error) { this.#p('INSERT OR REPLACE INTO embed_failed(hash, error, at) VALUES (?, ?, ?)').run(hash, String(error ?? '').slice(0, 300), new Date().toISOString()); }
   embedFailedCount() { return this.#p('SELECT COUNT(*) AS n FROM embed_failed').get().n; }
@@ -381,7 +411,22 @@ export class Store {
     return m;
   }
 
+  /** Counts for search.status. Several of them read every chunk, so the answer is kept until a row changes. */
   stats() {
+    const rev = this.#rev();
+    if (this._stats?.rev === rev) return structuredClone(this._stats.value);
+    const value = this.#stats();
+    this._stats = { rev, value };
+    return structuredClone(value);
+  }
+
+  /** The three numbers a search result reports beside its hits, each an index read (stats() reads every chunk). */
+  counts() {
+    const one = (sql) => this.#p(sql).get();
+    return { chunks: one('SELECT COUNT(*) AS n FROM chunks').n, vectors: one('SELECT COUNT(*) AS n FROM vecs').n, newest: one('SELECT MAX(ts) AS t FROM chunks').t ?? null };
+  }
+
+  #stats() {
     const one = (sql) => this.#p(sql).get();
     const kinds = this.#p('SELECT kind, COUNT(*) AS chunks, COUNT(DISTINCT session_id) AS sessions FROM chunks GROUP BY kind').all();
     return {

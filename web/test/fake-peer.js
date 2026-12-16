@@ -3,6 +3,15 @@
 // restarts, deadlines) runs against it. No process, no network; every value is made up.
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+// A test with a made-up fleet must not read this machine's real fleet catalog (core/placement.js: by default
+// ~/.config/drover/fleet.json plus every file in ~/.config/drover/fleet.d). On a machine that has one, its identities
+// decide which made-up hosts are in scope: prompts.test.js and version.test.js failed there and nowhere else
+// (2026-12-16, a machine with two entries in fleet.d). A test that wants a catalog names its own.
+process.env.DROVER_FLEET_CATALOG ??= path.join(tmpdir(), 'drover-test-no-fleet-catalog.json');
+process.env.DROVER_FLEET_DIR ??= path.join(tmpdir(), 'drover-test-no-fleet.d');
 
 /**
  * Install the fake on `remote` (core/remote.js). `answer({ gen, host, op, args, req, child })` gives, per request:

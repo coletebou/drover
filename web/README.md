@@ -13,7 +13,7 @@ Zero npm dependencies. Node 24 (already on every box via node-tools).
 
 ```
 drover serve                   # foreground daemon, http://127.0.0.1:7337
-drover open                    # print the URL with the token (and open a browser)
+drover open                    # open the browser UI with a one-time sign-in link (60 s, one use; the token is never printed)
 drover status                  # is the daemon up, which commit did it load, does it need a restart to load the checkout?
 drover version                 # the commit this CLI runs and the daemon's (--json: host.version); also --version, -V
 drover op fleet.versions '{"commit":"1a2b3c4"}'   # what each host runs; everywhere: true when the whole fleet has 1a2b3c4
@@ -1187,7 +1187,9 @@ what opens it (score, kind, host and hosts, sessionId, title, project, cwd, role
 status or restore when it has them), dropping the ranking legs, the text hash and per-copy provenance; both are
 applied after the merge, so hits from hosts on older code and from remote sources are bounded too. Over MCP a fleet
 search asks for both (240 characters, compact) unless told otherwise. UI: the Search view (`g`, or
-`search <words>` in Cmd+K). In `~/.local/state/drover/env`: `DROVER_SEARCH=off` turns indexing off on a host;
+`search <words>` in Cmd+K). The index is read and written on a worker thread of the daemon, so a scan of a large
+index never holds the event loop that serves every other op (`DROVER_SEARCH_WORKER=off` runs it on the main thread,
+as before). In `~/.local/state/drover/env`: `DROVER_SEARCH=off` turns indexing off on a host;
 `DROVER_SEARCH_DAYS=N` limits it; `DROVER_SEARCH_KINDS=claude,subagent` indexes only those kinds (an archive
 host); `DROVER_SEARCH_DOCS` replaces the document patterns (`|`-separated, `off` for none).
 

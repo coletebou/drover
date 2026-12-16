@@ -122,8 +122,12 @@ export async function assertKnownHost(name) {
   return known.name;
 }
 
+// ServerAlive*: a link whose far end vanished (a sleeping laptop, a dropped tailnet path) is closed by ssh after
+// about 90 s of silence. Without it a long-lived rpc child sat on a dead connection until each call's own timeout,
+// and every board read to that host waited the full 25 s meanwhile. A user's own ssh config may already say so;
+// this makes it true on a machine where it does not.
 export function sshArgv(host, remoteArgv, { connectTimeout = 12 } = {}) {
-  return ['ssh', '-o', 'BatchMode=yes', '-o', `ConnectTimeout=${connectTimeout}`, '-o', 'StrictHostKeyChecking=accept-new', host, '--', ...remoteArgv];
+  return ['ssh', '-o', 'BatchMode=yes', '-o', `ConnectTimeout=${connectTimeout}`, '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3', '-o', 'StrictHostKeyChecking=accept-new', host, '--', ...remoteArgv];
 }
 
 /** Why localFacts lists no containers: no docker CLI (dk is findDocker's answer), docker ps timing out, or what docker ps said. */

@@ -421,6 +421,37 @@ test('console: sweep enqueues "sweep now" with wake mode now, no shell, and says
   await assert.rejects(() => openclaw.sweep(), /openclaw system event exited 1: gateway closed/);
 });
 
+test('console: a sweep says requested, then accepted or failed, as notices and in the feed', async () => {
+  const heard = [];
+  const off = openclaw.onProgress(({ event, data }) => { if (event === 'manager' && data.type === 'sweep') heard.push(data); });
+  const hostWas = openclaw._deps.host, readWas = openclaw._deps.readEvents;
+  openclaw._deps.host = () => events.shortHost();   // as on a real host: the name its events are recorded under
+  openclaw._deps.readEvents = () => events.readAll();   // the real truth file (earlier tests leave a canned reader)
+  try {
+    let ran = false;
+    openclaw._deps.run = async () => { assert.deepEqual(heard.map((h) => h.phase), ['requested'], 'requested is said before anything runs'); ran = true; return { code: 0, stdout: '{"ok":true}' }; };
+    const r = await openclaw.sweep({ actor: 'web' });
+    assert.ok(ran);
+    assert.match(r.sweepId, /^sw-[0-9a-f]{12}$/); assert.match(r.requestedAt, /^\d{4}-.*Z$/); assert.equal(r.host, openclaw._deps.host()); assert.equal(r.queued, 'sweep now');
+    assert.deepEqual(heard.map((h) => [h.phase, h.sweepId, h.host]), [['requested', r.sweepId, r.host], ['accepted', r.sweepId, r.host]]);
+    assert.ok(heard.every((h) => /^\d{4}-.*Z$/.test(h.at)));
+    openclaw._deps.run = async () => ({ code: 1, stdout: '', stderr: 'gateway closed' });
+    const err = await openclaw.sweep().catch((e) => e);
+    assert.match(err.message, /gateway closed/); assert.match(err.sweepId, /^sw-/);
+    assert.deepEqual(heard.slice(2).map((h) => [h.phase, h.sweepId]), [['requested', err.sweepId], ['failed', err.sweepId]]);
+    assert.match(heard.at(-1).error, /gateway closed/);
+    // A spawn that fails outright (no CLI to run) is a failed sweep too, not a silent one.
+    openclaw._deps.run = async () => { throw new Error('spawn ENOENT'); };
+    await assert.rejects(() => openclaw.sweep(), /spawn ENOENT/);
+    assert.equal(heard.at(-1).phase, 'failed');
+    const rows = (await openclaw.feed({ limit: 20 })).filter((x) => x.kind === 'sweep');
+    // Newest first: this test's two failures, then its accepted one (the test above left two more behind them).
+    assert.deepEqual(rows.slice(0, 3).map((x) => [x.phase, x.text.replace(/: .*/, '')]), [['failed', 'Sweep failed'], ['failed', 'Sweep failed'], ['accepted', 'Sweep accepted by the manager']]);
+    assert.equal(rows.find((x) => x.phase === 'accepted').sweepId, r.sweepId);
+    assert.equal(rows.find((x) => x.phase === 'accepted').actor, 'web', 'the feed says who asked');
+  } finally { off(); openclaw._deps.host = hostWas; openclaw._deps.readEvents = readWas; }
+});
+
 test('isManagerEvent: own writes by actor anywhere, chat and messages only on the manager\'s host', () => {
   const who = { actor: 'manager-mac', host: 'boxa' };
   assert.equal(openclaw.isManagerEvent({ type: 'note', actor: 'manager-mac', host: 'boxb' }, who), true, 'its notes, synced to any host');

@@ -30,6 +30,22 @@ export function retireKillMs(pending, now) {
   return ms;
 }
 
+// Notices a host sends while a call is still running there (bin/drover rpc): the fleet manager's reply as it
+// streams, and its turns. They are lines without a reply's `ok`, { event, data, req }, sent only to a caller that
+// asked (the request's `events: true`); a front from before them skips such a line, a host from before them never
+// sends one. Only these event names are passed on: a host does not get to name events for this daemon's clients.
+const RELAYED = new Set(['manager', 'turn']);
+const relays = new Set();
+/** Hear every notice a host relays: fn({ host, event, data }), host being this machine's name for it. Returns an unsubscribe. */
+export function onRemoteEvent(fn) { relays.add(fn); return () => relays.delete(fn); }
+/** Pass a notice on as if `host` had sent it (also used for a link that died under a reply still streaming). */
+export function relayEvent(host, event, data) {
+  if (!RELAYED.has(event) || !data || typeof data !== 'object' || Array.isArray(data)) return;
+  // The host named in a notice is that machine's own name for itself; clients know it by this machine's name for it.
+  const out = { host, event, data: { ...data, host } };
+  for (const fn of relays) { try { fn(out); } catch { /* a listener must never break the link */ } }
+}
+
 /** A retired child gets its EOF once it owes nothing, so it exits after its last reply has arrived here. */
 function endIfDrained(c) { if (c.droverRetired && c.droverPending.size === 0) { try { c.stdin.end(); } catch { /* closed */ } } }
 
@@ -60,6 +76,13 @@ class RemotePeer {
         // That host's checkout has moved past the code this child loaded (bin/drover rpc): new calls get a fresh child
         // with that code, and this one finishes what it was asked.
         if (msg.stale && this.child === child) this.retire();
+        // A notice, not a reply (see RELAYED): to the call it belongs to, and to everyone listening.
+        if (typeof msg.event === 'string' && msg.ok === undefined) {
+          if (!RELAYED.has(msg.event)) continue;
+          try { child.droverPending.get(msg.req)?.onEvent?.({ event: msg.event, data: msg.data }); } catch { /* the caller's own */ }
+          relayEvent(this.host, msg.event, msg.data);
+          continue;
+        }
         const p = child.droverPending.get(msg.id); if (!p) continue;
         // Redacted here too, not only where the error was made: a host on an older build sends its command errors
         // with the environment values in them (core/proc.js ProcError).
@@ -89,7 +112,8 @@ class RemotePeer {
       if (this.child === child) this.child = null;
     });
   }
-  call(op, args = {}, { timeoutMs = 60_000 } = {}) {
+  /** onEvent({ event, data }): the notices that host sends while this call runs there (see RELAYED). */
+  call(op, args = {}, { timeoutMs = 60_000, onEvent } = {}) {
     this.start(); this.lastUsed = Date.now();
     const child = this.child;
     const pend = child.droverPending;
@@ -100,10 +124,10 @@ class RemotePeer {
       let timer = null;
       const settle = (fn) => (v) => { clearTimeout(timer); pend.delete(id); fn(v); endIfDrained(child); };
       timer = setTimeout(() => settle(reject)(new Error(`${this.host}: ${op} timed out`)), timeoutMs);
-      pend.set(id, { resolve: settle(resolve), reject: settle(reject), deadline: _deps.now() + timeoutMs });
+      pend.set(id, { resolve: settle(resolve), reject: settle(reject), deadline: _deps.now() + timeoutMs, onEvent });
     });
     if (!child.stdin || child.stdin.writable === false) { pend.get(id)?.reject(new Error(`ssh ${this.host} drover rpc is not running`)); return p; }
-    child.stdin.write(JSON.stringify({ id, op, args }) + '\n', (err) => { if (err) pend.get(id)?.reject(new Error(`ssh ${this.host}: write failed (${err.code ?? err.message})`)); });
+    child.stdin.write(JSON.stringify({ id, op, args, events: true }) + '\n', (err) => { if (err) pend.get(id)?.reject(new Error(`ssh ${this.host}: write failed (${err.code ?? err.message})`)); });
     return p;
   }
   /**

@@ -153,7 +153,7 @@ export const TOOLS = [
   {
     name: 'drover_send',
     title: 'Message a live session',
-    description: 'Send a message to a live agent session; it is delivered as if the user typed it. Claude Code sessions (by session id or registry name) receive it through their UDS inbox, Codex threads through turn/start, Hermes sessions (by id or exact title) as a turn through their gateway (a question the session is waiting on gets the message as its answer), headless agents through stdin, and id "manager" reaches the OpenClaw fleet manager through its loopback gateway (its reply comes back in the result and is recorded as a "chat" event; thread picks the conversation, default main, and each thread is its own manager conversation). id "grok:<name>" (on the host that runs the bot gateway) messages one of the owner\'s Grok bots: its Routine webhook runs the bot, or without one the message waits in the bot\'s inbox; the bot answers later (a "chat" event quoting the returned ref; read it with drover_session_transcript). "grok:*" queues it for every bot. Appends a "message" event to the truth file with actor "mcp" and returns the delivery result. A Claude Code session that handed off (its handoff chain records the session that continues it) and is no longer live is not a dead end: the message goes to the chain\'s newest live generation, and resolvedFrom, resolvedTo and resolvedWhy in the result and the event say so. Never when the session you named is live, and never when the name belongs to more than one chain. Fails when the session is not live or delivery is refused; for a session in a handoff chain the error also lists the chain\'s later generations and where each is (live, ended, or on another host to resend with host). A session not found on the host asked that the board last saw live on another host gets an error naming that host and session, to resend with host (no ssh is opened to find it). Text starting with / (/goal, /compact) reaches a Claude Code session as plain user text, not as a command: the result carries a warning; type slash commands into its pane with drover_tmux_send. To type into an arbitrary tmux pane use drover_tmux_send instead.',
+    description: 'Send a message to a live agent session; it is delivered as if the user typed it. Claude Code sessions (by session id or registry name) receive it through their UDS inbox, Codex threads through turn/start, Hermes sessions (by id or exact title) as a turn through their gateway (a question the session is waiting on gets the message as its answer), headless agents through stdin, and id "manager" reaches the OpenClaw fleet manager through its loopback gateway (its reply comes back in the result and is recorded as a "chat" event; thread picks the conversation, default main, and each thread is its own manager conversation). id "grok:<name>" (on the host that runs the bot gateway) messages one of the owner\'s Grok bots: its Routine webhook runs the bot, or without one the message waits in the bot\'s inbox; the bot answers later (a "chat" event quoting the returned ref; read it with drover_session_transcript). "grok:*" queues it for every bot. Appends a "message" event to the truth file with actor "mcp" and returns the delivery result. A Claude Code session that handed off (its handoff chain records the session that continues it) and is no longer live is not a dead end: the message goes to the chain\'s newest live generation, and resolvedFrom, resolvedTo and resolvedWhy in the result and the event say so. Never when the session you named is live, and never when the name belongs to more than one chain. Fails when the session is not live or delivery is refused; for a session in a handoff chain the error also lists the chain\'s later generations and where each is (live, ended, or on another host to resend with host). With no host named, a session that is not on this machine and that the board saw live within two minutes on exactly one other host (by its full id or exact name) gets the message there, and the result says so (routedTo); anything less certain gets an error naming the host and session, to resend with host. To read what it answers, call drover_sessions_waitReply with since set to the time you sent (it returns when the session has replied and stopped working): do not sleep and capture its pane. Text starting with / (/goal, /compact) reaches a Claude Code session as plain user text, not as a command: the result carries a warning; type slash commands into its pane with drover_tmux_send. To type into an arbitrary tmux pane use drover_tmux_send instead.',
     inputSchema: schema({
       id: { type: 'string', description: 'Session id or Claude session name, from drover_sessions.' },
       text: { type: 'string', description: 'The message to deliver.' },
@@ -514,6 +514,8 @@ const MCP_TRANSCRIPT_PAGE = 80_000;
 export const MCP_SNIPPET_CHARS = 240;
 const MCP_ARGS = {
   'files.wait': (a) => { const n = Number(a.timeoutSec ?? MCP_WAIT_MAX_SEC); return { ...a, timeoutSec: Number.isFinite(n) ? Math.min(n, MCP_WAIT_MAX_SEC) : a.timeoutSec }; },
+  // The same ceiling as files.wait: a tool call that outlives the client's own timeout is lost. A longer wait is the same call again.
+  'sessions.waitReply': (a) => { const n = Number(a.timeoutSec ?? 60); return withSeenBy({ ...a, timeoutSec: Number.isFinite(n) ? Math.min(n, MCP_WAIT_MAX_SEC) : a.timeoutSec }); },
   'sessions.transcript': withSeenBy,
   'sessions.lastReply': withSeenBy,
   'sessions.seen': (a) => ({ ...a, actor: writeActor(undefined) }),
@@ -522,6 +524,11 @@ const MCP_ARGS = {
   // call asks otherwise (compact: false, a larger maxSnippetChars). A third of fleet answers ran past 30 KB.
   'search.fleet': (a) => withCallerCwd({ ...a, maxSnippetChars: a.maxSnippetChars ?? MCP_SNIPPET_CHARS, compact: a.compact ?? true }),
 };
+// The whole board and every host's full vitals do not fit a conversation (2026-12-16, a month of this fleet's
+// agent transcripts: Claude Code could not take fleet.summary in 21 of 24 calls, fleet.vitals in 15 of 19). Over MCP
+// both answer their short form unless the call says compact: false.
+MCP_ARGS['fleet.summary'] = (a) => ({ ...a, compact: a.compact ?? true });
+MCP_ARGS['fleet.vitals'] = (a) => ({ ...a, compact: a.compact ?? true });
 const mcpArgs = (op, a) => (MCP_ARGS[op] ? MCP_ARGS[op](a) : a);
 const generatedTool = (op) => ({
   name: 'drover_' + op.replace(/\./g, '_'),
@@ -586,13 +593,28 @@ export const RESOURCES = [
 
 const typeOf = (v) => (Array.isArray(v) ? 'array' : v === null ? 'null' : typeof v);
 
+const ARG_ALIASES = [['target', 'id'], ['session', 'id'], ['sessionId', 'id'], ['message', 'text'], ['prompt', 'text'], ['id', 'fid'], ['feature', 'fid']];
+/** For a missing argument: what the tool takes, and what was passed that it does not know. */
+function argHint(inputSchema, args) {
+  const known = Object.keys(inputSchema.properties ?? {});
+  const unknown = Object.keys(args).filter((k) => !known.includes(k));
+  return ` (this tool takes: ${known.join(', ') || 'no arguments'}${unknown.length ? `; not ${unknown.join(', ')}` : ''})`;
+}
+
 /** Returns a cleaned args object, or throws with a message an LLM can act on. */
 export function validateArgs(inputSchema, raw) {
   if (raw === undefined || raw === null) raw = {};
   if (typeOf(raw) !== 'object') throw new Error('arguments must be a JSON object');
   const args = {};
   for (const [k, v] of Object.entries(raw)) if (v !== undefined && v !== null) args[k] = v;   // null means "not given"
-  for (const k of inputSchema.required ?? []) if (args[k] === undefined) throw new Error(`missing required argument ${JSON.stringify(k)}`);
+  // The names agents reach for by habit, when the schema has the real one and not theirs (measured in a month of
+  // this fleet's transcripts: target and message on drover_send, id on drover_feature_upsert). Taken as the real
+  // argument rather than refused, so the call works the first time.
+  for (const [alias, real] of ARG_ALIASES) {
+    if (args[alias] === undefined || args[real] !== undefined) continue;
+    if (inputSchema.properties?.[real] && !inputSchema.properties?.[alias]) { args[real] = args[alias]; delete args[alias]; }
+  }
+  for (const k of inputSchema.required ?? []) if (args[k] === undefined) throw new Error(`missing required argument ${JSON.stringify(k)}${argHint(inputSchema, args)}`);
   for (const [k, v] of Object.entries(args)) {
     const p = inputSchema.properties?.[k];
     if (!p) { if (inputSchema.additionalProperties === false) throw new Error(`unknown argument ${JSON.stringify(k)}`); continue; }

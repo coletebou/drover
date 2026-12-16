@@ -121,6 +121,12 @@ export async function get(key, loader, { ttl = 10_000, maxStale = 6 * 3600_000, 
 }
 function wrap(e, extra) { return { value: e.value, meta: { hit: false, stale: false, refreshing: false, ...extra, age: Date.now() - e.ts, ms: e.ms ?? 0, error: e.error ?? null, persisted: Boolean(e.persisted) } }; }
 
+/**
+ * The value a key last held, from memory or its persisted copy, and never a load: for a loader that failed and wants
+ * what it had before (a loader must not call get() on its own key, which would wait on the load it is part of).
+ */
+export async function last(key) { const e = mem.get(key) ?? (await hydrate(key)); return e && e.value !== undefined ? e.value : null; }
+
 export function peek(key) { const e = mem.get(key); return e ? wrap(e, { hit: true, stale: true }) : null; }
 
 /**

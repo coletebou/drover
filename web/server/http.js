@@ -15,7 +15,7 @@ import * as delegates from '../core/delegates.js';
 import * as delegateItems from '../core/delegate-items.js';
 import { isMutating } from '../core/ops-meta.js';
 import * as settingsMod from '../core/settings.js';
-import { callOn } from '../core/remote.js';
+import { callOn, onRemoteEvent } from '../core/remote.js';
 import * as claude from '../core/claude.js';
 import * as launchMod from '../core/launch.js';
 import * as events from '../core/events.js';
@@ -31,6 +31,9 @@ import * as subscriptions from '../core/bots/subscriptions.js';
 import * as clients from '../core/clients.js';
 import { startStallWatchdog } from '../core/stall-watchdog.js';
 import { markDaemon as markSearchDaemon, startService as startSearch } from '../core/search/service.js';
+import * as perf from '../core/perf.js';
+import { onFocus } from '../core/focus.js';
+import * as openCode from '../core/open-code.js';
 import { markDaemon as markPromptsDaemon, startService as startPrompts } from '../core/prompts.js';
 import * as plugins from '../core/plugins.js';
 import { OWNER } from '../core/owner.js';
@@ -287,8 +290,14 @@ export async function startServer({ port = 7337, bind = '127.0.0.1' } = {}) {
   // Manager replies outlive their request here (sessions.message wait: false), and stream to SSE as they arrive.
   openclaw.markDaemon();
   openclaw.onProgress(({ event, data }) => broadcast(event, data));
+  // A manager on another host: its notices arrive over that host's rpc link (core/remote.js RELAYED) and go to the same clients.
+  onRemoteEvent(({ event, data }) => broadcast(event, data));
+  // The session the owner opened on one surface, told to the others (core/focus.js).
+  onFocus((f) => broadcast('focus', f));
   // It outlives its answers, so it serves a stale read at once and refreshes it behind (the CLI reads it again first).
   cache.markLongLived();
+  // How late this loop runs and what each op costs, for daemon.perf and one log line per long hold (core/perf.js).
+  perf.start();
   // A hung event loop gets the daemon ended so launchd or systemd restarts it (core/stall-watchdog.js).
   const stopStallWatchdog = startStallWatchdog();
   const token = await loadOrCreateToken();
@@ -318,6 +327,14 @@ export async function startServer({ port = 7337, bind = '127.0.0.1' } = {}) {
         const s = pair.status(url.searchParams.get('requestId'), { token, widgetToken });
         return s ? json(res, 200, s) : json(res, 404, { status: 'expired' });
       }
+      // Opening the web UI (core/open-code.js): a page with a one-time code from `drover open` trades it for the token, once.
+      if (url.pathname === '/api/open/redeem' && req.method === 'POST') {
+        const b = await readBody(req, { limit: 1024 }).catch(() => null);
+        try { openCode.redeem(b && typeof b === 'object' && !Array.isArray(b) ? b.code : undefined); }
+        catch (e) { if (e instanceof openCode.OpenCodeError) return json(res, e.status, { error: e.message }); throw e; }
+        res.setHeader('cache-control', 'no-store');
+        return json(res, 200, { token });
+      }
       const scope = authScope(req, token, widgetToken, url);
       if (!scope) return json(res, 401, { error: 'unauthorized' });
       if (scope === 'delegate') return await delegateRoute(req, res, url);
@@ -336,6 +353,14 @@ export async function startServer({ port = 7337, bind = '127.0.0.1' } = {}) {
         const ping = setInterval(() => { try { res.write(': ping\n\n'); } catch { /* closed */ } }, 20_000);
         req.on('close', () => { clearInterval(ping); sseClients.delete(res); });
         return;
+      }
+      // Minting a code takes the main token in the Authorization header (never the query string, which lands in logs),
+      // and like approving a pairing it stays off the op table: no MCP tool, no ssh rpc.
+      if (url.pathname === '/api/open/code' && req.method === 'POST') {
+        const h = req.headers.authorization;
+        if (!(h && h.startsWith('Bearer ') && sameSecret(h.slice(7), token))) return json(res, 403, { error: 'a one-time code is minted with the main token in the Authorization header' });
+        res.setHeader('cache-control', 'no-store');
+        return json(res, 201, openCode.mint());
       }
       if (url.pathname === '/api/follow' && req.method === 'POST') { const { id, on } = await readBody(req); if (on === false) unfollow(id); else await follow(id); return json(res, 200, { ok: true }); }
       // The ops here, the owner's actor (clients show it as "you"), and the plugins with their UI views.
@@ -522,7 +547,8 @@ export function startSnapshots({ everyMs = 15_000 } = {}) {
   stops.push(cache.warm(cache.keyFor('host.probe', {}), async () => { const r = await dispatch('host.probe', {}); broadcast('probe', r); return r; }, { every: 120_000, persist: false }));
   stops.push(cache.warm(cache.keyFor('events.state', {}), () => dispatch('events.state', {}), { every: 30_000 }));
   // The search index (core/search): a pass every minute, embeddings backfilled newest first.
-  stops.push(startSearch());
+  // In a worker thread: its sqlite statements are synchronous and must not hold this loop (core/search/service.js).
+  stops.push(startSearch({ worker: true }));
   // The prompt spool (core/prompts.js): every prompt typed here, a pass every minute, sinks every syncEveryMinutes.
   stops.push(startPrompts());
   // The mailbox puller (core/mailbox.js): only on a host that takes no inbound ssh and sets DROVER_MAILBOX_PULL. It

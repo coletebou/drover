@@ -142,6 +142,8 @@ function docLabel(file, codexHome) {
 }
 
 const yieldNow = () => new Promise((r) => setImmediate(r));
+/** How many backlog rows one embed round asks the store for. */
+const PENDING_PAGE = 64;
 const READ_WINDOW = 4 * 1024 * 1024;
 // Each pass re-reads a day of reflections behind its cursor: an item another host wrote keeps that host's
 // timestamp, and dotsync can bring it in well after this host's cursor moved past it.
@@ -776,12 +778,15 @@ export class Indexer {
     let done = 0;
     const step = this.embedder.batch ?? 16;
     while (Date.now() < deadline) {
-      const batch = this.store.pending(64);
+      const batch = this.store.pending(PENDING_PAGE);
       if (!batch.length) break;
-      for (let i = 0; i < batch.length && Date.now() < deadline; i += step) {
+      let i = 0;
+      for (; i < batch.length && Date.now() < deadline; i += step) {
         done += await this.#embedPart(batch.slice(i, i + step));
         await yieldNow();
       }
+      // A short page that was worked through is the whole backlog: asking again would be one more scan to hear "none".
+      if (batch.length < PENDING_PAGE && i >= batch.length) break;
     }
     return done;
   }

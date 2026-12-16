@@ -188,7 +188,7 @@ On each machine (macOS or Linux, Node 24 on PATH, tmux):
 git clone https://github.com/coletebou/drover ~/code/drover
 ln -s ~/code/drover/web/bin/drover ~/.local/bin/drover
 drover serve                       # foreground; then keep it running under launchd (Mac) or a systemd user unit (Linux)
-drover open                        # the browser UI, with its token
+drover open                        # the browser UI, through a one-time sign-in link
 claude mcp add --scope user drover -- node ~/code/drover/web/bin/drover mcp   # the drover_* tools (web/mcp/REGISTER.md)
 ```
 

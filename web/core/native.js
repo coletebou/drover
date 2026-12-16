@@ -24,6 +24,8 @@ import { notifier } from './notify.js';
 import { stripsFor } from '../ui/lanes.js';
 import { OWNER } from './owner.js';
 import { redactSecrets } from './redact.js';
+import * as managerWhere from './manager-where.js';
+import * as perf from './perf.js';
 
 // The secret redactor lives in core/redact.js, which imports nothing, so core/proc.js can use it too.
 export { redactSecrets, redactArgv } from './redact.js';
@@ -34,6 +36,8 @@ export const _deps = {
   subscribe: (fn) => notifier.on(fn),
   isDaemon: () => notifier.daemon,
   localNames: () => new Set(),   // set by core/api.js: this machine's names, which native items call local
+  managerLast: () => managerWhere.get(),
+  managerSeen: (host, o) => managerWhere.seen(host, o),
 };
 
 const ANSI = /\x1b\[[0-?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
@@ -63,6 +67,69 @@ export function toIso(v) {
 const ms = (v) => { const i = toIso(v); return i ? Date.parse(i) : 0; };
 
 const displayName = (st) => clean(st.name, 80) || String(st.sessionId ?? st.id ?? '').slice(0, 8);
+
+/**
+ * One identity for a session, the same on every surface: its title, the folder it works in (the last part of its
+ * working dir, never the path; left out with pathless), its host, and with window: true the tmux window. Clients show the title first and
+ * "folder · host" under it, so a prompt, a board row and a session view name the same thing the same way.
+ */
+export function identityOf(st, host, { window = false, pathless = false } = {}) {
+  // The widget-token payloads name no working dir, not even its last part (a project's name is the owner's to show).
+  const folder = !pathless && st.cwd ? clean(String(st.cwd).replace(/\/+$/, '').split('/').at(-1), 60) : '';
+  return { title: displayName(st), ...(folder && folder !== '~' ? { folder } : {}), host, ...(window && !pathless && st.tmux ? { window: clean(st.tmux, 80) } : {}) };
+}
+
+/**
+ * The fleet manager as a board reports it: { up, host, status, reachable, lastSeenAt }. A live OpenClaw session in a
+ * host's fresh row is the manager, up and reachable. Seen only in a stale row (that host's read failed, its last good
+ * rows kept): still up as far as anyone knows, on that host, reachable false. Seen nowhere: the host it was last seen
+ * on (last: core/manager-where.js) is kept, so a client still knows where to send; reachable says whether that host
+ * answered this read. host is null only when no manager was ever seen. Pure.
+ */
+export function managerState(fleet, last = null) {
+  let fresh = null, stale = null, down = null;
+  for (const hs of fleet?.hosts ?? []) {
+    const all = (hs.sessions ?? []).filter((s) => s.engine === 'openclaw');
+    const mgr = all.find((s) => s.live !== false);
+    const at = toIso(hs.asOf ?? hs.ts);
+    if (mgr && hs.ok !== false) fresh ??= { host: hs.host, status: mgr.status ?? null, at };
+    else if (mgr) stale ??= { host: hs.host, status: mgr.status ?? null, at };
+    else if (all.length && hs.ok !== false) down ??= { host: hs.host, at };
+  }
+  if (fresh) return { up: true, host: fresh.host, status: fresh.status, reachable: true, lastSeenAt: fresh.at };
+  if (stale) return { up: true, host: stale.host, status: stale.status, reachable: false, lastSeenAt: stale.at };
+  if (down) return { up: false, host: down.host, status: 'down', reachable: true, lastSeenAt: toIso(last?.host === down.host ? last.seenAt : null) };
+  if (last?.host) {
+    const row = (fleet?.hosts ?? []).find((hs) => hs.host === last.host);
+    return { up: false, host: last.host, status: null, reachable: Boolean(row && row.ok !== false), lastSeenAt: toIso(last.seenAt) };
+  }
+  return { up: false, host: null };
+}
+
+/**
+ * The one "needs you" number and what is behind it: the waiting lane (a dialog, a held message, a question) and the
+ * stalled work that is not already waiting (fleet.summary stalls: an agent that asked and went quiet, input typed
+ * and never sent, a launch that ended unfinished). One per session; waiting first, oldest first inside each; items
+ * capped at 50, the counts never. Every surface shows count, so no two of them disagree about what waits. Pure.
+ */
+export function attentionOf(waiting, stalled) {
+  const key = (x) => `${x.host}|${x.id}`;
+  const taken = new Set(waiting.map(key));
+  const rest = [];
+  for (const it of stalled) { const k = key(it); if (taken.has(k)) continue; taken.add(k); rest.push(it); }
+  const bySince = (a, b) => (a.since === null) - (b.since === null) || (a.since && b.since ? Date.parse(a.since) - Date.parse(b.since) : 0);
+  const items = [...[...waiting].sort(bySince), ...rest.sort(bySince)];
+  const oldest = items.map((x) => x.since).filter(Boolean).sort()[0] ?? null;
+  return { count: items.length, waiting: waiting.length, stalled: rest.length, oldestSince: oldest, items: items.slice(0, 50) };
+}
+
+/** A host's stalls as attention items (path-free: no window, no working dir). */
+const stallItems = (hs) => (hs.stalls ?? []).map((it) => ({
+  id: it.sessionId ?? it.id, name: clean(it.name ?? String(it.id ?? '').slice(0, 8), 80), host: hs.host, engine: it.engine ?? 'claude',
+  kind: it.kind, since: toIso(it.since), headline: headline(noPaths(it.text ?? '')),
+}));
+/** A host row's freshness: stale (its rows are a last good read, or the inventory file) and asOf (when they were read). */
+const hostAge = (hs) => ({ ...(hs.stale || hs.cache?.stale || hs.fallback ? { stale: true } : {}), ...(toIso(hs.asOf ?? hs.fallback?.ts ?? hs.ts) ? { asOf: toIso(hs.asOf ?? hs.fallback?.ts ?? hs.ts) } : {}) });
 
 const YN = /\(y\/n\)|\[Y\/n\]|\[y\/N\]/i;
 const OWN_KEYS = /^(?:[1-9]|Enter|Escape|Space|y|n)$/;
@@ -155,10 +222,9 @@ function alertMaps(alerts) {
  * `stalled`, the fleet summary's stalls (ui/stalls.js) without paths or windows: kind, id, name, host, engine, since,
  * minutes, headline (the text to read), ended for an unfinished launch; oldest first.
  */
-export function buildSummary(fleet, alerts = [], { now = Date.now(), managerLastNoteAt = null, stoppedWithinMs = 0, stalled: withStalled = false } = {}) {
+export function buildSummary(fleet, alerts = [], { now = Date.now(), managerLastNoteAt = null, stoppedWithinMs = 0, stalled: withStalled = false, managerLast = null } = {}) {
   const { notifyMap, finishedMap } = alertMaps(alerts);
-  const waiting = [], working = [], stopped = [], stalled = [], hosts = [];
-  let managerUp = false;
+  const waiting = [], working = [], stopped = [], stalled = [], hosts = [], stallAll = [], attnWaiting = [];
   for (const hs of fleet?.hosts ?? []) {
     const strips = stripsFor(hs, notifyMap, now, finishedMap);
     const byId = sessionsById(hs);
@@ -167,11 +233,13 @@ export function buildSummary(fleet, alerts = [], { now = Date.now(), managerLast
       const engine = st.engine ?? 'claude';
       if (st.lane === 'wait') {
         counts.waiting++;
-        waiting.push({ id: st.sessionId ?? st.id, name: displayName(st), host: hs.host, engine, since: toIso(st.since), kind: st.ask?.kind === 'question' ? 'question' : 'decision', headline: headline(st.ask?.text || st.question || (st.tail ?? []).join(' ')), ...statusCaveats(st, byId), ...answerFields(st, { pathless: true }), ...approvalFields(st.approval, { pathless: true, detailsMax: 300, more: st.moreApprovals }) });
+        const item = { id: st.sessionId ?? st.id, name: displayName(st), host: hs.host, engine, since: toIso(st.since), kind: st.ask?.kind === 'question' ? 'question' : 'decision', headline: headline(st.ask?.text || st.question || (st.tail ?? []).join(' ')) };
+        attnWaiting.push({ ...item, kind: st.held ? 'held' : item.kind, headline: headline(noPaths(st.ask?.text || st.question || (st.tail ?? []).join(' '))) });
+        waiting.push({ ...item, identity: identityOf(st, hs.host, { pathless: true }), ...(hs.stale ? { stale: true } : {}), ...statusCaveats(st, byId), ...answerFields(st, { pathless: true }), ...approvalFields(st.approval, { pathless: true, detailsMax: 300, more: st.moreApprovals }) });
       } else if (st.lane === 'work') {
         counts.working++;
         const last = [...(st.tail ?? [])].reverse().find((l) => l && String(l).trim());
-        working.push({ id: st.sessionId ?? st.id, name: displayName(st), host: hs.host, engine, headline: headline(last ?? st.status ?? ''), ...statusCaveats(st, byId) });
+        working.push({ id: st.sessionId ?? st.id, name: displayName(st), host: hs.host, engine, headline: headline(last ?? st.status ?? ''), identity: identityOf(st, hs.host, { pathless: true }), ...(hs.stale ? { stale: true } : {}), ...statusCaveats(st, byId) });
       } else {
         counts.idle++;
         const at = ms(st.since);
@@ -183,8 +251,8 @@ export function buildSummary(fleet, alerts = [], { now = Date.now(), managerLast
     }
     // Stalled work (fleet.summary stalls, ui/stalls.js), path-free: what it is, whose, since when, and the text to read.
     if (withStalled) for (const it of hs.stalls ?? []) stalled.push({ kind: it.kind, id: it.sessionId ?? it.id, name: clean(it.name ?? String(it.id ?? '').slice(0, 8), 80), host: hs.host, engine: it.engine ?? 'claude', since: toIso(it.since), minutes: it.minutes ?? null, headline: headline(it.text ?? (it.kind === 'unfinished' ? `ended without "${it.done}"` : '')), ...(it.kind === 'unfinished' ? { ended: Boolean(it.ended) } : {}) });
-    if ((hs.sessions ?? []).some((s) => s.engine === 'openclaw' && s.live !== false)) managerUp = true;
-    hosts.push({ name: hs.host, up: hs.ok !== false, ...counts });
+    stallAll.push(...stallItems(hs));
+    hosts.push({ name: hs.host, up: hs.ok !== false, ...counts, ...hostAge(hs), ...(hs.error ? { error: clean(noPaths(hs.error), 200) } : {}) });
   }
   waiting.sort((a, b) => (a.since === null) - (b.since === null) || (a.since && b.since ? Date.parse(a.since) - Date.parse(b.since) : 0));
   const newestManager = alerts.filter((a) => a?.category === 'manager').reduce((m, a) => Math.max(m, ms(a.ts)), 0);
@@ -195,7 +263,8 @@ export function buildSummary(fleet, alerts = [], { now = Date.now(), managerLast
     waiting,
     working,
     totals: { waiting: waiting.length, working: working.length, idle: hosts.reduce((n, h) => n + h.idle, 0), hosts: hosts.length },
-    manager: { up: managerUp, lastNoteAt: last ? new Date(last).toISOString() : null },
+    manager: { ...managerState(fleet, managerLast), lastNoteAt: last ? new Date(last).toISOString() : null },
+    attention: attentionOf(attnWaiting, stallAll),
     // Not capped: live tmux sessions bound it, and a cap would starve older stops and other managers' hosts.
     ...(stoppedWithinMs > 0 ? { stopped: stopped.sort((a, b) => Date.parse(b.stoppedAt) - Date.parse(a.stoppedAt)) } : {}),
     // Oldest first: the longest stall is the one most likely forgotten.
@@ -241,6 +310,7 @@ export function boardStrip(st, host, byId = null) {
     key: `${host}|${st.id}`, id: st.sessionId ?? st.id, name: displayName(st), host, engine, lane: st.lane, status: st.status ?? null, kind: st.kind ?? 'session',
     headline: headline(head),
   };
+  out.identity = identityOf(st, host, { window: true });
   if (st.sessionId && st.sessionId !== out.id) out.sessionId = st.sessionId;
   if (st.screen) out.screen = st.screen;
   if (st.tmux) out.tmux = st.tmux;
@@ -268,31 +338,35 @@ export function boardStrip(st, host, byId = null) {
  * strip, in board order (waiting, working, idle; inside a lane what is not faded first, then newest), a few KB per host
  * where fleet.summary carries every session record. Main token only: strips name tmux windows and working dirs.
  */
-export function buildBoard(fleet, alerts = [], { now = Date.now(), managerLastNoteAt = null } = {}) {
+export function buildBoard(fleet, alerts = [], { now = Date.now(), managerLastNoteAt = null, managerLast = null } = {}) {
   const { notifyMap, finishedMap } = alertMaps(alerts);
-  const strips = [], hosts = [];
-  let manager = { up: false, host: null };
+  const strips = [], hosts = [], stallAll = [];
   for (const hs of fleet?.hosts ?? []) {
     const counts = { waiting: 0, working: 0, idle: 0 };
     const byId = sessionsById(hs);
     for (const st of stripsFor(hs, notifyMap, now, finishedMap)) {
       counts[st.lane === 'wait' ? 'waiting' : st.lane === 'work' ? 'working' : 'idle']++;
-      strips.push(boardStrip(st, hs.host, byId));
+      const strip = boardStrip(st, hs.host, byId);
+      if (hs.stale) strip.stale = true;   // from that host's last good read: the host did not answer this one
+      strips.push(strip);
     }
-    const mgr = (hs.sessions ?? []).find((s) => s.engine === 'openclaw' && s.live !== false);
-    if (mgr && !manager.up) manager = { up: true, host: hs.host, status: mgr.status ?? null };
-    hosts.push({ name: hs.host, up: hs.ok !== false, ...counts, ...(hs.error ? { error: clean(hs.error, 200) } : {}), ...(hs.cache?.stale || hs.fallback ? { stale: true } : {}) });
+    stallAll.push(...stallItems(hs));
+    hosts.push({ name: hs.host, up: hs.ok !== false, ...counts, ...(hs.error ? { error: clean(hs.error, 200) } : {}), ...hostAge(hs) });
   }
-  strips.sort((a, b) => LANE_ORDER[a.lane] - LANE_ORDER[b.lane] || (a.faded === true) - (b.faded === true) || (b.since ? Date.parse(b.since) : 0) - (a.since ? Date.parse(a.since) : 0));
+  // Each strip's time is read once: a comparator that parses two dates per comparison held the loop on a long board.
+  const at = new Map(strips.map((x) => [x, x.since ? Date.parse(x.since) : 0]));
+  perf.sync('board.sort', () => strips.sort((a, b) => LANE_ORDER[a.lane] - LANE_ORDER[b.lane] || (a.faded === true) - (b.faded === true) || at.get(b) - at.get(a)));
   const newestManager = alerts.filter((a) => a?.category === 'manager').reduce((m, a) => Math.max(m, ms(a.ts)), 0);
   const last = Math.max(ms(managerLastNoteAt), newestManager);
   const count = (lane) => strips.filter((s) => s.lane === lane).length;
+  const waiting = strips.filter((x) => x.lane === 'wait').map((x) => ({ id: x.id, name: x.name, host: x.host, engine: x.engine, kind: x.held ? 'held' : x.ask?.kind === 'question' ? 'question' : 'decision', since: x.since ?? null, headline: x.headline }));
   return {
     generatedAt: new Date(now).toISOString(),
     hosts,
     strips,
     totals: { waiting: count('wait'), working: count('work'), idle: count('idle'), hosts: hosts.length },
-    manager: { ...manager, lastNoteAt: last ? new Date(last).toISOString() : null },
+    manager: { ...managerState(fleet, managerLast), lastNoteAt: last ? new Date(last).toISOString() : null },
+    attention: attentionOf(waiting, stallAll),
   };
 }
 
@@ -398,8 +472,11 @@ async function boardInputs({ fresh } = {}) {
   ]);
   // openclaw.feed reads the local truth file (no ssh), so it is cheap; bound it anyway.
   const feed = await withTimeout(_deps.dispatch('openclaw.feed', { limit: 1 }), 1500);
-  return { fleet, alerts: recent?.items ?? [], managerLastNoteAt: Array.isArray(feed) ? (feed[0]?.ts ?? null) : null };
+  return { fleet, alerts: recent?.items ?? [], managerLastNoteAt: Array.isArray(feed) ? (feed[0]?.ts ?? null) : null, managerLast: await _deps.managerLast().catch(() => null) };
 }
+
+/** A manager seen live in a fresh read is remembered (core/manager-where.js), for the boards and the routing after it. */
+function rememberManager(m) { if (m?.up && m.reachable && m.host) _deps.managerSeen(m.host, { status: m.status ?? null }).catch(() => {}); }
 
 export const ops = {
   'native.summary': async ({ stopped, stoppedHours, stalled, fresh } = {}) => {
@@ -407,13 +484,17 @@ export const ops = {
     if (stalled != null && typeof stalled !== 'boolean') throw new Error('stalled must be a boolean');
     const hours = numish(stoppedHours, 'stoppedHours') ?? 12;
     if (hours < 1 || hours > 48) throw new Error('stoppedHours must be 1 to 48');
-    const { fleet, alerts, managerLastNoteAt } = await boardInputs({ fresh });
+    const { fleet, alerts, managerLastNoteAt, managerLast } = await boardInputs({ fresh });
+    const out = perf.sync('native.summary.build', () => buildSummary(fleet, alerts, { now: _deps.now(), managerLastNoteAt, managerLast, stoppedWithinMs: stopped ? hours * 3600_000 : 0, stalled: stalled === true }));
+    rememberManager(out.manager);
     // owner: the actor the owner's own clients write as (core/owner.js), so an app shows their turns as "you".
-    return { ...buildSummary(fleet, alerts, { now: _deps.now(), managerLastNoteAt, stoppedWithinMs: stopped ? hours * 3600_000 : 0, stalled: stalled === true }), owner: OWNER };
+    return { ...out, owner: OWNER };
   },
   'native.board': async ({ fresh } = {}) => {
-    const { fleet, alerts, managerLastNoteAt } = await boardInputs({ fresh });
-    return { ...buildBoard(fleet, alerts, { now: _deps.now(), managerLastNoteAt }), owner: OWNER };
+    const { fleet, alerts, managerLastNoteAt, managerLast } = await boardInputs({ fresh });
+    const out = perf.sync('native.board.build', () => buildBoard(fleet, alerts, { now: _deps.now(), managerLastNoteAt, managerLast }));
+    rememberManager(out.manager);
+    return { ...out, owner: OWNER };
   },
   'native.notifications': async ({ since, limit, wait } = {}) => {
     if (since != null && typeof since !== 'string') throw new Error('since must be a string');

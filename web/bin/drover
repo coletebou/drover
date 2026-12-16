@@ -218,14 +218,15 @@ async function main() {
       const code = await noteLoaded('daemon');
       const port = Number(flag('port', envvar('PORT') ?? 7337));
       const bind = flag('bind', envvar('BIND') ?? '127.0.0.1');
-      const { url, openUrl } = await startServer({ port, bind });
+      const { url } = await startServer({ port, bind });
       if (!has('no-snapshots')) startSnapshots();
       await mkdir(STATE_DIR, { recursive: true, mode: 0o700 });
       await startBots();
-      // No token in daemon.json or the log: `drover open` rebuilds the URL from the 0600 token file.
+      // No token in daemon.json or the log: `drover open` asks the daemon for a one-time link, with the 0600 token file.
       await writeFile(path.join(STATE_DIR, 'daemon.json'), JSON.stringify({ pid: process.pid, url, bind, port, startedAt: new Date().toISOString(), commit: code?.commit ?? null, branch: code?.branch ?? null }) + '\n', { mode: 0o600 });
       await chmod(path.join(STATE_DIR, 'daemon.json'), 0o600).catch(() => {});
-      console.log(`Drover listening on ${url}${process.stdout.isTTY ? `\nopen: ${openUrl}` : ' (drover open prints the URL with the token)'}`);
+      // Never the token: not to a terminal either (scrollback, a tmux capture, an agent reading this pane).
+      console.log(`Drover listening on ${url} (drover open opens it signed in, with a one-time link)`);
       const shutdown = async () => { const { stopAll } = await import(path.join(ROOT, 'core', 'remote.js')); const t = await import(path.join(ROOT, 'core', 'terminals.js')); const codex = await import(path.join(ROOT, 'core', 'codex.js')); stopAll(); t.closeAll(); codex.stopReadClient(); process.exit(0); };
       process.on('SIGINT', shutdown); process.on('SIGTERM', shutdown);
       return;
@@ -237,11 +238,33 @@ async function main() {
       let alive = true; try { process.kill(d.pid, 0); } catch { alive = false; }
       if (!alive) { console.log(`Drover daemon pid ${d.pid} is not running. Start with: drover serve`); process.exitCode = 1; return; }
       const tokenFile = path.join(STATE_DIR, 'token');
-      const openUrl = d.openUrl ?? (existsSync(tokenFile) ? `${d.url}#token=${(await readFile(tokenFile, 'utf8')).trim()}` : d.url);
       const { hostVersion, statusLine } = await import(path.join(ROOT, 'core', 'version.js'));
       const code = statusLine(await hostVersion().catch(() => ({ daemon: null })));
-      console.log(`${alive ? 'running' : 'stale'} pid ${d.pid} since ${d.startedAt}${code ? `\n${code}` : ''}\n${cmd === 'open' ? openUrl : d.url}`);
-      if (cmd === 'open') { const opener = process.platform === 'darwin' ? 'open' : 'xdg-open'; spawn(opener, [openUrl], { stdio: 'ignore', detached: true }).unref(); }
+      const head = `${alive ? 'running' : 'stale'} pid ${d.pid} since ${d.startedAt}${code ? `\n${code}` : ''}`;
+      if (cmd !== 'open') { console.log(`${head}\n${d.url}`); return; }
+      // The link carries a one-time code (60 s, single use) that the page trades for the token (core/open-code.js):
+      // the token itself is never printed, so it is not in this terminal's scrollback or an agent's transcript.
+      const token = existsSync(tokenFile) ? (await readFile(tokenFile, 'utf8')).trim() : null;
+      const opener = process.platform === 'darwin' ? 'open' : 'xdg-open';
+      const launch = (u) => spawn(opener, [u], { stdio: 'ignore', detached: true }).on('error', () => {}).unref();
+      let minted = null, why = token ? null : `no token file at ${tokenFile}`;
+      if (token) {
+        try {
+          const res = await fetch(new URL('api/open/code', d.url), { method: 'POST', headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10_000) });
+          if (res.status === 201) minted = await res.json();
+          else why = res.status === 404 || res.status === 405 ? 'this daemon runs code from before one-time links (restart it to get them)' : `the daemon answered HTTP ${res.status}`;
+        } catch (e) { why = `the daemon did not answer (${e?.cause?.code ?? e?.name ?? e?.message})`; }
+      }
+      if (minted?.code) {
+        const link = `${d.url}#code=${minted.code}`;
+        console.log(`${head}\n${link}\n(a one-time link: it works once, within 60 s; run drover open again for another)`);
+        launch(link);
+        return;
+      }
+      // No code to be had: the browser still opens signed in, with the token in the address it is handed, but the
+      // token is not printed. On a machine with no browser, paste the token from its file into the page's prompt.
+      console.log(`${head}\n${d.url}\n(no one-time link: ${why}; ${token ? `opened with the token, not printed here. Without a browser on this machine, open the address above and paste the token from ${tokenFile}` : 'open the address above'})`);
+      launch(token ? `${d.url}#token=${token}` : d.url);
       return;
     }
     case 'widget-token': {
@@ -284,10 +307,25 @@ async function main() {
         const codex = await import(path.join(ROOT, 'core', 'codex.js')); codex.sharedClient().stop(); codex.stopReadClient();
         process.exit(0);
       };
+      // The fleet manager's reply streams while its call is still running here (core/openclaw.js deliver). A caller
+      // that asked (`events: true` on the request; a front from before that never does) gets each notice as a line
+      // of its own, { event, data, req }, before the reply: its daemon passes them to its clients (core/remote.js
+      // RELAYED), so a manager on this host streams on every machine's screen, not only this one's. Which request
+      // a notice belongs to is carried by the async context the op runs in, so two chats at once stay apart.
+      const { AsyncLocalStorage } = await import('node:async_hooks');
+      const inCall = new AsyncLocalStorage();
+      const openclawMod = await import(path.join(ROOT, 'core', 'openclaw.js'));
+      openclawMod.onProgress(({ event, data }) => {
+        const req = inCall.getStore();
+        if (req === undefined) return;
+        let text; try { text = JSON.stringify({ event, data, req }); } catch { return; }
+        process.stdout.write(text + '\n');
+      });
       const answer = async (line) => {
         let req; try { req = JSON.parse(line); } catch { return { id: null, ok: false, error: 'bad json' }; }
         if (!req || typeof req !== 'object' || Array.isArray(req)) return { id: null, ok: false, error: 'bad request' };
-        try { return { id: req.id, ok: true, result: await dispatchLocal(req.op, req.args ?? {}) }; }
+        const run = () => dispatchLocal(req.op, req.args ?? {});
+        try { return { id: req.id, ok: true, result: await (req.events === true && req.id != null ? inCall.run(req.id, run) : run()) }; }
         catch (e) { return { id: req.id, ok: false, error: e?.message ?? String(e) }; }
       };
       // A request is in flight until its reply is written out, not just computed: process.exit

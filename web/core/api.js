@@ -18,8 +18,10 @@ import * as launchMod from './launch.js';
 import * as launchGate from './launch-gate.js';
 import { effortGiven, effortLevels } from './effort.js';
 import * as terminals from './terminals.js';
-import { callOn } from './remote.js';
-import { daemonEndpoint, callDaemon } from './daemon-client.js';
+import { callOn, relayEvent } from './remote.js';
+import { daemonEndpoint, callDaemon, isDaemon } from './daemon-client.js';
+import * as managerWhere from './manager-where.js';
+import * as focus from './focus.js';
 import * as cache from './cache.js';
 import { isMutating, addMeta } from './ops-meta.js';
 import * as plugins from './plugins.js';
@@ -43,6 +45,7 @@ import { ops as fileWaitOps, waitLimits } from './filewait.js';
 import { filterSessions, filtersGiven, endedStatus, filterWindows, windowFiltersGiven, compactWindow } from './session-filter.js';
 import * as version from './version.js';
 import { ops as searchOps } from './search/service.js';
+import * as perf from './perf.js';
 import * as prompts from './prompts.js';
 import * as mailbox from './mailbox.js';
 import * as docker from './docker.js';
@@ -212,7 +215,10 @@ async function codexThreadsForLookup() {
 }
 export function _resetCodexLookup() { codexLookupSkipUntil = 0; }
 
+/** For tests: a stand-in for the session lookup. */
+export const _sessionLookup = { override: null };
 async function sessionById(id) {
+  if (_sessionLookup.override) return _sessionLookup.override(id);
   // Grok bots (grok:<name>, grok:*) on the host that keeps them; checked first, the name cannot be anything else's.
   if (grok.isGrokTarget(id) && grok.configured()) return grok.findSession(id);
   const s = await claude.findSession(id);
@@ -528,6 +534,32 @@ async function answerTarget(id) {
  * session dying is an alert). A Codex thread that is not loaded is neither: 189 of them with their first prompts
  * were 782 KB of every 1.29 MB fleet summary (2026-10-20). A preview is cut to 200 chars either way.
  */
+/**
+ * fleet.summary for a reader that holds the answer in a conversation (an agent over MCP): the whole board measured
+ * 414 KB on 2026-12-16, and Claude Code could not take it in 21 of 24 calls. Per host: its state and freshness, the
+ * counts, each session in one short row (id, name, engine, status, tmux, cwd, statusUpdatedAt), the windows that wait
+ * on someone (a dialog on screen, a held message) and the stalls as they are. Screens, tails and every other window
+ * are left out: tmux.windows and tmux.capture have them. Pure.
+ */
+export function compactFleet(full) {
+  const text = (v, n) => (typeof v === 'string' ? (v.length > n ? v.slice(0, n - 1) + '…' : v) : undefined);
+  const row = (s) => Object.fromEntries(Object.entries({
+    id: s.sessionId ?? s.id ?? s.threadId, name: text(s.name ?? s.preview, 80), engine: s.engine ?? s.kind, status: s.status, tmux: s.tmux, cwd: s.cwd,
+    statusUpdatedAt: s.statusUpdatedAt ?? s.updatedAt, ...(s.live === false ? { live: false } : {}), ...(s.headless ? { headless: true } : {}),
+  }).filter(([, v]) => v !== undefined && v !== null));
+  const hostsOut = (full?.hosts ?? []).map((h) => {
+    const windows = Array.isArray(h.windows) ? h.windows : [];
+    const waits = windows.filter((w) => w?.held || w?.screen?.state === 'dialog')
+      .map((w) => Object.fromEntries(Object.entries({ target: w.target, name: text(w.name, 60), state: w.held ? 'held' : 'dialog', sessionId: w.agent?.sessionId, question: text(w.dialog?.question, 200) }).filter(([, v]) => v !== undefined && v !== null)));
+    return {
+      host: h.host, ok: h.ok !== false, ms: h.ms, ts: h.ts, ...(h.stale ? { stale: true, asOf: h.asOf } : {}), ...(h.fallback ? { fallback: h.fallback } : {}), ...(h.error ? { error: h.error } : {}), ...(h.codexError ? { codexError: h.codexError } : {}),
+      counts: { sessions: (h.sessions ?? []).length, windows: windows.length },
+      sessions: (h.sessions ?? []).map(row), waitingWindows: waits, stalls: h.stalls ?? [],
+    };
+  });
+  return { ts: full?.ts, compact: true, ...(full?.notAsked?.length ? { notAsked: full.notAsked } : {}), hosts: hostsOut };
+}
+
 export function slimSessions(list = []) {
   return list.filter((s) => s.live !== false || s.engine === 'claude' || s.kind === 'headless' || s.status === 'dead')
     .map((s) => (typeof s.preview === 'string' && s.preview.length > 200 ? { ...s, preview: s.preview.slice(0, 199) + '…' } : s));
@@ -734,6 +766,31 @@ export const local = {
     else if (r?.text) ask = classifyAsk({ text: r.text });
     // A Grok bot's reply comes marked (core/bots/grok.js provenance): the mark goes with it to whoever asked.
     return r ? { id: s.id ?? s.sessionId ?? s.threadId, name: s.name ?? null, engine: s.engine, text: r.text.slice(-4000), line: claude.lastLine(r.text), ts: r.ts ?? null, ask, ...(r.untrusted === true ? { source: r.source ?? null, untrusted: true } : {}), ...(r.receipt ? { event: r.event, receipt: r.receipt } : {}) } : { id: s.id ?? s.sessionId ?? s.threadId, name: s.name ?? null, engine: s.engine, text: null, line: null, ask };
+  },
+  /**
+   * Wait until a session has answered and stopped working, then give its reply (sessions.lastReply's answer). What a
+   * sender did before: sleep, capture the pane, guess, sleep again (526 times in a month of this fleet's agent
+   * transcripts, against 6 reads of sessions.lastReply). Done when the session's last reply is newer than `since`
+   * (default: when this call began; pass the time the message was sent) and the session is no longer busy. At
+   * timeoutSec: { done: false } with the session's status and what it last said, so the caller can wait again with
+   * the same since. A bounded wait on this host, like files.wait: it reads the transcript's tail every two seconds.
+   */
+  async 'sessions.waitReply'({ id, since, timeoutSec, seenBy } = {}) {
+    str(id, 'id');
+    const lim = waitReplyLimits({ timeoutSec });
+    const t0 = _waitReply.now();
+    const after = since === undefined || since === null || since === '' ? t0 : typeof since === 'number' ? since : Date.parse(since);
+    if (!Number.isFinite(after)) throw new Error('since must be an ISO time or epoch milliseconds');
+    const tsOf = (r) => (r?.ts == null ? 0 : typeof r.ts === 'number' ? (r.ts < 1e11 ? r.ts * 1000 : r.ts) : Date.parse(r.ts) || 0);
+    for (;;) {
+      const [reply, s] = await Promise.all([local['sessions.lastReply']({ id, ...(seenBy ? { seenBy } : {}) }), sessionById(id).catch(() => null)]);
+      const status = s?.status ?? null, working = status === 'busy' || (s?.engine === 'codex' && /active|running/i.test(String(status)));
+      const fresh = Boolean(reply?.text) && tsOf(reply) > after;
+      const waitedMs = _waitReply.now() - t0;
+      if (fresh && !working) return { done: true, waitedMs, status, reply };
+      if (waitedMs >= lim.timeoutSec * 1000) return { done: false, waitedMs, status, working, timeoutSec: lim.timeoutSec, since: new Date(after).toISOString(), reply: reply?.text ? reply : null, ...(fresh ? { note: 'it has said something since, and is still working' } : !working ? { note: 'it is not working and has said nothing new: it may not have taken the message (read its screen)' } : {}) };
+      await _waitReply.sleep(Math.min(WAIT_REPLY_EVERY_MS, lim.timeoutSec * 1000 - waitedMs));
+    }
   },
   async 'sessions.message'({ id, text, actor = OWNER, wait, thread }) {
     let s = await sessionById(str(id, 'id'));
@@ -987,11 +1044,32 @@ function stallMinutes(v) {
 }
 
 /** Ops that must never be forwarded (they are about the front itself). */
-const FRONT_ONLY = new Set(['host.list', 'host.probe', 'fleet.summary', 'fleet.vitals', 'fleet.place', 'fleet.versions', 'native.summary', 'native.board', 'native.notifications', 'search.fleet', 'search.grepFleet', 'docker.fleet', 'prompts.list']);
+const FRONT_ONLY = new Set(['host.list', 'host.probe', 'fleet.summary', 'fleet.vitals', 'fleet.place', 'fleet.versions', 'native.summary', 'native.board', 'native.notifications', 'search.fleet', 'search.grepFleet', 'docker.fleet', 'prompts.list', 'focus.set', 'focus.get', 'daemon.perf']);
 
 // Per-host board data goes through the shared cache (stale-while-revalidate,
 // persisted) so the board renders at once and a down host still shows its last
 // known windows, falling back to the tmux inventory file synced with the dotfiles (cache.tmuxInventoryFallback).
+//
+// A read that fails is not the host having nothing: its row keeps the sessions and windows of the last read that
+// worked, marked stale with that read's time (asOf) and the failure. Before, a failed read was stored as an empty
+// row, so one timed-out sessions.list made that host's agents vanish from every board, the totals drop, and the
+// fleet manager on it read as down (no host), until the next read worked.
+const LAST_GOOD_MAX_MS = 24 * 3600_000;
+
+/**
+ * A host's row when reading it failed. prev: the row the cache held (a good one, or an earlier stale one). With a good
+ * read no older than maxAgeMs behind it, that read's sessions and windows stay, with ok false, stale true, asOf (when
+ * they were read) and the error; its alerts do not (they were delivered once). Otherwise: the empty row, with what the
+ * tmux inventory file knows. Pure.
+ */
+export function failedHostRow(name, prev, { error, ms, now = Date.now(), inventory = null, maxAgeMs = LAST_GOOD_MAX_MS } = {}) {
+  const asOf = prev?.asOf ?? prev?.ts ?? null;
+  const good = prev && (prev.ok === true || prev.stale === true) && Array.isArray(prev.sessions) && asOf && now - Date.parse(asOf) <= maxAgeMs;
+  const ts = new Date(now).toISOString();
+  if (good) return { host: name, ok: false, stale: true, asOf, ms, error, sessions: prev.sessions, codexError: prev.codexError ?? null, windows: prev.windows ?? [], notify: null, ts };
+  return { host: name, ok: false, ms, error, sessions: [], windows: inventory?.windows ?? [], fallback: inventory ? { source: inventory.source, ts: inventory.ts } : null, ts };
+}
+
 async function hostSummary(host, { maxAgeMs, fresh = false }) {
   const name = host || hosts.LOCAL;
   const key = cache.keyFor('fleet.host', {}, { host: name });
@@ -1004,11 +1082,16 @@ async function hostSummary(host, { maxAgeMs, fresh = false }) {
         // That host's own alerts (its daemon's detector ring). An older host without the op answers an error: fine.
         host ? callOn(host, 'notify.recent', { limit: 60 }, dispatchLocal, { timeoutMs: 15_000 }).catch(() => null) : null,
       ]);
+      const ts = new Date().toISOString();
       // Slimmed here too: a host whose Drover predates compact sends every session.
-      return { host: name, ok: true, ms: Date.now() - t0, sessions: slimSessions(sess.sessions ?? []), codexError: sess.codexError ?? null, windows: wins, notify: recent, ts: new Date().toISOString() };
+      return { host: name, ok: true, ms: Date.now() - t0, sessions: slimSessions(sess.sessions ?? []), codexError: sess.codexError ?? null, windows: wins, notify: recent, ts, asOf: ts };
     } catch (e) {
-      const inv = name === hosts.LOCAL ? null : await cache.tmuxInventoryFallback(name).catch(() => null);
-      return { host: name, ok: false, ms: Date.now() - t0, error: e.message, sessions: [], windows: inv?.windows ?? [], fallback: inv ? { source: inv.source, ts: inv.ts } : null, ts: new Date().toISOString() };
+      // What the cache holds (in memory, or its persisted copy after a restart) is the last read that worked.
+      const prev = await cache.last(key).catch(() => null);
+      const row = failedHostRow(name, prev, { error: e.message, ms: Date.now() - t0 });
+      if (row.stale || name === hosts.LOCAL) return row;
+      const inv = await cache.tmuxInventoryFallback(name).catch(() => null);
+      return failedHostRow(name, null, { error: e.message, ms: Date.now() - t0, inventory: inv });
     }
   };
   const r = await cache.get(key, loader, { ttl: maxAgeMs, maxStale: 24 * 3600_000, fresh });
@@ -1055,7 +1138,7 @@ export const front = {
    * host, in parallel, cached ~15 s. Hosts default to local plus whichever fleet
    * hosts answered the last probe (so a dead box does not stall the board).
    */
-  async 'fleet.summary'({ hosts: names, maxAgeMs = 15_000, includeUnprobed = false, fresh = false, stalls: stallArgs } = {}) {
+  async 'fleet.summary'({ hosts: names, maxAgeMs = 15_000, includeUnprobed = false, fresh = false, stalls: stallArgs, compact = false } = {}) {
     const known = await hosts.knownHosts();
     let targets;
     if (names?.length) { for (const t of names) await hosts.assertKnownHost(t); targets = names; }
@@ -1067,10 +1150,16 @@ export const front = {
       // The completion texts launches declared (launch.start done), from this machine's truth file.
       events.readAll().then((all) => launchDeclarations(all, { now: Date.now() })).catch(() => new Map()),
     ]);
-    // Stalled work per host (ui/stalls.js), judged here from the data each host sent: a host that did not answer has
+    // Stalled work per host (ui/stalls.js), judged here from the data each host sent: a host that never answered has
     // only its last known windows, and nothing is judged on those.
     const now = Date.now(), minutes = stallMinutes(stallArgs);
-    return { ts: new Date(now).toISOString(), hosts: results.map((r) => (r.ok === false ? { ...r, stalls: [] } : { ...r, stalls: stallsFor(r, { now, declared, ...minutes }) })) };
+    // A stale row still holds a whole read (failedHostRow), so its stalls stand; a row with no read behind it has none.
+    // The fleet hosts this read did not ask, and why (down at the last probe, or not probed yet): a board that is
+    // silent about them reads as "the whole fleet", which it is not. Hosts a provider lends are left out, as in a search.
+    const notAsked = names?.length ? [] : known.filter((h) => h.name !== hosts.LOCAL && !targets.includes(h.name) && !h.ephemeral && !plugins.hostProvider(h.name))
+      .map((h) => { const p = lastProbe.get(h.name); return { host: h.name, reason: p ? String(p.error ?? 'did not answer the last probe').slice(0, 200) : 'not probed yet' }; });
+    const full = { ts: new Date(now).toISOString(), ...(notAsked.length ? { notAsked } : {}), hosts: results.map((r) => (r.ok === false && !r.stale ? { ...r, stalls: [] } : { ...r, stalls: stallsFor(r, { now, declared, ...minutes }) })) };
+    return compact === true || compact === 'true' ? compactFleet(full) : full;
   },
   /**
    * search.semantic on several hosts in parallel, merged by score with identical
@@ -1129,8 +1218,10 @@ export const front = {
     // Only whose and which via again here: every other filter (cwd under a home, words) is the host's own to apply.
     const here = prompts.compileFilter({ who: rest.who, via: rest.via, id: rest.id, marks });
     const args = { ...rest, marks, limit: lim, ...(before ? { before, beforeTs: cursorTs } : {}) };
+    // Each host has PROMPTS_HOST_MS to answer; one that does not is said (perHost ok false, partial true) and the rest
+    // are shown, where before the whole list waited up to 45 s on the slowest host.
     const perHost = await askHosts(targets, 'prompts.local', args,
-      (r, { route }) => ({ results: (r.prompts ?? []).map((p) => ({ ...p, route })), short: r.host ?? null, more: Boolean(r.more), total: r.total, searchMs: r.ms ?? null }));
+      (r, { route }) => ({ results: (r.prompts ?? []).map((p) => ({ ...p, route })), short: r.host ?? null, more: Boolean(r.more), total: r.total, searchMs: r.ms ?? null }), { timeoutMs: PROMPTS_HOST_MS, deadline: true });
     // A host that answered is covered by its own spool; any other host's records come from the sink clones.
     const answered = new Set(perHost.filter((p) => p.ok).flatMap((p) => [p.host, p.short].filter(Boolean)));
     const include = chosen ? new Set(chosen.filter((h) => h !== hosts.LOCAL && !answered.has(h))) : null;
@@ -1147,7 +1238,9 @@ export const front = {
       ...clones.filter((c) => c.prompts.length).map((c) => ({ host: c.host, ok: false, count: c.prompts.length, source: `sink:${c.sinks.join(',')}`, more: c.more }))];
     const totals = perHost.map((p) => p.total);
     const total = !before && perHost.every((p) => p.ok) && !clones.some((c) => c.prompts.length) && totals.every((t) => Number.isFinite(t)) ? totals.reduce((a, b) => a + b, 0) : undefined;
-    return { ms: Date.now() - t0, prompts: merged.slice(0, lim), more: merged.length > lim || rows.some((r) => r.more), perHost: rows, coverage, ...(total !== undefined ? { total } : {}) };
+    const titles = await liveTitles().catch(() => new Map());
+    const partial = perHost.some((p) => !p.ok);
+    return { ms: Date.now() - t0, prompts: merged.slice(0, lim).map((p) => withPromptIdentity(p, titles)), more: merged.length > lim || rows.some((r) => r.more), perHost: rows, coverage, ...(partial ? { partial: true } : {}), ...(total !== undefined ? { total } : {}) };
   },
   /**
    * docker.stacks on several hosts in parallel (the host choice of search.fleet). Each host's answer is cached under the
@@ -1174,7 +1267,7 @@ export const front = {
    * the fleet hosts that answered the last probe when there is no catalog), in parallel. Each host's answer is cached,
    * so one that cannot answer shows its last sample, marked stale, with its age.
    */
-  async 'fleet.vitals'({ hosts: names, fresh = false } = {}) {
+  async 'fleet.vitals'({ hosts: names, fresh = false, compact = false } = {}) {
     const t0 = Date.now(), f = fresh === true || fresh === 'true';
     const { cat, me, targets } = await fleetHostsFor('monitor', names);
     const rows = await Promise.all(targets.map(async (t) => {
@@ -1185,7 +1278,9 @@ export const front = {
         return vitalsRow(t, r.value, { ok: !r.meta.error, ms: Date.now() - t1, age: r.meta.age, ...(r.meta.error ? { error: String(r.meta.error).slice(0, 300), stale: true } : {}) });
       } catch (e) { return vitalsRow(t, null, { ok: false, ms: Date.now() - t1, error: String(e.message).slice(0, 300) }); }
     }));
-    return { ts: new Date().toISOString(), ms: Date.now() - t0, identity: me.identity, catalog: cat.found ? cat.file : null, ...(cat.errors.length ? { catalogErrors: cat.errors } : {}), hosts: rows };
+    // compact: each host's verdict (level, problems, raised) without its full sample; host.vitals has one host's whole sample.
+    const slim = compact === true || compact === 'true';
+    return { ts: new Date().toISOString(), ms: Date.now() - t0, identity: me.identity, catalog: cat.found ? cat.file : null, ...(cat.errors.length ? { catalogErrors: cat.errors } : {}), ...(slim ? { compact: true } : {}), hosts: slim ? rows.map(({ vitals: _v, ...row }) => row) : rows };
   },
   /**
    * host.version on the fleet's hosts in parallel (fleetVersionsHere), so "is this fix live everywhere?" is one call.
@@ -1488,6 +1583,7 @@ async function searchHosts(names, args) {
   return { perHost, coverage: fleetCoverage({ known, targets, perHost, probes: lastProbe, chosen: Boolean(names?.length), vectors: args.mode !== 'keyword' }) };
 }
 /** A search for remote kinds only (kinds: ["brain"]) asks no host; hosts it names must still be known. */
+export const PROMPTS_HOST_MS = 12_000;
 async function noHosts(names) {
   for (const t of names ?? []) await hosts.assertKnownHost(t);
   return { perHost: [], coverage: { searched: [], notCovered: [], partial: [] } };
@@ -1500,15 +1596,51 @@ async function noHosts(names) {
  * be an ssh alias). ms is the round trip from here; the search shapes add searchMs, the host's own time, so a slow
  * link or a busy front daemon is told apart from a slow host (ui/fleet-time.js).
  */
-async function askHosts(targets, op, args, shape) {
+async function askHosts(targets, op, args, shape, { timeoutMs = 45_000, deadline = false } = {}) {
   return Promise.all(targets.map(async (h) => {
     const host = h === hosts.LOCAL ? hosts.localShortName() : h, route = h === hosts.LOCAL ? 'local' : h;
     const t1 = Date.now();
     try {
-      const r = await callOn(h === hosts.LOCAL ? '' : h, op, args, dispatchLocal, { timeoutMs: 45_000 });
+      const call = callOn(h === hosts.LOCAL ? '' : h, op, args, dispatchLocal, { timeoutMs });
+      // deadline: this machine's own answer is held to the same time as a peer's (a local read has no timeout of its
+      // own, and a busy daemon's can take longer than any peer's). The read itself goes on and warms what it reads.
+      const r = await (deadline && h === hosts.LOCAL ? withDeadline(call, timeoutMs, `${host}: ${op} did not answer in ${Math.round(timeoutMs / 1000)} s`) : call);
       return { host, ok: true, ms: Date.now() - t1, ...shape(r, { host, route }) };
     } catch (e) { return { host, ok: false, ms: Date.now() - t1, error: e.message, results: [] }; }
   }));
+}
+function withDeadline(promise, ms, message) {
+  let timer;
+  promise.catch(() => {});   // settled late, after the deadline answered: nothing is left to hear it
+  return Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), ms); timer.unref?.(); })]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * The current titles of the fleet's live sessions, by session id, from the board's cached rows (no ssh, no read): a
+ * prompt is filed under the label it was typed with, while every other surface names its session by the title it
+ * has now, so the same work looked like two things (seen 2026-12-16: a prompt labelled by its folder, a session
+ * titled by its task). A session that is no longer live has no entry.
+ */
+async function liveTitles() {
+  let known = [];
+  try { known = await hosts.knownHosts(); } catch { /* no fleet file */ }
+  const out = new Map();
+  for (const route of [hosts.LOCAL, ...known.map((h) => h.name).filter((n) => n !== hosts.LOCAL)]) {
+    const v = cachedOnly(cache.keyFor('fleet.host', {}, { host: route }));
+    for (const row of Array.isArray(v?.sessions) ? v.sessions : []) {
+      const name = typeof row?.name === 'string' ? row.name.trim() : '';
+      if (!name) continue;
+      for (const id of [row.sessionId, row.id, row.threadId]) if (typeof id === 'string' && id && !out.has(id)) out.set(id, name);
+    }
+  }
+  return out;
+}
+/** A prompt row with its session's identity: sessionTitle when the session is live, and { title, folder, host }. */
+export function withPromptIdentity(p, titles) {
+  const sessionTitle = typeof p.session === 'string' ? titles.get(p.session) ?? null : null;
+  const folder = typeof p.cwd === 'string' && p.cwd ? p.cwd.replace(/\/+$/, '').split('/').at(-1) : '';
+  const title = sessionTitle ?? (typeof p.label === 'string' && p.label ? p.label : null) ?? p.project ?? (typeof p.session === 'string' ? p.session.slice(0, 8) : '');
+  return { ...p, ...(sessionTitle ? { sessionTitle } : {}), identity: { title, ...(folder && folder !== '~' ? { folder } : {}), host: p.route ?? p.host ?? null } };
 }
 
 /**
@@ -1561,8 +1693,18 @@ export async function dispatchLocal(op, args = {}) {
  * 110 s) a longer wait would still end at 150 s if a rollout retired that peer under it.
  */
 const HOST_TIMEOUT_MS = { 'docker.restart': 120_000, 'docker.start': 120_000, 'docker.exec': 120_000, 'docker.run': 120_000, 'prompts.sync': 140_000 };
+const WAIT_REPLY_EVERY_MS = 2000;
+/** sessions.waitReply's timeout: 60 s unless given, between 1 s and 10 minutes. */
+export function waitReplyLimits({ timeoutSec } = {}) {
+  const n = timeoutSec === undefined || timeoutSec === null || timeoutSec === '' ? 60 : Number(timeoutSec);
+  if (!Number.isFinite(n) || n < 1) throw new Error('timeoutSec must be a number of seconds, 1 or more');
+  return { timeoutSec: Math.min(600, n) };
+}
+export const _waitReply = { now: () => Date.now(), sleep: (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms))) };
+
 export function hostTimeoutMs(op, args = {}) {
   if (op === 'files.wait') return waitLimits(args).timeoutSec * 1000 + 60_000;
+  if (op === 'sessions.waitReply') return waitReplyLimits(args).timeoutSec * 1000 + 60_000;
   return HOST_TIMEOUT_MS[op] ?? (op.startsWith('launch') ? 120_000 : 60_000);
 }
 
@@ -1587,9 +1729,72 @@ async function semanticFront(host, args) {
   return { ...r, ...(leg.local ? {} : { ms: Date.now() - t0 }), results: remoteSearch.withRemote(r.results ?? [], rem.lists, limit), remote: rem.remote };
 }
 
-/** Dispatch with host routing: {host:'box-a'} forwards to that box's drover rpc. */
-export async function dispatch(op, args = {}) {
-  const { host, ...rest } = args ?? {};
+/**
+ * Dispatch with host routing: {host:'box-a'} forwards to that box's drover rpc. Every call is timed by op name
+ * (core/perf.js, daemon.perf), an op on another host under "<op> @host" so a slow machine is told from a slow op.
+ */
+export function dispatch(op, args = {}) {
+  const h = args?.host;
+  return perf.time(typeof op === 'string' && h && h !== hosts.LOCAL && !FRONT_ONLY.has(op) ? `${op} @host` : String(op), () => dispatchRouted(op, args));
+}
+
+// ---- the fleet manager lives on one host, and its ops find it
+const MANAGER_SESSION_OPS = new Set(['sessions.message', 'sessions.transcript', 'sessions.get', 'sessions.lastReply', 'sessions.answer', 'sessions.seen']);
+/** An op for the fleet manager: any openclaw.* op, or a session op on its id ("manager", "openclaw"). */
+export function isManagerOp(op, args) {
+  if (typeof op !== 'string') return false;
+  return op.startsWith('openclaw.') || (MANAGER_SESSION_OPS.has(op) && openclaw.isManagerId(args?.id));
+}
+export const _managerDeps = { configured: () => openclaw.configured(), where: () => managerWhere.get(), isDaemon: () => isDaemon() };
+
+/**
+ * The host a manager op goes to when the caller named none. This machine when it has a manager; else the host one
+ * was last seen on (core/manager-where.js). Before, such a call ran here and answered "session not found", which
+ * is what every client showed whenever its board had just lost the manager's host to a failed read. A session op
+ * for a manager nobody has seen says so; an openclaw.* op still runs here and answers "not configured on this host".
+ */
+async function managerHostFor(op, rest) {
+  if (_managerDeps.configured()) return null;
+  const known = await _managerDeps.where().catch(() => null);
+  if (known?.host && known.host !== hosts.LOCAL) return known.host;
+  if (!known?.host && MANAGER_SESSION_OPS.has(op)) throw Object.assign(new Error("the manager's host is not known yet"), { managerHost: null });
+  return null;
+}
+
+/** A manager op whose host did not answer says which host and why; what that host itself answered passes as it is. */
+const managerUnreachable = (host) => (e) => { throw e?.remote || /^manager host /.test(e?.message ?? '') ? e : Object.assign(new Error(`manager host ${host} is unreachable: ${e?.message ?? e}`), { managerHost: host, unreachable: true }); };
+
+/**
+ * sessions.message to a manager on another host. Its reply streams back over the same link (core/remote.js
+ * RELAYED) while the call runs there for up to the manager's own 15 minutes. wait: false in the daemon answers as
+ * soon as that host has recorded the message ({ ok, pending, event, turnId, thread, host }), as a local manager does;
+ * the reply then arrives as `manager` notices and in the transcript. A host from before the notices sends none, so
+ * the call answers when its reply does, as before. Any other process waits (it would exit under the reply).
+ */
+async function managerMessageOn(host, rest) {
+  const noWait = rest.wait === false || rest.wait === 'false';
+  const call = (onEvent) => callOn(host, 'sessions.message', rest, dispatchLocal, { timeoutMs: 905_000, ...(onEvent ? { onEvent } : {}) });
+  if (!noWait || !_managerDeps.isDaemon()) return call().catch(managerUnreachable(host));
+  return new Promise((resolve, reject) => {
+    let pending = null;
+    const run = call(({ event, data }) => {
+      const t = data?.turn;
+      if (pending || event !== 'turn' || t?.role !== 'user' || !t.id) return;
+      pending = { thread: data.thread ?? 'main', turnId: `pending:${t.id}`, inReplyTo: t.id };
+      resolve({ ok: true, pending: true, event: t.id, turnId: pending.turnId, thread: pending.thread, host, session: { id: 'manager', name: 'manager', status: 'busy' } });
+    });
+    run.then((r) => { if (!pending) resolve(r); }, (e) => {
+      if (!pending) { try { managerUnreachable(host)(e); } catch (x) { reject(x); } return; }
+      // The host answered the turn with an error: it already sent that as a notice and recorded it. A link that died
+      // under the reply says so here, once; the reply may still land in the transcript (the host finishes what it runs).
+      if (!e?.remote) relayEvent(host, 'manager', { ...pending, phase: 'error', linkLost: true, error: `lost the link to ${host} while the manager was answering (${String(e?.message ?? e).slice(0, 200)}); its reply may still arrive in the transcript` });
+    });
+  });
+}
+
+async function dispatchRouted(op, args = {}) {
+  let { host, ...rest } = args ?? {};
+  if (!host && isManagerOp(op, rest)) host = (await managerHostFor(op, rest)) ?? host;
   // host "auto": the fleet's placement picks the machine (core/placement.js), then the launch goes there.
   if (op === 'launch.start' && host === 'auto') return launchPlaced(rest);
   // A search's remote sources are asked here, at the front, only when the call says remote: true (core/search/remote.js);
@@ -1600,14 +1805,17 @@ export async function dispatch(op, args = {}) {
     if (remoteSearch.frontCall(rest)) return semanticFront(host, rest);
     delete rest.callerCwd;
   }
-  if ((op === 'search.fleet' || op === 'prompts.list') && host !== undefined) rest.host = host;
+  // host is an argument of these, not where they run.
+  if ((op === 'search.fleet' || op === 'prompts.list' || op === 'focus.set') && host !== undefined) rest.host = host;
   // A docker op this table does not have (down, rm, kill, ...) is refused here, never forwarded for another host to refuse.
   if (typeof op === 'string' && op.startsWith('docker.') && !local[op] && !front[op]) return dispatchLocal(op, rest);
+  if (!host && op === 'sessions.message' && !openclaw.isManagerId(rest.id) && !grok.isGrokTarget(rest.id)) return messageHereOrWhereItLives(rest);
   if (FRONT_ONLY.has(op) || !host || host === hosts.LOCAL) return dispatchLocal(op, rest);
   if (op === 'sessions.answer') return answerOn(host, rest);
   // A manager on another host answers inside the call (its drover rpc is not the daemon, so wait: false waits there):
-  // give it the manager's own 15-minute budget, not the minute every other forwarded op gets.
-  if (op === 'sessions.message' && openclaw.isManagerId(rest.id)) return callOn(host, op, rest, dispatchLocal, { timeoutMs: 905_000 });
+  // it gets the manager's own 15-minute budget, and this daemon answers wait: false itself (managerMessageOn).
+  if (op === 'sessions.message' && openclaw.isManagerId(rest.id)) return managerMessageOn(host, rest);
+  if (isManagerOp(op, rest) && op !== 'sessions.answer') return callOn(host, op, rest, dispatchLocal, { timeoutMs: hostTimeoutMs(op, rest) }).catch(managerUnreachable(host));
   if (op === 'launch.start' && rest.engine === hermes.ENGINE) await requireHermesLaunch(host);
   else if (op === 'launch.start' && effortGiven(rest.effort)) await requireLaunchEfforts(host);
   // A completion text is checked here first; a host whose Drover predates it drops the field and starts the session
@@ -1621,6 +1829,27 @@ export async function dispatch(op, args = {}) {
   });
   if (op === 'sessions.message' && !grok.isGrokTarget(rest.id)) return messageOrQueue(host, rest);
   return callOn(host, op, rest, dispatchLocal, { timeoutMs: hostTimeoutMs(op, rest) });
+}
+
+/**
+ * sessions.message with no host named. Senders rarely name one (751 of 844 sends in a month of this fleet's agent
+ * transcripts did not), and the commonest failure was "session not found" for a session that is live on another
+ * machine: the sender then read the error's hint and sent again. When this machine does not have the session
+ * (nothing was delivered or recorded) and the board's cached rows show it live on exactly one other host, by its
+ * full id or its exact name and read within the last two minutes, the message goes there, and the result says so
+ * (routedTo). Anything less certain (two candidates, an id prefix, an old row) stays the error with its hint.
+ */
+const ROUTE_SEEN_MAX_S = 120;
+async function messageHereOrWhereItLives(rest) {
+  try { return await dispatchLocal('sessions.message', rest); }
+  catch (e) {
+    const want = typeof rest.id === 'string' ? rest.id.trim() : '';
+    const found = Array.isArray(e?.elsewhere) ? e.elsewhere : [];
+    const only = found.length === 1 ? found[0] : null;
+    if (!only || !/^session not found/.test(e.message ?? '') || !(only.id === want || only.name === want) || !(only.seenAgoS <= ROUTE_SEEN_MAX_S) || !only.route || only.route === hosts.LOCAL) throw e;
+    const r = await messageOrQueue(only.route, rest);
+    return { ...r, routedTo: { host: only.route, id: only.id, name: only.name ?? null, why: `not on this machine; live on ${only.route} as of ${only.seenAgoS} s ago, the only host that shows it` } };
+  }
 }
 
 /**
@@ -1711,7 +1940,7 @@ export const CACHE_POLICY = {
   'events.state': 5_000, 'events.tail': 5_000, 'features.list': 5_000, 'features.get': 5_000, 'memory.overview': 30_000, 'memory.repos': 300_000,
   'reflections.list': 30_000, 'reflections.repos': 30_000, 'skills.workshop.list': 15_000, 'skills.workshop.changes': 15_000, 'skills.workshop.drafts': 15_000, 'skills.workshop.usage': 60_000, 'terminals.list': 5_000, 'headless.list': 3_000,
   'credentials.status': 3_000, 'survey.list': 10_000,
-  'files.roots': 30_000, 'openclaw.status': 30_000, 'openclaw.check': 30_000, 'openclaw.feed': 10_000, 'native.summary': 5_000, 'native.board': 3_000, 'openclaw.threads': 3_000,
+  'files.roots': 30_000, 'openclaw.status': 30_000, 'openclaw.check': 30_000, 'openclaw.feed': 10_000, 'native.summary': 5_000, 'native.board': 3_000, 'openclaw.threads': 3_000, 'prompts.list': 15_000,
   'docker.stacks': 30_000, 'hermes.status': 10_000,
 };
 const INVALIDATES = {
@@ -1818,20 +2047,29 @@ export async function dispatchRecorded(op, args = {}, { actor } = {}) {
   return result;
 }
 
+// Per-op cache rules beyond the ttl. prompts.list: opening Prompts asked every host live each time (tens of seconds
+// on a loaded fleet, measured 2026-12-16). Its browse pages (a who/engine/label/hosts choice, no words, no cursor, no
+// time range) are a small set of keys, so those are answered from memory and refreshed behind; a search or a later
+// page is always live. Never older than ten minutes, and never written to disk (the spool already holds the text).
+const PROMPTS_LIVE_ARGS = ['q', 'before', 'beforeTs', 'since', 'until', 'session', 'cwd', 'id'];
+const CACHE_OPTS = { 'prompts.list': { maxStale: 10 * 60_000, persist: false, when: (a) => !PROMPTS_LIVE_ARGS.some((k) => a?.[k] !== undefined && a[k] !== null && a[k] !== '') } };
+
 /** Dispatch with caching: returns { result, cache } where cache is the SWR metadata (null for uncached ops). */
 export async function dispatchCached(op, args = {}) {
   const { fresh, ...rest } = args ?? {};
-  const ttl = CACHE_POLICY[op], force = fresh === true || fresh === 'true';
+  const opts = CACHE_OPTS[op];
+  const ttl = opts?.when && !opts.when(rest) ? 0 : CACHE_POLICY[op], force = fresh === true || fresh === 'true';
   // An uncached op that keeps its own cache (fleet.summary, or a plugin's) still has to hear fresh.
   if (!ttl) return { result: await dispatchRecorded(op, force ? { ...rest, fresh: true } : rest), cache: null };
   const key = cache.keyFor(op, rest, { host: rest.host });
   // native.board and native.summary are built from fleet.summary's own cache: a forced read refreshes that one too,
   // or a session started seconds ago would stay missing until fleet.summary turned over. The key leaves fresh out.
   const load = force && FRESH_THROUGH.has(op) ? () => dispatch(op, { ...rest, fresh: true }) : () => dispatch(op, rest);
-  let r = await cache.get(key, load, { ttl, fresh: force });
+  const how = { ttl, ...(opts?.maxStale ? { maxStale: opts.maxStale } : {}), ...(opts?.persist === false ? { persist: false } : {}) };
+  let r = await cache.get(key, load, { ...how, fresh: force });
   // A cached miss is not an answer: a session started since (seconds ago) would stay "not found" until the cache
   // turned over, so a lookup that found nothing is read again before it is believed.
-  if (MISS_RELOAD.has(op) && r.meta.hit && (r.value === null || r.value === undefined)) r = await cache.get(key, () => dispatch(op, rest), { ttl, fresh: true });
+  if (MISS_RELOAD.has(op) && r.meta.hit && (r.value === null || r.value === undefined)) r = await cache.get(key, () => dispatch(op, rest), { ...how, fresh: true });
   return { result: r.value, cache: r.meta };
 }
 // Lookups whose cached "nothing" (null) is loaded again instead of served (dispatchCached).
@@ -1850,6 +2088,9 @@ survey._deps.dispatch = (op, args) => dispatch(op, args);
 native._deps.dispatch = (op, args) => dispatch(op, args);
 native._deps.localNames = () => new Set([hosts.localShortName(), hostname().split('.')[0]]);
 local['cache.stats'] = async () => cache.stats();
+// What this process's event loop and ops cost (core/perf.js): the daemon measures its loop, any process its ops.
+local['daemon.perf'] = perf.ops_['daemon.perf'];
+Object.assign(local, focus.ops);
 local['cache.invalidate'] = async ({ ops: prefixes } = {}) => ({ dropped: cache.invalidate(...(Array.isArray(prefixes) && prefixes.length ? prefixes : ['']) ) });
 export { cache, notifier };
 

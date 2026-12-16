@@ -295,6 +295,32 @@ describe('sessions.message: another host, a slash command, a session that just s
     await assert.rejects(api.local['sessions.message']({ id: 'old-one', text: 'hello' }), (e) => e.message === 'session not found' && !e.elsewhere, 'a dead row is no hint');
     await assert.rejects(api.local['sessions.message']({ id: 'nobody', text: 'hello' }), (e) => e.message === 'session not found');
   });
+  test('with no host named, the message goes to the one host whose fresh row shows the session, and the result says so', async () => {
+    const { fakePeer } = await import('./fake-peer.js');
+    const remote = await import('../core/remote.js');
+    const peers = fakePeer(remote, ({ op, args }) => (op === 'sessions.message' ? { ok: true, event: 'ev-far', session: { id: args.id, name: 'deploy-fix', status: 'idle' } } : `ERR:unexpected ${op}`));
+    try {
+      const r = await api.dispatch('sessions.message', { id: 'deploy-fix', text: 'hello' });
+      assert.equal(r.event, 'ev-far');
+      assert.deepEqual([r.routedTo.host, r.routedTo.id, r.routedTo.name], ['box-b', '7f3c9a10-aaaa-4bbb-8ccc-000000000001', 'deploy-fix']);
+      assert.match(r.routedTo.why, /^not on this machine; live on box-b as of \d+ s ago, the only host that shows it$/);
+      assert.deepEqual(peers.calls.map((c) => [c.host, c.op, c.args.id, c.args.text]), [['box-b', 'sessions.message', 'deploy-fix', 'hello']]);
+      // The full id routes too; an id prefix is a guess and stays the error with its hint.
+      assert.equal((await api.dispatch('sessions.message', { id: '7f3c9a10-aaaa-4bbb-8ccc-000000000001', text: 'again' })).routedTo.host, 'box-b');
+      await assert.rejects(api.dispatch('sessions.message', { id: '7f3c9a10', text: 'hello' }), /resend with host "box-b"/);
+      await assert.rejects(api.dispatch('sessions.message', { id: 'nobody', text: 'hello' }), (e) => e.message === 'session not found');
+      assert.equal(peers.calls.length, 2, 'nothing was sent for the two that were refused');
+      // Two hosts show a session of that name: nobody picks for the sender.
+      await api.cache.get(api.cache.keyFor('fleet.host', {}, { host: 'box-c' }), async () => ({ host: 'box-c', ok: true, ts: new Date().toISOString(), sessions: [{ id: '9a9a9a9a-aaaa-4bbb-8ccc-000000000009', engine: 'claude', name: 'deploy-fix', live: true, status: 'idle' }] }), { fresh: true });
+      await assert.rejects(api.dispatch('sessions.message', { id: 'deploy-fix', text: 'hello' }), /^Error: session not found/);
+      assert.equal(peers.calls.length, 2);
+      api.cache.invalidate('fleet.host');
+      // A row read long ago is not where the session is now.
+      await api.cache.get(api.cache.keyFor('fleet.host', {}, { host: 'box-b' }), async () => ({ host: 'box-b', ok: true, ts: new Date(Date.now() - 10 * 60_000).toISOString(), sessions: [{ id: '7f3c9a10-aaaa-4bbb-8ccc-000000000001', engine: 'claude', name: 'deploy-fix', live: true, status: 'idle' }] }), { fresh: true });
+      await assert.rejects(api.dispatch('sessions.message', { id: 'deploy-fix', text: 'hello' }), /resend with host "box-b"/);
+      assert.equal(peers.calls.length, 2);
+    } finally { remote.stopAll(); api.cache.invalidate('fleet.host'); }
+  });
   test('a slash command delivered through a Claude session\'s inbox comes back with a warning; plain text does not', async () => {
     const sock = path.join(tmp, 'inbox.sock');
     const got = [];

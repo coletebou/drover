@@ -13,6 +13,8 @@ export const _deps = { fetch: (...a) => fetch(...a), stateDir: () => stateDir(),
 let selfIsDaemon = false;
 /** `drover serve` calls this first, so its own ops run in-process, never over HTTP to itself. */
 export function markDaemon() { selfIsDaemon = true; }
+/** Whether this process is the daemon (`drover serve`): it outlives a request, so it may answer before the work ends. */
+export function isDaemon() { return selfIsDaemon; }
 
 // Loopback, or a literal tailnet address (100.64.0.0/10) for a daemon bound to one.
 // The token goes nowhere else, so a name like 100.example.com never qualifies.

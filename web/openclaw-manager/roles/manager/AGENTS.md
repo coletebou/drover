@@ -83,8 +83,11 @@ Steps:
    headlines, idle counts, the drive list with each session's drives, last drive time and outcome,
    timestamp{{#digest}}, MR heads{{/digest}}). Never patch it with `edit`: a stale `oldText` fails and
    leaves a half-updated file.
-9. If this sweep wrote no note, no pin and drove nothing: reply `NO_REPLY`. Otherwise reply with <= 5
-   lines of what it noted, pinned or drove.
+9. A heartbeat sweep that wrote no note, no pin and drove nothing: reply `NO_REPLY`. A sweep someone
+   asked for (the wake says "sweep now", or Cole asked in chat) always answers, so whoever asked can
+   see that it ran and what it read: one line, `Sweep <HH:MM> UTC: <n> waiting, <n> working, <n> hosts
+   read[, <host> not read]; nothing new.` Otherwise reply with <= 5 lines of what it noted, pinned or
+   drove.
 
 ### Driving sessions forward
 Which sessions: Claude Code sessions in a tmux window in your scope (the summary's `stopped`, or

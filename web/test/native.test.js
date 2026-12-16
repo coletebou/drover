@@ -127,15 +127,20 @@ describe('buildSummary', () => {
   });
 
   test('exact key sets, nothing leaks', () => {
-    assert.deepEqual(Object.keys(sum).sort(), ['generatedAt', 'hosts', 'manager', 'totals', 'waiting', 'working']);
+    assert.deepEqual(Object.keys(sum).sort(), ['attention', 'generatedAt', 'hosts', 'manager', 'totals', 'waiting', 'working']);
     // A waiting item may also carry how to answer it (answerFields: answer, dialog, hash, keys), and nothing else.
-    const base = ['engine', 'headline', 'host', 'id', 'kind', 'name', 'since'], answer = ['answer', 'dialog', 'hash', 'keys'];
+    const base = ['engine', 'headline', 'host', 'id', 'identity', 'kind', 'name', 'since'], answer = ['answer', 'dialog', 'hash', 'keys'];
     for (const w of sum.waiting) { const keys = Object.keys(w); assert.deepEqual(base.filter((k) => !keys.includes(k)), []); assert.deepEqual(keys.filter((k) => !base.includes(k) && !answer.includes(k)), []); }
     assert.deepEqual(Object.keys(sum.waiting[0]).filter((k) => answer.includes(k)).sort(), ['answer', 'dialog', 'keys'], 'a dialog on screen (this fixture has no screen hash)');
-    for (const w of sum.working) assert.deepEqual(Object.keys(w).sort(), ['engine', 'headline', 'host', 'id', 'name']);
+    for (const w of sum.working) assert.deepEqual(Object.keys(w).sort(), ['engine', 'headline', 'host', 'id', 'identity', 'name']);
+    // An identity in a widget-token payload is the title and the host: no folder, no window.
+    for (const w of [...sum.waiting, ...sum.working]) assert.deepEqual(Object.keys(w.identity).sort(), ['host', 'title']);
+    // asOf (when the host's rows were read) only when the fleet read says so; this fixture's rows carry no time.
     for (const h of sum.hosts) assert.deepEqual(Object.keys(h).sort(), ['idle', 'name', 'up', 'waiting', 'working']);
+    assert.deepEqual(Object.keys(sum.attention).sort(), ['count', 'items', 'oldestSince', 'stalled', 'waiting']);
+    for (const it of sum.attention.items) assert.deepEqual(Object.keys(it).sort(), ['engine', 'headline', 'host', 'id', 'kind', 'name', 'since']);
     assert.deepEqual(Object.keys(sum.totals).sort(), ['hosts', 'idle', 'waiting', 'working']);
-    assert.deepEqual(Object.keys(sum.manager).sort(), ['lastNoteAt', 'up']);
+    assert.deepEqual(Object.keys(sum.manager).sort(), ['host', 'lastNoteAt', 'lastSeenAt', 'reachable', 'status', 'up']);
     const text = JSON.stringify(sum);
     const odd = buildSummary({ hosts: [{ host: 'local', ok: true, sessions: [sess('s3', 'build /Users/x/p token=abcd1234 \x1b[1mz', 'busy'), sess('s5abcdefgh', '', 'busy')], windows: [] }] }, [], { now: NOW });
     assert.deepEqual(odd.working.map((w) => w.name), ['build ~/p token=[redacted] z', 's5abcdef']);
@@ -161,9 +166,11 @@ describe('buildSummary', () => {
     assert.deepEqual(sum.totals, { waiting: 2, working: 1, idle: 2, hosts: 3 });
   });
   test('manager state', () => {
-    assert.deepEqual(sum.manager, { up: true, lastNoteAt: new Date(NOW - 100_000).toISOString() });
+    assert.equal(sum.manager.up, true);
+    assert.equal(sum.manager.reachable, true);
+    assert.equal(sum.manager.lastNoteAt, new Date(NOW - 100_000).toISOString());
     const none = buildSummary({ hosts: [{ host: 'local', ok: true, sessions: [], windows: [] }] }, [], { now: NOW });
-    assert.deepEqual(none.manager, { up: false, lastNoteAt: null });
+    assert.deepEqual(none.manager, { up: false, host: null, lastNoteAt: null }, 'no manager was ever seen: no host to name');
     const fromFeed = buildSummary({ hosts: [] }, alerts, { now: NOW, managerLastNoteAt: new Date(NOW - 10_000).toISOString() });
     assert.equal(fromFeed.manager.lastNoteAt, new Date(NOW - 10_000).toISOString());
   });
@@ -349,7 +356,7 @@ describe('http', () => {
   test('main token reads native.summary; widget token reads both native ops', async () => {
     let r = await get('/api/op/native.summary', { auth: main });
     assert.equal(r.status, 200);
-    assert.deepEqual(Object.keys((await r.json()).result).sort(), ['generatedAt', 'hosts', 'manager', 'owner', 'totals', 'waiting', 'working']);
+    assert.deepEqual(Object.keys((await r.json()).result).sort(), ['attention', 'generatedAt', 'hosts', 'manager', 'owner', 'totals', 'waiting', 'working']);
     r = await get('/api/op/native.summary', { auth: widget });
     assert.equal(r.status, 200);
     r = await get('/api/op/native.notifications?limit=5', { auth: widget });

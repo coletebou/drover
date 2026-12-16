@@ -322,6 +322,56 @@ describe('prompts.list: the fan-out', () => {
   });
 });
 
+describe('prompts.list: said to be partial, named like the session, and answered from memory when browsing', () => {
+  const row = (i, o = {}) => ({ v: 1, id: `p_b${String(i).padStart(15, '0')}`, ts: `2026-11-22T0${i}:00:00.000Z`, host: 'box-b', engine: 'claude', session: 'sess-live', cwd: '/home/example/code/demo-app', project: 'x', label: 'demo-app', via: 'typed', text: `prompt ${i}`, ...o });
+  after(() => { api.cache.invalidate('prompts.', 'fleet.host'); remote.stopAll(); });
+  afterEach(() => remote.stopAll());   // each test's fake host answers its own calls, not the last test's
+
+  test('a host that did not answer makes the result partial; the rows that came are there', async () => {
+    await writeFile(process.env.DROVER_PROMPTS_CONFIG, '{}');
+    fakePeer(remote, ({ host }) => (host === 'box-c' ? { $exit: 255, stderr: 'ssh: connect to host box-c port 22: Connection refused' } : { host: 'box-b', prompts: [row(2)], more: false, total: 1, ms: 2 }));
+    api.local['prompts.local'] = async () => ({ host: 'box-a', prompts: [], more: false, total: 0, ms: 1 });
+    const r = await api.dispatch('prompts.list', { hosts: ['local', 'box-b', 'box-c'] });
+    assert.equal(r.partial, true);
+    assert.deepEqual(r.prompts.map((p) => p.id), ['p_b000000000000002']);
+    assert.deepEqual(r.perHost.filter((p) => !p.ok).map((p) => p.host), ['box-c']);
+    remote.stopAll();
+    fakePeer(remote, () => ({ host: 'box-b', prompts: [row(2)], more: false, total: 1, ms: 2 }));
+    assert.equal((await api.dispatch('prompts.list', { hosts: ['local', 'box-b'] })).partial, undefined, 'every host answered: not partial');
+  });
+
+  test('a row carries its session\'s current title when the board has that session live, and one identity either way', async () => {
+    fakePeer(remote, () => ({ host: 'box-b', prompts: [row(3), row(1, { session: 'sess-gone', cwd: '~', label: 'default' })], more: false, total: 2, ms: 2 }));
+    await api.cache.get(api.cache.keyFor('fleet.host', {}, { host: 'box-b' }), async () => ({ host: 'box-b', ok: true, ts: new Date().toISOString(), sessions: [{ id: 'sess-live', sessionId: 'sess-live', engine: 'claude', name: 'Tidy the release notes', live: true, status: 'idle' }] }), { fresh: true });
+    const r = await api.dispatch('prompts.list', { hosts: ['box-b'] });
+    const [live, gone] = r.prompts;
+    assert.equal(live.sessionTitle, 'Tidy the release notes');
+    assert.deepEqual(live.identity, { title: 'Tidy the release notes', folder: 'demo-app', host: 'box-b' }, 'the title every other surface shows, with the folder the label came from');
+    assert.equal(live.label, 'demo-app', 'the label is still there');
+    assert.equal(gone.sessionTitle, undefined);
+    assert.deepEqual(gone.identity, { title: 'default', host: 'box-b' }, 'no live session: its label; a home dir is no folder');
+  });
+
+  test('browsing is answered from memory and refreshed behind; a search, a later page or fresh always asks', async () => {
+    api.cache.invalidate('prompts.');
+    let asks = 0;
+    fakePeer(remote, () => { asks++; return { host: 'box-b', prompts: [row(4)], more: false, total: 1, ms: 2 }; });
+    const a = await api.dispatchCached('prompts.list', { hosts: ['box-b'], who: 'mine' });
+    const b = await api.dispatchCached('prompts.list', { hosts: ['box-b'], who: 'mine' });
+    assert.equal(asks, 1); assert.equal(a.cache.hit, false); assert.equal(b.cache.hit, true); assert.deepEqual(b.result.prompts, a.result.prompts);
+    await api.dispatchCached('prompts.list', { hosts: ['box-b'], who: 'all' });
+    assert.equal(asks, 2, 'another filter is another answer');
+    const q = await api.dispatchCached('prompts.list', { hosts: ['box-b'], who: 'mine', q: 'prompt' });
+    await api.dispatchCached('prompts.list', { hosts: ['box-b'], who: 'mine', q: 'prompt' });
+    assert.equal(asks, 4); assert.equal(q.cache, null, 'a search is never cached');
+    await api.dispatchCached('prompts.list', { hosts: ['box-b'], who: 'mine', fresh: true });
+    assert.equal(asks, 5, 'fresh asks again');
+    await api.dispatchRecorded('prompts.mark', { ids: ['p_b000000000000004'], mine: false }).catch(() => null);
+    await api.dispatchCached('prompts.list', { hosts: ['box-b'], who: 'mine' });
+    assert.equal(asks, 6, 'a mark drops the cached lists');
+  });
+});
+
 describe('the op table, MCP and routing', () => {
   test('prompts.* and tmux.captureMany are ops with metadata; only sync mutates; list is front-only; MCP tools are generated', () => {
     for (const op of ['prompts.list', 'prompts.local', 'prompts.status', 'prompts.sync', 'tmux.captureMany']) { assert.ok(api.OPS.includes(op), op); assert.ok(META[op]?.d.length > 40, op); }

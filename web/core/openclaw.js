@@ -7,6 +7,7 @@
 // bin/manager-say). The gateway token comes from the environment or the
 // state dir's .env and never leaves this module: not in results, not in events.
 import { readFile } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { run as runProc, tryRun } from './proc.js';
@@ -366,6 +367,7 @@ export function isManagerEvent(e, { actor = ID, host = null } = {}) {
   if (!e) return false;
   if (e.type === 'chat' && e.from === ID) return host == null || e.host === host;
   if (e.type === 'message' && e.to?.id === ID) return host == null || e.host === host;
+  if (e.type === 'note' && e.about === SWEEP_ABOUT) return host == null || e.host === host;
   return e.actor === actor;
 }
 
@@ -523,17 +525,38 @@ export async function status() {
   };
 }
 
-/** Ask the manager to sweep now (a system event that wakes it immediately). */
-export async function sweep({ text = 'sweep now' } = {}) {
+export const SWEEP_ABOUT = 'manager:sweep';
+/**
+ * Ask the manager to sweep now (a system event that wakes it immediately). What a caller can know is said in three
+ * steps, each a `manager` notice { type: 'sweep', phase, sweepId, host, at }: requested (before anything ran),
+ * then accepted (the manager's gateway took the event) or failed (with why). The outcome is also a note in the
+ * truth file, so the feed shows it. Accepted is not finished: what a sweep found arrives as the manager's own
+ * notes, and before this a client could only say "the manager is sweeping" on the strength of an exit code.
+ */
+export async function sweep({ text = 'sweep now', actor = OWNER } = {}) {
   if (!configured()) throw new Error(`the manager is not configured on this host (no ${path.join(stateDir(), 'openclaw.json')})`);
   if (typeof text !== 'string' || !text.trim() || text.length > 500) throw new Error('text must be a short non-empty string');
   const lay = install.layout();
   const a = cliArgv(['system', 'event', '--text', text, '--mode', 'now', '--json']);
   if (!a) throw new Error('no OpenClaw install on this host (drover manager setup installs one)');
-  const r = await _deps.run(a.file, a.argv, { env: install.cliEnv(lay, a.file, { profile: profileOf(install.readManifest(lay)) }), cwd: lay.home, timeoutMs: 90_000, okCodes: ANY_EXIT });
-  if (r.code !== 0) throw new Error(install.cliError(r, ['system', 'event']));
+  const host = _deps.host(), sweepId = `sw-${randomBytes(6).toString('hex')}`, requestedAt = new Date().toISOString();
+  const notice = (phase, extra = {}) => emit('manager', { type: 'sweep', phase, sweepId, host, at: new Date().toISOString(), ...extra });
+  const record = (phase, said) => _deps.appendEvent({ type: 'note', about: SWEEP_ABOUT, text: said, sweep: { id: sweepId, phase, requestedAt }, to: { kind: 'openclaw', host, id: ID } }, { actor }).catch(() => null);
+  notice('requested');
+  let r, error = null;
+  try {
+    r = await _deps.run(a.file, a.argv, { env: install.cliEnv(lay, a.file, { profile: profileOf(install.readManifest(lay)) }), cwd: lay.home, timeoutMs: 90_000, okCodes: ANY_EXIT });
+    if (r.code !== 0) error = install.cliError(r, ['system', 'event']);
+  } catch (e) { error = String(e?.message ?? e); }
+  if (error) {
+    await record('failed', `Sweep failed: ${error.slice(0, 300)}`);
+    notice('failed', { error: error.slice(0, 300) });
+    throw Object.assign(new Error(error), { sweepId });
+  }
   let out = null; try { out = install.parseCliJson(r.stdout); } catch { out = { raw: String(r.stdout ?? '').trim().slice(0, 400) }; }
-  return { ok: true, queued: text, result: out };
+  await record('accepted', 'Sweep accepted by the manager');
+  notice('accepted');
+  return { ok: true, queued: text, sweepId, requestedAt, host, result: out };
 }
 
 /** This host's manager's recent truth-file events (notes, chat, messages, sweeps), newest first. */
@@ -542,7 +565,7 @@ export async function feed({ limit = 60, since } = {}) {
   const who = localManager();
   let evs = (await _deps.readEvents()).filter((e) => isManagerEvent(e, who));
   if (since) evs = evs.filter((e) => e.ts > since);
-  return evs.slice(-lim).reverse().map((e) => ({ id: e.id, ts: e.ts, type: e.type, actor: e.actor, about: e.about ?? null, to: e.to?.name ?? e.to?.id ?? null, text: String(e.type === 'chat' && e.error ? `did not answer: ${e.error}` : e.text ?? e.title ?? e.notes ?? '').slice(0, 2000), ...(e.thread ? { thread: e.thread } : {}), host: e.host }));
+  return evs.slice(-lim).reverse().map((e) => ({ id: e.id, ts: e.ts, type: e.type, actor: e.actor, about: e.about ?? null, to: e.to?.name ?? e.to?.id ?? null, text: String(e.type === 'chat' && e.error ? `did not answer: ${e.error}` : e.text ?? e.title ?? e.notes ?? '').slice(0, 2000), ...(e.thread ? { thread: e.thread } : {}), ...(e.sweep?.id ? { kind: 'sweep', phase: e.sweep.phase, sweepId: e.sweep.id } : {}), host: e.host }));
 }
 
 // ---------------------------------------------------------------- model and effort settings (core/manager-settings.js)
