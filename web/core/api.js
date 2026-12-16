@@ -463,7 +463,9 @@ function cachedOnly(key, maxAgeMs = 24 * 3600_000) {
 /**
  * Live sessions named by id (or an id prefix of 4+ characters, or a name) on other hosts, from the board's cached
  * per-host rows (fleet.host, hostSummary): no ssh, so an error can say where a session is without a slow fan-out.
- * Hosts in exclude are skipped (the host already asked). [{ host, route, id, name, engine, status, seenAgoS }]
+ * Hosts in exclude are skipped (the host already asked). seenAgoS is how long ago those rows were read (asOf when
+ * the row has one). A failed refresh keeps the sessions and stamps ts with the failure, which is not that read.
+ * [{ host, route, id, name, engine, status, seenAgoS }]
  */
 export async function elsewhereFromCache(id, { exclude = [] } = {}) {
   const want = typeof id === 'string' ? id.trim() : '';
@@ -480,8 +482,8 @@ export async function elsewhereFromCache(id, { exclude = [] } = {}) {
       if (!row?.live || endedStatus(row.status)) continue;
       const sid = String(row.id ?? row.sessionId ?? row.threadId ?? '');
       if (!(sid === want || (typeof row.name === 'string' && row.name === want) || (want.length >= 4 && sid.startsWith(want)))) continue;
-      const age = Date.parse(v.ts ?? '');
-      out.push({ host: route === hosts.LOCAL ? hosts.localShortName() : route, route, id: sid, name: row.name ?? null, engine: row.engine ?? null, status: row.status ?? null, seenAgoS: Number.isFinite(age) ? Math.max(0, Math.round((Date.now() - age) / 1000)) : null });
+      const readAt = Date.parse(v.asOf ?? v.ts ?? '');
+      out.push({ host: route === hosts.LOCAL ? hosts.localShortName() : route, route, id: sid, name: row.name ?? null, engine: row.engine ?? null, status: row.status ?? null, seenAgoS: Number.isFinite(readAt) ? Math.max(0, Math.round((Date.now() - readAt) / 1000)) : null });
       if (out.length >= 5) return out;
     }
   }
@@ -1838,7 +1840,9 @@ async function dispatchRouted(op, args = {}) {
  * machine: the sender then read the error's hint and sent again. When this machine does not have the session
  * (nothing was delivered or recorded) and the board's cached rows show it live on exactly one other host, by its
  * full id or its exact name and read within the last two minutes, the message goes there, and the result says so
- * (routedTo). Anything less certain (two candidates, an id prefix, an old row) stays the error with its hint.
+ * (routedTo). The two minutes are asOf, the time those rows were read: a failed refresh stamps ts with the failure
+ * and can keep sessions for a day. Anything less certain (two candidates, an id prefix, an old or undated row, a
+ * missing seenAgoS) stays the error with its hint.
  */
 const ROUTE_SEEN_MAX_S = 120;
 async function messageHereOrWhereItLives(rest) {
@@ -1847,7 +1851,7 @@ async function messageHereOrWhereItLives(rest) {
     const want = typeof rest.id === 'string' ? rest.id.trim() : '';
     const found = Array.isArray(e?.elsewhere) ? e.elsewhere : [];
     const only = found.length === 1 ? found[0] : null;
-    if (!only || !/^session not found/.test(e.message ?? '') || !(only.id === want || only.name === want) || !(only.seenAgoS <= ROUTE_SEEN_MAX_S) || !only.route || only.route === hosts.LOCAL) throw e;
+    if (!only || !/^session not found/.test(e.message ?? '') || !(only.id === want || only.name === want) || !(Number.isFinite(only.seenAgoS) && only.seenAgoS <= ROUTE_SEEN_MAX_S) || !only.route || only.route === hosts.LOCAL) throw e;
     const r = await messageOrQueue(only.route, rest);
     return { ...r, routedTo: { host: only.route, id: only.id, name: only.name ?? null, why: `not on this machine; live on ${only.route} as of ${only.seenAgoS} s ago, the only host that shows it` } };
   }

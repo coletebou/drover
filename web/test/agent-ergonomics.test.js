@@ -319,6 +319,28 @@ describe('sessions.message: another host, a slash command, a session that just s
       await api.cache.get(api.cache.keyFor('fleet.host', {}, { host: 'box-b' }), async () => ({ host: 'box-b', ok: true, ts: new Date(Date.now() - 10 * 60_000).toISOString(), sessions: [{ id: '7f3c9a10-aaaa-4bbb-8ccc-000000000001', engine: 'claude', name: 'deploy-fix', live: true, status: 'idle' }] }), { fresh: true });
       await assert.rejects(api.dispatch('sessions.message', { id: 'deploy-fix', text: 'hello' }), /resend with host "box-b"/);
       assert.equal(peers.calls.length, 2);
+      api.cache.invalidate('fleet.host');
+      // A failed refresh keeps those sessions and stamps ts with the failure. That stamp is not a fresh read:
+      // the message stays unsent, and the hint ages from asOf.
+      const staleRead = new Date(Date.now() - 10 * 60_000).toISOString();
+      const yes = Boolean(1);
+      await api.cache.get(api.cache.keyFor('fleet.host', {}, { host: 'box-b' }), async () => ({ host: 'box-b', ok: false, stale: yes, ts: new Date().toISOString(), asOf: staleRead, error: 'box-b: sessions.list timed out', sessions: [{ id: '7f3c9a10-aaaa-4bbb-8ccc-000000000001', engine: 'claude', name: 'deploy-fix', live: yes, status: 'idle' }] }), { fresh: yes });
+      const staleHint = await api.elsewhereFromCache('deploy-fix');
+      assert.equal(staleHint.length, 1);
+      assert.ok(staleHint[0].seenAgoS >= 120, `a failed refresh must age from asOf, not ts (seen ${staleHint[0].seenAgoS}s ago)`);
+      await assert.rejects(api.dispatch('sessions.message', { id: 'deploy-fix', text: 'hello' }), /resend with host "box-b"/);
+      assert.equal(peers.calls.length, 2);
+      api.cache.invalidate('fleet.host');
+      // A row with no time at all is not a fresh read either: a missing age must not count.
+      await api.cache.get(api.cache.keyFor('fleet.host', {}, { host: 'box-b' }), async () => ({ host: 'box-b', ok: yes, sessions: [{ id: '7f3c9a10-aaaa-4bbb-8ccc-000000000001', engine: 'claude', name: 'deploy-fix', live: yes, status: 'idle' }] }), { fresh: yes });
+      assert.equal((await api.elsewhereFromCache('deploy-fix'))[0].seenAgoS, null);
+      await assert.rejects(api.dispatch('sessions.message', { id: 'deploy-fix', text: 'hello' }), /resend with host "box-b"/);
+      assert.equal(peers.calls.length, 2);
+      api.cache.invalidate('fleet.host');
+      // A failed refresh of a read from the last two minutes still routes: asOf is inside the window.
+      await api.cache.get(api.cache.keyFor('fleet.host', {}, { host: 'box-b' }), async () => ({ host: 'box-b', ok: false, stale: yes, ts: new Date().toISOString(), asOf: new Date(Date.now() - 30_000).toISOString(), error: 'box-b: sessions.list timed out', sessions: [{ id: '7f3c9a10-aaaa-4bbb-8ccc-000000000001', engine: 'claude', name: 'deploy-fix', live: yes, status: 'idle' }] }), { fresh: yes });
+      assert.equal((await api.dispatch('sessions.message', { id: 'deploy-fix', text: 'still here' })).routedTo.host, 'box-b');
+      assert.equal(peers.calls.length, 3);
     } finally { remote.stopAll(); api.cache.invalidate('fleet.host'); }
   });
   test('a slash command delivered through a Claude session\'s inbox comes back with a warning; plain text does not', async () => {
