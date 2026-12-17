@@ -435,7 +435,14 @@ async function listTranscripts({ engine, kind, days = 4, limit = 50, parent } = 
  */
 async function parkedTarget(id, s) {
   if (s ? s.engine !== 'claude' || s.headless || claude.running(s) : grok.isGrokTarget(id) || openclaw.isManagerId(id)) return null;
-  return parked.findParked(s?.sessionId ?? id).catch(() => null);
+  const want = s?.sessionId ?? id;
+  // A resume already pressed Enter: its pane runs Claude Code now, so it is found here, not on the screen.
+  const flying = parked.inFlight(want) ?? (want === id ? null : parked.inFlight(id));
+  if (flying) return { parked: flying.parked, inFlight: flying.promise };
+  // A session the board saw live on another host is that one: a pane here parked under the same name is not resumed
+  // in its place (the send goes on to the not-found error, and its route to that host).
+  if ((await elsewhereFromCache(id, { exclude: [hosts.LOCAL] }).catch(() => [])).length) return null;
+  return parked.findParked(want).catch(() => null);
 }
 
 /**
@@ -818,8 +825,8 @@ export const local = {
       const where = `pane ${park.parked.paneId} (window ${park.parked.target} "${park.parked.window}")`;
       if (resume === false || resume === 'false') throw new Error(`session ${park.parked.sessionId} is parked in ${where} and resume is false, so it was not resumed and nothing was delivered: send without resume: false, or press Enter in that pane`);
       try {
-        const r = await parked.resume(park.parked);
-        resumed = { resumed: true, resume: { pane: park.parked.paneId, target: park.parked.target, window: park.parked.window, command: park.parked.line, waitedMs: r.waitedMs, ...(r.already ? { already: true } : {}) } };
+        const r = await (park.inFlight ?? parked.resume(park.parked));
+        resumed = { resumed: true, resume: { pane: park.parked.paneId, target: park.parked.target, window: park.parked.window, command: park.parked.line, waitedMs: r.waitedMs, ...(r.already ? { already: true } : {}), ...(park.inFlight ? { joined: true } : {}) } };
         s = { engine: 'claude', ...r.session };
       } catch (e) {
         if (!e.resume) throw e;

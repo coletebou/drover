@@ -24,6 +24,8 @@ final class LiveDroverService: DroverService, @unchecked Sendable {
     static let promptsTimeout: TimeInterval = 20
     /// Requests idle longer than this fail (> native.notifications' 25 s long poll).
     static let defaultTimeout: TimeInterval = 40
+    /// sessions.message: a parked session is resumed in its pane before delivery, up to 90 s for its inbox.
+    static let messageTimeout: TimeInterval = 130
     /// A daemon that predates `wait: false` holds sessions.message to the manager until the reply (up to 15 min).
     static let managerTimeout: TimeInterval = 16 * 60
 
@@ -178,7 +180,7 @@ final class LiveDroverService: DroverService, @unchecked Sendable {
         if session.isManager { return try await messageManager(text: text, thread: "main", host: session.host) }
         var args: [String: JSONValue] = ["id": .string(session.transcriptId), "text": .string(text), "actor": .string(Owner.alias)]
         hostArg(session.host, into: &args)
-        return Self.messageResult(try await call("sessions.message", args))
+        return Self.messageResult(try await call("sessions.message", args, timeout: Self.messageTimeout))
     }
 
     /// `sessions.message` result: queued behind a turn, an inline reply, and the daemon's `warning` (delivered, but maybe

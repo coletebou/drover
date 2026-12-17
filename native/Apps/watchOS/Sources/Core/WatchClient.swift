@@ -42,8 +42,8 @@ struct WatchClient: Sendable {
     var answerTimeout: TimeInterval = 90
 
     /// Sends an op and returns the raw JSON bytes of `result` (exactly as the server sent it).
-    func opData(_ op: String, args: [String: String] = [:], token: String) async throws -> Data {
-        var req = URLRequest(url: baseURL.appending(path: "api/op/\(op)"), timeoutInterval: timeout)
+    func opData(_ op: String, args: [String: String] = [:], token: String, timeout: TimeInterval? = nil) async throws -> Data {
+        var req = URLRequest(url: baseURL.appending(path: "api/op/\(op)"), timeoutInterval: timeout ?? self.timeout)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -128,7 +128,8 @@ struct WatchClient: Sendable {
         var a = WatchClient.args(id: id, host: host)
         a["text"] = text
         a["actor"] = "watch"
-        let data = try await opData("sessions.message", args: a, token: token)
+        // A parked session is resumed before delivery (up to 90 s for its inbox): wait for it.
+        let data = try await opData("sessions.message", args: a, token: token, timeout: 130)
         return WatchClient.messageWarning(data)
     }
 

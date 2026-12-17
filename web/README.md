@@ -352,14 +352,14 @@ A successor on another host is reported, not reached: Drover asks only this host
 
 ## Parked sessions
 
-A tool that parks idle Claude Code sessions to free memory (cc-park is one) sends `/exit` and leaves the session's
+A tool that parks idle Claude Code sessions to free memory sends `/exit` and leaves the session's
 tmux pane at a shell prompt with its resume command typed and not run, `cd <dir> && claude <flags> --resume <id>`, so
 Enter brings the conversation back. The process and its inbox are gone, so a message used to fail with `session has
 no messaging socket`. `sessions.message` (`drover_send`, `drover op sessions.message`) now resumes such a session
 first (`core/parked.js`): it presses Enter once in that pane through the dialog-guarded `tmux.send`, waits up to 90 s
 for the new process's inbox, then delivers. The result and the message event carry `resumed: true` and
 `resume: { pane, target, window, command, waitedMs }`. Measured on a real parked session (Claude Code 2.1.350, a
-cc-park parked pane): 2.0 s from the Enter to an open inbox, 2.7 s for the whole send.
+pane a parking tool left): 2.0 s from the Enter to an open inbox, 2.7 s for the whole send.
 
 A pane counts as parked only when all of these hold, read again just before the Enter:
 
@@ -370,10 +370,14 @@ A pane counts as parked only when all of these hold, read again just before the 
   session that crashed or was ended by hand keeps the error it had;
 - the id is not drawn faint: a shell's autosuggestion after a half-typed command would complete a command nobody
   typed, and Enter runs only what was typed;
+- this host keeps a transcript of that session (so Enter never runs another tool's `--resume <uuid>`);
 - exactly one pane on this host's tmux server shows it.
 
 A parked session is found by its id, an id prefix of 8 characters or more, or the name of the window it is parked
-in. A handoff successor that is live still takes the message first (see above). Headless sessions, other engines,
+in. Only an id or an id prefix reads every idle shell pane; a name reads the windows of that name, at most 8 captures at
+a time. A handoff successor that is live still takes the message first (see above), and so does a session the
+board saw live on another host under that id or name: a local pane parked under the same name is not resumed in its
+place. Headless sessions, other engines,
 and panes on another tmux server (`tmux -L name`) are never resumed this way.
 
 | What happens after the Enter | The result |
@@ -386,9 +390,10 @@ and panes on another tmux server (`tmux -L name`) are never resumed this way.
 
 Every failure after the Enter is recorded as a message event whose delivery says `resumed` and how far it got.
 `resume: false` refuses instead and names the pane, and nothing is pressed or recorded. Two messages to one parked
-session at once press Enter once: the second waits for the first one's resume (one lock per session, in the process
-that resumes it). A resumed session is busy with the message it was resumed for, and its transcript then holds
-entries from that moment, so an idle-based autopark (cc-park parks after 6 hours idle) does not park it again soon.
+session press Enter once: one sent while the first one's resume runs (before its Enter, or after it, when the pane
+already runs Claude Code) waits for that resume, and its result says `resume.joined: true` (one lock per session, in
+the process that resumes it). A resumed session is busy with the message it was resumed for, and its transcript then holds
+entries from that moment, so a parking tool that goes by idle time does not park it again soon.
 Remote hosts allow `sessions.message` 120 s for this.
 
 ## Launch effort

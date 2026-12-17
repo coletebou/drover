@@ -121,7 +121,8 @@ public struct DroverClient: Sendable {
     public func sendMessage(id: String, text: String, host: String? = nil) async throws -> MessageDelivery {
         var args: [String: JSONValue] = ["id": .string(id), "text": .string(text), "actor": .string(actor)]
         Self.put(&args, host: host)
-        return try await call("sessions.message", args, as: MessageDelivery.self)
+        // A parked session is resumed before delivery (up to 90 s for its inbox): wait for it.
+        return try await call("sessions.message", args, timeout: 130, as: MessageDelivery.self)
     }
 
     public func capture(target: String, host: String? = nil, lines: Int? = nil) async throws -> PaneCapture {

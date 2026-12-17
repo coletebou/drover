@@ -295,7 +295,7 @@ struct HTTPDroverAPI: DroverAPI {
         try await op("sessions.message",
                      Self.merge(Self.hostArgs(ref.hostArg),
                                 ["id": .string(ref.id), "text": .string(text), "actor": .string(DroverIDs.actor)]),
-                     timeout: ref.id == SessionRef.manager.id ? 900 : 60)
+                     timeout: ref.id == SessionRef.manager.id ? 900 : 130)   // 130: a parked session is resumed first (up to 90 s)
     }
 
     func capture(host: String?, target: String, lines: Int) async throws -> ScreenCapture {

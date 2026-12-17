@@ -1,5 +1,5 @@
-// Parked Claude Code sessions: a session whose process exited on purpose to free memory (a parking tool such as
-// cc-park sends /exit), whose tmux pane is back at a shell prompt with the command that resumes it typed and not run:
+// Parked Claude Code sessions: a session whose process exited on purpose to free memory (a parking tool
+// sends /exit), whose tmux pane is back at a shell prompt with the command that resumes it typed and not run:
 // `cd <dir> && claude <flags> --resume <session id>`. Pressing Enter in that pane brings the conversation back.
 //
 // sessions.message resumes such a session before it delivers to it (core/api.js): one Enter in that pane through the
@@ -15,7 +15,12 @@
 //   exits; that is output above a fresh prompt and does not count;
 // - the id at the end is not drawn faint: a shell's autosuggestion (grey text after the cursor) would complete a
 //   command nobody typed, and Enter runs only what was typed;
+// - a transcript of that session is on this host (Enter runs only a command that resumes a session Claude Code knows
+//   here, never some other tool's `--resume <uuid>`);
 // - exactly one pane shows it.
+import { readdir } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
 import * as tmux from './tmux.js';
 import * as claude from './claude.js';
 
@@ -26,7 +31,7 @@ export const isShell = (cmd) => SHELLS.has(String(cmd ?? '').replace(/^-/, '').r
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 // With every blank taken out (a shell may break a long command across rows at any character, a session id included).
 const RESUME_END = new RegExp(`--resume=?['"]?(${UUID})['"]?$`, 'i');
-const ROWS_JOINED = 8;   // how many rows a typed command may span (cc-park's own check reads as many)
+const ROWS_JOINED = 8;   // how many rows a typed command may span (a long command wraps over a few)
 
 /**
  * The session id of a resume command typed at a shell prompt, from a pane's visible screen read row by row
@@ -47,12 +52,16 @@ export function typedResume({ plain, raw, cursorY }) {
   return { sessionId: m[1].toLowerCase(), line: rows[last].trim().slice(-400) };
 }
 
-/** Whether the cursor sits on the screen's last non-blank row: a prompt the shell drew, as against a blank row below a command that runs. Pure. */
+/**
+ * Whether the shell has drawn a fresh prompt: the cursor on the screen's last non-blank row, and that row ending in a
+ * prompt character. A blank row below a command that runs is not one, and neither is a launcher's progress line
+ * ("starting...") that the cursor stops after. Pure.
+ */
 export function atPrompt({ plain, cursorY }) {
   const rows = String(plain ?? '').split('\n');
   let last = rows.length - 1;
   while (last >= 0 && !rows[last].trim()) last--;
-  return last >= 0 && cursorY === last;
+  return last >= 0 && cursorY === last && /[$%#>❯›»λ➜→]$/.test(rows[last].trim());
 }
 
 /** Why a pane cannot be typed into, or null. */
@@ -70,23 +79,39 @@ async function readPane(p) {
   return { plain, raw, cursorY: p.cursorY };
 }
 
+/** Whether this host keeps a transcript of the session (~/.claude/projects/<project>/<id>.jsonl, any project). */
+async function hasTranscript(sessionId) {
+  const dirs = await readdir(claude.PROJECTS_DIR).catch(() => []);
+  return dirs.some((d) => existsSync(path.join(claude.PROJECTS_DIR, d, `${sessionId}.jsonl`)));
+}
+
 /** Test hook: stand-ins for the tmux reads. */
-export const _deps = { panes: () => tmux.listAllPanes(), read: readPane };
+export const _deps = { panes: () => tmux.listAllPanes(), read: readPane, hasTranscript };
+
+const READ_PARALLEL = 8;   // captures at a time: a box with dozens of idle shells must not get dozens of tmux at once
 
 /**
- * Every pane on this host's tmux server that holds a parked session: [{ sessionId, paneId, target, window, cwd, line }].
- * Panes that are not at a shell are not read, so the cost is one tmux list plus two captures per idle shell.
+ * The panes on this host's tmux server that hold a parked session: [{ sessionId, paneId, target, window, cwd, line }].
+ * keep picks which panes are read (default every pane at a shell); the others cost nothing but the one tmux list.
  */
-export async function parkedPanes() {
-  const panes = await _deps.panes().catch(() => []);
+export async function parkedPanes({ keep = () => true } = {}) {
+  const panes = (await _deps.panes().catch(() => [])).filter((p) => !paneRefusal(p) && keep(p));
   const out = [];
-  await Promise.all(panes.filter((p) => !paneRefusal(p)).map(async (p) => {
-    let t = null;
-    try { t = typedResume(await _deps.read(p)); } catch { /* the pane closed */ }
-    if (t) out.push({ sessionId: t.sessionId, paneId: p.paneId, target: p.target, window: p.window, session: p.session, cwd: p.cwd, line: t.line });
-  }));
+  let next = 0;
+  const worker = async () => {
+    while (next < panes.length) {
+      const p = panes[next++];
+      let t = null;
+      try { t = typedResume(await _deps.read(p)); } catch { /* the pane closed */ }
+      if (t) out.push({ sessionId: t.sessionId, paneId: p.paneId, target: p.target, window: p.window, session: p.session, cwd: p.cwd, line: t.line });
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(READ_PARALLEL, panes.length) }, worker));
   return out;
 }
+
+// What can name a session by id: a full id or a prefix of one, 8 characters or more.
+const ID_LIKE = /^[0-9a-f-]{8,36}$/i;
 
 /**
  * The parked session that `id` names on this host: by its full session id, an id prefix of 8 characters or more, or
@@ -96,10 +121,14 @@ export async function parkedPanes() {
 export async function findParked(id) {
   const want = typeof id === 'string' ? id.trim() : '';
   if (!want) return null;
-  const all = await parkedPanes();
+  const idLike = ID_LIKE.test(want);
+  // Only something that can be an id makes every idle shell worth reading; a name reads the windows of that name.
+  const all = await parkedPanes({ keep: (p) => idLike || p.window === want });
   const lower = want.toLowerCase();
-  const byId = all.filter((p) => p.sessionId === lower || (lower.length >= 8 && p.sessionId.startsWith(lower)));
-  const hits = byId.length ? byId : all.filter((p) => p.window === want);
+  const byId = idLike ? all.filter((p) => p.sessionId === lower || p.sessionId.startsWith(lower)) : [];
+  const named = byId.length ? byId : all.filter((p) => p.window === want);
+  const known = await Promise.all(named.map((p) => _deps.hasTranscript(p.sessionId).catch(() => false)));
+  const hits = named.filter((_, i) => known[i]);
   if (!hits.length) return null;
   // One session typed in two panes, or two sessions under one window name: either way not one place to press Enter.
   return hits.length === 1 ? { parked: hits[0] } : { ambiguous: hits };
@@ -107,7 +136,21 @@ export async function findParked(id) {
 
 // One resume at a time per session, in this process: a second message to a session that is being resumed waits for
 // that resume instead of pressing Enter again (that Enter would reach the starting Claude Code, or a dialog it shows).
-const resuming = new Map();   // sessionId -> Promise<registry entry>
+const resuming = new Map();   // sessionId -> { promise, parked }
+
+/**
+ * The resume in flight for the session `id` names (its id, an id prefix of 8+ characters, or the window it was parked
+ * in): { promise, parked }, or null. Once its Enter is pressed the pane runs Claude Code and no longer looks parked, so
+ * a message sent then finds the resume here and waits for it, instead of failing on an inbox not open yet.
+ */
+export function inFlight(id) {
+  const want = typeof id === 'string' ? id.trim() : '';
+  if (!want) return null;
+  const lower = want.toLowerCase();
+  for (const r of resuming.values()) if (r.parked.sessionId === lower || (ID_LIKE.test(want) && r.parked.sessionId.startsWith(lower))) return r;
+  for (const r of resuming.values()) if (r.parked.window === want) return r;
+  return null;
+}
 
 /** Test hooks: timing, and the registry read. */
 export const _resume = { timeoutMs: 90_000, everyMs: 400, enterTakesMs: 5_000, now: () => Date.now(), sleep: (ms) => new Promise((r) => setTimeout(r, ms)), registry: () => claude.listRegistry() };
@@ -123,10 +166,10 @@ const liveEntry = (reg, sessionId) => reg.find((e) => e.sessionId === sessionId 
  */
 export function resume(parked) {
   const id = parked.sessionId;
-  if (resuming.has(id)) return resuming.get(id);
-  const p = resumeOnce(parked).finally(() => resuming.delete(id));
-  resuming.set(id, p);
-  return p;
+  if (resuming.has(id)) return resuming.get(id).promise;
+  const promise = resumeOnce(parked).finally(() => resuming.delete(id));
+  resuming.set(id, { promise, parked });
+  return promise;
 }
 
 async function resumeOnce(parked) {
@@ -160,7 +203,7 @@ async function resumeOnce(parked) {
       if (waitedMs >= _resume.enterTakesMs && isShell(p.cmd) && typedResume(screen)?.sessionId === parked.sessionId) throw fail('the Enter did not take: the resume command is still typed at the prompt', { screen: shown });
       // Back at a shell prompt with the command gone: it ran and exited (a launcher error, an expired login). A shell
       // still running a launcher function has its cursor on a blank row below the command, not on a prompt.
-      if (waitedMs >= _resume.enterTakesMs && isShell(p.cmd) && atPrompt(screen) && !typedResume(screen)) throw fail('the resume command ran and the pane is back at a shell prompt: read the pane for why', { screen: shown });
+      if (waitedMs >= _resume.enterTakesMs && isShell(p.cmd) && atPrompt(screen) && !typedResume(screen) && !liveEntry(await _resume.registry(), parked.sessionId)) throw fail('the resume command ran and the pane is back at a shell prompt: read the pane for why', { screen: shown });
       // Claude Code asks something before it opens its inbox: a person answers that, never this.
       if (!isShell(p.cmd) && tmux.classifyScreen(screen.plain).state === 'dialog') throw fail('resumed, but it shows a dialog before taking messages: read the pane and answer it (sessions.answer), then send again', { screen: shown, dialog: tmux.dialogSummary(screen.plain) });
     }

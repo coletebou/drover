@@ -24,6 +24,9 @@ process.env.CODEX_HOME = path.join(tmp, 'codex');
 process.env.HERMES_HOME = path.join(tmp, 'hermes');
 const REGISTRY = path.join(tmp, 'claude', 'sessions');
 await mkdir(REGISTRY, { recursive: true });
+// The board knows one other host (its cached rows are seeded by a test below; nothing is ever asked over ssh).
+await mkdir(path.join(tmp, 'dotfiles', 'claude'), { recursive: true });
+await writeFile(path.join(tmp, 'dotfiles', 'claude', 'fleet-hosts.txt'), 'box-b\n');
 // `claude agents --json` is part of the session list, and a miss asks Codex for its threads: stand-ins for both.
 const bin = path.join(tmp, 'bin');
 await mkdir(bin, { recursive: true });
@@ -90,7 +93,9 @@ describe('typedResume: only a resume command typed at the prompt, cursor after i
     for (const c of ['zsh', '-zsh', 'bash', 'sh', 'fish', '/bin/zsh']) assert.equal(parked.isShell(c), true, c);
     for (const c of ['2.1.350', 'claude', 'node', 'vim', '', undefined]) assert.equal(parked.isShell(c), false, String(c));
     assert.equal(parked.atPrompt({ plain: 'a\n❯ \n\n', cursorY: 1 }), true);
+    assert.equal(parked.atPrompt({ plain: 'a\nuser@box:~$ ', cursorY: 1 }), true);
     assert.equal(parked.atPrompt({ plain: 'a\n❯ x\n\n', cursorY: 2 }), false);
+    assert.equal(parked.atPrompt({ plain: '❯ yu --resume x\nstarting...', cursorY: 1 }), false, 'a launcher\'s progress line is not a prompt');
     assert.equal(tmux.endsFaint('abc\x1b[90mdef\x1b[0m   '), true);
     assert.equal(tmux.endsFaint('\x1b[90mabc\x1b[0mdef'), false);
     assert.equal(tmux.endsFaint(''), false);
@@ -128,8 +133,19 @@ else {
   const paneOf = (name) => tmuxCmd(['display-message', '-p', '-t', `${SESSION}:${name}`, '#{pane_id}']).stdout.trim();
   const screen = (name) => tmuxCmd(['capture-pane', '-p', '-t', `${SESSION}:${name}`]).stdout;
   const cmdOf = (name) => tmuxCmd(['display-message', '-p', '-t', `${SESSION}:${name}`, '#{pane_current_command}']).stdout.trim();
-  /** A window at an sh prompt; with `typed`, that text typed at the prompt (not run), as a parking tool leaves it. */
-  const shellWindow = async (name, typed, { before = null } = {}) => {
+  /** The transcript a session leaves on this host, so a pane typed with its id is one Claude Code can resume. */
+  const transcript = async (id) => {
+    const proj = path.join(tmp, 'claude', 'projects', tmp.replace(/[^A-Za-z0-9]/g, '-'));
+    await mkdir(proj, { recursive: true });
+    await writeFile(path.join(proj, `${id}.jsonl`), JSON.stringify({ type: 'user', sessionId: id, cwd: tmp, timestamp: new Date().toISOString(), message: { role: 'user', content: 'hi' } }) + '\n');
+  };
+  /**
+   * A window at an sh prompt; with `typed`, that text typed at the prompt (not run), as a parking tool leaves it, and
+   * (known, the default) a transcript of the session it resumes.
+   */
+  const shellWindow = async (name, typed, { before = null, known = true } = {}) => {
+    const sid = typed && /--resume (\S+)$/.exec(typed)?.[1];
+    if (sid && known) await transcript(sid);
     assert.equal(tmuxCmd(['new-window', '-d', '-t', SESSION, '-n', name, '-c', tmp, 'env', 'PS1=❯ ', 'ENV=/dev/null', 'sh', '-i']).status, 0);
     assert.ok(await wait(() => /❯\s*$/.test(screen(name).trimEnd())), `the shell in ${name} drew its prompt`);
     if (before) { tmuxCmd(['send-keys', '-t', `${SESSION}:${name}`, '-l', before]); tmuxCmd(['send-keys', '-t', `${SESSION}:${name}`, 'Enter']); await wait(() => screen(name).trimEnd().endsWith('❯')); }
@@ -158,10 +174,7 @@ else {
 
   test('by its full id, with a transcript on disk (how a parked session is found): one Enter, the inbox, the message; the result and the event say resumed', async () => {
     const id = ID(2);
-    // The transcript the parked session left, so the lookup finds it as a session that is not live (no socket).
-    const proj = path.join(tmp, 'claude', 'projects', tmp.replace(/[^A-Za-z0-9]/g, '-'));
-    await mkdir(proj, { recursive: true });
-    await writeFile(path.join(proj, `${id}.jsonl`), JSON.stringify({ type: 'user', sessionId: id, cwd: tmp, timestamp: new Date().toISOString(), message: { role: 'user', content: 'hi' } }) + '\n');
+    // shellWindow writes the transcript the parked session left: the lookup finds it as a session not live (no socket).
     const pane = await shellWindow('parked-a', resumeCmd(id));
     const r = await send(id);
     assert.equal(r.ok, true);
@@ -283,9 +296,43 @@ else {
 
   test('a half-typed command (more typed after the id) is not parked', async () => {
     const id = 'cccccccc-1111-4111-8111-cccccccccccc';
+    await transcript(id);
     await shellWindow('half', `${resumeCmd(id)} --model x`);
     await assert.rejects(send(id), /session not found/);
     assert.equal(starts(id), 0);
+  });
+
+  test('a message sent after the first one pressed Enter (the pane runs the session now) waits for that resume', async () => {
+    const id = 'dddddddd-1111-4111-8111-dddddddddddd';
+    tmuxCmd(['set-environment', '-g', 'FAKE_DELAY_MS', '1500']);
+    await shellWindow('parked-later', resumeCmd(id));
+    const first = send(id);
+    assert.ok(await wait(() => cmdOf('parked-later') === 'node'), 'the first message pressed Enter');
+    const second = await send('parked-later', { text: 'second' });
+    tmuxCmd(['set-environment', '-gu', 'FAKE_DELAY_MS']);
+    assert.equal((await first).resumed, true);
+    assert.equal(second.ok, true);
+    assert.equal(second.resumed, true);
+    assert.equal(second.resume.joined, true, 'it joined the resume in flight');
+    assert.ok(await wait(() => got(id).length === 2));
+    assert.equal(starts(id), 1);
+  });
+
+  test('a session id this host keeps no transcript of is not resumed (some other tool\'s --resume <uuid> is never run)', async () => {
+    const id = 'eeeeeeee-1111-4111-8111-eeeeeeeeeeee';
+    await shellWindow('other-tool', `node ${FAKE} --resume ${id}`, { known: false });
+    await assert.rejects(send(id), /session not found/);
+    await assert.rejects(send('other-tool'), /session not found/);
+    assert.equal(starts(id), 0);
+  });
+
+  test('a name the board saw live on another host is not resumed from a local pane of that name', async () => {
+    const api = await import('../core/api.js');
+    const id = 'ffffffff-1111-4111-8111-ffffffffffff';
+    await shellWindow('api-work', resumeCmd(id));
+    await api.cache.get(api.cache.keyFor('fleet.host', {}, { host: 'box-b' }), async () => ({ host: 'box-b', ok: true, ts: new Date().toISOString(), sessions: [{ id: '12121212-aaaa-4bbb-8ccc-000000000001', engine: 'claude', name: 'api-work', live: true, status: 'idle' }] }), { fresh: true });
+    await assert.rejects(api.local['sessions.message']({ id: 'api-work', text: 'hello' }), /session not found .*on box-b/);
+    assert.equal(starts(id), 0, 'nothing pressed here');
   });
 
 });
