@@ -172,7 +172,7 @@ export async function pressKey(client, strip, key, caps = {}) {
 /**
  * What a sessions.message result came to, as a toast [text, style]: sent, sent with a caveat (a slash command the
  * inbox takes as plain text: warning), sent to the newest generation of a handed-off session (resolvedTo { id, name,
- * gen, chain }), queued behind a running turn, or waiting in this daemon's mailbox for a host ssh cannot reach (ok:
+ * gen, chain }), resumed from its parked pane first (resumed), queued behind a running turn, or waiting in this daemon's mailbox for a host ssh cannot reach (ok:
  * false, queued: true, why), which is not delivered. name: what the toast calls the session. Pure.
  */
 export function messageToast(r, name) {
@@ -180,7 +180,9 @@ export function messageToast(r, name) {
   if (r?.ok === false) return r.queued ? [`queued for ${who}, not delivered yet: ${oneLine(r.why ?? 'its host is not reachable')}`, 'wait'] : [`not sent to ${who}: ${oneLine(r.error ?? r.why ?? 'not delivered')}`, 'err'];
   const to = r?.resolvedTo && typeof r.resolvedTo === 'object' ? r.resolvedTo : null;
   const newer = to ? oneLine(to.name ?? String(to.id ?? '').slice(0, 8)) : '';
-  const base = to ? `sent to ${newer || 'the newest generation'} (${who} handed off to it)` : r?.queuedBehindTurn ? `queued for ${who}: it takes it after this turn` : `sent to ${who}${r?.via ? ` via ${r.via}` : ''}`;
+  const sent = to ? `sent to ${newer || 'the newest generation'} (${who} handed off to it)` : r?.queuedBehindTurn ? `queued for ${who}: it takes it after this turn` : `sent to ${who}${r?.via ? ` via ${r.via}` : ''}`;
+  // A parked session (core/parked.js) was resumed in its pane first.
+  const base = r?.resumed === true ? `resumed ${who} in its pane, then ${sent}` : sent;
   return r?.warning ? [`${base}. ${oneLine(r.warning)}`, 'wait'] : [base, 'ok'];
 }
 

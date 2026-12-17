@@ -159,6 +159,13 @@ Details as built by core (these refine the bullets above; DroverKit models and `
 - `resource` alerts (a machine short of memory, disk or CPU) are their own `kind` and `category`: list them in every
   client's notification settings, on by default, and present them in the foreground like errors.
 
+## Ops and fields added 2026-12-17 (parked sessions)
+- `sessions.message` resumes a parked Claude Code session (its tmux pane at a shell prompt with its resume command
+  typed; `web/README.md`, "Parked sessions") before it delivers, and can take up to about 95 s doing so. Results and
+  message events then carry `resumed: true` and `resume: { pane, target, window, command, waitedMs }`. Show
+  "resumed" beside the delivery. `resume: false` in the request refuses instead. A client with its own request
+  timeout under 100 s should raise it for `sessions.message`.
+
 ## Ops and fields added 2026-12-16 (latency and cohesion)
 
 Every surface follows these, so the same fleet reads the same way on each. Everything is additive: a client on

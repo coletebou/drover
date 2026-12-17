@@ -821,6 +821,7 @@ test('stalls, features and send outcomes read the daemon as it answers', () => {
   expect(sendOutcome(target, { ok: true, result: { delivered: true } })).toEqual({ ok: true, tone: 'ok', text: 'Sent to deploy-api.' })
   expect(sendOutcome(target, { ok: true, result: { delivered: true } }, { withHost: true }).text).toBe('Sent to deploy-api on box-a.')
   expect(sendOutcome(target, { ok: true, result: { resolvedTo: { id: 's-77' } } }).text).toBe('Sent to deploy-api, delivered to its newest generation s-77.')
+  expect(sendOutcome(target, { ok: true, result: { resumed: true, resume: { pane: '%7' } } })).toEqual({ ok: true, tone: 'ok', text: 'Sent to deploy-api, resumed from its parked pane.' })
   expect(sendOutcome(target, { ok: true, result: { warning: 'careful' } }).tone).toBe('warn')
   expect(sendOutcome(target, { ok: true, result: { ok: false, queued: true, why: 'x' } })).toMatchObject({ ok: false, tone: 'warn' })
   expect(sendOutcome(target, { ok: false, failure: { kind: 'offline', message: 'down' } })).toEqual({ ok: false, tone: 'error', text: 'Not sent to deploy-api: down' })

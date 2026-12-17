@@ -257,7 +257,7 @@ export class App {
       onSubmit: async (text) => {
         const p = replyPlan(strip, text);
         try {
-          const r = await this.client.call(p.op, p.args, { timeoutMs: strip.engine === 'openclaw' ? 16 * 60_000 : 30_000 });
+          const r = await this.client.call(p.op, p.args, { timeoutMs: strip.engine === 'openclaw' ? 16 * 60_000 : p.op === 'sessions.message' ? 130_000 : 30_000 });
           if (r?.refused) this.toast('refused: a dialog is on screen; answer it with its keys first', 'err', 8000);
           else if (p.op === 'sessions.message') { const [said, style] = messageToast(r, strip.name); this.toast(said, style, style === 'ok' ? 4000 : 10_000); }
           else this.toast(`pasted into ${oneLine(strip.name)}`, 'ok');

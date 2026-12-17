@@ -37,6 +37,7 @@ function stubApp(answers = {}) {
 
 test('messageToast: delivered, a caveat, a newer generation, behind a turn, the mailbox', () => {
   assert.deepEqual(messageToast({ ok: true }, 'demo'), ['sent to demo', 'ok']);
+  assert.deepEqual(messageToast({ ok: true, resumed: true, resume: { pane: '%7' } }, 'demo'), ['resumed demo in its pane, then sent to demo', 'ok']);
   assert.deepEqual(messageToast({ ok: true, via: 'uds' }, 'demo'), ['sent to demo via uds', 'ok']);
   assert.deepEqual(messageToast({ ok: true, warning: '/compact was delivered as plain user text.' }, 'demo'), ['sent to demo. /compact was delivered as plain user text.', 'wait']);
   assert.deepEqual(messageToast({ ok: true, resolvedTo: { id: 's-22', name: 'demo-2', gen: 2, chain: 'c' } }, 'demo'), ['sent to demo-2 (demo handed off to it)', 'ok']);

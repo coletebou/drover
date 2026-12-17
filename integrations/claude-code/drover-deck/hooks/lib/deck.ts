@@ -671,7 +671,8 @@ export function createDeck(options: Options) {
         ...hostArg(host),
         ...(isManager ? { wait: false } : {}),
       },
-      60_000,
+      // A parked session is resumed before delivery: up to 90 s for its inbox (Drover's README, "Parked sessions").
+      120_000,
     )
 
     const outcome = sendOutcome(target, answer, { withHost })

@@ -14,6 +14,7 @@ import * as events from './events.js';
 import * as memory from './memory.js';
 import * as skills from './skills.js';
 import * as lineage from './lineage.js';
+import * as parked from './parked.js';
 import * as launchMod from './launch.js';
 import * as launchGate from './launch-gate.js';
 import { effortGiven, effortLevels } from './effort.js';
@@ -428,6 +429,16 @@ async function listTranscripts({ engine, kind, days = 4, limit = 50, parent } = 
 }
 
 /**
+ * The parked pane a message to `id` resumes (core/parked.js findParked: { parked } or { ambiguous }), or null. Only for
+ * a Claude Code session that does not run here (found but not running, or not found at all, by its id or the name of
+ * the window it is parked in); never for a headless one, another engine, a Grok bot or the manager.
+ */
+async function parkedTarget(id, s) {
+  if (s ? s.engine !== 'claude' || s.headless || claude.running(s) : grok.isGrokTarget(id) || openclaw.isManagerId(id)) return null;
+  return parked.findParked(s?.sessionId ?? id).catch(() => null);
+}
+
+/**
  * Where a message to a Claude session that is not live goes instead: its handoff chain's live successor
  * (core/lineage.js), plus state, why the session itself cannot take it. null when that does not apply: the session
  * runs, or is not a Claude session. findSession returns a running session ahead of any other that matches, so a
@@ -794,10 +805,28 @@ export const local = {
       await _waitReply.sleep(Math.min(WAIT_REPLY_EVERY_MS, lim.timeoutSec * 1000 - waitedMs));
     }
   },
-  async 'sessions.message'({ id, text, actor = OWNER, wait, thread }) {
+  async 'sessions.message'({ id, text, actor = OWNER, wait, thread, resume }) {
     let s = await sessionById(str(id, 'id'));
     // A Claude session that handed off is gone or dead; its handoff chain says which live session carries on.
     const handoff = await handoffSuccessor(id, s);
+    // A Claude session parked in a tmux pane (core/parked.js) is resumed there first, unless resume is false.
+    const park = handoff?.to ? null : await parkedTarget(id, s);
+    let resumed = null, resumeFailed = null;
+    if (park) {
+      str(text, 'text');
+      if (park.ambiguous) throw new Error(`${id} is parked in more than one tmux pane (${park.ambiguous.map((p) => `${p.paneId} in window ${p.target} "${p.window}" for session ${p.sessionId}`).join('; ')}), so none was resumed: send to the full session id, or press Enter in the pane you mean`);
+      const where = `pane ${park.parked.paneId} (window ${park.parked.target} "${park.parked.window}")`;
+      if (resume === false || resume === 'false') throw new Error(`session ${park.parked.sessionId} is parked in ${where} and resume is false, so it was not resumed and nothing was delivered: send without resume: false, or press Enter in that pane`);
+      try {
+        const r = await parked.resume(park.parked);
+        resumed = { resumed: true, resume: { pane: park.parked.paneId, target: park.parked.target, window: park.parked.window, command: park.parked.line, waitedMs: r.waitedMs, ...(r.already ? { already: true } : {}) } };
+        s = { engine: 'claude', ...r.session };
+      } catch (e) {
+        if (!e.resume) throw e;
+        resumeFailed = { error: `session ${park.parked.sessionId} is parked in ${where}; ${e.message}`, resume: e.resume };
+        s = { engine: 'claude', sessionId: park.parked.sessionId, name: park.parked.window, cwd: park.parked.cwd, ...(s ?? {}) };
+      }
+    }
     if (!s && !handoff?.to) {
       // Not here: the board's cached rows (no ssh) may show it live on another host, the commonest wrong turn.
       const elsewhere = await elsewhereFromCache(id, { exclude: [hosts.LOCAL] });
@@ -822,19 +851,21 @@ export const local = {
     }
     let delivery;
     try {
-      if (s.headless) delivery = await sendHeadless(s.id, text);
+      // Pressed Enter or not, the resume stopped short of an inbox: recorded below like any delivery that failed.
+      if (resumeFailed) delivery = { ok: false, error: resumeFailed.error, resumed: resumeFailed.resume.pressed, resume: resumeFailed.resume };
+      else if (s.headless) delivery = await sendHeadless(s.id, text);
       else if (s.engine === grok.ENGINE) delivery = await grok.send(s.id, text, { actor });
       else if (s.engine === 'claude') delivery = await claude.sendToSession(s, text, { fromName: `drover (${actor})` });
       else if (s.engine === hermes.ENGINE) delivery = await hermes.send(s, text);
       else if (s.engine === antigravity.ENGINE) delivery = await antigravity.send(s, text);
       else delivery = await codex.sendTurn(s.threadId, text, { cwd: s.cwd });
-    } catch (e) { delivery = { ok: false, error: resolved ? `${e.message} (sent on: ${resolved.resolvedWhy})` : withNote(e.message, handoff) }; }
+    } catch (e) { delivery = { ok: false, error: resolved ? `${e.message} (sent on: ${resolved.resolvedWhy})` : withNote(e.message, handoff), ...resumed }; }
     const to = { kind: s.engine, host: hosts.localShortName(), id: s.id ?? s.sessionId ?? s.threadId, name: s.name ?? null };
     // A Grok bot answers later, through the bot gateway, quoting ref (its inbox reads this event).
-    const ev = await events.append({ type: 'message', to, text, ...(delivery.ref ? { ref: delivery.ref } : {}), delivery, ...resolved }, { actor });
-    if (!delivery.ok) throw Object.assign(new Error(delivery.error ?? 'delivery failed'), { event: ev.id }, handoff && !handoff.to ? { candidates: handoff.candidates } : {});
+    const ev = await events.append({ type: 'message', to, text, ...(delivery.ref ? { ref: delivery.ref } : {}), delivery, ...resolved, ...resumed }, { actor });
+    if (!delivery.ok) throw Object.assign(new Error(delivery.error ?? 'delivery failed'), { event: ev.id }, handoff && !handoff.to ? { candidates: handoff.candidates } : {}, delivery.resume ? { resume: delivery.resume } : {});
     const warning = slashWarning(s, text);
-    return { ...delivery, event: ev.id, session: { id: s.id ?? s.sessionId ?? s.threadId, name: s.name, status: s.status }, ...resolved, ...(warning ? { warning } : {}) };
+    return { ...delivery, event: ev.id, session: { id: s.id ?? s.sessionId ?? s.threadId, name: s.name, status: s.status }, ...resolved, ...resumed, ...(warning ? { warning } : {}) };
   },
 
   // ---- launch
@@ -1694,7 +1725,8 @@ export async function dispatchLocal(op, args = {}) {
  * from `drover op` it has a peer of its own, which nothing else can retire; through a daemon (where MCP caps it at
  * 110 s) a longer wait would still end at 150 s if a rollout retired that peer under it.
  */
-const HOST_TIMEOUT_MS = { 'docker.restart': 120_000, 'docker.start': 120_000, 'docker.exec': 120_000, 'docker.run': 120_000, 'prompts.sync': 140_000 };
+// sessions.message: a parked session's resume waits up to 90 s for its inbox (core/parked.js), inside the MCP's 130 s.
+const HOST_TIMEOUT_MS = { 'sessions.message': 120_000, 'docker.restart': 120_000, 'docker.start': 120_000, 'docker.exec': 120_000, 'docker.run': 120_000, 'prompts.sync': 140_000 };
 const WAIT_REPLY_EVERY_MS = 2000;
 /** sessions.waitReply's timeout: 60 s unless given, between 1 s and 10 minutes. */
 export function waitReplyLimits({ timeoutSec } = {}) {

@@ -547,10 +547,12 @@ export function sendOutcome(
           ? ', delivered to its newest generation'
           : ''
   const warning = oneLine(result.warning, 300)
+  // A parked session (its pane at a shell prompt with its resume command typed) was resumed there first.
+  const resumed = result.resumed === true ? ', resumed from its parked pane' : ''
 
   return warning === ''
-    ? { ok: true, tone: 'ok', text: `Sent to ${target.name}${where}${note}.` }
-    : { ok: true, tone: 'warn', text: `Sent to ${target.name}${where}${note}. ${warning}` }
+    ? { ok: true, tone: 'ok', text: `Sent to ${target.name}${where}${resumed}${note}.` }
+    : { ok: true, tone: 'warn', text: `Sent to ${target.name}${where}${resumed}${note}. ${warning}` }
 }
 
 /** How long ago `iso` was at `now`, in one or two characters and a unit. */

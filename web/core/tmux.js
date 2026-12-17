@@ -76,11 +76,29 @@ export async function listPanes(target) {
   });
 }
 
-/** escapes: keep the colour and attribute escapes (-e), for telling typed text from a faint suggestion (typedInput). */
-export async function capture(target, { lines = 200, join = true, escapes = false } = {}) {
+/**
+ * Every pane on the server, with what a caller needs before it types into one: the foreground command, whether it is
+ * in a mode (copy mode takes keys as commands), dead, or in a window with synchronize-panes on (a key sent to it goes to
+ * every pane there), and where its cursor is. [] when no server runs.
+ */
+export async function listAllPanes() {
+  if (!(await serverUp())) return [];
+  const fmt = ['#{pane_id}', '#{session_name}', '#{window_id}', '#{window_index}', '#{window_name}', '#{pane_current_command}', '#{pane_in_mode}', '#{pane_dead}', '#{synchronize-panes}', '#{cursor_y}', '#{pane_height}', '#{pane_current_path}'].join(SEP);
+  const { stdout } = await run('tmux', ['list-panes', '-a', '-F', fmt]);
+  return stdout.split('\n').filter(Boolean).map((l) => {
+    const [paneId, session, windowId, index, name, cmd, inMode, dead, sync, cursorY, height, ...cwd] = l.split(SEP);
+    return { paneId, session, windowId, target: `${session}:${index}`, window: name, cmd, inMode: inMode === '1', dead: dead === '1', synchronized: sync === '1', cursorY: Number(cursorY), height: Number(height), cwd: cwd.join(SEP) };
+  });
+}
+
+/**
+ * escapes: keep the colour and attribute escapes (-e), for telling typed text from a faint suggestion (typedInput).
+ * visible: the screen alone, one line per row from the top (no history), so row N is cursor_y N.
+ */
+export async function capture(target, { lines = 200, join = true, escapes = false, visible = false } = {}) {
   assertTarget(target);
   const n = Math.max(1, Math.min(5000, Number(lines) || 200));
-  const argv = ['capture-pane', '-p', '-t', target, '-S', `-${n}`];
+  const argv = ['capture-pane', '-p', '-t', target, ...(visible ? [] : ['-S', `-${n}`])];
   if (join) argv.splice(2, 0, '-J');
   if (escapes) argv.splice(2, 0, '-e');
   const { stdout } = await run('tmux', argv);
@@ -345,6 +363,23 @@ function hasPlainText(raw, { afterGlyph = false } = {}) {
     if (!state.dim && !state.grey && !state.inverse) return true;
   }
   return false;
+}
+
+/**
+ * Whether the last visible character of a raw (escape-coded) line is drawn faint (dim or grey): a shell's
+ * autosuggestion (zsh-autosuggestions draws the rest of a remembered command in grey after the cursor) rather than
+ * text typed at the prompt. False for a line with no visible character.
+ */
+export function endsFaint(raw) {
+  const state = { dim: false, grey: false, inverse: false };
+  const re = /\x1b\[([0-9;:?]*)([@-~])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]|([\s\S])/g;
+  let m, last = null;
+  while ((m = re.exec(String(raw ?? '')))) {
+    if (m[2] === 'm') { sgr(state, m[1]); continue; }
+    if (m[3] === undefined || /\s/.test(m[3])) continue;
+    last = state.dim || state.grey;
+  }
+  return last === true;
 }
 
 /**

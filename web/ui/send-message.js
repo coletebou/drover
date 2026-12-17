@@ -7,7 +7,7 @@ export async function sendMessage(ctx, { id, host, name = id, text }) {
     if (r?.ok === false) ctx.toast(`Queued for ${recipient}. ${r.why ?? 'It will be delivered when the host collects its mailbox.'}`, 'warning', 10_000);
     else if (r?.queuedBehindTurn) ctx.toast(`Queued for ${recipient} after the current turn`, 'info');
     else if (r?.queued) ctx.toast(`Queued for ${recipient}${r.via ? ` via ${r.via}` : ''}`, 'info');
-    else ctx.toast(`Delivered to ${recipient}${r?.via ? ` via ${r.via}` : ''}`, 'ok');
+    else ctx.toast(`${r?.resumed === true ? `Resumed ${recipient} in its pane and delivered` : `Delivered to ${recipient}`}${r?.via ? ` via ${r.via}` : ''}`, 'ok');
     if (r?.warning) ctx.toast(r.warning, 'warning', 10_000);
     return r;
   } catch (e) {
