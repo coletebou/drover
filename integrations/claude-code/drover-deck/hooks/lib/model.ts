@@ -603,6 +603,23 @@ export function spark(values: readonly number[]): string {
     .join('')
 }
 
+/**
+ * The waiting sessions the band's row stands for as it is drawn now (views.tsx bandTree): none while it is off, the
+ * pane is up (it shows them), or the person hid this same set. The toast stays quiet about what the band already says.
+ */
+export function bandNeeds(b: {
+  mode: 'waiting' | 'always' | 'off'
+  fleet: Fleet | null
+  self: { id: string }
+  isPaneUp: boolean
+  quiet: string
+}): Need[] {
+  if (b.mode === 'off' || b.fleet === null || b.isPaneUp) return []
+  const waiting = b.fleet.waiting.filter(need => need.id !== b.self.id)
+
+  return signature(waiting) === b.quiet ? [] : waiting
+}
+
 /** The waiting rows as one string: it changes when who is waiting changes. */
 export function signature(needs: readonly Need[]): string {
   return needs

@@ -558,10 +558,10 @@ test('a toast names the host and tmux window of the session behind the alert', a
 
   await $.session.start(START)
   await daemon.clock.advance(20_000)
-  fresh = [{ id: 'n1', category: 'needs-you', host: 'box-a', sessionId: 's-1', title: 'deploy-api needs you', body: 'Allow the deploy?' }]
+  fresh = [{ id: 'n1', category: 'error', host: 'box-a', sessionId: 's-1', title: 'deploy-api exited unexpectedly', body: 'exit 1' }]
   await daemon.clock.advance(20_000)
   // The window by its number from identity, not the tmux id a jump uses.
-  expect(daemon.toasts).toEqual(['deploy-api needs you (box-a · work:3): Allow the deploy?'])
+  expect(daemon.toasts).toEqual(['deploy-api exited unexpectedly (box-a · work:3): exit 1'])
 
   // A session the roster does not hold yet: its host alone. One without identity: its tmux target.
   fresh = [
@@ -570,6 +570,57 @@ test('a toast names the host and tmux window of the session behind the alert', a
   ]
   await daemon.clock.advance(20_000)
   expect(daemon.toasts.at(-1)).toBe('2 Drover alerts: new-one needs you (box-z); demo-build exited unexpectedly (local · work:1)')
+})
+
+test('no toast for a session the band already names; one once the band is hidden or the pane shows it', async ($, on) => {
+  let fresh: unknown[] = []
+  let isPaneUp = false
+  const daemon = world(on, {
+    isPaneUp: () => isPaneUp,
+    routes: {
+      'op/native.notifications': body =>
+        body.since === undefined ? ok({ cursor: 'c1', items: [] }) : ok({ cursor: `c${Math.random()}`, items: fresh }),
+    },
+  })
+  const ask = (id: string) => ({ id, category: 'needs-you', host: 'box-a', sessionId: 's-1', title: 'deploy-api needs you', body: 'Allow the deploy?' })
+
+  await $.session.start(START)
+  await daemon.clock.advance(20_000)
+  fresh = [ask('n1'), { id: 'n2', category: 'error', host: 'box-a', sessionId: 's-1', title: 'deploy-api exited unexpectedly' }]
+  await daemon.clock.advance(20_000)
+  // The band says the ask, with an Open to click; the error is not on the band, so it is toasted.
+  expect(daemon.toasts).toEqual(['deploy-api exited unexpectedly (box-a · work:3)'])
+
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+
+  await band.press({ key: 'hide' })
+  await band.unmount()
+  fresh = [ask('n3')]
+  await daemon.clock.advance(20_000)
+  expect(daemon.toasts.at(-1)).toBe('deploy-api needs you (box-a · work:3): Allow the deploy?')
+
+  isPaneUp = true
+  fresh = [ask('n4')]
+  await daemon.clock.advance(20_000)
+  expect(daemon.toasts.filter(text => text.startsWith('deploy-api needs you'))).toHaveLength(2)
+})
+
+test("the band's Open opens the session its row names, also when more than one waits", async ($, on) => {
+  const summary = { ...SUMMARY, waiting: [WAITING, { ...WAITING, id: 's-9', name: 'review-ui', hash: 'h9', headline: 'Pick a layout' }] }
+  const daemon = world(on, { isPaneUp: false, routes: { 'op/native.summary': () => ok(summary) } })
+
+  await $.session.start(START)
+  await daemon.clock.advance(20_000)
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+
+  expect(await band.find({ type: 'Text', text: /deploy-api: Allow the deploy/ })).toBeDefined()
+  await band.press({ key: 'open' })
+  await band.unmount()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  expect(await ui.find({ type: 'Text', text: /Allow the deploy to staging\?/ })).toBeDefined()
+  expect(daemon.calls.find(call => call.path === 'op/sessions.lastReply')?.body).toEqual({ id: 's-1', host: 'box-a' })
+  await ui.unmount()
 })
 
 test('with the daemon down the pane says so and the rest stays quiet', async ($, on) => {

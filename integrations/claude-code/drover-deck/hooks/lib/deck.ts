@@ -13,6 +13,7 @@ import type { Answer, Endpoint, Failure } from './daemon'
 import type { Io } from './io'
 import {
   alertWhere,
+  bandNeeds,
   approvalIn,
   attachLine,
   clean,
@@ -21,6 +22,7 @@ import {
   featuresOf,
   fleetOf,
   jumpArgv,
+  keyOf,
   mention,
   oneLine,
   rosterOf,
@@ -287,6 +289,13 @@ export function createDeck(options: Options) {
     // this session are not news to it.
     if (isFirst || !Array.isArray(result.items)) return
     const shown: Record<string, unknown>[] = []
+    // The band above the prompt already names these, with an Open a click reaches; a toast cannot be clicked.
+    const core = await io.core()
+    const onBand = new Set(
+      bandNeeds({ mode: options.band, fleet: core.fleet, self: core.self, isPaneUp: core.isPaneUp, quiet: core.quiet }).map(
+        need => need.key,
+      ),
+    )
 
     for (const value of result.items) {
       const item = (value ?? {}) as Record<string, unknown>
@@ -294,6 +303,7 @@ export function createDeck(options: Options) {
 
       if (item.test === true || (selfId !== '' && item.sessionId === selfId)) continue
       if (options.toasts === 'needs-you' && !LOUD.includes(category)) continue
+      if (category === 'needs-you' && onBand.has(keyOf(oneLine(item.host, 120) || 'local', oneLine(item.sessionId, 200)))) continue
       if (oneLine(item.title, 120) !== '') shown.push(item)
     }
     // The roster names each session's window; read only when there is something to say.

@@ -891,7 +891,7 @@ export function bandTree(b: BandModel): RenderElement | undefined {
         {lead}
       </Text>
       <Text wrap="truncate-end">{clip(`${titleOf(first)}: ${first.headline}`, room)}</Text>
-      <Button key="open" hotkey="o" label="Open" onPress={() => b.onOpen(waiting.length === 1 ? first : undefined)} />
+      <Button key="open" hotkey="o" label="Open" onPress={() => b.onOpen(first)} />
       <Button key="hide" hotkey="h" label="Hide" onPress={b.onHide} />
     </Box>
   )
