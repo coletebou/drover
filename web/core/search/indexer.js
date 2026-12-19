@@ -549,7 +549,7 @@ export class Indexer {
     for (const { dir, label } of dirs) {
       for (const store of oc.storesOf(dir)) {
         stores++;
-        try { sources.push(...await oc.listWindows(store, { label })); }
+        try { sources.push(...await oc.listWindows(store, { label, env: this.env })); }
         catch (e) { failed.add(store.file); errors.push(`${store.file}: ${String(e.message ?? e).slice(0, 200)}`); }
         await yieldNow();
       }
@@ -576,7 +576,7 @@ export class Indexer {
     const sid = `${oc.PATH_PREFIX}${sessionId}`;
     let n = 0, firstUser = null, decided = Boolean(prev?.decided) && !replaced;
     const base = { path: src.path, kind: oc.KIND, session_id: sid, project: src.project, cwd: null, host: null };
-    for await (const win of oc.readWindow(file, sessionId, offset, { upTo: src.size })) {
+    for await (const win of oc.readWindow(file, sessionId, offset, { upTo: src.size, env: this.env })) {
       const rows = [];
       let cmd = null;
       const flush = () => { if (cmd) rows.push({ ...base, role: 'command', ts: cmd.ts, text: cmd.lines.join('\n'), ref: cmd.ref }); cmd = null; };

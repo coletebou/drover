@@ -21,6 +21,7 @@ import { userText, CODEX_INJECTED } from './search/extract.js';
 import { queuedMessage } from './claude-queued.js';
 import { toolSummary, resultText, codexOutputFailed } from './toolcalls.js';
 import { redactSecrets } from './redact.js';
+import { openStoreReadOnly } from './openclaw-store.js';
 
 export const FORMATS = ['turns', 'messages', 'calls', 'full', 'raw'];
 export const EXPORT_FORMATS = FORMATS.filter((f) => f !== 'turns');
@@ -298,10 +299,8 @@ export async function openclawStores(stateDir) {
   return out;
 }
 
-async function openStore(file) {
-  const { DatabaseSync } = await import('node:sqlite');
-  return new DatabaseSync(file, { readOnly: true });
-}
+// Opened by openclaw-store.js, which keeps a read from touching a stopped state dir.
+const openStore = (file) => openStoreReadOnly(file);
 
 function eventJson(row) {
   if (row.event_json != null) return row.event_json;
