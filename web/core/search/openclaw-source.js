@@ -11,8 +11,9 @@
 //   DROVER_SEARCH_OPENCLAW   `|`-separated state dirs, each optionally `label=dir` (label: the hit's project prefix;
 //                            default the dir's own name, or its parent's when the dir is called openclaw or .openclaw)
 //   DROVER_SEARCH_OPENCLAW_MANAGER=off   leaves out the manager's own state dir
+//   DROVER_OPENCLAW_LOCK   a lock file or directory a maintenance tool flocks exclusively: reads skip while it is held (openclaw-store.js)
 //
-// Stores are opened read-only and read in short statements (no transaction held across a pass), so the running
+// Stores are opened read-only (see openclaw-store.js) and read in short statements (no transaction held across a pass), so the running
 // gateway's writes and WAL checkpoints are never held up for longer than one batch. Inside a named state dir no
 // symlink is followed (agents/, an agent's directory, its agent/ directory, the store or its -wal/-shm): an agent
 // with a shell in a named dir must not be able to point a store at a tenant that was not named.
@@ -20,6 +21,7 @@ import { lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { envvar } from '../envvars.js';
+import { openStoreReadOnly } from '../openclaw-store.js';
 
 export const KIND = 'openclaw';
 export const PATH_PREFIX = 'openclaw:';
@@ -114,20 +116,16 @@ export function parseWindowPath(p) {
   return i > 0 ? { file: rest.slice(0, i), sessionId: rest.slice(i + 1) } : null;
 }
 
-let sqlite = null;
-async function openRead(file) {
-  sqlite ??= await import('node:sqlite');
-  const db = new sqlite.DatabaseSync(file, { readOnly: true });
-  try { db.exec('PRAGMA busy_timeout = 2000'); } catch { /* old sqlite */ }
-  return db;
-}
+// Opened by openclaw-store.js, which keeps a read from touching a stopped state dir (immutable open of a cold store,
+// DROVER_OPENCLAW_LOCK for a state dir under maintenance).
+const openRead = (file, env) => openStoreReadOnly(file, { env });
 
 /**
  * Every session window of a store that holds events, as sources: { path, kind, session_id, size: last seq, mtime_ms:
  * last event time, ino: the window's key, title, project, store, agent }. Windows with no events are left out.
  */
-export async function listWindows(store, { label }) {
-  const db = await openRead(store.file);
+export async function listWindows(store, { label, env = process.env }) {
+  const db = await openRead(store.file, env);
   try {
     const rows = db.prepare(`select e.session_id, e.seq, e.at, w.session_key, w.display_name, n.label
       from (select session_id, max(seq) as seq, max(created_at) as at from transcript_events group by session_id) e
@@ -149,8 +147,8 @@ function eventText(row) {
  * The events of one window after `afterSeq` (and at most `upTo`, when given), oldest first, a batch per yield:
  * { events: [{ seq, d }], last, bytes }. An event that does not parse is passed on as d null.
  */
-export async function* readWindow(file, sessionId, afterSeq = 0, { batch = READ_BATCH, upTo = null } = {}) {
-  const db = await openRead(file);
+export async function* readWindow(file, sessionId, afterSeq = 0, { batch = READ_BATCH, upTo = null, env = process.env } = {}) {
+  const db = await openRead(file, env);
   try {
     const cap = Number.isFinite(Number(upTo)) && upTo != null ? Number(upTo) : Number.MAX_SAFE_INTEGER;
     const q = db.prepare('select seq, event_json, event_zstd from transcript_events where session_id = ? and seq > ? and seq <= ? order by seq limit ?');

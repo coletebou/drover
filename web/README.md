@@ -1225,7 +1225,14 @@ relative path or a directory of tenants is refused and reported in `search.statu
 each state dir. On a host that runs OpenClaw for other people, the ones not named are never opened. No symlink
 below a named dir is followed (`agents/`, an agent's directory, its `agent/` directory, the store, its `-wal` or
 `-shm`), so an agent with a shell in a named dir cannot point a store at a tenant that was not named. Stores are opened
-read-only and read in short statements, so the running gateway is never held up. A store that cannot be listed (busy,
+read-only and read in short statements, so the running gateway is never held up. A read also leaves the state dir
+as it found it, for a tool that archives or compares the tree byte for byte while the gateway is stopped: a store with no
+`-wal`, `-shm` or `-journal` beside it (nothing has it open) is opened immutable and nothing is created, where a plain
+read-only open of a WAL database creates both sidecars; and `DROVER_OPENCLAW_LOCK=<path>` names a file or directory
+that tool holds an exclusive `flock` on for its whole transaction. Every read holds it shared (needs `flock(1)`, never
+waits) from open to close and skips the store while it is held. The tool waits for a read in flight and readers do not
+wait on each other. A store whose lock is held, or whose guard cannot run, is retried on the next pass like any other store
+that cannot be listed. A store that cannot be listed (busy,
 unreadable, an unknown schema) keeps what was indexed and is retried on the next pass. A hit's `sessionId` is
 `openclaw:<window>`, which `drover transcript` and `drover_session_transcript` open on that host. Its project is
 `<label>/<agent>` and it has no checkout, so a tenant search never admits it. Neither the Grok bots' `drover_search`
