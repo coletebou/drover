@@ -36,7 +36,7 @@ r: refresh  g: manager  q: close
 | `/tell <who> <message>` | Message a session, a Grok bot or the fleet manager from the prompt. |
 | `/peek <who>` | Bring a session's last reply into this conversation, so you can ask Claude about it. |
 | `/fleet launch [@host] <prompt>` | Start a Claude agent in a tmux window on Drover's default profile. `@auto` lets Drover place it. |
-| Toasts | A line when an agent starts waiting on you or fails. |
+| Toasts | A line when an agent starts waiting on you or fails, naming its host and tmux window (`box-a · work:3`). |
 
 Rows are titled with the session's current title and its `folder · host` when the daemon sends an `identity` (the pane's Needs you tab also follows the daemon's attention order); without one they show the session's name as before. The Fleet tab says "Showing 400 of N" when the roster is longer than the pane holds. Opening or jumping to a row tells the daemon (`focus.set`, source `deck`) so other Drover surfaces can offer it; a daemon that does not know the op is asked once.
 

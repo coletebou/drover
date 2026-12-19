@@ -131,6 +131,8 @@ export type Session = {
   unread?: number
   title?: string
   folder?: string
+  /** Its tmux window as people find it, by number ("apex:16"); `tmux` is the target a jump uses. */
+  window?: string
   /** Its busy status may be stale (Drover could not confirm it on screen). */
   statusStale?: boolean
   /** Why Drover corrected a stale busy status to idle. */

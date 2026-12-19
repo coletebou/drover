@@ -137,3 +137,32 @@ test('slimSessions keeps what a board or the alert detector reads, and cuts prev
   assert.equal(out.find((s) => s.id === 'd').preview.length, 200);
   assert.equal(list[3].preview.length, 5000, 'the input is not changed');
 });
+
+test('board identity names a window by its number when the host lists it; the tmux target stays the stable id', () => {
+  const { windowNumbers, numberedWindow } = native;
+  const numbered = {
+    ts: NOW,
+    hosts: [{
+      host: 'demo-box', ok: true,
+      sessions: [sess('n1', 'by-id', 'busy', { tmux: 'demo:@131.%7' }), sess('n2', 'by-index', 'busy', { tmux: 'demo:4' }), sess('n3', 'unknown-id', 'busy', { tmux: 'demo:@999' }), sess('n4', 'moved', 'busy', { tmux: 'old:@77' }), sess('n5', 'other-server', 'busy', { tmux: 'side:@131' })],
+      windows: [
+        { target: 'demo:@131', session: 'demo', index: 12, windowId: '@131', name: 'by-id', screen: { state: 'busy' }, agent: { sessionId: 'n1' }, tail: [] },
+        { target: 'demo:7', session: 'demo', index: 7, windowId: '@77', name: 'moved', screen: { state: 'busy' }, agent: { sessionId: 'n4' }, tail: [] },
+        { target: 'old:1', session: 'old', index: 1, windowId: '@5', name: 'left-behind', screen: { state: 'idle' }, tail: [] },
+        { target: 'demo:4', session: 'demo', index: 4, windowId: '@40', name: 'by-index', screen: { state: 'busy' }, agent: { sessionId: 'n2' }, tail: [] },
+      ],
+    }],
+  };
+  const strips = new Map(buildBoard(numbered, [], { now: NOW }).strips.map((s) => [s.id, s]));
+  assert.equal(strips.get('n1').identity.window, 'demo:12');
+  assert.equal(strips.get('n1').tmux, 'demo:@131', 'jumps keep the id, which a renumbered window does not break');
+  assert.equal(strips.get('n2').identity.window, 'demo:4');
+  assert.equal(strips.get('n3').identity.window, 'demo:@999', 'a window the host did not list keeps its id');
+  assert.equal(strips.get('n4').identity.window, 'demo:7', 'a window moved to another session is named where it is now');
+  assert.equal(strips.get('n5').identity.window, 'side:@131', 'a session on another tmux server keeps its id: ids repeat across servers');
+  const one = windowNumbers({ windows: [{ session: 'x', index: 0, windowId: '@1' }] });
+  assert.equal(numberedWindow('x:@1', one), 'x:0');
+  assert.equal(numberedWindow('x:@1.%3', one), 'x:0.%3', 'a pane suffix is kept');
+  assert.equal(numberedWindow('x:@1', null), 'x:@1');
+  assert.equal(windowNumbers({ windows: [{ session: 'x', index: 'nope', windowId: '@1' }, { session: 'x', index: 1, windowId: 'junk' }] }).at.size, 0);
+});

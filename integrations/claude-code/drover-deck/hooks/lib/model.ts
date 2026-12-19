@@ -205,16 +205,33 @@ function hostOf(value: unknown): HostRow | undefined {
   }
 }
 
-/** The session's `identity` (contract 7): its current title and folder, when the daemon sent them. */
-function identityOf(item: Json): { title?: string; folder?: string } {
+/** The session's `identity` (contract 7): its current title, folder and tmux window, when the daemon sent them. */
+function identityOf(item: Json): { title?: string; folder?: string; window?: string } {
   const identity = rec(item.identity)
   const title = text(identity.title, 120)
   const folder = text(identity.folder, 120)
+  const window = text(identity.window, 80)
 
   return {
     ...(title === undefined ? {} : { title }),
     ...(folder === undefined ? {} : { folder }),
+    ...(window === undefined ? {} : { window }),
   }
+}
+
+/**
+ * Where an alert's session runs, `host · window` ("box-a · work:3"), for a toast to name it. The alert feed is
+ * path-free, so the window comes from the roster (`native.board`) when it holds the session; else the host alone.
+ */
+export function alertWhere(item: Json, roster: Roster | null): string {
+  const host = oneLine(item.host, 80)
+
+  if (host === '') return ''
+  const id = oneLine(item.sessionId, 200)
+  const row = id === '' ? undefined : roster?.rows.find(each => each.key === keyOf(host, id))
+  const window = row?.window ?? row?.tmux
+
+  return window === undefined ? host : `${host} · ${oneLine(window, 80)}`
 }
 
 /** What a row is called on screen: the session's title when the daemon sent one, else its name. */

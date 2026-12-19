@@ -12,6 +12,7 @@ import { callOp, findEndpoint, request } from './daemon'
 import type { Answer, Endpoint, Failure } from './daemon'
 import type { Io } from './io'
 import {
+  alertWhere,
   approvalIn,
   attachLine,
   clean,
@@ -285,7 +286,7 @@ export function createDeck(options: Options) {
     // The first read only finds where the feed stands: alerts from before
     // this session are not news to it.
     if (isFirst || !Array.isArray(result.items)) return
-    const titles: string[] = []
+    const shown: Record<string, unknown>[] = []
 
     for (const value of result.items) {
       const item = (value ?? {}) as Record<string, unknown>
@@ -293,11 +294,17 @@ export function createDeck(options: Options) {
 
       if (item.test === true || (selfId !== '' && item.sessionId === selfId)) continue
       if (options.toasts === 'needs-you' && !LOUD.includes(category)) continue
-      const title = oneLine(item.title, 120)
+      if (oneLine(item.title, 120) !== '') shown.push(item)
+    }
+    // The roster names each session's window; read only when there is something to say.
+    const roster = shown.some(item => oneLine(item.host, 80) !== '') ? await loadRoster(io) : null
+    const titles = shown.map(item => {
+      const where = alertWhere(item, roster)
+      const title = `${oneLine(item.title, 120)}${where === '' ? '' : ` (${where})`}`
       const body = oneLine(item.body, 100)
 
-      if (title !== '') titles.push(body === '' ? title : `${title}: ${body}`)
-    }
+      return body === '' ? title : `${title}: ${body}`
+    })
     const [first] = titles
 
     if (first === undefined) return

@@ -73,10 +73,37 @@ const displayName = (st) => clean(st.name, 80) || String(st.sessionId ?? st.id ?
  * working dir, never the path; left out with pathless), its host, and with window: true the tmux window. Clients show the title first and
  * "folder · host" under it, so a prompt, a board row and a session view name the same thing the same way.
  */
-export function identityOf(st, host, { window = false, pathless = false } = {}) {
+export function identityOf(st, host, { window = false, pathless = false, numbers = null } = {}) {
   // The widget-token payloads name no working dir, not even its last part (a project's name is the owner's to show).
   const folder = !pathless && st.cwd ? clean(String(st.cwd).replace(/\/+$/, '').split('/').at(-1), 60) : '';
-  return { title: displayName(st), ...(folder && folder !== '~' ? { folder } : {}), host, ...(window && !pathless && st.tmux ? { window: clean(st.tmux, 80) } : {}) };
+  return { title: displayName(st), ...(folder && folder !== '~' ? { folder } : {}), host, ...(window && !pathless && st.tmux ? { window: clean(numberedWindow(st.tmux, numbers), 80) } : {}) };
+}
+
+/**
+ * A host's windows by id ("@131") to where they are now ("apex:20"), from its fleet row's windows (the host's default
+ * tmux server), and the session names on that server. Launched sessions record the stable window id, which no status
+ * bar shows; people find a window by its number. The id survives a move, so a record whose session name is stale
+ * ("handoffs:@131" after the window moved to apex) still names the right place. Pure.
+ */
+export function windowNumbers(hs) {
+  const at = new Map(), sessions = new Set();
+  for (const w of hs?.windows ?? []) {
+    if (w?.session == null) continue;
+    sessions.add(String(w.session));
+    if (/^@\d+$/.test(String(w.windowId ?? '')) && Number.isInteger(w.index)) at.set(w.windowId, `${w.session}:${w.index}`);
+  }
+  return { at, sessions };
+}
+
+/**
+ * A tmux target named by its window number (windowNumbers), else as given. Only when its session is on the server the
+ * windows were listed from: ids repeat across servers, and an agent on another socket (tmux -L) is not in the list.
+ */
+export function numberedWindow(tmux, numbers) {
+  const t = String(tmux ?? '');
+  const m = t.match(/^(.+?):(@\d+)(.*)$/);
+  const n = m && numbers?.sessions?.has(m[1]) ? numbers.at.get(m[2]) : null;
+  return n ? `${n}${m[3]}` : t;
 }
 
 /**
@@ -312,7 +339,7 @@ function sessionsById(hs) {
  * One strip of the compact board: what a board row shows and what answering it needs, text cleaned. byId: the host's
  * session records (sessionsById), for the status caveats (statusCaveats).
  */
-export function boardStrip(st, host, byId = null) {
+export function boardStrip(st, host, byId = null, numbers = null) {
   const engine = st.engine ?? 'claude';
   const last = [...(st.tail ?? [])].reverse().find((l) => l && String(l).trim());
   const head = st.lane === 'wait' ? st.ask?.text || st.question || (st.tail ?? []).join(' ') : st.lane === 'work' ? st.aiGist || last || st.status || '' : st.finished?.text || st.aiGist || '';
@@ -320,7 +347,7 @@ export function boardStrip(st, host, byId = null) {
     key: `${host}|${st.id}`, id: st.sessionId ?? st.id, name: displayName(st), host, engine, lane: st.lane, status: st.status ?? null, kind: st.kind ?? 'session',
     headline: headline(head),
   };
-  out.identity = identityOf(st, host, { window: true });
+  out.identity = identityOf(st, host, { window: true, numbers });
   if (st.sessionId && st.sessionId !== out.id) out.sessionId = st.sessionId;
   if (st.screen) out.screen = st.screen;
   if (st.tmux) out.tmux = st.tmux;
@@ -353,10 +380,10 @@ export function buildBoard(fleet, alerts = [], { now = Date.now(), managerLastNo
   const strips = [], hosts = [], stallAll = [];
   for (const hs of fleet?.hosts ?? []) {
     const counts = { waiting: 0, working: 0, idle: 0 };
-    const byId = sessionsById(hs);
+    const byId = sessionsById(hs), numbers = windowNumbers(hs);
     for (const st of stripsFor(hs, notifyMap, now, finishedMap)) {
       counts[st.lane === 'wait' ? 'waiting' : st.lane === 'work' ? 'working' : 'idle']++;
-      const strip = boardStrip(st, hs.host, byId);
+      const strip = boardStrip(st, hs.host, byId, numbers);
       if (hs.stale) strip.stale = true;   // from that host's last good read: the host did not answer this one
       strips.push(strip);
     }

@@ -538,6 +538,40 @@ test('new alerts are toasted once, and the ones from before the session never', 
   ])
 })
 
+test('a toast names the host and tmux window of the session behind the alert', async ($, on) => {
+  let fresh: unknown[] = []
+  const board = {
+    ...BOARD,
+    strips: [
+      { ...BOARD.strips[0], identity: { title: 'deploy-api', host: 'box-a', window: 'work:3' }, tmux: 'work:@31' },
+      ...BOARD.strips.slice(1),
+    ],
+  }
+  const daemon = world(on, {
+    isPaneUp: false,
+    routes: {
+      'op/native.board': () => ok(board),
+      'op/native.notifications': body =>
+        body.since === undefined ? ok({ cursor: 'c1', items: [] }) : ok({ cursor: 'c2', items: fresh }),
+    },
+  })
+
+  await $.session.start(START)
+  await daemon.clock.advance(20_000)
+  fresh = [{ id: 'n1', category: 'needs-you', host: 'box-a', sessionId: 's-1', title: 'deploy-api needs you', body: 'Allow the deploy?' }]
+  await daemon.clock.advance(20_000)
+  // The window by its number from identity, not the tmux id a jump uses.
+  expect(daemon.toasts).toEqual(['deploy-api needs you (box-a · work:3): Allow the deploy?'])
+
+  // A session the roster does not hold yet: its host alone. One without identity: its tmux target.
+  fresh = [
+    { id: 'n2', category: 'needs-you', host: 'box-z', sessionId: 'new-1', title: 'new-one needs you' },
+    { id: 'n3', category: 'error', host: 'local', sessionId: 's-2', title: 'demo-build exited unexpectedly' },
+  ]
+  await daemon.clock.advance(20_000)
+  expect(daemon.toasts.at(-1)).toBe('2 Drover alerts: new-one needs you (box-z); demo-build exited unexpectedly (local · work:1)')
+})
+
 test('with the daemon down the pane says so and the rest stays quiet', async ($, on) => {
   const daemon = world(on, { isDown: true })
 
