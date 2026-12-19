@@ -153,7 +153,9 @@ describe('the maintenance lock (DROVER_OPENCLAW_LOCK)', () => {
     await mkdir(lock);
     const env = { ...process.env, DROVER_OPENCLAW_LOCK: lock };
     const exclusiveBusy = () => spawnSync('flock', ['--exclusive', '--nonblock', '--conflict-exit-code', '75', lock, 'true']).status === 75;
-    const holder = spawn('flock', ['--exclusive', lock, 'sleep', '30']);
+    // util-linux flock runs its command as a child and waits, so killing flock would leave the command holding the lock:
+    // lock an inherited descriptor and exec the sleeper, so the process killed is the one that holds it.
+    const holder = spawn('sh', ['-c', 'exec 3<"$0"; flock --exclusive 3 && exec sleep 30', lock]);
     try {
       for (let i = 0; i < 100 && !exclusiveBusy(); i++) await new Promise((r) => setTimeout(r, 50));
       assert.equal(exclusiveBusy(), true);
