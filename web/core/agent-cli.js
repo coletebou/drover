@@ -99,7 +99,8 @@ export function formatSend(r, { color = false, id = '' } = {}) {
   if (r.queued && !r.ok) return `queued for ${r.host ?? who(r.agent)}: ${r.why ?? 'it is not reachable; the message waits in the mailbox'}\n`;
   const how = r.command ? (r.via === 'pane' ? `ran ${r.command} in its terminal` : `sent ${r.command} as words`) : r.via === 'pane' ? 'typed into its terminal' : 'through its inbox';
   const extra = [r.queued ? 'it is mid-turn: read at its next step' : null, r.fallback ? `its inbox did not take it (${r.fallback.why})` : null, r.routedTo ? `on ${r.routedTo.host}` : null, r.duplicate ? 'already sent with this key' : null, r.legacy ?? null].filter(Boolean);
-  return `${paint(color, C.done, 'sent')} to ${who(r.agent)} ${how}${extra.length ? ` (${extra.join('; ')})` : ''}\n`;
+  const head = r.command && r.via === 'pane' ? `${paint(color, C.done, 'ran')} ${r.command} in the terminal of ${who(r.agent)}` : `${paint(color, C.done, 'sent')} to ${who(r.agent)} ${how}`;
+  return `${head}${extra.length ? ` (${extra.join('; ')})` : ''}\n`;
 }
 
 function formatRow(a, { color = false } = {}) {
@@ -226,7 +227,14 @@ export async function agentCli(cmd, args, io) {
     const r = await io.run('agents.send', { id, text, ...host, ...(flags.via && flags.via !== true ? { via: flags.via } : {}), ...(flags.queue ? { queue: true } : {}), ...(flags.force ? { force: true } : {}), ...(flags.key && flags.key !== true ? { key: flags.key } : {}), ...(waitFor ? { waitFor } : {}) }, { timeoutMs: (waitFor + 120) * 1000 });
     if (flags.json) json(r); else {
       io.out(formatSend(r, { color, id }));
-      if (r.waited) { const w = r.waited; io.out(w.state === 'blocked' ? [`${paint(color, C.blocked, `${stateGlyph('blocked')} it stopped on a question`)}`, ...formatAsk(w, { color })].join('\n') + '\n' : w.done ? `${w.reply?.text ?? '(it said nothing)'}\n` : `still ${w.state} after ${waitFor} s${w.note ? `: ${w.note}` : ''}\n`); }
+      if (r.waited) {
+        const w = r.waited;
+        // What it said since the send, then what it stopped on, if anything.
+        if (w.replied && w.reply?.text) io.out(`${w.reply.text}\n`);
+        if (w.state === 'blocked') io.out([`${paint(color, C.blocked, `${stateGlyph('blocked')} ${w.replied ? 'then it stopped on a question' : 'it stopped on a question'}`)}`, ...formatAsk(w, { color })].join('\n') + '\n');
+        else if (!w.done) io.out(`still ${w.state} after ${waitFor} s${w.note ? `: ${w.note}` : ''}\n`);
+        else if (!w.replied) io.out(`${w.reply?.text ?? '(it said nothing)'}\n`);
+      }
     }
     return r.refused ? 3 : r.ok === false && !r.queued ? 1 : r.waited && !r.waited.done ? 4 : 0;
   }
@@ -258,7 +266,8 @@ export async function agentCli(cmd, args, io) {
     const r = await io.run('agents.wait', { id, ...host, timeoutSec, ...(flags.until && flags.until !== true ? { until: flags.until } : {}), ...(flags.since && flags.since !== true ? { since: flags.since } : {}) }, { timeoutMs: (timeoutSec + 90) * 1000 });
     if (flags.json) json(r); else {
       io.out(`${paint(color, C[r.state] ?? '2', `${stateGlyph(r.state)} ${stateLabel(r.state)}`)}  ${who(r.agent)}${r.done ? '' : `  (still waiting after ${timeoutSec} s)`}\n`);
-      if (r.state === 'blocked') io.out(formatAsk(r, { color }).join('\n') + '\n'); else if (r.reply?.text) io.out(`\n${r.reply.text}\n`);
+      if (r.reply?.text && (r.replied || r.state !== 'blocked')) io.out(`\n${r.reply.text}\n`);
+      if (r.state === 'blocked') io.out(formatAsk(r, { color }).join('\n') + '\n');
       if (r.note) io.out(paint(color, '2', `${r.note}\n`));
     }
     return r.done ? 0 : 4;
@@ -271,7 +280,7 @@ export async function agentCli(cmd, args, io) {
     io.out([
       ...formatRow(r.agent, { color }), '',
       `decided by ${r.decided.by}: ${r.decided.why}${r.decided.verified ? ` (${r.decided.verified})` : ''}`,
-      `  engine      ${e.engine?.status ?? 'says nothing'}${e.engine?.since ? ` since ${e.engine.since}` : ''}`,
+      `  engine      ${e.engine?.status ?? 'says nothing'}${e.engine?.waitsFor ? ` for: ${e.engine.waitsFor}` : ''}${e.engine?.since ? ` since ${e.engine.since}` : ''}`,
       `  report      ${e.report ? `${e.report.state}${e.report.event ? ` (${e.report.event})` : ''}${e.report.at ? ` at ${e.report.at}` : ''}, from ${e.report.source}` : 'none: nothing reports on this agent (drover integration status)'}`,
       `  transcript  ${e.transcript ? `written ${e.transcript.writtenAgoS} s ago${e.transcript.openTool ? `; open: ${e.transcript.openTool}` : ''}${e.transcript.pendingAsk ? `; asks: ${e.transcript.pendingAsk}` : ''}` : 'none read'}`,
       `  screen      ${e.screen ? (e.screen.error ? e.screen.error : `${e.screen.state}${e.screen.reason ? ` (${e.screen.reason})` : ''}`) : 'it has no terminal'}`,

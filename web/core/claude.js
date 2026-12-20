@@ -64,6 +64,8 @@ export async function listRegistry() {
       status: alive ? (d.status ?? 'unknown') : 'dead', alive, tmux: d.tmux ?? null, entrypoint: d.entrypoint,
       sessionKind: d.kind, version: d.version, peerProtocol: d.peerProtocol, startedAt: d.startedAt,
       updatedAt: d.updatedAt, statusUpdatedAt: d.statusUpdatedAt, socket: d.messagingSocketPath ?? null,
+      // What a session in status "waiting" waits for, in its own words ("permission prompt"): Claude Code writes it itself.
+      ...(typeof d.waitingFor === 'string' && d.waitingFor.trim() ? { waitingFor: d.waitingFor.trim().slice(0, 120) } : {}),
       transcript: d.cwd ? transcriptPath(d.cwd, d.sessionId) : null,
     });
   }

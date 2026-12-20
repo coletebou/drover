@@ -616,7 +616,8 @@ async function withReplies(list) {
     const seenAt = Math.max(seen.get(sid) ?? 0, seen.get(s.id) ?? 0, baseline);
     if (seenAt) s = { ...s, seenAt };
     if (s.engine !== 'claude' || !s.transcript || s.kind === 'headless') return s;
-    if (s.status === 'busy') {
+    // Mid-turn (working, or waiting on its owner): what it is on comes from its transcript.
+    if (s.status === 'busy' || s.status === 'waiting') {
       const turn = await claude.turnBrief(s.transcript).catch(() => null);
       return turn ? { ...s, transcriptAt: turn.at, ...(turn.pendingAsk ? { pendingAsk: turn.pendingAsk } : {}), ...(turn.line ? { activity: turn.line } : {}) } : s;
     }
@@ -697,7 +698,7 @@ export const local = {
         if (mode === 'smart') {
           const working = /^(?:busy|active|running|working)$/i.test(String(w.agent.status ?? ''));
           const turn = working && r?.transcript ? await claude.turnBrief(r.transcript).catch(() => null) : null;
-          why = screenNeeded({ pane: true, live: true, status: w.agent.status, report: report ?? (w.aiState ? { state: w.aiState } : null), pendingAsk: Boolean(turn?.pendingAsk), reporting: Boolean(report || w.aiState), quietMs: turn ? now - turn.at : undefined });
+          why = screenNeeded({ pane: true, live: true, status: w.agent.status, waitsFor: r?.status === 'waiting' ? r.waitingFor : null, report: report ?? (w.aiState ? { state: w.aiState } : null), pendingAsk: Boolean(turn?.pendingAsk), reporting: Boolean(report || w.aiState), quietMs: turn ? now - turn.at : undefined });
         }
         if (!why) { w.scrape = 'skip'; w.screen = { state: 'busy', reason: 'its turn reports and writes its transcript: the pane was not read', inferred: true }; w.tail = []; tmux.scrapeTotals.skip++; return; }
         try {

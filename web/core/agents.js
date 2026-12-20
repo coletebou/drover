@@ -127,6 +127,7 @@ export function agentOps(deps) {
     const working = WORKING.test(String(status ?? ''));
     const ev = {
       live, status, statusAt: s?.statusUpdatedAt ?? s?.updatedAt, own: Boolean(own), approval: Boolean(approval), pendingAsk: Boolean(turn?.pendingAsk),
+      waitsFor: s?.status === 'waiting' && s.waitingFor ? s.waitingFor : null,
       report: hint, finishedAt: !working && turn?.ts ? toMs(turn.ts) : 0, now: t,
       seenAt: Math.max(seen.get(h.id) ?? 0, seen.get(h.sessionId) ?? 0, seen.get('*') ?? 0),
     };
@@ -143,7 +144,7 @@ export function agentOps(deps) {
         : onScreen ? classifyAsk({ screenState: scr.screen.state, dialog: scr.dialog, held: scr.held, heldFrom: scr.heldFrom })
         : approval ? { kind: 'decision', label: 'asks for approval', text: approval.question ?? 'needs your approval', options: approval.options ?? [] }
         : turn?.pendingAsk ? classifyAsk({ pendingAsk: turn.pendingAsk })
-        : { kind: 'decision', label: ASK_LABELS.decision, text: report?.message ?? 'it needs you', options: [] };
+        : { kind: 'decision', label: ASK_LABELS.decision, text: [ev.waitsFor ?? (report?.event === 'permission' ? 'permission prompt' : null), turn?.tool?.line ?? report?.message].filter(Boolean).join(': ') || 'it needs you', options: [] };
     }
     const how = verdict.state === 'blocked' ? native.answerFields({
       screen: own ? (own.answer === 'reply' ? undefined : 'dialog') : scr?.screen.state, held: Boolean(!own && scr?.held), dialog: own?.dialog ?? scr?.dialog, hash: own?.hash ?? scr?.hash,
@@ -318,7 +319,8 @@ export function agentOps(deps) {
         const settled = state === 'idle' || state === 'done' || state === 'unknown';
         const fresh = h.kind === 'session' ? said > after : true;
         const waitedMs = now() - t0;
-        const answer = () => ({ state, waitedMs, agent: brief(d.row), ...(state === 'blocked' ? blockedFields(d.row) : {}), reply: reply?.text ? { text: reply.text, line: reply.line ?? null, ts: reply.ts ?? null } : null, ...(h.kind !== 'session' && d.scr?.tail?.length ? { tail: d.scr.tail } : {}) });
+        // replied: it has said something since `since` (a blocked agent may have answered first and then stopped on a dialog).
+        const answer = () => ({ state, waitedMs, agent: brief(d.row), ...(state === 'blocked' ? blockedFields(d.row) : {}), reply: reply?.text ? { text: reply.text, line: reply.line ?? null, ts: reply.ts ?? null } : null, ...(h.kind === 'session' && said > after ? { replied: true } : {}), ...(h.kind !== 'session' && d.scr?.tail?.length ? { tail: d.scr.tail } : {}) });
         if (want.includes(state) && (!settled || fresh)) return { done: true, ...answer() };
         if (state === 'ended') return { done: true, ...answer(), note: 'it is no longer running' };
         if (waitedMs >= lim.timeoutSec * 1000) {
@@ -338,7 +340,7 @@ export function agentOps(deps) {
         agent: d.row,
         decided: { state: d.verdict.state, by: d.verdict.source, why: d.verdict.why, ...(d.verdict.verified ? { verified: 'its screen shows it too' } : {}) },
         evidence: {
-          engine: { status: d.ev.status ?? null, since: d.ev.statusAt ? new Date(toMs(d.ev.statusAt)).toISOString() : null },
+          engine: { status: d.ev.status ?? null, ...(d.ev.waitsFor ? { waitsFor: d.ev.waitsFor } : {}), since: d.ev.statusAt ? new Date(toMs(d.ev.statusAt)).toISOString() : null },
           report: d.report ? { state: d.report.state, event: d.report.event ?? null, at: d.report.at ? new Date(d.report.at).toISOString() : null, source: d.report.source ?? 'hook', ...(d.report.message ? { message: d.report.message } : {}) }
             : h.window?.aiState ? { state: h.window.aiState, source: 'a window option with no time: a hint' } : null,
           transcript: d.turn ? { writtenAgoS: Math.max(0, Math.round((t - d.turn.at) / 1000)), openTool: d.turn.tool?.line ?? null, pendingAsk: d.turn.pendingAsk?.question ?? null } : null,

@@ -13,6 +13,10 @@ test('state: structured evidence decides, in trust order', () => {
   assert.deepEqual(st({ status: 'busy', own: true }), ['blocked', 'engine'], 'a prompt the engine holds');
   assert.deepEqual(st({ status: 'idle', approval: true }), ['blocked', 'engine']);
   assert.deepEqual(st({ status: 'busy', pendingAsk: true }), ['blocked', 'transcript'], 'a question in the transcript nobody answered');
+  assert.deepEqual(st({ status: 'waiting', waitsFor: 'permission prompt' }), ['blocked', 'engine'], 'the engine says what it waits for');
+  assert.equal(resolveState({ status: 'waiting', waitsFor: 'permission prompt', screen: 'dialog' }).verified, true);
+  assert.equal(resolveState({ status: 'waiting', waitsFor: 'permission prompt', screen: 'busy' }).state, 'blocked', 'its own record outranks a screen the reader did not recognise');
+  assert.deepEqual(st({ status: 'waiting' }), ['idle', 'engine'], 'a bare "waiting" with nothing it waits for is not a block');
   assert.deepEqual(st({ status: 'busy' }), ['working', 'engine']);
   assert.deepEqual(st({ status: 'active' }), ['working', 'engine'], 'a Codex thread');
   assert.deepEqual(st({ status: 'inactive' }), ['idle', 'engine'], 'a word that only contains "active" is not working');
@@ -92,6 +96,7 @@ test('screenNeeded: a pane is read to verify a block, when nothing reports, or w
   assert.equal(screenNeeded({ ...pane, status: 'busy', reporting: false, quietMs: 1000 }), 'unreported');
   assert.equal(screenNeeded({ ...pane, status: 'busy', reporting: true, quietMs: 1000, report: { state: 'blocked', at: T } }), 'verify');
   assert.equal(screenNeeded({ ...pane, status: 'busy', reporting: true, pendingAsk: true }), 'verify');
+  assert.equal(screenNeeded({ ...pane, status: 'waiting', waitsFor: 'permission prompt', reporting: true }), 'verify', 'the engine says it waits: read the dialog it shows');
   assert.equal(screenNeeded({ ...pane, status: 'idle', reporting: true }), 'at-rest', 'held messages and typed text show only there');
   assert.equal(screenNeeded({ ...pane, status: 'unknown' }), 'unknown');
   assert.equal(screenNeeded({ status: 'busy' }), null, 'no pane');
@@ -192,9 +197,12 @@ test('strips are agents: state, source and channels ride on every board row', ()
   // A question in the transcript blocks with its own words, no pane read.
   const [asked] = stripsFor(host([sess('busy', { pendingAsk: { question: 'Which region?', options: [{ n: 1, label: 'us-east-1' }, { n: 2, label: 'eu-west-1' }] } })]), {}, now);
   assert.deepEqual([asked.state, asked.stateSource, asked.lane, asked.ask.text, asked.ask.options.length], ['blocked', 'transcript', 'wait', 'Which region?', 2]);
+  // The engine's own record: a Claude Code session that says it waits for a permission prompt, and the tool call that is open.
+  const [eng] = stripsFor(host([sess('waiting', { waitingFor: 'permission prompt', activity: 'Bash: Remove the build folder' })]), {}, now);
+  assert.deepEqual([eng.state, eng.stateSource, eng.lane, eng.ask.text], ['blocked', 'engine', 'wait', 'permission prompt: Bash: Remove the build folder']);
   // A hook report: blocked with the report's own reason until a screen says otherwise.
   const [rep] = stripsFor(host([sess('busy', { statusUpdatedAt: T, report: { state: 'blocked', at: T + 5000, event: 'permission', message: 'Bash: rm -rf target/' } })]), {}, now);
-  assert.deepEqual([rep.state, rep.stateSource, rep.ask.text], ['blocked', 'report', 'Bash: rm -rf target/']);
+  assert.deepEqual([rep.state, rep.stateSource, rep.ask.text], ['blocked', 'report', 'permission prompt: Bash: rm -rf target/']);
   const [answered] = stripsFor(host([sess('busy', { statusUpdatedAt: T, report: { state: 'blocked', at: T + 5000 } })], [{ target: 'w:@1', screen: { state: 'busy' }, agent: { sessionId: 'a' } }]), {}, now);
   assert.deepEqual([answered.state, answered.lane, answered.ask], ['working', 'work', null]);
   // Done: finished (its last reply) and not seen since; seen makes it idle.

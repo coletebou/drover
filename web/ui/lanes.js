@@ -74,13 +74,15 @@ export function stripsFor(hostSummary, notifyMap = {}, now = Date.now(), finishe
     let ask = own ? (own.prompt?.kind === 'clarify' ? classifyAsk({ pendingAsk: own.dialog }) : classifyAsk({ screenState: 'dialog', dialog: own.dialog }))
       : screen === 'dialog' || w?.held ? classifyAsk({ screenState: screen, dialog: w?.dialog, held: w?.held, heldFrom: w?.heldFrom }) : approval ? approvalAsk(approval) : pending ? classifyAsk({ pendingAsk: pending }) : asked ? askOfNotify(n) : reportedAsk(s);
     const fin0 = finishedMap[s.sessionId ?? s.id];
+    // The engine's own word for what it waits on (a Claude Code session in status "waiting": "permission prompt").
+    const waitsFor = s.status === 'waiting' && typeof s.waitingFor === 'string' && s.waitingFor ? s.waitingFor : null;
     // What reports on this agent: its own hooks (core/agent-reports.js, timed), else a window option its tooling sets
     // (@drover_state, timed; @ai_state, a word with no time: a hint the engine's status outranks).
     const report = s.report ?? w?.report ?? (w?.aiState ? { state: w.aiState } : null);
     // When it last finished a turn: a finished alert, its hooks' stop, or its last reply while it is not working.
     const finishedAt = Math.max(toMs(fin0?.ts), report?.event === 'stop' ? toMs(report.at) : 0, toMs(s.reply?.ts));
     const verdict = resolveState({
-      live: true, status: s.status, statusAt: s.statusUpdatedAt ?? s.updatedAt, own: Boolean(own), approval: Boolean(approval), pendingAsk: Boolean(pending),
+      live: true, status: s.status, statusAt: s.statusUpdatedAt ?? s.updatedAt, own: Boolean(own), approval: Boolean(approval), pendingAsk: Boolean(pending), waitsFor,
       // A screen that was not read (its turn reports and writes: tmux.windows) says nothing.
       screen: own || w?.screen?.inferred ? undefined : w?.screen?.state, held: Boolean(!own && w?.held), report,
       asked: Boolean(asked) && askOfNotify(n).kind !== 'finished', waiting: Boolean(reportedAsk(s)), finishedAt,
@@ -89,7 +91,8 @@ export function stripsFor(hostSummary, notifyMap = {}, now = Date.now(), finishe
     });
     const waits = verdict.state === 'blocked';
     // Blocked by a report alone says that it needs its owner, and what the report said of why.
-    if (waits && (!ask || ask.kind === 'finished')) ask = { kind: 'decision', label: ASK_LABELS.decision, text: report?.message ?? 'it needs you', options: [] };
+    // What it asks, when only its engine or its hooks say that it does: their word for it, and the tool call that is open.
+    if (waits && (!ask || ask.kind === 'finished')) ask = { kind: 'decision', label: ASK_LABELS.decision, text: [waitsFor ?? (report?.event === 'permission' ? 'permission prompt' : null), s.activity ?? report?.message].filter(Boolean).join(': ') || 'it needs you', options: [] };
     const lane = laneOf(verdict.state);
     const fin = lane === 'idle' ? fin0 : null;
     const finished = fin && now - Date.parse(fin.ts) < 2 * 3600_000 ? { text: fin.ask?.text ?? fin.body ?? '', ts: fin.ts } : null;

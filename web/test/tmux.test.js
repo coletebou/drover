@@ -383,3 +383,21 @@ test('real tmux: a new window expands ~/ and a dialog stays answerable as the co
   assert.equal((await answerDialog(target, '1', { expect: screenHash(before) })).ok, true);
   await shows('received 1');
 });
+
+test('classifyScreen: a prompt showing a suggestion under the auto mode footer is idle', () => {
+  // Claude Code 2.1.353, just started in auto mode: the input line holds a faint suggestion, so it is not an empty prompt line.
+  const fresh = ' ▐▛███▛█   Claude Code v2.1.353\n────────────────────────────\n❯ Try "refactor <filepath>"\n────────────────────────────\n  ⏵⏵ auto mode on (shift+tab to cycle)                    0 tokens';
+  assert.deepEqual(classifyScreen(fresh), { state: 'idle', reason: 'claude prompt footer visible' });
+  assert.equal(classifyScreen(`${fresh}\n✻ Thinking… (esc to interrupt)`).state, 'busy', 'a running turn still wins');
+});
+
+test('dialogSummary: the question is what asks, not the footer that names the keys, nor an option', () => {
+  // Claude Code 2.1.353's own dialog, as its pane showed it under a finished turn.
+  const teach = '⏺ PONG\n\n────────────\n❯ \n────────────\n  ⏵⏵ auto mode on (shift+tab to cycle)\n────────────\n  Teach auto mode about your environment?\n  Auto mode works better when it knows your environment. Takes about a minute.\n  ❯ 1. Yes\n    2. Not now\n    3. Don\'t show again\n  enter to confirm · esc to cancel';
+  assert.equal(classifyScreen(teach).state, 'dialog');
+  assert.deepEqual(dialogSummary(teach), { question: 'Teach auto mode about your environment?', options: [{ n: 1, label: 'Yes', selected: true }, { n: 2, label: 'Not now', selected: false }, { n: 3, label: 'Don\'t show again', selected: false }] });
+  const later = 'Send usage data to improve the product\n ❯ 1. Yes\n   2. Ask me later?\n Enter to confirm';
+  assert.deepEqual(dialogSummary(later).options.map((o) => o.label), ['Yes', 'Ask me later?'], 'an option that ends in a question mark is an option');
+  assert.equal(dialogSummary('Installed.\n\nPress Enter to continue').question, 'Press Enter to continue', 'a screen with nothing but that line keeps it');
+  assert.equal(dialogSummary('  enter to confirm · esc to cancel').question, 'enter to confirm · esc to cancel');
+});

@@ -192,7 +192,7 @@ describe('real tmux: agents.* reach an agent by one rule set, whatever names it 
     const w = await agent({ sid: uuid(9), status: 'busy', screen: BUSY, lines: [tool] });
     assert.deepEqual(await dispatch('agents.get', { id: w.sid }).then((r) => [r.state, r.stateSource, r.activity]), ['working', 'engine', 'Bash: Run the suite']);
     await dispatch('agents.report', { session: w.sid, state: 'blocked', event: 'permission', message: 'Bash' });
-    assert.deepEqual(await dispatch('agents.get', { id: w.sid, read: false }).then((r) => [r.state, r.stateSource, r.ask.text]), ['blocked', 'report', 'Bash'], 'not read: the report stands');
+    assert.deepEqual(await dispatch('agents.get', { id: w.sid, read: false }).then((r) => [r.state, r.stateSource, r.ask.text]), ['blocked', 'report', 'permission prompt: Bash: Run the suite'], 'not read: the report stands, with the tool call that is open');
     assert.deepEqual(await dispatch('agents.get', { id: w.sid }).then((r) => [r.state, r.stateSource]), ['working', 'engine'], 'read: no dialog there');
     // A reported block its screen shows too is verified.
     const p = await agent({ sid: uuid(0), status: 'busy', screen: PERMISSION });
@@ -203,6 +203,19 @@ describe('real tmux: agents.* reach an agent by one rule set, whatever names it 
     assert.deepEqual([why.decided.by, why.evidence.report.event, why.evidence.screen.state, why.reach.aMessage.refused, why.boardReadsItsScreen.why], ['report', 'permission', 'dialog', true, 'verify']);
     assert.equal((await dispatch('agents.release', { session: p.sid })).removed, 1);
     assert.equal((await dispatch('agents.get', { id: p.sid })).stateSource, 'screen');
+  });
+
+  test('a Claude Code session that says what it waits for is blocked by its own record, before any hook or screen', async () => {
+    const tool = { type: 'assistant', timestamp: new Date().toISOString(), message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_9', name: 'Bash', input: { command: 'rm -rf build', description: 'Remove the build folder' } }] } };
+    const a = await agent({ sid: uuid('e'), status: 'waiting', screen: PERMISSION, lines: [tool] });
+    // The registry as Claude Code 2.1.353 writes it while a permission dialog is up.
+    const file = path.join(tmp, 'claude', 'sessions', `${JSON.parse(tmuxCmd(['display-message', '-p', '-t', a.window, '{"pid":#{pane_pid}}']).stdout).pid}.json`);
+    await writeFile(file, JSON.stringify({ ...JSON.parse(await readFile(file, 'utf8')), status: 'waiting', waitingFor: 'permission prompt' }));
+    const unread = await dispatch('agents.get', { id: a.sid, read: false });
+    assert.deepEqual([unread.state, unread.stateSource, unread.stateWhy, unread.ask.text], ['blocked', 'engine', 'it says it waits for: permission prompt', 'permission prompt: Bash: Remove the build folder']);
+    const read = await dispatch('agents.get', { id: a.sid });
+    assert.deepEqual([read.state, read.stateSource, read.verified, read.ask.text, read.keys.includes('1')], ['blocked', 'engine', true, 'Do you want to proceed?', true], 'its screen gives the dialog and the keys');
+    assert.deepEqual((await dispatch('tmux.windows', { name: a.name }))[0].scrapeWhy, 'verify');
   });
 
   test('agents.wait returns at once on a block, with what it asks; and when the agent has answered', async () => {

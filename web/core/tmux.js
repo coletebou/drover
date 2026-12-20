@@ -200,7 +200,8 @@ const DIALOG_PATTERNS = [
   /Ready to submit your answers\?/i,
   /Review your answers/i,
 ];
-const CLAUDE_IDLE = /\? for shortcuts|bypass permissions on|accept edits on|plan mode on/i;
+// Claude Code's footer under its prompt: the shortcuts hint, or the permission mode it is in (auto mode included).
+const CLAUDE_IDLE = /\? for shortcuts|bypass permissions on|accept edits on|plan mode on|auto mode on/i;
 
 // What a working or waiting-for-input agent shows at the bottom: Claude's footer, its spinner, an empty prompt.
 // Claude Code 2.1.3xx draws its input as a bare ❯ between two rules; older ones as a │ > │ box.
@@ -252,11 +253,21 @@ export function heldMessage(text) {
  * The question and options of an on-screen dialog, for an alert body and the
  * PiP board: the last line that reads like a question, then the numbered options.
  */
+const OPTION_LINE = /^\s*(?:[❯>›]\s*)?\d\.\s+\S/;
+/** A line that only names keys: "enter to confirm · esc to cancel", "Enter to select · ↑/↓ to navigate · Esc to cancel". */
+const isKeyHint = (l) => String(l).split(/[·•|]/).every((part) => /^(?:enter|return|esc(?:ape)?|tab|space|shift\+tab|ctrl\+\w|↑\/↓|[←→↑↓]+)\s+to\s+[a-z ]+$/i.test(part.trim()));
 export function dialogSummary(text) {
   const lines = withoutSidePane(text).split('\n').map((l) => l.replace(/[│╭╮╰╯]/g, '').trimEnd()).filter((l) => l.trim());
   const tail = lines.slice(-30);
+  // The question is the lowest line that asks: not an option ("2. Ask me later?") and not the footer that only
+  // names keys ("enter to confirm · esc to cancel"), which sits under the options. A screen with nothing else
+  // (a bare "Press Enter to continue", or only that footer) keeps what it has.
+  const asks = (l) => DIALOG_PATTERNS.some((re) => re.test(l)) || /\?\s*$/.test(l);
   let qi = -1;
-  for (let i = tail.length - 1; i >= 0; i--) if (DIALOG_PATTERNS.some((re) => re.test(tail[i])) || /\?\s*$/.test(tail[i])) { qi = i; break; }
+  for (let i = tail.length - 1; i >= 0; i--) if (asks(tail[i]) && !OPTION_LINE.test(tail[i]) && !isKeyHint(tail[i])) { qi = i; break; }
+  // Nothing asks in so many words: the line the options stand under is the question.
+  if (qi < 0) { const first = tail.findIndex((l) => OPTION_LINE.test(l)); if (first > 0) qi = first - 1; }
+  if (qi < 0) for (let i = tail.length - 1; i >= 0; i--) if (asks(tail[i])) { qi = i; break; }
   const question = qi >= 0 ? tail[qi].trim().slice(0, 300) : null;
   const options = [];
   for (const l of tail.slice(qi + 1)) {
@@ -400,7 +411,7 @@ export async function readScreen(target, { lines = 40 } = {}) {
   // Last meaningful lines of the pane (skip the agent's footer and prompt box).
   out.tail = withoutSidePane(text).split('\n').map((l) => l.trimEnd()).filter((l) => l.trim()
     && !/^[╭╰│╮╯─\s>›]+$/.test(l)
-    && !/\? for shortcuts|bypass permissions on|accept edits on|plan mode on/i.test(l)
+    && !CLAUDE_IDLE.test(l)
     && (l.match(/\|/g) ?? []).length < 3   /* tmux / claude status lines are pipe-separated */
     && !/^\s*[▶►⏵]{1,2}\s/.test(l)).slice(-3);
   return out;

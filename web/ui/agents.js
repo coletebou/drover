@@ -75,6 +75,8 @@ export const DONE_MAX_AGE_MS = 24 * 3600_000;
  *   status     the engine's own status word (busy, idle, active, waiting ...), statusAt when it last changed
  *   own        the engine holds a prompt itself (a Hermes approval or question its gateway keeps)
  *   approval   a request for the owner's approval is pending (a bot's)
+ *   waitsFor   the engine says it waits on its owner and for what ("permission prompt": a Claude Code session's own
+ *              record while a dialog is up)
  *   pendingAsk its transcript holds a question it asked and nobody answered (AskUserQuestion with no result)
  *   screen     what its pane shows, when it was read: 'dialog' | 'busy' | 'idle' | 'unknown'; undefined: not read.
  *              held: a held peer message is on screen
@@ -85,7 +87,8 @@ export const DONE_MAX_AGE_MS = 24 * 3600_000;
  *   finishedAt when it last finished a turn; seenAt when its owner last looked at it; now, to age a done out
  *
  * The order is the trust order: what is structured first, the screen last.
- *   - A prompt the engine holds, a pending approval and a question in the transcript are facts: blocked.
+ *   - A prompt the engine holds, a pending approval, an engine that says what it waits for and a question in the
+ *     transcript are facts: blocked.
  *   - A report says blocked, working, idle or error. A timed one counts while it is not older than the engine's last
  *     status change (an older one describes a turn that has moved on). One with no time is a hint: the engine's status
  *     outranks it, and a hinted block counts only while the engine says a turn is running.
@@ -110,6 +113,7 @@ export function resolveState(ev = {}) {
 
   if (ev.own) return { state: 'blocked', source: 'engine', why: 'it holds a prompt of its own' };
   if (ev.approval) return { state: 'blocked', source: 'engine', why: 'it asks for an approval' };
+  if (ev.waitsFor) return { state: 'blocked', source: 'engine', why: `it says it waits for: ${ev.waitsFor}`, ...(onScreen ? { verified: true } : {}) };
   if (ev.pendingAsk) return { state: 'blocked', source: 'transcript', why: 'it asked a question nobody answered', ...(onScreen ? { verified: true } : {}) };
   if (onScreen) {
     const what = ev.held === true && screen !== 'dialog' ? 'a held message is on its screen' : 'a dialog is on its screen';
@@ -158,7 +162,7 @@ export function screenNeeded(ev = {}, { quietAfterMs = 8_000 } = {}) {
   const engineWorking = WORKING_STATUS.test(String(ev.status ?? ''));
   const engineKnown = typeof ev.status === 'string' && ev.status !== '' && ev.status !== 'unknown';
   const word = ev.report ? reportedState(ev.report.state) : null;
-  if (ev.pendingAsk || word === 'blocked' || ev.asked) return 'verify';
+  if (ev.pendingAsk || ev.waitsFor || word === 'blocked' || ev.asked) return 'verify';
   if (!engineKnown) return 'unknown';
   if (!engineWorking) return 'at-rest';
   if (!ev.reporting) return 'unreported';

@@ -39,7 +39,7 @@ test('send: the op is asked once with what was typed; a refusal prints what it a
   io = fake({ 'agents.send': { ...SENT, via: 'pane', command: '/compact', queued: undefined } });
   await agentCli('agent', ['send', 'reviewer', '/compact', '--force', '--queue', '--via', 'pane'], io);
   assert.deepEqual(io.calls[0][1], { id: 'reviewer', text: '/compact', via: 'pane', queue: true, force: true });
-  assert.match(io.text, /ran \/compact in its terminal/);
+  assert.equal(io.text, 'ran /compact in the terminal of reviewer@box-a\n');
   io = fake({ 'agents.send': SENT }, { stdin: 'from a pipe\n' });
   await agentCli('agent', ['send', 'reviewer', '-'], io);
   assert.equal(io.calls[0][1].text, 'from a pipe');
