@@ -7,6 +7,8 @@ import { existsSync } from 'node:fs';
 import { realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import * as tmux from './tmux.js';
+import * as activity from './activity.js';
+import * as hookSetup from './hooks.js';
 import * as claude from './claude.js';
 import * as codex from './codex.js';
 import * as hosts from './hosts.js';
@@ -65,7 +67,8 @@ import { stallsFor, launchDeclarations } from '../ui/stalls.js';
  * reply that ends with a question). { kind, label, text, options, lastText }.
  */
 export async function askContextFor({ transcript, tmux: pane } = {}) {
-  const win = pane ? String(pane).replace(/^(.+?:@\d+)\.%\d+$/, '$1') : null;
+  // The session's own pane (session:@win.%pane): a window's active pane may be another one.
+  const win = pane ? String(pane) : null;
   let screen = null, held = null, dialog = null, hash = null;
   // 60 lines, as tmux.answer reads: the hash of this screen is what an answer from the alert passes as expect.
   if (win) { try { const text = await tmux.capture(win, { lines: 60 }); screen = tmux.classifyScreen(text); held = tmux.heldMessage(text); if (screen.state === 'dialog' || held) { dialog = tmux.dialogSummary(text); hash = tmux.screenHash(text); } } catch { /* window gone */ } }
@@ -131,6 +134,32 @@ const sendHeadless = (id, text) => (isOwnHeadless(id) ? launchMod.headlessSend(i
   : preferDaemon('headless.send', { id, text }, () => launchMod.headlessSend(id, text)));
 const stopHeadless = (id) => (isOwnHeadless(id) ? launchMod.headlessStop(id)
   : preferDaemon('headless.stop', { id }, () => launchMod.headlessStop(id)));
+const interruptHeadless = (id) => (isOwnHeadless(id) ? launchMod.headlessInterrupt(id)
+  : preferDaemon('headless.interrupt', { id }, () => launchMod.headlessInterrupt(id)));
+
+/**
+ * Every session row with its activity (core/activity.js, docs/specs/2026-12-20-one-session.md): what it is doing now,
+ * from its hook and registry for Claude, from its status for the other engines. A request a hook holds also fills the
+ * fields every board, alert and older client reads for a prompt a session reports itself (dialog, hash, keys, prompt):
+ * hash is the request id, and an older client's key on it is mapped to a decision (sessions.answer). The hook reports
+ * to the daemon, so another process (a peer's rpc, the CLI) reads the daemon's view.
+ */
+async function withActivity(list) {
+  const daemon = isDaemon();
+  const view = daemon ? null : await preferDaemon('activity.list', {}, () => ({})).catch(() => ({}));
+  return list.map((s) => {
+    const id = s.sessionId ?? s.id;
+    let a = null;
+    if (s.engine === 'claude' && s.kind !== 'headless' && !s.headless && id) {
+      if (daemon && s.live !== false) activity.noteRow(s);
+      a = (daemon ? null : view?.[id]?.activity) ?? activity.activityOf(id, s);
+    } else a = activity.statusActivity(s);
+    if (!a) return s;
+    const out = { ...s, activity: a };
+    if (a.request && !s.dialog) Object.assign(out, { dialog: a.request.dialog, hash: a.request.hash, keys: a.request.keys, prompt: { kind: a.request.kind === 'question' ? 'clarify' : 'approval', id: a.request.id } });
+    return out;
+  });
+}
 
 /** Merge Claude registry, Codex threads, headless sessions, the OpenClaw manager, the Grok bots, Hermes and Antigravity sessions into one list. */
 async function listSessionsLocal({ includeRecent = true } = {}) {
@@ -179,7 +208,7 @@ async function listSessionsLocal({ includeRecent = true } = {}) {
   ].map((s) => (s.live && endedStatus(s.status) ? { ...s, live: false } : s));
   for (const r of recent) if (!live.has(r.sessionId)) out.push({ ...r, id: r.sessionId, engine: 'claude', live: false, status: 'transcript', cwd: null });
   for (const r of rollouts) if (!codexIds.has(r.threadId)) out.push({ ...r, id: r.threadId, engine: 'codex', live: false, status: 'rollout', cwd: null });
-  return { sessions: out, codexError: Array.isArray(cx) ? null : cx.error, host: hosts.localShortName() };
+  return { sessions: await withActivity(out), codexError: Array.isArray(cx) ? null : cx.error, host: hosts.localShortName() };
 }
 
 /** A headless Hermes entry with the prompt its conversation holds (dialog, hash, keys, answer, prompt), when it holds one. */
@@ -522,13 +551,88 @@ const NO_PANE = 'this session has no tmux pane; reply with a message instead';
 async function answerTarget(id) {
   if (WINDOW_TARGET.test(id)) return id;
   const s = await claude.findSession(id);
-  if (s) { if (!s.tmux) throw new Error(NO_PANE); return windowOf(s.tmux); }
+  // The session's own pane, as the board read it (tmux.windows): a split window's active pane may be another.
+  if (s) { if (!s.tmux) throw new Error(NO_PANE); return String(s.tmux); }
   // An Antigravity session draws its dialog in its tmux pane, like a Claude one — but answered only at the pane its
   // own process holds (verified by pid), never the listing's cwd heuristic, which can name another session's window.
   const a = antigravity.configured() ? await antigravity.findSession(id).catch(() => null) : null;
   if (a) { const target = await antigravity.verifiedPane(a).catch(() => null); if (!target) throw new Error(NO_PANE); return target; }
   if (await sessionById(id)) throw new Error(NO_PANE);
   throw new Error('session not found');
+}
+
+// ---- one session: requests, transports, stop (docs/specs/2026-12-20-one-session.md)
+
+const isSlash = (text) => typeof text === 'string' && /^\/[A-Za-z][\w:.-]*/.test(text.trimStart());
+
+/**
+ * Answer a request a hook reported (core/activity.js) for session sid, or null when it is not one (the key path below
+ * answers a screen dialog). A decision or answers go to the hook that waits, which closes the dialog in the pane; when
+ * no hook holds the request any more, the answer is typed into the dialog after the screen shows it is still there.
+ * An older client's key with the request id as expect is mapped to a decision.
+ */
+async function answerRequest(sid, { key, expect, request, decision, message, answers, interrupt, actor }) {
+  const byId = typeof request === 'string' && request ? request : typeof expect === 'string' && /^rq_[0-9a-f]{8}$/.test(expect) ? expect : null;
+  const structured = Boolean(byId || decision || answers);
+  if (!structured) return null;
+  // The hook reports to the daemon: another process (a peer's rpc, the CLI, an MCP server) sends the answer there.
+  if (!isDaemon()) return preferDaemon('sessions.answer', { id: sid, key, expect, request, decision, message, answers, interrupt, actor }, () => ({ ok: false, refused: true, reason: 'no Drover daemon on this machine holds the request' }));
+  let sessionId = sid;
+  if (!activity.hooked(sid) && !WINDOW_TARGET.test(sid)) { const s = await claude.findSession(sid).catch(() => null); if (s?.sessionId) sessionId = s.sessionId; }
+  const r = activity.openRequest(sessionId, byId ?? undefined);
+  if (!r) return activity.answer(sessionId, byId, {});   // the refusal that says why (settled, unknown, several open)
+  const d = decision || answers ? { decision, message, answers, interrupt } : activity.decisionForKey(r, key);
+  if (!d) return { ok: false, refused: true, reason: `${key} does not answer this request: ${r.kind === 'question' ? 'a digit picks an option, Escape dismisses it' : '1, y or Enter allows; 2, n or Escape denies'}` };
+  const res = activity.answer(sessionId, r.id, { ...d, by: actor });
+  const to = { kind: 'claude', host: hosts.localShortName(), id: sessionId };
+  const said = res.decision ?? (d.answers ? 'answered' : d.decision);
+  if (res.ok) {
+    await events.append({ type: 'message', to, text: `[${said}] ${r.tool}: ${r.summary}`, delivery: { ok: true, via: 'hook', request: r.id } }, { actor });
+    return res;
+  }
+  if (!res.keys) return res;
+  // No hook waits on it (its wait ran out, or the daemon restarted): the dialog's own keys, if it is still on screen.
+  const keys = activity.keysFor(res.request, res.decision);
+  if (!keys) return { ok: false, refused: true, reason: 'this answer cannot be typed into the dialog (several questions, or a multi-select): answer it in the pane' };
+  const target = await answerTarget(sessionId);
+  const text = await tmux.capture(target, { lines: 60 }).catch(() => '');
+  const shown = String(r.summary ?? '').replace(/…$/, '').slice(0, 24).trim();
+  if (shown && !tmux.withoutSidePane(text).includes(shown) && r.kind !== 'question') return { ok: false, refused: true, reason: 'the dialog on screen is not this request any more; read the pane' };
+  const out = await local['tmux.answer']({ target, key: keys[0], actor });
+  if (out.ok) activity.settle(sessionId, 'answered with keys');
+  return { ...out, via: 'keys', request: r.id };
+}
+
+/**
+ * Type text into an agent's pane as if the owner typed it (a slash command, an agent with no inbox), guarded: never into
+ * a request a hook holds or a dialog on screen, never onto text already typed in the input box. force types anyway.
+ */
+async function typeInto(target, text, { actor, force = false, session = null } = {}) {
+  const req = session?.sessionId ? activity.openRequest(session.sessionId) : null;
+  if (req && !force) return { ok: false, refused: 'request', request: activity.publicRequest(req), reason: `${session.name ?? 'the session'} waits on ${req.kind === 'question' ? 'a question' : `approval (${req.title.toLowerCase()}: ${req.summary})`}: answer it first, or send with force` };
+  if (!force) {
+    const plain = await tmux.capture(target, { lines: 40 }).catch(() => null);
+    if (plain != null && tmux.inputBox(plain)?.text) {
+      const typed = tmux.typedInput(await tmux.capture(target, { lines: 40, escapes: true }).catch(() => ''));
+      if (typed) return { ok: false, refused: 'input', input: typed, reason: 'its input box holds text that was not sent; send or clear it first, or send with force' };
+    }
+  }
+  const r = await tmux.send(target, text, { enter: true, force });
+  if (!r.ok) return { ok: false, refused: 'dialog', screen: r.screen, preview: r.preview, reason: 'a dialog is on screen: answer it first, or send with force' };
+  const to = { kind: session?.engine ?? 'tmux', host: hosts.localShortName(), id: session?.sessionId ?? session?.id ?? target, name: session?.name ?? null };
+  const ev = await events.append({ type: 'message', to, text, delivery: { ok: true, via: 'typed', target } }, { actor });
+  return { ok: true, via: 'typed', target, event: ev.id, ...(session ? { session: { id: session.sessionId ?? session.id, name: session.name ?? null, status: session.status ?? null } } : {}) };
+}
+
+/** The transport a delivery used, in the contract's words (inbox, queue, turn, gateway, stdin, typed, bot, http). */
+function viaOf(s, delivery) {
+  if (s.headless) return 'stdin';
+  if (s.engine === 'claude') return 'inbox';
+  if (s.engine === grok.ENGINE) return 'bot';
+  if (s.engine === hermes.ENGINE) return 'gateway';
+  if (s.engine === antigravity.ENGINE) return 'typed';
+  if (s.engine === 'codex') return delivery?.via === 'turn/start' ? 'turn' : 'queue';
+  return delivery?.via ?? null;
 }
 
 /**
@@ -626,13 +730,20 @@ export const local = {
     const agy = antigravity.configured() ? await antigravity.paneAgents(wins).catch(() => []) : [];
     // Agent match: registry tmux field is "session:@win.%pane"; match on window id.
     const byWin = new Map();
-    for (const r of reg) { const m = r.tmux?.match(/^(.+?):(@\d+)\.(%\d+)$/); if (m) byWin.set(`${m[1]}|${m[2]}`, r); }
+    // The registry lists newest first: the first entry for a window stands, unless a later one is alive and it is not
+    // (a window reused after a crash must not wear the dead session's id).
+    for (const r of reg) {
+      const m = r.tmux?.match(/^(.+?):(@\d+)\.(%\d+)$/);
+      if (!m) continue;
+      const key = `${m[1]}|${m[2]}`, cur = byWin.get(key);
+      if (!cur || (!cur.alive && r.alive)) byWin.set(key, r);
+    }
     // An Antigravity session is matched by the pid holding its presence lock, else a lone antigravity pane in its cwd.
     const agyByWin = new Map();
     for (const a of agy) { const m = String(a.target).match(/^(.+?):(@\d+)$/); if (m) agyByWin.set(`${m[1]}|${m[2]}`, a); }
     const all = wins.map((w) => {
       const r = byWin.get(`${w.session}|${w.windowId}`);
-      if (r) return { ...w, agent: { engine: 'claude', sessionId: r.sessionId, name: r.name, status: r.status, pid: r.pid } };
+      if (r) return { ...w, agent: { engine: 'claude', sessionId: r.sessionId, name: r.name, status: r.status, pid: r.pid, pane: r.tmux } };
       const a = agyByWin.get(`${w.session}|${w.windowId}`);
       if (a) return { ...w, agent: { engine: antigravity.ENGINE, sessionId: a.sessionId, name: a.name, status: a.status, pid: a.pid } };
       return { ...w, agent: /codex/i.test(w.cmd) ? { engine: 'codex', status: 'unknown' } : null };
@@ -644,7 +755,10 @@ export const local = {
       // so the Home view does not have to capture every pane itself.
       await Promise.all(out.filter((w) => w.agent).map(async (w) => {
         try {
-          const text = await tmux.capture(w.target, { lines: 40 });
+          // The agent's own pane (a split window's active pane may be another), 60 lines as tmux.answer reads, so the
+          // hash a client is given is the one an answer is checked against.
+          const pane = w.agent.pane ?? w.target;
+          const text = await tmux.capture(pane, { lines: 60 });
           w.screen = tmux.classifyScreen(text);
           // Alert inputs: Claude's held-peer-message dialog, the dialog's question and
           // options, and a fingerprint so tmux.answer only answers the screen the owner saw.
@@ -652,7 +766,7 @@ export const local = {
           if (held) { w.held = true; w.heldFrom = held.from; }
           if (w.screen.state === 'dialog' || held) { w.dialog = tmux.dialogSummary(text); w.hash = tmux.screenHash(text); }
           // Text in the input box: read again with escapes, only then, to tell typed text from a faint suggestion.
-          else if (tmux.inputBox(text)?.text) { const typed = tmux.typedInput(await tmux.capture(w.target, { lines: 40, escapes: true })); if (typed) w.input = typed; }
+          else if (tmux.inputBox(text)?.text) { const typed = tmux.typedInput(await tmux.capture(pane, { lines: 40, escapes: true })); if (typed) w.input = typed; }
           // Last meaningful lines of the pane (skip Claude's footer/prompt box), for the board strips.
           const lines = tmux.withoutSidePane(text).split('\n').map((l) => l.trimEnd()).filter((l) => l.trim()
             && !/^[╭╰│╮╯─\s>›]+$/.test(l)
@@ -696,8 +810,11 @@ export const local = {
    * window is looked up) or a window target. tmux.answer does the rest: it refuses a screen with no dialog, a screen
    * that changed since `expect` was read, and a key the dialog does not take.
    */
-  async 'sessions.answer'({ id, key, expect, actor = OWNER }) {
+  async 'sessions.answer'({ id, key, expect, request, decision, message, answers, interrupt, actor = OWNER }) {
     const sid = str(id, 'id', { max: 200 });
+    // A request a hook reported: answered by id (or an older client's key on it), whatever the screen shows.
+    const viaHook = await answerRequest(sid, { key, expect, request, decision, message, answers, interrupt, actor });
+    if (viaHook) return viaHook;
     // A Hermes session's approval or question is held by its gateway, not drawn in a pane: answered there (core/hermes.js
     // answer). A headless Hermes entry answers for the conversation it made.
     const h = WINDOW_TARGET.test(sid) || !hermes.configured() || (await claude.findSession(sid)) ? null
@@ -721,7 +838,59 @@ export const local = {
     const out = !filtersGiven(args) ? (sessions === r.sessions ? r : { ...r, sessions }) : { ...r, ...filterSessions(sessions, args) };
     return args.subagents === true || args.subagents === 'true' ? { ...out, sessions: await withSubagents(out.sessions) } : out;
   },
-  async 'sessions.get'({ id }) { return sessionById(str(id, 'id')); },
+  async 'sessions.get'({ id }) { const s = await sessionById(str(id, 'id')); return s ? (await withActivity([s]))[0] : s; },
+  /** What the hook told the daemon, per session (core/activity.js): every other process reads activity from here. */
+  async 'activity.list'() { return isDaemon() ? activity.list() : preferDaemon('activity.list', {}, () => activity.list()); },
+  /**
+   * One hook event (bin/drover-hook posts the same to /api/hook/<engine>): payload is the hook's stdin. With wait on a
+   * PermissionRequest, the answer carries output, what the hook prints (the decision JSON, or '' for none).
+   */
+  async 'hooks.ingest'({ engine = 'claude', payload, wait = false, waitSec } = {}) {
+    const w = wait === true || wait === 'true';
+    if (!isDaemon()) {
+      const ep = await daemonEndpoint();
+      if (!ep) throw new Error('no Drover daemon runs on this machine: hooks report to the daemon (drover serve)');
+      return callDaemon(ep, 'hooks.ingest', { engine, payload, wait: w, waitSec }, { timeoutMs: w ? (activity.WAIT_MAX_S + 30) * 1000 : 10_000 });
+    }
+    const r = activity.ingest(engine, payload, { wait: w, waitSec });
+    const output = r.output ? await r.output : undefined;
+    return { ok: true, event: r.event, sessionId: r.sessionId, ...(r.request ? { request: r.request } : {}), ...(output !== undefined ? { output } : {}) };
+  },
+  /** Whether this machine's sessions report through Drover's hook (core/hooks.js), and what the daemon heard last. */
+  async 'hooks.status'() {
+    const st = await hookSetup.status();
+    const seen = await local['activity.list']().catch(() => ({}));
+    return { ...st, sessions: Object.fromEntries(Object.entries(seen ?? {}).map(([k, v]) => [k, v.lastAt])) };
+  },
+  /**
+   * Stop the turn a session is running: a request its hook holds is denied with interrupt (which ends the turn); a
+   * headless session gets a control request; Hermes its gateway's interrupt; a Codex thread the daemon owns
+   * turn/interrupt; a pane Escape, once, and only while it works (Escape at an idle prompt would clear typed text).
+   */
+  async 'sessions.interrupt'({ id, actor = OWNER } = {}) {
+    const sid = str(id, 'id', { max: 200 });
+    const s = await sessionById(sid);
+    const to = { kind: s?.engine ?? 'tmux', host: hosts.localShortName(), id: s?.sessionId ?? s?.id ?? sid, name: s?.name ?? null };
+    const note = (via) => events.append({ type: 'message', to, text: '[interrupt]', delivery: { ok: true, via } }, { actor }).catch(() => null);
+    if (!s && WINDOW_TARGET.test(sid)) { await tmux.sendKeys(sid, ['Escape']); await note('keys'); return { ok: true, via: 'keys', target: sid }; }
+    if (!s) throw new Error('session not found');
+    if (s.engine === 'claude' && !s.headless && s.sessionId) {
+      const r = activity.openRequest(s.sessionId);
+      if (r?.waiters?.length || (r && !isDaemon())) {
+        const res = await answerRequest(s.sessionId, { request: r.id, decision: 'deny', message: 'Stopped from Drover', interrupt: true, actor });
+        if (res?.ok) { await note('hook'); return { ok: true, via: 'hook', request: r.id }; }
+      }
+    }
+    if (s.headless) { const r = await interruptHeadless(s.id); await note('stdin'); return { ok: true, via: 'stdin', ...r }; }
+    if (s.engine === hermes.ENGINE) { await hermes.interrupt(s); await note('gateway'); return { ok: true, via: 'gateway' }; }
+    if (s.engine === 'codex' && codex.ownsThread?.(s.threadId)) { await codex.interruptTurn(s.threadId); await note('app-server'); return { ok: true, via: 'turn/interrupt' }; }
+    const target = s.engine === 'claude' ? (s.tmux ? String(s.tmux) : null) : s.engine === antigravity.ENGINE ? await antigravity.verifiedPane(s).catch(() => null) : null;
+    if (!target) return { ok: false, refused: true, reason: 'it has no pane to stop it in; a Codex TUI is stopped from its window (its strip on the board)' };
+    if (!/^(busy|waiting|active|running|working)$/i.test(String(s.status ?? ''))) return { ok: false, refused: true, reason: `it is not working (${s.status ?? 'status unknown'})` };
+    await tmux.sendKeys(target, ['Escape']);
+    await note('keys');
+    return { ok: true, via: 'keys', target };
+  },
   async 'sessions.transcript'(args = {}) {
     const r = await sessionTranscript(args);
     if (!(args.subagents === true || args.subagents === 'true')) return r;
@@ -794,8 +963,12 @@ export const local = {
       await _waitReply.sleep(Math.min(WAIT_REPLY_EVERY_MS, lim.timeoutSec * 1000 - waitedMs));
     }
   },
-  async 'sessions.message'({ id, text, actor = OWNER, wait, thread }) {
+  async 'sessions.message'({ id, text, actor = OWNER, wait, thread, via, force = false }) {
+    if (via !== undefined && via !== null && via !== 'auto' && via !== 'inbox' && via !== 'typed') throw new Error('via must be auto, inbox or typed');
+    const f = force === true || force === 'true';
     let s = await sessionById(str(id, 'id'));
+    // An agent window with no engine Drover reads (Cursor, an unknown CLI, a Codex TUI's window): what is sent is typed.
+    if (!s && WINDOW_TARGET.test(id)) return typeInto(id, str(text, 'text'), { actor, force: f });
     // A Claude session that handed off is gone or dead; its handoff chain says which live session carries on.
     const handoff = await handoffSuccessor(id, s);
     if (!s && !handoff?.to) {
@@ -820,6 +993,11 @@ export const local = {
       const r = await openclaw.message(text, { actor, thread, wait: !(wait === false || wait === 'false') });
       return { ...r, session: { id: s.id, name: s.name, status: r.pending ? 'busy' : s.status } };
     }
+    // A Claude slash command runs only when typed into the prompt (the inbox would deliver it as words): typed into
+    // its pane when it has one. via typed types any text; via inbox keeps the inbox.
+    if (s.engine === 'claude' && !s.headless && s.kind !== 'headless' && s.tmux && !resolved && (via === 'typed' || (via !== 'inbox' && isSlash(text)))) {
+      return typeInto(String(s.tmux), text, { actor, force: f, session: s });
+    }
     let delivery;
     try {
       if (s.headless) delivery = await sendHeadless(s.id, text);
@@ -834,7 +1012,9 @@ export const local = {
     const ev = await events.append({ type: 'message', to, text, ...(delivery.ref ? { ref: delivery.ref } : {}), delivery, ...resolved }, { actor });
     if (!delivery.ok) throw Object.assign(new Error(delivery.error ?? 'delivery failed'), { event: ev.id }, handoff && !handoff.to ? { candidates: handoff.candidates } : {});
     const warning = slashWarning(s, text);
-    return { ...delivery, event: ev.id, session: { id: s.id ?? s.sessionId ?? s.threadId, name: s.name, status: s.status }, ...resolved, ...(warning ? { warning } : {}) };
+    // A Claude session that waits on a request still queues the message (it runs after the dialog): the result says so.
+    const waitingOn = s.engine === 'claude' && s.sessionId ? activity.openRequest(s.sessionId) : null;
+    return { ...delivery, via: viaOf(s, delivery) ?? delivery.via, event: ev.id, session: { id: s.id ?? s.sessionId ?? s.threadId, name: s.name, status: s.status }, ...resolved, ...(warning ? { warning } : {}), ...(waitingOn ? { waitingOn: activity.requestBrief(waitingOn) } : {}) };
   },
 
   // ---- launch
@@ -853,6 +1033,7 @@ export const local = {
   async 'headless.get'({ id }) { return readHeadless(str(id, 'id')); },
   async 'headless.send'({ id, text }) { return sendHeadless(str(id, 'id'), str(text, 'text')); },
   async 'headless.stop'({ id }) { return stopHeadless(str(id, 'id')); },
+  async 'headless.interrupt'({ id }) { return interruptHeadless(str(id, 'id')); },
 
   // ---- truth file
   async 'events.state'({ keys, ...featureArgs } = {}) {
@@ -1951,7 +2132,8 @@ export const CACHE_POLICY = {
 const INVALIDATES = {
   'tmux.send': ['tmux.'], 'tmux.keys': ['tmux.'], 'tmux.new': ['tmux.', 'fleet.', 'native.'], 'tmux.kill': ['tmux.', 'fleet.', 'native.'], 'tmux.rename': ['tmux.', 'fleet.'],
   'sessions.message': ['events.', 'openclaw.threads'], 'launch.start': ['sessions.', 'tmux.', 'fleet.', 'events.', 'headless.', 'credentials.', 'native.'],
-  'headless.send': ['headless.', 'events.'], 'headless.stop': ['headless.', 'sessions.', 'fleet.', 'native.'],
+  'headless.send': ['headless.', 'events.'], 'headless.stop': ['headless.', 'sessions.', 'fleet.', 'native.'], 'headless.interrupt': ['headless.', 'sessions.', 'native.'],
+  'sessions.interrupt': ['tmux.', 'sessions.', 'fleet.', 'native.', 'events.'], 'hooks.ingest': ['sessions.', 'native.', 'fleet.'],
   'events.append': ['events.', 'features.'], 'events.importLegacy': ['events.', 'features.'], 'features.upsert': ['events.', 'features.'],
   'memory.handoff.write': ['memory.', 'events.'], 'reflections.add': ['reflections.', 'memory.'], 'reflections.mark': ['reflections.', 'memory.'],
   'reflections.edit': ['reflections.', 'memory.'], 'reflections.apply': ['reflections.', 'memory.'],
@@ -2022,6 +2204,9 @@ function walArgs(args) {
 /** Every mutating op is written to the truth file as an `op` event (the WAL): who did what, where, with what result. */
 async function wal(op, args, { ok, ms, error, result }) {
   if (op === 'events.append' || op === 'events.importLegacy' || op === 'sessions.seen') return; // those are WAL writes already (sessions.seen: its receipt)
+  // A hook event is what a session did, many a minute: live state, not a write of the owner's (an answer is recorded
+  // by sessions.answer when someone gives one).
+  if (op === 'hooks.ingest' || op === 'activity.list') return;
   try {
     const summary = result && typeof result === 'object' ? Object.fromEntries(Object.entries(result).filter(([k, v]) => ['ok', 'refused', 'target', 'headlessId', 'sessionId', 'threadId', 'id', 'event', 'via', 'queuedBehindTurn', 'turnId', 'number', 'url', 'credential', 'effort', 'ref', 'sha', 'branch', 'running', 'project', 'service', 'verb', 'count', 'exitCode', 'timedOut', 'done'].includes(k) && (typeof v !== 'object' || v === null)).map(([k, v]) => [k, k === 'url' || k === 'done' ? walValue(v) : v])) : undefined;   // a URL can carry user:password@; done is a launch's completion text, as the host that ran it took it; the rest are ids
     await events.append({ type: 'op', op, target: args?.host ?? 'local', args: walArgs(args), ok, ms, ...(error && { error: walText(String(error)).slice(0, 300) }), ...(summary && { result: summary }) }, { actor: args?.actor ?? OWNER });

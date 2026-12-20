@@ -41,6 +41,8 @@ import * as openclaw from '../core/openclaw.js';
 import * as vitals from '../core/vitals.js';
 import * as placement from '../core/placement.js';
 import * as mailbox from '../core/mailbox.js';
+import * as activity from '../core/activity.js';
+import * as tmux from '../core/tmux.js';
 
 const UI_DIR = path.join(dirname(fileURLToPath(import.meta.url)), '..', 'ui');
 const STATE_DIR = stateDir();
@@ -302,6 +304,7 @@ export async function startServer({ port = 7337, bind = '127.0.0.1' } = {}) {
   const stopStallWatchdog = startStallWatchdog();
   const token = await loadOrCreateToken();
   const widgetToken = await loadOrCreateWidgetToken();
+  const stopActivity = await startActivity(token);
   const server = createServer(async (req, res) => {
     // A target or Host URL() rejects (`//[`) is a 400: thrown out here it would be an unhandled rejection that ends the daemon.
     let url;
@@ -353,6 +356,25 @@ export async function startServer({ port = 7337, bind = '127.0.0.1' } = {}) {
         const ping = setInterval(() => { try { res.write(': ping\n\n'); } catch { /* closed */ } }, 20_000);
         req.on('close', () => { clearInterval(ping); sseClients.delete(res); });
         return;
+      }
+      // Drover's hook (bin/drover-hook): one Claude Code or Codex hook event, live state only (core/activity.js), never
+      // the truth file. The answer is what the hook prints: for a PermissionRequest it waited on, the decision a client
+      // gave; otherwise nothing. A hook that goes away (Claude's own timeout, the session ended) stops waiting here.
+      const hookRoute = url.pathname.match(/^\/api\/hook\/(claude|codex)$/);
+      if (hookRoute) {
+        if (req.method !== 'POST') return json(res, 405, { ok: false, error: 'use POST' });
+        let payload;
+        try { payload = await readBody(req, { limit: HOOK_BODY_LIMIT }); }
+        catch (e) { return json(res, /too large/.test(e.message) ? 413 : 400, { ok: false, error: e.message }); }
+        let r;
+        try { r = activity.ingest(hookRoute[1], payload, { wait: url.searchParams.get('wait') === '1' }); }
+        catch (e) { return json(res, 400, { ok: false, error: e.message }); }
+        if (r.output) res.on('close', () => { if (!res.writableEnded) r.cancel?.(); });
+        const out = r.output ? await r.output : '';
+        if (res.destroyed) return undefined;
+        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+        res.end(out);
+        return undefined;
       }
       // Minting a code takes the main token in the Authorization header (never the query string, which lands in logs),
       // and like approving a pairing it stays off the op table: no MCP tool, no ssh rpc.
@@ -450,9 +472,9 @@ export async function startServer({ port = 7337, bind = '127.0.0.1' } = {}) {
       if (req.method === 'GET' && (isMutating(op) || /\.(send|message|new|kill|rename|start|append|upsert|write|add|mark|open|close|stop|keys|importLegacy|comment|create|save|promote|discard|review|run|import|throttle|invalidate|exec|set|reset|mute|unmute|test|put|remove|answer)$/.test(op))) return json(res, 405, { error: 'use POST for mutating ops' });
       const t0 = Date.now();
       const { result, cache: meta } = await dispatchCached(op, args);
-      if (/^(launch\.start|sessions\.(message|answer)|tmux\.(send|answer|keys)|events\.append|features\.upsert|mrs\.(comment|create|draft\.\w+|review)|channel\.audit\.import|memory\.handoff\.write|reflections\.(add|mark|edit|apply)|files\.write|uploads\.(put|remove))$/.test(op)) broadcast('mutation', { op, args: { ...args, text: undefined, body: undefined, data: undefined, content: undefined }, ms: Date.now() - t0 });
+      if (/^(launch\.start|sessions\.(message|answer|interrupt)|tmux\.(send|answer|keys)|events\.append|features\.upsert|mrs\.(comment|create|draft\.\w+|review)|channel\.audit\.import|memory\.handoff\.write|reflections\.(add|mark|edit|apply)|files\.write|uploads\.(put|remove))$/.test(op)) broadcast('mutation', { op, args: { ...args, text: undefined, body: undefined, data: undefined, content: undefined }, ms: Date.now() - t0 });
       // After something that changes what a board shows, the light events follow within a second, not the next warm.
-      if (/^(sessions\.(message|answer)|tmux\.(send|answer|keys|new|kill)|launch\.start|headless\.stop)$/.test(op)) lightSoon(800);
+      if (/^(sessions\.(message|answer|interrupt)|tmux\.(send|answer|keys|new|kill)|launch\.start|headless\.(stop|interrupt))$/.test(op)) lightSoon(800);
       return json(res, 200, { ok: true, result, ms: Date.now() - t0, cache: meta });
     } catch (e) {
       const code = e.conflict ? 409 : /not found|no such/i.test(e.message) ? 404 : /^refused|outside the editable/i.test(e.message) ? 403 : /must|bad |required|unknown op|unknown setting|unknown category|unknown sound|too long|too large|invalid|expected|empty/i.test(e.message) ? 400 : 500;
@@ -476,10 +498,40 @@ export async function startServer({ port = 7337, bind = '127.0.0.1' } = {}) {
   // Codex notifications -> SSE
   codex.onNotification((method, params) => broadcast('codex', { method, params }));
 
-  server.on('close', stopStallWatchdog);
+  server.on('close', () => { stopStallWatchdog(); stopActivity(); });
   await new Promise((resolve, reject) => { server.on('error', reject); server.listen(port, bind, resolve); });
   const addr = server.address();
   return { server, token, url: `http://${bind}:${addr.port}/`, openUrl: `http://${bind}:${addr.port}/#token=${token}` };
+}
+
+// ---------------------------------------------------------------- live activity (docs/specs/2026-12-20-one-session.md)
+// What sessions do now, from Drover's hook and the registry (core/activity.js): an activity event per change, the
+// board read again at once (a new request is "needs you" within a second, not on the next 15 s warm), the session
+// registry watched, and the pane read (the backstop) for a request that may have been answered there.
+export const HOOK_BODY_LIMIT = 8 * 1024 * 1024;   // a Write's whole file can ride in a PermissionRequest
+const HOOK_AUTH_FILE = path.join(STATE_DIR, 'hook-auth');
+
+/** The header the hook sends (curl -H @file): the bearer token never reaches a command line. Mode 0600, rewritten at start. */
+export async function writeHookAuth(token, file = HOOK_AUTH_FILE) {
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(file, `Authorization: Bearer ${token}\n`, { mode: 0o600 });
+  return file;
+}
+
+async function startActivity(token) {
+  await writeHookAuth(token).catch((e) => process.stderr.write(`[activity] cannot write ${HOOK_AUTH_FILE}: ${e.message}\n`));
+  activity._deps.capture = (target) => tmux.capture(target, { lines: 60 });
+  activity._deps.classify = (text) => tmux.classifyScreen(text);
+  const host = hosts.localShortName();
+  const stops = [];
+  stops.push(activity.onChange(({ id, activity: a }) => {
+    broadcast('activity', { host, id, activity: a });
+    cache.invalidate('sessions.', 'native.');
+    cache.kick(cache.keyFor('sessions.list', { includeRecent: false, compact: true }));
+    lightSoon(150);
+  }));
+  stops.push(claude.watchRegistry((row) => { activity.noteRow(row); }));
+  return () => { for (const s of stops) { try { s(); } catch { /* stopped */ } } };
 }
 
 // ---------------------------------------------------------------- light board events
