@@ -230,6 +230,8 @@ export function ingest(engine, payload, { wait = false, waitSec = WAIT_DEFAULT_S
           // The wait ran out: the dialog stays in the pane; an answer from a client now goes there as keys.
           w.timer = _deps.setTimeout(() => { r.waiters = r.waiters.filter((x) => x !== w); resolve(''); if (!r.waiters.length && !r.resolved) changed(sessionId); }, s * 1000);
           r.waiters.push(w);
+          // The hook went away (Claude ended it at its timeout, the session exited): nobody waits on this one.
+          out.cancel = () => { if (!r.waiters.includes(w)) return; _deps.clearTimeout(w.timer); r.waiters = r.waiters.filter((x) => x !== w); resolve(''); if (!r.waiters.length && !r.resolved) changed(sessionId); };
         });
       }
       out.request = publicRequest(r);
@@ -404,6 +406,26 @@ export function activityOf(sessionId, row = rows.get(sessionId)) {
   }
   if (e.error && out.state === 'idle') { out.state = 'error'; out.error = { kind: e.error.kind, text: e.error.text }; out.since = iso(e.error.at); out.source = 'hook'; }
   return out;
+}
+
+const ENDED_STATUS = /^(exited|stopped|dead|done|completed|finished|failed|error|errored|crashed|killed|ended|cancelled|canceled|terminated)$/i;
+/**
+ * The activity of a session no hook reports for (Codex, Hermes, Antigravity, headless, the manager, a bot): what its
+ * own status says. A prompt it reports itself (dialog + hash, a Hermes approval) is needs-you. null for a row with no
+ * status at all.
+ */
+export function statusActivity(s, source = s?.engine === 'hermes' ? 'gateway' : s?.engine === 'codex' ? 'app-server' : 'registry') {
+  if (!s) return null;
+  const st = String(s.status ?? '');
+  let state;
+  if (s.live === false || ENDED_STATUS.test(st)) state = 'ended';
+  else if (s.dialog && s.hash) state = 'needs-you';
+  else if (/^(busy|active|running|working|starting|pending)$/i.test(st)) state = 'working';
+  else if (/^(waiting|asking|blocked|needs-owner)$/i.test(st)) state = 'needs-you';
+  else if (/^(idle|ready|notloaded|shell|transcript|rollout)$/i.test(st)) state = 'idle';
+  else if (!st) return null;
+  else state = 'unknown';
+  return { state, since: iso(msOf(s.statusUpdatedAt ?? s.updatedAt)), source };
 }
 
 /** Every session the hook told about (the daemon's activity.list): { id -> { activity, lastAt, history } }. */

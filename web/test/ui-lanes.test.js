@@ -42,7 +42,11 @@ test('a Grok bot that reported needs-owner or blocked waits until its next statu
   assert.equal(stripsFor(host([bot('waiting', 'blocked')]), {}, now)[0].ask.label, 'is blocked');
   assert.equal(stripsFor(host([bot('busy', 'working')]), {}, now)[0].lane, 'work', 'its next status moves it on');
   assert.equal(stripsFor(host([bot('idle', 'done')]), {}, now)[0].lane, 'idle');
-  assert.equal(stripsFor(host([sess('waiting', { engine: 'claude' })]), {}, now)[0].lane, 'idle', 'other engines still need a live ask');
+  // Claude Code writes "waiting" into its registry while a dialog is on screen (verified on 2.1.353, 2026-12-20): such a
+  // session waits on the owner even when its screen could not be read. Other engines still need a live ask.
+  const claudeWaiting = stripsFor(host([sess('waiting', { engine: 'claude' })]), {}, now)[0];
+  assert.deepEqual([claudeWaiting.lane, claudeWaiting.ask.text], ['wait', 'a dialog is open in its pane']);
+  assert.equal(stripsFor(host([sess('waiting', { engine: 'codex' })]), {}, now)[0].lane, 'idle', 'other engines still need a live ask');
 });
 
 test('session strips forward stale and reconciled status from the fleet summary', () => {
