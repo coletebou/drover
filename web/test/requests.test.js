@@ -5,6 +5,8 @@
 import { test, describe, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import * as rq from '../core/requests.js';
+import { dialogRegion } from '../core/tmux.js';
+import { bashDialog, writeDialog, questionDialog, conversation } from './dialog-screens.js';
 
 let now = 1_797_000_000_000;
 let timers = [];
@@ -257,6 +259,51 @@ describe('when no hook holds the request', () => {
     const r = rq.ingest('claude', perm('AskUserQuestion', { questions: [{ question: 'Pick', options: [{ label: 'A' }, { label: 'B' }] }] }));
     const req = rq.openRequest(SID, r.request.id);
     assert.deepEqual(rq.keysFor(req, { behavior: 'allow', updatedInput: { answers: { Pick: 'B' } } }), ['2']);
+  });
+});
+
+describe('which dialog a pane shows: the one a key typed there answers', () => {
+  const req = (tool, input) => rq.openRequest(SID, rq.ingest('claude', perm(tool, input)).request.id);
+  const is = (r, screen) => rq.dialogIs(r, dialogRegion(screen));
+
+  test('a command: the whole of it, between the dialog\'s rules, never the conversation that echoes other calls', () => {
+    const push = req('Bash', { command: 'git push origin feat/x' });
+    const test2 = req('Bash', { command: 'npm test' });
+    // The conversation above shows both calls; the dialog shows one.
+    const above = conversation('Bash(git push origin feat/x)', 'Bash(npm test)');
+    assert.equal(is(push, bashDialog('git push origin feat/x', 'Push the branch', { above })), true);
+    assert.equal(is(test2, bashDialog('git push origin feat/x', 'Push the branch', { above })), false, 'npm test is only in the conversation');
+    // A command another one starts with is not it: "npm test" is not "npm test --watch".
+    assert.equal(is(test2, bashDialog('npm test --watch')), false);
+    assert.equal(is(req('Bash', { command: 'npm test --watch' }), bashDialog('npm test')), false);
+    // Wrapped across lines, indented, with the home folder as the dialog shows it (the summary says ~).
+    const long = `cd /Users/dev/code/app && ${'node scripts/check.mjs --all --strict '.repeat(4)}`;
+    assert.equal(is(req('Bash', { command: long }), bashDialog(long)), true);
+    assert.equal(is(req('Bash', { command: `${long} --and-more-after-the-first-120-characters` }), bashDialog(`${long} --and-more-after-the-first-120-characters`)), true);
+  });
+
+  test('a file: a line of the dialog names it, not a file whose name ends the same', () => {
+    const r = req('Write', { file_path: '/Users/dev/code/app/src/notes.md', content: 'hello' });
+    assert.equal(is(r, writeDialog('src/notes.md', ['hello'])), true);
+    assert.equal(is(r, writeDialog('src/old-notes.md', ['hello'])), false);
+    assert.equal(is(r, bashDialog('cat src/notes.md')), false, 'a command that names the file is not its dialog');
+  });
+
+  test('a question: its words and every option label, in order; another question with the same options is not it', () => {
+    const opts = [{ label: 'probe-two', description: 'make probe 2' }, { label: 'probe-three', description: 'make probe 3' }, { label: 'none', description: 'stop here' }];
+    const r = req('AskUserQuestion', { questions: [{ question: 'Which probe file should I make next?', header: 'Probe', multiSelect: false, options: opts }] });
+    assert.equal(is(r, questionDialog('Which probe file should I make next?', opts)), true);
+    assert.equal(is(r, questionDialog('Which probe file should I delete?', opts)), false);
+    assert.equal(is(r, questionDialog('Which probe file should I make next?', [opts[0], opts[2]])), false, 'an option missing');
+    assert.equal(is(r, bashDialog('touch probe-two')), false, 'an approval is never a question\'s dialog');
+    assert.equal(is(req('Bash', { command: 'none' }), questionDialog('Which probe file should I make next?', opts)), false, 'nor the other way round');
+  });
+
+  test('no dialog, or nothing to tell it by: false', () => {
+    const r = req('Bash', { command: 'npm test' });
+    assert.equal(dialogRegion(conversation('Bash(npm test)')), null);
+    assert.equal(rq.dialogIs(r, null), false);
+    assert.equal(is(req('Bash', { command: '' }), bashDialog('npm test')), false, 'an empty command matches nothing');
   });
 });
 

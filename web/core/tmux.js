@@ -257,17 +257,7 @@ const OPTION_LINE = /^\s*(?:[❯>›]\s*)?\d\.\s+\S/;
 /** A line that only names keys: "enter to confirm · esc to cancel", "Enter to select · ↑/↓ to navigate · Esc to cancel". */
 const isKeyHint = (l) => String(l).split(/[·•|]/).every((part) => /^(?:enter|return|esc(?:ape)?|tab|space|shift\+tab|ctrl\+\w|↑\/↓|[←→↑↓]+)\s+to\s+[a-z ]+$/i.test(part.trim()));
 export function dialogSummary(text) {
-  const lines = withoutSidePane(text).split('\n').map((l) => l.replace(/[│╭╮╰╯]/g, '').trimEnd()).filter((l) => l.trim());
-  const tail = lines.slice(-30);
-  // The question is the lowest line that asks: not an option ("2. Ask me later?") and not the footer that only
-  // names keys ("enter to confirm · esc to cancel"), which sits under the options. A screen with nothing else
-  // (a bare "Press Enter to continue", or only that footer) keeps what it has.
-  const asks = (l) => DIALOG_PATTERNS.some((re) => re.test(l)) || /\?\s*$/.test(l);
-  let qi = -1;
-  for (let i = tail.length - 1; i >= 0; i--) if (asks(tail[i]) && !OPTION_LINE.test(tail[i]) && !isKeyHint(tail[i])) { qi = i; break; }
-  // Nothing asks in so many words: the line the options stand under is the question.
-  if (qi < 0) { const first = tail.findIndex((l) => OPTION_LINE.test(l)); if (first > 0) qi = first - 1; }
-  if (qi < 0) for (let i = tail.length - 1; i >= 0; i--) if (asks(tail[i])) { qi = i; break; }
+  const { tail, qi } = dialogLines(text);
   const question = qi >= 0 ? tail[qi].trim().slice(0, 300) : null;
   const options = [];
   for (const l of tail.slice(qi + 1)) {
@@ -278,6 +268,47 @@ export function dialogSummary(text) {
     options.push({ n: Number(m[1]), label: m[2].trim(), selected: /❯|›/.test(l.slice(0, l.indexOf(m[1]))) });
   }
   return { question, options };
+}
+
+/**
+ * A screen's lines that say something, box sides removed, and where the dialog's question is: { lines, tail, qi } with
+ * tail the last 30 lines and qi the question's index in tail (-1: none). The question is the lowest line that asks:
+ * not an option ("2. Ask me later?") and not the footer that only names keys ("enter to confirm · esc to cancel"),
+ * which sits under the options. A screen with nothing else (a bare "Press Enter to continue", or only that footer)
+ * keeps what it has.
+ */
+function dialogLines(text) {
+  const lines = withoutSidePane(text).split('\n').map((l) => l.replace(/[│╭╮╰╯]/g, '').trimEnd()).filter((l) => l.trim());
+  const tail = lines.slice(-30);
+  const asks = (l) => DIALOG_PATTERNS.some((re) => re.test(l)) || /\?\s*$/.test(l);
+  let qi = -1;
+  for (let i = tail.length - 1; i >= 0; i--) if (asks(tail[i]) && !OPTION_LINE.test(tail[i]) && !isKeyHint(tail[i])) { qi = i; break; }
+  // Nothing asks in so many words: the line the options stand under is the question.
+  if (qi < 0) { const first = tail.findIndex((l) => OPTION_LINE.test(l)); if (first > 0) qi = first - 1; }
+  if (qi < 0) for (let i = tail.length - 1; i >= 0; i--) if (asks(tail[i])) { qi = i; break; }
+  return { lines, tail, qi };
+}
+
+// A line of the conversation above a dialog: Claude's bullets, a tool's result, a spinner, a past prompt.
+const TRANSCRIPT_LINE = /^\s*(?:[⏺●⎿✻✳✶✢✽·]|❯ \S)/u;
+
+/**
+ * The dialog a screen shows, as an answer typed into it must check (core/api.js answerRequest): { question, options,
+ * body, text }, or null when no dialog is on screen. body is the dialog's own lines above its question (what it is
+ * about: the tool, the command, the file, its description), text every line of it from its top down: never the
+ * conversation above it, which also echoes the call ("⏺ Bash(npm test)") and may echo other dialogs' calls. Its top
+ * is the rule Claude Code draws over a dialog (or the top of the box older versions drew); with neither, the lines
+ * above the question up to the conversation.
+ */
+export function dialogRegion(text) {
+  if (classifyScreen(text).state !== 'dialog') return null;
+  const { lines, tail, qi } = dialogLines(text);
+  if (qi < 0) return null;
+  const q = lines.length - tail.length + qi;   // the question, in lines
+  let top = q;
+  while (top > 0 && !RULE_LINE(lines[top - 1]) && !TRANSCRIPT_LINE.test(lines[top - 1])) top--;
+  const { question, options } = dialogSummary(text);
+  return { question, options, body: lines.slice(top, q), text: lines.slice(top) };
 }
 
 // ---- what sits in an agent's input box, not yet submitted

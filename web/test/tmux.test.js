@@ -6,8 +6,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { classifyScreen, dialogSummary, heldMessage, assertTarget, assertName, keyFitsDialog, tmuxArg, listWindows, listPanes, listSessions, SEP, screenHash, capture, captureMany, stripAnsi, CAPTURE_MANY_MAX } from '../core/tmux.js';
 import { hasTmux, startPrivateTmux } from './private-tmux.js';
-import { withoutSidePane, inputBox as boxOf, answer as answerDialog, newWindow } from '../core/tmux.js';
+import { withoutSidePane, inputBox as boxOf, answer as answerDialog, newWindow, dialogRegion } from '../core/tmux.js';
 import { WIDTH, PANE, PANE_LATER, DIALOG, dialogScreen, dialogAlone, idleScreen } from './docked-screen.js';
+import { bashDialog, writeDialog, questionDialog, conversation } from './dialog-screens.js';
 
 test('assertTarget accepts tmux target forms and rejects shell-ish input', () => {
   for (const ok of ['agents:30', 'agents:@68.%73', 'films:1', '=main:2', '%5', 'fleet-channel-merge:1']) assert.equal(assertTarget(ok), ok);
@@ -133,6 +134,25 @@ test('dialogSummary reads the question and the numbered options of a permission 
   assert.equal(d.question, 'Do you want to proceed?');
   assert.deepEqual(d.options.map((o) => o.n), [1, 2, 3]);
   assert.equal(d.options[0].selected, true);
+});
+
+test('dialogRegion: the dialog\'s own lines from the rule over it, never the conversation above, which echoes calls', () => {
+  const above = conversation('Bash(git push origin feat/x)', 'Bash(npm test)');
+  const r = dialogRegion(bashDialog('npm test', 'Run the unit tests', { above }));
+  assert.equal(r.question, 'Do you want to proceed?');
+  assert.deepEqual(r.options.map((o) => o.n), [1, 2, 3, 4]);
+  assert.deepEqual(r.body.map((l) => l.trim()).filter((l) => !/^╌+$/.test(l)), ['Bash command', 'Run the unit tests', 'npm test']);
+  assert.ok(!r.text.some((l) => /git push|⏺|❯ run the checks/.test(l)), 'nothing from the conversation');
+  assert.equal(r.text.at(-1).trim(), 'tab to amend · esc to cancel');
+  const w = dialogRegion(writeDialog('src/notes.md', Array.from({ length: 40 }, (_, k) => `line ${k}`)));
+  assert.equal(w.body[0].trim(), 'Create file', 'a dialog taller than the last 30 lines still starts at its rule');
+  assert.equal(w.body[1].trim(), 'src/notes.md');
+  const q = dialogRegion(questionDialog('Which fixture?', [{ label: 'all' }, { label: 'new ones' }]));
+  assert.deepEqual([q.question, q.body.map((l) => l.trim())], ['Which fixture?', ['Ask · Probe']]);
+  // No rule over it (a layout without one): up to the conversation.
+  const bare = dialogRegion(`${conversation('Bash(rm -rf build)')}\n Bash command\n\n   npm test\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel\n`);
+  assert.deepEqual(bare.body.map((l) => l.trim()), ['Bash command', 'npm test']);
+  assert.equal(dialogRegion(idleScreen()), null, 'no dialog, no region');
 });
 
 test('heldMessage finds the peer dialog and its sender', () => {
