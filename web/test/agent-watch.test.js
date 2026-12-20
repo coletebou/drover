@@ -286,6 +286,30 @@ describe('the watchers on a real directory', () => {
     s5(); s6();
   });
 
+  test('watchDir: the folder\'s birth time counts only where the system keeps one; with it, an inode handed out again is another folder', async () => {
+    const dir = path.join(tmp, 'armed-birth');
+    await mkdir(dir, { recursive: true });
+    // A stand-in stat: what each kind of system reports for the folder, look after look.
+    const looks = (...sts) => { let i = 0; return () => sts[Math.min(i++, sts.length - 1)]; };
+    const st = (over) => ({ dev: 7, ino: 42, birthtimeMs: 1000, ctimeMs: 5000, ...over });
+    const watching = (stat) => watchDir(dir, () => {}, { watch: fakeWatch().watch, stat });
+    // Linux without statx reports the change time as the birth time: it moves with every file added, and the folder
+    // must not look replaced at each look (the watch would start again and read everything every period).
+    const noStatx = watching(looks(st({ birthtimeMs: 5000, ctimeMs: 5000 }), st({ birthtimeMs: 6000, ctimeMs: 6000 }), st({ birthtimeMs: 7000, ctimeMs: 7000 })));
+    assert.equal(noStatx.armed(), true); assert.equal(noStatx.armed(), true);
+    // A file system with no birth time reports 0.
+    const none = watching(looks(st({ birthtimeMs: 0 }), st({ birthtimeMs: 0, ctimeMs: 9000 })));
+    assert.equal(none.armed(), true);
+    // Where the birth time is kept (APFS, ext4 with statx): the same device and inode with another birth time is a
+    // folder removed and made again, which ext4 can give the freed inode number.
+    const kept = watching(looks(st({}), st({ ctimeMs: 8000 }), st({ birthtimeMs: 9000, ctimeMs: 9000 })));
+    assert.equal(kept.armed(), true, 'a file added: the change time moved, the birth time did not');
+    assert.equal(kept.armed(), false, 'the inode came back for a new folder');
+    const moved = watching(looks(st({}), st({ ino: 43 })));
+    assert.equal(moved.armed(), false, 'another inode');
+    noStatx(); none(); kept(); moved();
+  });
+
   test('readFirst: every file already there is read once at the start; a pid file there before the start, removed after, is the session ending', async () => {
     const dir = path.join(tmp, 'sessions-first');
     await mkdir(dir, { recursive: true });
@@ -517,6 +541,54 @@ describe('cache.renew', () => {
       await assert.rejects(joined, /hung read/, 'the read that joined before the cap shares that load');
       assert.equal(cache.peek(key)?.value, 'past the cap');
       assert.equal(cache.peek(key)?.meta.error, null, 'the stuck load\'s failure is not the key\'s');
+    } finally { cache.limits.stuckMs = was; }
+  });
+
+  test('a renew queued behind a hung load starts its own once it was waited for, even when the clocks disagree that the load is stuck', async () => {
+    const was = cache.limits.stuckMs;
+    cache.limits.stuckMs = 60;
+    try {
+      const key = cache.keyFor('test.renew', { n: 5 });
+      let release;
+      const hung = cache.renew(key, () => new Promise((r) => { release = () => r('late'); }), { persistIt: false });
+      const queued = cache.renew(key, async () => 'after', { persistIt: false });
+      // Its wait was set for 60 ms; by the time it ends the load no longer counts as stuck, as when a timer fires a
+      // little early or the clock steps: the queued load must not join the hung one, which would never answer it.
+      cache.limits.stuckMs = 60_000;
+      assert.equal((await within(queued, 2000, 'the renew queued behind a hung load')).value, 'after');
+      release();
+      assert.equal((await hung).value, 'late');
+      assert.equal(cache.peek(key)?.value, 'after');
+    } finally { cache.limits.stuckMs = was; }
+  });
+
+  test('loads of a key that keep hanging do not pile up: each one still hung doubles the wait before the next is taken for stuck', async () => {
+    const was = cache.limits.stuckMs;
+    cache.limits.stuckMs = 400;   // wide margins: a busy box overshoots its timers
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    try {
+      const key = cache.keyFor('test.renew', { n: 6 });
+      const started = [], releases = [];
+      const hangs = (name) => () => { started.push(name); return new Promise((r) => releases.push(() => r(name))); };
+      const read = (name) => cache.get(key, hangs(name), { fresh: true, persist: false });
+      const a = read('a');
+      await sleep(500);
+      const b = read('b');   // a has run past one cap: b starts, and a is left hung
+      await sleep(500);
+      const joined = read('c');   // b has run 500 ms: past one cap, not past two (one load is hung)
+      assert.deepEqual(started, ['a', 'b'], 'the read joins b');
+      await sleep(450);
+      const c = read('c2');   // b has run 950 ms, past two caps
+      assert.deepEqual(started, ['a', 'b', 'c2']);
+      for (const r of releases) r();
+      await Promise.all([a, b, joined, c]);
+      // Once they ended, one cap again.
+      const d = read('d');
+      await sleep(500);
+      const e = read('e');
+      assert.deepEqual(started, ['a', 'b', 'c2', 'd', 'e']);
+      for (const r of releases) r();
+      await Promise.all([d, e]);
     } finally { cache.limits.stuckMs = was; }
   });
 

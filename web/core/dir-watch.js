@@ -7,8 +7,12 @@ import path from 'node:path';
 /**
  * Which directory a path names now: its device, inode and birth time. An inode number alone can come back for a
  * directory removed and made again (ext4 hands a freed one out again), and the watch on the old one hears nothing.
+ * The birth time counts only where the system keeps one: Linux without statx, and file systems with none, report 0 or
+ * the change time there, which moves with every file added or removed, so the directory would look replaced at every
+ * look. Whether it counts is settled once, when the watch starts (withBirth).
  */
-const identity = (st) => `${st.dev}:${st.ino}:${st.birthtimeMs ?? ''}`;
+const keepsBirth = (st) => Number(st.birthtimeMs) > 0 && st.birthtimeMs !== st.ctimeMs;
+const identity = (st, withBirth) => `${st.dev}:${st.ino}${withBirth ? `:${st.birthtimeMs}` : ''}`;
 
 /**
  * Watch dir: onFile(name) once per burst of events on a file whose name accept() takes, coalesced per file over
@@ -18,12 +22,12 @@ const identity = (st) => `${st.dev}:${st.ino}:${st.birthtimeMs ?? ''}`;
  * its last event). readFirst: every file there is read once at the start, as if it had just changed, so what changed
  * while nothing watched (before a watch started again) is heard too. onFile's own failure is its own.
  */
-export function watchDir(dir, onFile, { accept = () => true, coalesceMs = 100, watch = fsWatch, readFirst = false } = {}) {
+export function watchDir(dir, onFile, { accept = () => true, coalesceMs = 100, watch = fsWatch, readFirst = false, stat = statSync } = {}) {
   const idle = () => {};
   idle.armed = () => false;
-  let id;
-  try { if (!existsSync(dir)) return idle; id = identity(statSync(dir)); } catch { return idle; }
-  const same = () => { try { return identity(statSync(dir)) === id; } catch { return false; } };
+  let id, withBirth;
+  try { if (!existsSync(dir)) return idle; const st = stat(dir); withBirth = keepsBirth(st); id = identity(st, withBirth); } catch { return idle; }
+  const same = () => { try { return identity(stat(dir), withBirth) === id; } catch { return false; } };
   const self = path.basename(dir);
   const due = new Map();
   let w, over = false;   // over: failed, or stopped

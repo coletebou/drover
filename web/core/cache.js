@@ -32,9 +32,24 @@ const storedSeq = new Map(); // key -> seq of the load its value came from
  * A load running this long is taken for stuck (a hung call the subprocess timeouts did not catch, a promise that never
  * settles): it is not joined or waited for any more, and the next read or renew starts another. Its value still lands
  * if it ends before the new one, so a load that is slow rather than stuck is not starved. Tests lower it.
+ *
+ * Loads of a key that keep hanging do not pile up one a minute: each one of its loads still hung doubles how long the
+ * next runs before it too is taken for stuck (1, 2, 4 … 64 minutes), so a key whose every load hangs holds a handful
+ * a day, never stops trying, and is back to a minute once they end. Timed on the monotonic clock: a wall clock that
+ * steps back must not make a stuck load look young again.
  */
 export const limits = { stuckMs: 60_000 };
-const stuck = (job) => Date.now() - job.at >= limits.stuckMs;
+const clock = () => performance.now();
+const hung = new Map(); // key -> how many of its loads were taken for stuck and have not ended
+const stuckAfter = (key) => limits.stuckMs * 2 ** Math.min(hung.get(key) ?? 0, 6);
+const stuck = (key, job) => clock() - job.at >= stuckAfter(key);
+/** A load left running behind a newer one: counted while it runs (stuckAfter). */
+function leftHung(key, job) {
+  if (job.hung || !job.p) return;
+  job.hung = true;
+  hung.set(key, (hung.get(key) ?? 0) + 1);
+  job.p.then(noop, noop).then(() => { const n = (hung.get(key) ?? 1) - 1; if (n > 0) hung.set(key, n); else hung.delete(key); });
+}
 const LAST_DROP_MAX = 500;
 let dirReady = false;
 let longLived = false;
@@ -84,11 +99,13 @@ async function persist(key, entry) {
   try { await ensureDir(); await writeFile(fileFor(key), JSON.stringify({ key, ts: entry.ts, ms: entry.ms, value: entry.value }), 'utf8'); } catch { /* cache is best effort */ }
 }
 
-async function refresh(key, loader, { persistIt = true } = {}) {
+/** past: start a load even though one of this generation runs (it was waited for until it counted as stuck). */
+async function refresh(key, loader, { persistIt = true, past = false } = {}) {
   const gen = gens.get(key) ?? 0;
   const cur = inflight.get(key);
-  if (cur && cur.gen === gen && !stuck(cur)) return cur.p;
-  const job = { gen, seq: ++loads, at: Date.now(), p: null };
+  if (cur && cur.gen === gen && !past && !stuck(key, cur)) return cur.p;
+  if (cur && cur.gen === gen) leftHung(key, cur);
+  const job = { gen, seq: ++loads, at: clock(), p: null };
   inflight.set(key, job);   // before the loader starts: it may settle at once
   const current = () => (gens.get(key) ?? 0) === gen;
   job.p = (async () => {
@@ -199,23 +216,25 @@ const noop = () => {};
  */
 export function renew(key, loader, { persistIt = true } = {}) {
   const cur = inflight.get(key);
-  if (!cur || cur.gen !== (gens.get(key) ?? 0) || stuck(cur)) return refresh(key, loader, { persistIt });
+  if (!cur || cur.gen !== (gens.get(key) ?? 0) || stuck(key, cur)) return refresh(key, loader, { persistIt });
   let q = queued.get(key);
   if (q?.after === cur) { q.loader = loader; q.persistIt = persistIt; return q.p; }
   q = { after: cur, loader, persistIt, p: null };
   queued.set(key, q);
   const job = q;
-  q.p = endOrStuck(cur).then(() => {
+  q.p = endOrStuck(key, cur).then(() => {
     if (queued.get(key) === job) queued.delete(key);
-    return refresh(key, job.loader, { persistIt: job.persistIt });
+    // Still running once it was waited for: it counts as stuck now, whatever the clocks say (a timer may fire a
+    // little early), so the queued load starts instead of joining it, which could leave this promise waiting for good.
+    return refresh(key, job.loader, { persistIt: job.persistIt, past: inflight.get(key) === cur });
   });
   return q.p;
 }
 
 /** Resolves when a load ends, or once it has run long enough to be taken for stuck, whichever comes first. */
-function endOrStuck(job) {
+function endOrStuck(key, job) {
   let timer;
-  const late = new Promise((resolve) => { timer = setTimeout(resolve, Math.max(0, job.at + limits.stuckMs - Date.now())); timer.unref?.(); });
+  const late = new Promise((resolve) => { timer = setTimeout(resolve, Math.max(0, job.at + stuckAfter(key) - clock())); timer.unref?.(); });
   return Promise.race([job.p.then(noop, noop), late]).finally(() => clearTimeout(timer));
 }
 
