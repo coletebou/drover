@@ -11,20 +11,22 @@ import { WORKSPACES, ALIASES, cloneWorkspaces, placePlugin, resolveView } from '
 
 export const USAGE = `drover tui [--manager] [--thread T] [--from TARGET] [--url URL] [--view NAME] [--no-mouse]
 
-  The Drover terminal client in seven workspaces: Manager, Agents (Lanes, List, Windows, Wall, Space), Prompts (Mine,
-  All), Work (Pulls, Features, a plugin's MRs), Fleet (Hosts, Stacks, Launch), Find (Search, Memory, Events) and
-  Settings. Talk to the fleet manager, answer dialogs, read any session's chat and screen, watch every pane live.
+  The Drover terminal client in seven workspaces: Manager, Agents (Herd, Lanes, List, Windows, Wall, Space), Prompts
+  (Mine, All), Work (Pulls, Features, a plugin's MRs), Fleet (Hosts, Stacks, Launch), Find (Search, Memory, Events)
+  and Settings. It opens on Agents › Herd: every agent on every host in a sidebar, one agent at a time beside it with
+  its chat, its terminal and one composer; answer its dialogs in place. Ctrl-G goes to any agent.
 
-  --manager        start in the manager view (the default)
+  --manager        start in the manager view
   --thread T       manager thread (default main, the conversation every client shares)
   --from TARGET    the tmux pane or window /look captures (drover manager popup passes the one you came from)
   --url URL        the daemon (default: the url in ~/.local/state/drover/daemon.json)
-  --view NAME      start in a workspace or sub-view: ${WORKSPACES.map((w) => w.id).join(', ')}, a path such as
-                   agents/wall, or an old view name (board, sessions, tmux, prs, docker...: they still land)
+  --view NAME      start in a workspace or sub-view (default agents/herd): ${WORKSPACES.map((w) => w.id).join(', ')}, a
+                   path such as agents/wall, or an old view name (board, sessions, tmux, prs, docker...: they still land)
   --no-mouse       leave the mouse to the terminal (as DROVER_TUI_MOUSE=0 does)
 
   Keys: ? in the TUI. The mouse clicks tabs, sub-tabs, rows, tiles and key hints, highlights what it is over, and the
   wheel scrolls; Shift-drag still selects text in most terminals. NO_COLOR turns colors off; DROVER_TUI_COLOR=none|16|256|truecolor forces a depth.
+  State glyphs are Unicode unless the locale is not UTF-8; DROVER_ASCII=1 forces plain ASCII (0 forces Unicode).
 `;
 
 const THREAD = /^[A-Za-z0-9_.:@%-]{1,64}$/;

@@ -208,9 +208,12 @@ test('app: a click on a workspace tab goes there, on a sub-tab to that sub-view,
   const f = fakeApp();
   try {
     let frame = f.last();
-    const bar = rowText(frame[0]);
-    f.app.mouse(click(bar.indexOf('2 Agents'), 0));
-    assert.equal(f.app.where(), 'agents/lanes');
+    assert.equal(f.app.where(), 'agents/herd', 'a run lands on the agent frame');
+    f.app.mouse(click(rowText(frame[0]).indexOf('1 Manager'), 0));
+    assert.equal(f.app.where(), 'manager/manager');
+    frame = f.last();
+    f.app.mouse(click(rowText(frame[0]).indexOf('2 Agents'), 0));
+    assert.equal(f.app.where(), 'agents/herd', 'Agents opens on its first sub-view');
     frame = f.last();
     f.app.mouse(click(rowText(frame[0]).indexOf('6 Find') + 2, 0));
     assert.equal(f.app.where(), 'find/search', 'a workspace opens on its first sub-view');

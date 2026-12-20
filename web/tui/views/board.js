@@ -1,6 +1,6 @@
 // The board: every live agent on every reachable host in three lanes (Waiting on you, Working, Idle), live from the
 // `board` stream event (fleet.summary on an older daemon), with the selected strip's details beside it. A waiting
-// strip shows its dialog; digits, Enter and Esc answer it (sessions.answer with the hash of the screen shown).
+// strip shows its dialog; digits, Enter and Esc answer it (app.answer: agents.answer with the hash of the screen shown).
 // Answer keys work only on a strip the owner selected themself, here: the selection that arms them starts empty
 // whenever the board is shown, so a digit pressed to switch views never lands on a dialog. The agent selected in
 // another view (List, Windows, Wall, Space: app.agentSel) is shown, hollow, but arms nothing until it is picked here
@@ -11,8 +11,9 @@ import { answerCardRows, keyHints } from '../chat.js';
 import { rule, hints, block, keepVisible, sideBySide, ago, tilde } from '../ui.js';
 import { fit, truncate, oneLine, padStart, wrap } from '../width.js';
 import { attentionOf, attentionText, freshnessOf, identityOf, hostStateText, ageText } from '../cohesion.js';
+import { agentStateOf, stateCell, STATE_STYLE, glyphSet } from '../herd-model.js';
+import { stateLabel } from '../../ui/agents.js';
 
-const DOT = { wait: 'wait', work: 'work', idle: 'idle' };
 const EMPTY = { wait: 'Nothing waits on you.', work: 'No one is working.', idle: 'Nothing idle.' };
 
 export class BoardView {
@@ -113,9 +114,11 @@ export class BoardView {
         const on = s.key === this.selKey; const armed = on && this.isArmed();
         const who = identityOf(s, { frontHost: this.app.frontHost });
         const old = s.faded || s.stale;   // faded: not recently active; stale: its host did not answer, this is the last good read
-        const dot = s.status === 'dead' ? 'err' : old ? 'dim' : DOT[s.lane];
+        // Its one state, as glyph and colour (the agent frame's): the lane is only where it is listed.
+        const [glyph, gs] = stateCell(agentStateOf(s), this.set ??= glyphSet(this.app.env ?? process.env));
+        const dot = s.status === 'dead' ? 'err' : old && agentStateOf(s) !== 'blocked' ? 'dim' : gs;
         const head = oneLine(s.dialog?.question ?? s.ask?.text ?? s.headline ?? '');
-        const segs = [[armed ? '▌' : on ? '▹' : ' ', 'accent'], [s.lane === 'work' ? '◐ ' : '● ', dot], [fit(who.primary, nameW), old ? 'dim' : on ? 'bold' : null], [' ', null], [fit(who.secondary, hostW), 'dim'], [' ', null], [fit(s.engine ?? '', 7), 'dim'], [padStart(ago(s.since), 4), 'dim'], ['  ', null], [head, s.lane === 'wait' ? 'wait' : 'dim']];
+        const segs = [[armed ? '▌' : on ? '▹' : ' ', 'accent'], [`${glyph} `, dot], [fit(who.primary, nameW), old ? 'dim' : on ? 'bold' : null], [' ', null], [fit(who.secondary, hostW), 'dim'], [' ', null], [fit(s.engine ?? '', 7), 'dim'], [padStart(ago(s.since), 4), 'dim'], ['  ', null], [head, s.lane === 'wait' ? 'wait' : 'dim']];
         // Selected here: the selection band. Carried from another view: hollow. Under the pointer: the hover tint.
         rows.push(armed ? { segs, bg: 'sel' } : s.key === this.hoverKey ? { segs, bg: 'hover' } : segs); index.push(s.key);
       }
@@ -148,7 +151,9 @@ export class BoardView {
     const out = [[[` ${who.primary}`, 'bold'], [`  ${s.engine ?? ''} on ${host}`, 'dim']]];
     if (who.folder || who.window) out.push([[` ${[who.folder, who.window].filter(Boolean).join(' · ')}`, 'dim']]);
     if (s.stale) out.push([[` this host did not answer: this is its last known state${this.#hostAge(s.host)}`, 'wait']]);
-    out.push([[` ${s.lane === 'wait' ? (s.ask?.label ?? 'waiting on you') : s.lane === 'work' ? 'working' : s.status === 'dead' ? 'dead' : 'idle'}`, s.lane === 'wait' ? 'waitBold' : s.lane === 'work' ? 'work' : 'idle'], [s.since ? `  since ${ago(s.since)} ago` : '', 'dim']]);
+    const st = agentStateOf(s); const [g, gs] = stateCell(st, this.set ??= glyphSet(this.app.env ?? process.env));
+    out.push([[' ', null], [g, gs], [` ${stateLabel(st)}${st === 'blocked' && s.ask?.label ? `: ${s.ask.label}` : ''}`, STATE_STYLE[st] === 'dim' ? 'dim' : STATE_STYLE[st]], [s.since ? `  since ${ago(s.since)} ago` : '', 'dim']]);
+    if (s.stateWhy) out.push([[`   ${oneLine(s.stateWhy)}`, 'dim']]);
     out.push([]);
     if (!this.isArmed()) out.push([[' selected in another view: Enter or a click picks it here, then its keys answer', 'dim']], []);
     if (s.lane === 'wait') { out.push(...answerCardRows(s, answerKeys(s), width)); out.push([]); }

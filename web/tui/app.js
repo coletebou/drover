@@ -1,17 +1,23 @@
 // The TUI application: one daemon connection (ops and the SSE stream with topics), the board every view shares,
-// the views (the manager first), a session view opened over them, overlays, key routing and drawing. A daemon
-// that predates native.board, sessions.answer or async manager replies still works: the board comes from
-// fleet.summary, answers go through tmux.answer and the manager answers in the call (capabilities are learned from
-// the first "unknown op" and remembered).
+// the views (Agents › Herd first, the agent frame), a session view opened over them, the go-to picker (Ctrl-G), overlays, key routing and drawing. A daemon
+// that predates native.board, the agents.* ops or async manager replies still works: the board comes from
+// fleet.summary, sends and answers fall back to the older ops (agent-send.js) and the manager answers in the call
+// (capabilities are learned from the first "unknown op" and remembered).
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { Screen } from './screen.js';
 import { colorDepth, hoverOf } from './style.js';
-import { fromNativeBoard, fromFleet, pressKey, replyPlan, stripKey, messageToast, notSentText, alertToast } from './board.js';
-import { attentionOf, attentionText, freshnessOf, foreignFocus, focusHint, identityOf } from './cohesion.js';
+import { fromNativeBoard, fromFleet, stripKey, notSentText, alertToast } from './board.js';
+import { sendToAgent, answerAgent, legacyChannels } from './agent-send.js';
+import { agentStateOf, isManagerStrip, needYou, glyphSet } from './herd-model.js';
+import { stateLabel } from '../ui/agents.js';
+import { popupClient } from './jump.js';
+import { freshnessOf, foreignFocus, focusHint, identityOf } from './cohesion.js';
 import { ManagerView, COMMANDS } from './views/manager.js';
 import { BoardView } from './views/board.js';
+import { HerdView } from './views/herd.js';
+import { GotoPicker } from './views/goto.js';
 import { SessionView } from './views/session.js';
 import { TableView } from './views/table.js';
 import { TABLES } from './views/tables.js';
@@ -19,7 +25,7 @@ import { WallView } from './views/wall.js';
 import { SpaceView } from './views/space.js';
 import { PromptsView } from './views/prompts.js';
 import { Help, Palette, Prompt } from './views/overlays.js';
-import { KEY_TABLE, PID_OPTION } from './popup.js';
+import { KEY_TABLE, PID_OPTION, isManagerSession } from './popup.js';
 import { block, setHomes, hintKey, hitAt } from './ui.js';
 import { strWidth, truncate, oneLine } from './width.js';
 import { osc52 } from './term.js';
@@ -38,7 +44,7 @@ export class App {
   constructor({ client, term, opts = {}, env = process.env, stateDir }) {
     this.client = client; this.term = term; this.opts = opts; this.env = env; this.stateDir = stateDir;
     this.popup = env.DROVER_TUI_POPUP || null; this.popupSession = env.DROVER_TUI_SESSION || null;
-    this.caps = { board: null, answer: null, managerAsync: null, topics: null, focus: null };
+    this.caps = { board: null, answer: null, managerAsync: null, topics: null, focus: null, agents: null };
     this.board = { strips: [], hosts: [], totals: {}, manager: null, source: null, loading: true, error: null };
     this.live = 'connecting'; this.liveWhy = ''; this.frontHost = null; this.host = 'local'; this.hosts = [];
     this.notifies = {}; this.finished = {}; this.lastFleet = null;
@@ -56,6 +62,7 @@ export class App {
     this.workspaces = cloneWorkspaces(WORKSPACES);
     this.views = new Map();
     this.views.set('manager', new ManagerView(this, { thread: opts.thread ?? 'main', from: opts.from ?? null }));
+    this.views.set('herd', new HerdView(this));
     this.views.set('board', new BoardView(this));
     for (const def of TABLES) this.views.set(def.id, new TableView(this, def));
     this.views.set('wall', new WallView(this));
@@ -69,9 +76,13 @@ export class App {
     // The sub-view each workspace showed last, kept with the composer history.
     const kept = this.histories.subs && typeof this.histories.subs === 'object' ? this.histories.subs : {};
     this.subSel = Object.fromEntries(this.workspaces.map((w) => [w.id, w.subs.some((x) => x.id === kept[w.id]) ? kept[w.id] : w.subs[0].id]));
-    const start = resolveView(opts.view ?? 'manager', this.workspaces) ?? resolveView('manager', this.workspaces);
+    // Where `drover tui` lands: the agent frame (--manager and the popup start in the manager).
+    const start = resolveView(opts.view ?? 'agents/herd', this.workspaces) ?? resolveView('manager', this.workspaces);
     this.ws = this.workspaces.indexOf(start.ws);
-    if (start.sub) this.subSel[start.ws.id] = start.sub.id;
+    // `--view agents` (what `drover tmux install` binds to its popup) starts on the landing too: Herd, whatever Agents
+    // showed last. Inside a run, 2 still comes back to the sub-view Agents showed last.
+    const sub = start.sub ?? (start.ws.id === 'agents' ? start.ws.subs.find((x) => x.id === 'herd') : null);
+    if (sub) this.subSel[start.ws.id] = sub.id;
     this.#applyMode();
   }
 
@@ -128,6 +139,22 @@ export class App {
     this.#tmux(args).catch((e) => this.toast(`could not hide: ${e.message}`, 'err'));
   }
   #tmux(args) { return new Promise((resolve, reject) => execFile('tmux', args, { timeout: 5000 }, (err, out) => (err ? reject(err) : resolve(String(out))))); }
+  /** A tmux command on the server the TUI runs under (the agent frame's jump, a). */
+  tmux(args) { return this.#tmux(args); }
+  /** In the manager popup: the owner's own client under it, { client, session } (jump.js popupClient), or null. */
+  async popupClient() {
+    try {
+      const from = await this.origin();
+      const fromSession = from ? (await this.#tmux(['display-message', '-p', '-t', from, '#{session_name}'])).trim() || null : null;
+      return popupClient(await this.#tmux(['list-clients', '-F', '#{client_name}\t#{session_name}\t#{client_activity}']), { fromSession, isManager: (n) => isManagerSession(n) });
+    } catch { return null; }
+  }
+  /** Whether a board host is this machine (the daemon the TUI talks to runs here, and the strip is its own). */
+  isLocalHost(h) {
+    if (h && h !== 'local' && h !== this.frontHost) return false;
+    const host = String(this.client.base?.hostname ?? this.client.base?.host ?? '127.0.0.1').replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
+    return /^(127\.|localhost$|::1$)/.test(host);
+  }
 
   // ------------------------------------------------------------ daemon
   connect(topics) {
@@ -189,7 +216,7 @@ export class App {
     return true;
   }
   /** Tell the daemon which session the owner opened (focus.set), so the other surfaces can offer it. Best effort. */
-  #announce(target) {
+  announce(target) {
     const id = target.sessionId ?? (target.kind === 'session' ? target.id : null);
     if (!id || this.caps.focus === false) return;
     this.client.call('focus.set', { id, host: target.host ?? 'local', source: 'tui', ...(target.name ? { name: oneLine(String(target.name)).slice(0, 120) } : {}) }, { timeoutMs: 5000 })
@@ -235,12 +262,16 @@ export class App {
   hostLabel(h) { return !h || h === 'local' ? `${this.frontHost ?? 'this machine'}` : h; }
 
   // ------------------------------------------------------------ actions views share
-  /** Press a dialog key on a strip; refusals are normal answers and say why. */
+  /**
+   * Press a dialog key on a strip (Lanes, the manager's waiting strip, a session's answer card: each arms a key only
+   * on what it selected and drew): through the one helper the frame uses (agent-send.js answerAgent: agents.answer,
+   * else sessions.answer, else tmux.answer), with the hash the strip was drawn with. Refusals are answers and say why.
+   */
   async answer(strip, key, after) {
     const label = key === 'Escape' ? 'Esc' : key;
     this.toast(`pressing ${label} on ${oneLine(strip.name)}…`, 'dim', 2000);
     try {
-      const r = await pressKey(this.client, strip, key, this.caps);
+      const r = await answerAgent(this, strip, key);
       if (r?.refused) { this.toast(`refused: ${r.reason ?? 'the screen changed'}`, 'err', 8000); this.refreshBoardSoon(0); return r; }
       if (r?.ok === false) { this.toast(`not answered: ${r.error ?? r.reason ?? 'unknown'}`, 'err', 8000); return r; }
       this.toast(`pressed ${label} on ${oneLine(strip.name)}${r?.dialog?.question ? `: ${truncate(oneLine(r.dialog.question), 60)}` : ''}${r?.via === 'tmux.answer' ? ' (tmux.answer)' : ''}`, 'ok', 4000);
@@ -249,22 +280,38 @@ export class App {
       return r;
     } catch (e) { this.toast(`answer: ${e.message}`, 'err', 8000); return null; }
   }
+  /** r in Lanes and the Wall: a message to an agent, through the one send helper (agent-send.js), as the frame's composer sends. */
   replyTo(strip) {
-    const plan = replyPlan(strip, '');
-    if (!plan) { this.toast('nothing to reply to: this agent has no inbox and no pane', 'err'); return; }
+    if (!legacyChannels(strip).length && !strip.tmux) { this.toast('nothing to reply to: this agent has no inbox and no pane', 'err'); return; }
     this.modal = new Prompt(this, {
-      title: `Reply to ${oneLine(strip.name)}`, placeholder: strip.lane === 'wait' ? 'your answer' : 'a message',
+      title: `Reply to ${oneLine(strip.name)}`, placeholder: agentStateOf(strip) === 'blocked' ? 'your answer' : 'a message',
       onSubmit: async (text) => {
-        const p = replyPlan(strip, text);
         try {
-          const r = await this.client.call(p.op, p.args, { timeoutMs: strip.engine === 'openclaw' ? 16 * 60_000 : 30_000 });
-          if (r?.refused) this.toast('refused: a dialog is on screen; answer it with its keys first', 'err', 8000);
-          else if (p.op === 'sessions.message') { const [said, style] = messageToast(r, strip.name); this.toast(said, style, style === 'ok' ? 4000 : 10_000); }
-          else this.toast(`pasted into ${oneLine(strip.name)}`, 'ok');
+          const r = await sendToAgent(this, strip, text);
+          const [said, style] = r.receipt;
+          this.toast(r.ok === false ? said : `${oneLine(strip.name)}: ${said}`, style, style === 'ok' ? 4000 : 10_000);
           this.refreshBoardSoon(800);
         } catch (e) { this.toast(`reply: ${notSentText(e)}`, 'err', 10_000); }
       },
     });
+    this.invalidate();
+  }
+  /** Go to an agent (the go-to picker): Agents › Herd, the agent selected there and opened, its composer focused. */
+  gotoAgent(s) {
+    if (isManagerStrip(s)) { this.go('manager'); return; }
+    this.go('agents/herd');
+    const herd = this.views.get('herd');
+    if (herd.selectKey(stripKey(s), { open: true })) herd.open();
+    this.invalidate();
+  }
+  goto() { this.modal = new GotoPicker(this); this.invalidate(); }
+  /** The tab bar's count, clicked: Agents › Herd with the first agent that needs you under the cursor (shown, not armed). */
+  showNeedYou() {
+    this.go('agents/herd');
+    const first = needYou(this.board.strips).first;
+    const herd = this.views.get('herd');
+    herd.back();   // the sidebar: the cursor shows the agent, nothing is armed until Enter
+    if (first) herd.selectKey(stripKey(first));
     this.invalidate();
   }
   openStrip(s) { this.selectAgent(stripKey(s)); this.openSession({ kind: s.kind === 'window' ? 'window' : 'session', id: s.kind === 'window' ? s.tmux ?? s.id : s.sessionId ?? s.id, host: s.host, name: s.name, engine: s.engine, tmux: s.tmux, sessionId: s.sessionId ?? (s.kind === 'session' ? s.id : undefined) }); }
@@ -274,7 +321,7 @@ export class App {
     this.overlay?.hide();
     this.overlay = new SessionView(this, target);
     this.overlay.show();
-    this.#announce(target);
+    this.announce(target);
     this.invalidate();
   }
   closeOverlay() { this.overlay?.hide(); this.overlay = null; this.front().show?.({ back: true }); this.invalidate(); }
@@ -364,16 +411,18 @@ export class App {
   palette() { this.modal = new Palette(this, this.#commands()); this.invalidate(); }
   #helpSections() {
     const ws = (id) => { const i = this.workspaces.findIndex((w) => w.id === id); const w = this.workspaces[i]; return `${i + 1} ${w.title}${w.subs.length > 1 ? ` (${w.subs.map((x) => x.title).join(' · ')})` : ''}`; };
-    const out = [['Everywhere', [['1-7', 'a workspace (when not typing): it shows the sub-view it showed last'], ['< >  S-← S-→', 'previous / next sub-view of the workspace'], ['Tab / Shift-Tab', 'next / previous workspace (in a session: its tabs)'], [': or Ctrl-P', 'command palette: any workspace, sub-view (old names too), host, thread, action'], ['?  F1', 'this help'], ['Esc', 'back (close a session, leave a text box)'], ['q', this.popup ? 'hide the manager (it keeps running)' : 'quit'], ['Ctrl-C', `clear the text box, else ${this.popup ? 'hide' : 'quit'}`], ['Ctrl-O', 'open the session another surface (web, Mac app, Deck) just opened, when the bar offers it'], ['Ctrl-L', 'redraw'], ['Ctrl-Z', 'suspend']]]];
+    const out = [['Everywhere', [['1-7', 'a workspace (when not typing): it shows the sub-view it showed last'], ['< >  S-← S-→', 'previous / next sub-view of the workspace'], ['Tab / Shift-Tab', 'next / previous workspace (in a session: its tabs)'], [': or Ctrl-P', 'command palette: any workspace, sub-view (old names too), host, thread, action'], ['?  F1', 'this help'], ['Esc', 'back (close a session, leave a text box)'], ['q', this.popup ? 'hide the manager (it keeps running)' : 'quit'], ['Ctrl-C', `clear the text box, else ${this.popup ? 'hide' : 'quit'}`], ['Ctrl-G', 'go to any agent on any host (type to find; Tab steps the state filter)'], ['Ctrl-O', 'open the session another surface (web, Mac app, Deck) just opened, when the bar offers it'], ['Ctrl-L', 'redraw'], ['Ctrl-Z', 'suspend']]]];
     out.push(['Mouse', [['click', 'a workspace, a sub-view, a row, a strip, a tile, a session tab, a key hint'], ['click again', 'open it (Enter); on a dialog option or key: press it'], ['hover', 'highlights what is under the pointer and previews it in the bottom bar (it never selects)'], ['wheel', 'scroll (it never selects a strip)'], ['Shift-drag', 'select text in most terminals'], ['palette', `Mouse: ${this.term.mouse === false ? 'on' : 'off'}`]]]);
     out.push([ws('manager'), [['Enter', 'send'], ['Ctrl-J, Alt-Enter', 'new line'], ['↑ ↓', 'history'], ['PgUp PgDn', 'scroll the conversation'], ['Esc then w', 'answer what waits (←→ choose, digits Enter Esc press)'], ...COMMANDS.map(([c, a, d]) => [`${c}${a ? ` ${a}` : ''}`, d])]]);
-    out.push([ws('agents'), [['', 'one agent selected across Lanes, List, Windows, Wall and Space'], ['Lanes j k', 'select a strip (answer keys work only on a strip you selected in Lanes)'], ['Lanes 1-9 Enter Esc', 'answer the selected waiting strip (sessions.answer, guarded by the screen hash)'], ['Enter / o', 'open the session'], ['r', 'reply with a message'], ['/', 'filter'], ['R', 'refresh'], ['List, Windows [ ]', 'previous / next host (a: live or all, agents only)'], ['Wall ←↓↑→ hjkl', 'move between tiles; + - density; z or a second click zooms, Esc unzooms'], ['Wall f / c', 'f: Active, Live, All; / filters; c: the panes as they are (input box, status line) and back'], ['Space', 'the fleet in 3D']]]);
+    out.push(['Agents › Herd: NAVIGATE (the sidebar)', [['j k ↑ ↓', 'move'], ['Enter or l', 'open the agent and type to it (on a group: fold or unfold)'], ['h ←', 'fold the group'], ['/', 'filter by words'], ['b w d i', 'show only blocked, working, done, idle (toggles)'], ['g', 'group by project, host or tmux session'], ['a', 'jump to its tmux pane (another host: a new window over ssh)'], ['x then x', 'interrupt it (Escape to its terminal)'], ['s', 'mark it seen'], ['r', 'refresh'], ['Tab  Ctrl-T', 'chat, term, info  /  chat and term'], ['1-7', 'workspaces, as everywhere']]]);
+    out.push(['Agents › Herd: PROMPT and BLOCKED', [['Enter', 'send (the daemon picks its inbox or its terminal; the line under the composer says which)'], ['Shift-Enter  Ctrl-J', 'new line'], ['Esc', 'back to the sidebar'], ['PgUp PgDn', 'scroll the chat or the terminal'], ['BLOCKED digits y n', 'answer its dialog (only the one on screen, guarded by the screen hash)'], ['BLOCKED Enter Esc', 'its dialog keys'], ['BLOCKED m', 'write a message instead: it reads it once the dialog is answered'], ['BLOCKED h ←', 'back to the sidebar']]]);
+    out.push([ws('agents'), [['', 'one agent selected across Herd, Lanes, List, Windows, Wall and Space'], ['Lanes j k', 'select a strip (answer keys work only on a strip you selected in Lanes)'], ['Lanes 1-9 Enter Esc', 'answer the selected strip that needs you (agents.answer, guarded by the screen hash)'], ['Enter / o', 'open the session'], ['r', 'reply with a message'], ['/', 'filter'], ['R', 'refresh'], ['List, Windows [ ]', 'previous / next host (a: live or all, agents only)'], ['Wall ←↓↑→ hjkl', 'move between tiles; + - density; z or a second click zooms, Esc unzooms'], ['Wall f / c', 'f: Active, Live, All; / filters; c: the panes as they are (input box, status line) and back'], ['Space', 'the fleet in 3D']]]);
     out.push([ws('prompts'), [['/', 'search the words (the daemon matches them)'], ['Enter', 'open the session the prompt was typed in'], ['y', 'copy the prompt (OSC 52)'], ['l', 'launch a new agent with it'], ['v', 'filter: Mine, Manager, Agents, Programs, Not mine, All'], ['m', 'mark the prompt mine or not mine (fleet-wide)'], ['[ ]', 'one host / every host'], ['j past the end', 'older prompts']]]);
     out.push([ws('work'), [['Pulls s t', 'scope, state'], ['Enter / o', 'open in the browser']]]);
     out.push([ws('fleet'), [['Hosts p', 'probe the host'], ['Stacks Enter', 'details'], ['Launch', 'profiles, models and credentials (read-only)']]]);
     out.push([ws('find'), [['Search /', 'type the query, Enter searches every machine'], ['Memory a s', 'all repos, status'], ['Events', 'the truth file, newest first']]]);
     out.push([ws('settings'), [['Enter', 'edit a setting (settings.set)'], ['Space', 'flip a yes/no'], ['u', 'remove an active mute']]]);
-    out.push(['Session', [['Tab', 'Chat / Screen / Info'], ['j k Enter', 'select, expand a tool group (Enter again shows all output)'], ['a', 'jump to the answer card'], ['r or i', 'type a message'], ['t or Ctrl-T', 'send to the session inbox or paste into the pane'], ['K then a key', 'send one key to the pane'], ['F', 'force a paste a dialog refused'], ['Esc', 'back']]]);
+    out.push(['Session', [['Tab', 'Chat / Screen / Info'], ['j k Enter', 'select, expand a tool group (Enter again shows all output)'], ['a', 'jump to the answer card'], ['r or i', 'type a message (the daemon picks its inbox or its pane)'], ['t or Ctrl-T', 'chat and screen'], ['K then a key', 'send one key to the pane'], ['Esc', 'back']]]);
     out.push(['Tables', [['j k PgUp PgDn', 'move'], ['/', 'filter (Search: the query)'], ['Enter', 'open or details'], ['R', 'refresh']]]);
     return out;
   }
@@ -390,7 +439,8 @@ export class App {
     items.push({ label: 'Manager: status', run: () => { this.go('manager'); m.status(); } });
     items.push({ label: 'Manager: model and effort (DEFAULT vs EFFECTIVE)', hint: '/settings, /model, /effort', run: () => { this.go('manager'); m.command('/settings'); } });
     items.push({ label: 'Manager: look at the window I came from', run: () => { this.go('manager'); m.lookAt(null); } });
-    for (const s of this.board.strips.slice(0, 80)) items.push({ label: `Open ${identityOf(s).primary}`, hint: `${s.lane === 'wait' ? 'waiting' : s.lane === 'work' ? 'working' : 'idle'} · ${s.host === 'local' ? this.frontHost ?? 'local' : s.host}`, run: () => this.openStrip(s) });
+    items.push({ label: 'Go to an agent', hint: 'Ctrl-G', run: () => this.goto() });
+    for (const s of this.board.strips.slice(0, 80)) items.push({ label: `Open ${identityOf(s).primary}`, hint: `${stateLabel(agentStateOf(s))} · ${s.host === 'local' ? this.frontHost ?? 'local' : s.host}`, run: () => this.gotoAgent(s) });
     for (const x of ['local', ...this.hosts.map((y) => y.name).filter((n) => n !== 'local')]) items.push({ label: `Host ${this.hostLabel(x)}`, hint: 'for Agents › List and Windows', run: () => { this.host = x; const v = this.front(); if (v.def?.perHost) v.show({ hostChange: true }); this.toast(`host ${this.hostLabel(x)}`, 'dim', 1500); } });
     if (this.remoteFocus) items.push({ label: `Jump to ${oneLine(this.remoteFocus.name)}`, hint: `opened in ${this.remoteFocus.source} · Ctrl-O`, run: () => this.jumpToFocus() });
     items.push({ label: 'Refresh the board', run: () => this.refreshBoardSoon(0, { toast: true }) });
@@ -417,6 +467,7 @@ export class App {
     if (ev.id === 'C-l') { this.screen.invalidate(); this.invalidate(); return; }
     if (ev.id === 'C-z' && !this.popup) { this.term.suspend(); return; }
     if (ev.id === 'C-p') { this.palette(); return; }
+    if (ev.id === 'C-g') { this.goto(); return; }
     if (ev.id === 'C-o' && this.remoteFocus) { this.jumpToFocus(); this.invalidate(); return; }
     if (ev.id === 'f1') { this.help(); return; }
     if (v.key(ev)) { this.invalidate(); return; }
@@ -504,15 +555,16 @@ export class App {
     const tabs = this.workspaces.map((w, i) => ({ id: w.id, text: ` ${digitOf(i) ? `${digitOf(i)} ` : ''}${w.title} ` }));
     if (this.overlay) tabs.push({ id: 'session', text: ` ▸ ${truncate(this.overlay.title, 28)} ` });
     const active = this.overlay ? tabs.length - 1 : this.ws;
-    // The number is the daemon's own (attention), the live word says what is true of the data (freshness): live only
-    // while the stream is open, the last read worked and the payload is young; else reconnecting or how old.
-    const att = attentionOf(this.board);
+    // One count in the agents' words, from the strips the frame draws (herd-model.js needYou: the sidebar's summary
+    // says the same); the live word says what is true of the data (freshness): live only while the stream is open, the
+    // last read worked and the payload is young; else reconnecting or how old.
+    const need = needYou(this.board.strips, { set: this.glyphs ??= glyphSet(this.env ?? process.env), wide: cols >= 120 });
     const fr = freshnessOf(this.board, { stream: this.live });
     const live = { live: ['live', 'barOk'], reconnecting: ['reconnecting', 'barWait'], unauthorized: ['token rejected', 'barErr'], stale: [fr.text, 'barWait'], loading: [fr.text, 'barDim'] }[fr.state] ?? [fr.text, 'barDim'];
     // Any daemon but the usual local one is named, so a TUI pointed elsewhere (--url, DROVER_STATE) says so.
     const where = this.client.base?.host && this.client.base.host !== '127.0.0.1:7337' ? ` ${this.client.base.host} ` : '';
-    const attWord = attentionText(att, { split: cols >= 120 });
-    const right = [[` ${live[0]} `, live[1]], [where, 'barWait'], [` ${attWord} `, att.count ? 'barWait' : 'barDim'], [this.popup ? ` ${this.popup} manager ` : '', 'barDim']];
+    const attWord = this.board.loading && !this.board.strips.length ? '' : need.text;
+    const right = [[` ${live[0]} `, live[1]], [where, 'barWait'], [attWord ? ` ${attWord} ` : '', need.blocked ? 'barWait' : 'barDim'], [this.popup ? ` ${this.popup} manager ` : '', 'barDim']];
     const head = [[' drover ', 'tabOn']];
     const room = cols - strWidth(' drover ') - right.reduce((s, [t]) => s + strWidth(t), 0) - 2;
     // Narrow: the tabs lose their trailing space (one space still parts them) before any is scrolled out of view.
@@ -525,7 +577,7 @@ export class App {
       if (lo > 0 && used + strWidth(tabs[lo - 1].text) <= room) { lo--; used += strWidth(tabs[lo].text); grew = true; }
     }
     // Each tab is clicked to go there; the arrows go to the tab just out of view; " drover " opens the palette and
-    // the waiting count Agents › Lanes. Under the pointer an entry is drawn in its hover style.
+    // the count Agents › Herd on the first agent that needs you. Under the pointer an entry is drawn in its hover style.
     const bar = this.#bar(0);
     bar.put(head[0], () => this.palette());
     bar.put([lo > 0 ? '‹' : ' ', 'barDim'], lo > 0 ? () => this.#goTab(tabs[lo - 1].id) : null);
@@ -533,7 +585,7 @@ export class App {
     bar.put([hi < tabs.length - 1 ? '›' : ' ', 'barDim'], hi < tabs.length - 1 ? () => this.#goTab(tabs[hi + 1].id) : null);
     const pad = Math.max(0, cols - bar.x - right.reduce((s, [t]) => s + strWidth(t), 0));
     bar.put([' '.repeat(pad), 'bar']);
-    for (const seg of right) bar.put(seg, seg === right[2] ? () => this.go('agents/lanes') : null);
+    for (const seg of right) bar.put(seg, seg === right[2] ? () => this.showNeedYou() : null);
     this.tabHits = bar.hits;
     return { segs: bar.segs, bg: 'bar' };
   }

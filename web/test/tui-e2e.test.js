@@ -17,6 +17,8 @@ const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 // pane's status once it has reaped the child, and on some hosts (GitHub-hosted Ubuntu) #{pane_dead_status} stays empty.
 const RECORD_EXIT = "const r = require('node:child_process').spawnSync(process.execPath, process.argv.slice(1), { stdio: 'inherit' }); require('node:fs').writeFileSync(process.env.DROVER_TUI_EXIT_FILE, String(r.status ?? r.signal))";
 
+// These suites drive the manager and Lanes, so they start the TUI as the manager popup does (--manager); a plain
+// `drover tui` lands on Agents › Herd (test/tui-herd.test.js).
 function start(mode) {
   const ctx = {};
   before(async () => {
@@ -25,7 +27,7 @@ function start(mode) {
     ctx.daemon.writeState(ctx.s.p('state'));
     ctx.exitFile = ctx.s.p('tui-exit');
     ctx.tmux = server(`drover-tui-test-${process.pid}-${mode}`, testEnv(ctx.s, { DROVER_TUI_EXIT_FILE: ctx.exitFile }));
-    const r = ctx.tmux.run(['-f', '/dev/null', 'new-session', '-d', '-s', 't', '-x', '160', '-y', '45', process.execPath, '-e', RECORD_EXIT, BIN, 'tui']);
+    const r = ctx.tmux.run(['-f', '/dev/null', 'new-session', '-d', '-s', 't', '-x', '160', '-y', '45', process.execPath, '-e', RECORD_EXIT, BIN, 'tui', '--manager']);
     assert.equal(r.status, 0, r.stderr);
     ctx.tmux.run(['set-option', '-t', 't', 'remain-on-exit', 'on']);
     ctx.screen = () => ctx.tmux.capture('t');
@@ -59,26 +61,26 @@ describe('drover tui against a current daemon', { skip: hasTmux ? false : 'tmux 
     assert.ok(REPLY.startsWith('Two sessions'));
   });
 
-  test('the board shows the waiting strip; a digit on the selected strip calls sessions.answer with the key and the hash', async () => {
-    c.tmux.keys('t', 'Escape'); c.tmux.keys('t', '2');
+  test('the board shows the waiting strip; a digit on the selected strip calls agents.answer with the key and the hash', async () => {
+    c.tmux.keys('t', 'Escape'); c.tmux.keys('t', '2'); c.tmux.keys('t', '>');   // Agents opens on Herd; Lanes is next
     await c.until((x) => x.includes('Waiting on you') && x.includes('Working') && x.includes('Select an agent'), 'the board');
     c.tmux.keys('t', '1');
     await new Promise((r) => setTimeout(r, 300));
-    assert.equal(c.daemon.callsOf('sessions.answer').length, 0, 'with nothing selected a digit answers nothing');
+    assert.equal(c.daemon.callsOf('agents.answer').length + c.daemon.callsOf('sessions.answer').length, 0, 'with nothing selected a digit answers nothing');
     assert.ok(!c.screen().includes('Select an agent'), 'it switched to the manager view instead');
     c.tmux.keys('t', '2');
     await c.until((x) => x.includes('Select an agent'), 'back on the board');
     c.tmux.keys('t', 'j');
     await c.until((x) => x.includes('1-3 pick') && x.includes("Yes, and don't ask again"), 'the selected strip with its dialog');
     c.tmux.keys('t', '1');
-    const call = await waitFor(() => c.daemon.callsOf('sessions.answer').at(-1), { what: 'sessions.answer' });
+    const call = await waitFor(() => c.daemon.callsOf('agents.answer').at(-1), { what: 'agents.answer (the one helper Herd uses too)' });
     assert.deepEqual(call.args, { id: 's-build', key: '1', expect: HASH });
     await c.until((x) => x.includes('pressed 1 on demo-build'), 'the confirmation');
   });
 
   test('workspaces switch with digits and Tab, sub-views with < and >; a session opens with its chat and tool groups', async () => {
     c.tmux.keys('t', 'j');   // demo-work: not waiting, so digits switch workspaces again
-    await c.until((x) => x.includes('▌◐ demo-work') || x.includes('demo-work  claude on'), 'demo-work selected');
+    await c.until((x) => x.includes('▌● demo-work') || x.includes('demo-work  claude on'), 'demo-work selected');
     c.tmux.keys('t', 'Enter');
     let s = await c.until((x) => x.includes('Chat') && x.includes('Screen') && x.includes('Read 1 file, ran 1 command'), 'the session chat');
     assert.match(s, /1 error/);
@@ -133,14 +135,14 @@ describe('drover tui against a current daemon', { skip: hasTmux ? false : 'tmux 
     s = await c.until((x) => !x.includes('Go to Agents'), 'a click outside closes it');
     c.tmux.mouse('t', at(s, '1 Manager').x + 1, 0);
     s = await c.until((x) => x.includes('thread main') && x.includes('3 No'), 'the manager with the waiting dialog');
-    const before = c.daemon.callsOf('sessions.answer').length;
+    const before = c.daemon.callsOf('agents.answer').length;
     const no = at(s, '3 No');
     c.tmux.mouse('t', no.x + 2, no.y);
     await c.until((x) => x.includes('click 3 again'), 'the first click picks the strip');
     await pause(250);
-    assert.equal(c.daemon.callsOf('sessions.answer').length, before, 'and presses nothing');
+    assert.equal(c.daemon.callsOf('agents.answer').length, before, 'and presses nothing');
     c.tmux.mouse('t', no.x + 2, no.y);
-    const call = await waitFor(() => c.daemon.callsOf('sessions.answer').slice(before)[0], { what: 'sessions.answer from the second click' });
+    const call = await waitFor(() => c.daemon.callsOf('agents.answer').slice(before)[0], { what: 'agents.answer from the second click' });
     assert.deepEqual(call.args, { id: 's-build', key: '3', expect: HASH });
     s = await c.until((x) => x.includes('pressed 3 on demo-build'), 'the confirmation');
     const lines = s.split('\n'); const box = { x: 0, y: lines.findLastIndex((l) => l.startsWith('›')) };   // the composer
@@ -174,7 +176,9 @@ describe('drover tui against a current daemon', { skip: hasTmux ? false : 'tmux 
     c.tmux.move('t', row.x, row.y);
     await c.until((x) => x.split('\n')[44].trimEnd().endsWith('write the release notes (#2)'), 'the hovered prompt previewed in the bottom bar');
     // The Wall: tiles with the pane in colour (the fake pane's green tick).
-    c.tmux.keys('t', '2'); c.tmux.mouse('t', 1, 1);   // Agents, then its first sub-tab (Lanes) by a click
+    c.tmux.keys('t', '2');
+    s = await c.until((x) => x.includes(' Lanes '), 'Agents');
+    c.tmux.mouse('t', at(s, ' Lanes ', 1).x + 1, 1);   // its Lanes sub-tab by a click
     s = await c.until((x) => x.includes('Waiting on you'), 'Lanes');
     c.tmux.mouse('t', at(s, ' Wall ', 1).x + 1, 1);
     s = await c.until((x) => x.includes(' Wall  1 waiting · 1 working · 1 idle   Active 3') && x.includes('✗ 1 failing'), 'the Wall with captured panes');
@@ -231,7 +235,7 @@ describe('drover tui against a daemon from before the UX overhaul', { skip: hasT
     await c.until((x) => x.includes('thread main'), 'the manager view');
     c.tmux.type('t', 'echo still here'); c.tmux.keys('t', 'Enter');
     await c.until((x) => x.includes('still here') && count(x, 'still here') === 2, 'the blocking reply');
-    c.tmux.keys('t', 'Escape'); c.tmux.keys('t', '2');
+    c.tmux.keys('t', 'Escape'); c.tmux.keys('t', '2'); c.tmux.keys('t', '>');   // Agents opens on Herd; Lanes is next
     await c.until((x) => x.includes('fleet.summary: this daemon has no native.board') && x.includes('demo-build'), 'the fallback board');
     // The alerts the fallback board needs are read alone, not with the whole truth file.
     const st = await waitFor(() => c.daemon.callsOf('events.state').at(0), { what: 'events.state for the alerts' });

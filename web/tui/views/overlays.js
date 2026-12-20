@@ -7,8 +7,8 @@ import { Composer } from '../composer.js';
 import { fit, truncate, strWidth } from '../width.js';
 import { hints } from '../ui.js';
 
-/** Draw rows in a centered box over the frame (rows 1 .. n-2, the bars stay). */
-function boxOver(frame, cols, rows, { title, body, width, top }) {
+/** Draw rows in a centered box over the frame (rows 1 .. n-2, the bars stay). The go-to picker (goto.js) draws with it too. */
+export function boxOver(frame, cols, rows, { title, body, width, top }) {
   const w = Math.max(20, Math.min(width, cols - 4));
   const inner = w - 4;
   const h = Math.min(body.length + 2, rows - 4);
@@ -28,8 +28,8 @@ function boxOver(frame, cols, rows, { title, body, width, top }) {
   frame[y0 + h - 1] = frameRow([[`╰${'─'.repeat(w - 2)}╯`, 'accent']]);
   return { y0, left, inner, w, h };
 }
-const inside = (box, ev) => Boolean(box) && ev.x >= box.left && ev.x < box.left + box.w && ev.y >= box.y0 && ev.y < box.y0 + box.h;
-const clicked = (ev) => ev.kind === 'down' && ev.button === 0;
+export const inside = (box, ev) => Boolean(box) && ev.x >= box.left && ev.x < box.left + box.w && ev.y >= box.y0 && ev.y < box.y0 + box.h;
+export const clicked = (ev) => ev.kind === 'down' && ev.button === 0;
 
 export class Help {
   constructor(app, sections) { this.app = app; this.sections = sections; this.top = 0; }

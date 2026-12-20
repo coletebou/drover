@@ -1,8 +1,9 @@
 // A fake Drover daemon for the TUI's end-to-end tests: canned, synthetic op results, an SSE stream that honors
 // ?topics=, a manager whose replies stream (start, deltas, done, turn events), and a record of every call. mode
-// 'old' is a daemon from before the UX overhaul: no native.board, sessions.answer or threads, topics ignored, and
-// manager replies returned by the call itself.
-//   node web/tui/test-support/fake-daemon.js --state DIR [--port N] [--old]   (writes DIR/daemon.json and DIR/token)
+// 'old' is a daemon from before the UX overhaul: no native.board, sessions.answer, agents.* or threads, topics ignored,
+// and manager replies returned by the call itself. herd: a bigger fleet for the agent frame (a done agent, idle and
+// working agents on a second host that is up), as the real-flow captures use.
+//   node web/tui/test-support/fake-daemon.js --state DIR [--port N] [--old] [--herd]   (writes DIR/daemon.json and DIR/token)
 import { createServer } from 'node:http';
 import { writeFileSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
@@ -36,7 +37,7 @@ export const COLOR_PANE = '\x1b[1;32m✓\x1b[0m 3 passing\n\x1b[31m✗ 1 failing
 // block (stale hosts with asOf), the manager block (reachable, lastSeenAt). Absent: the board as before.
 const world = {};
 function board() {
-  const b = boardBase();
+  const b = world.herd ? herdBase() : boardBase();
   if (world.attention) b.attention = world.attention;
   if (world.hosts) b.hosts = world.hosts;
   if (world.strips) { b.strips = world.strips; b.totals = { waiting: world.strips.filter((x) => x.lane === 'wait').length, working: world.strips.filter((x) => x.lane === 'work').length, idle: world.strips.filter((x) => x.lane === 'idle').length, hosts: 2 }; }
@@ -48,15 +49,29 @@ function boardBase() {
     generatedAt: now(),
     hosts: [{ name: 'local', up: true, waiting: 1, working: 1, idle: 1 }, { name: 'box-a', up: false, waiting: 0, working: 0, idle: 0, error: 'ssh: connect timed out' }],
     strips: [
-      { key: 'local|s-build', id: 's-build', name: 'demo-build', host: 'local', engine: 'claude', lane: 'wait', status: 'idle', kind: 'session', headline: 'Do you want to proceed?', screen: 'dialog', tmux: 'work:1', cwd: '~/code/demo', since: ago(90),
+      { key: 'local|s-build', id: 's-build', name: 'demo-build', host: 'local', engine: 'claude', lane: 'wait', state: 'blocked', stateSource: 'screen', stateWhy: 'a permission dialog is on its screen', channels: ['inbox', 'pane'], project: 'demo', status: 'idle', kind: 'session', headline: 'Do you want to proceed?', screen: 'dialog', tmux: 'work:1', cwd: '~/code/demo', since: ago(90),
         ask: { kind: 'decision', label: 'needs a decision', text: 'Do you want to proceed?', options: [] }, answer: 'keys', hash: HASH, keys: ['1', '2', '3', 'Enter', 'Escape'],
         dialog: { question: 'Do you want to proceed?', options: [{ n: 1, label: 'Yes', selected: true }, { n: 2, label: "Yes, and don't ask again for npm test" }, { n: 3, label: 'No' }] }, tail: ['Bash(npm test)', 'Do you want to proceed?'] },
-      { key: 'local|s-work', id: 's-work', name: 'demo-work', host: 'local', engine: 'claude', lane: 'work', status: 'busy', kind: 'session', headline: 'Compiling the parser', tmux: 'work:2', cwd: '~/code/demo', since: ago(40), tail: ['Compiling the parser'] },
-      { key: 'local|s-idle', id: 's-idle', name: 'demo-idle', host: 'local', engine: 'codex', lane: 'idle', status: 'idle', kind: 'session', headline: 'Done.', since: ago(600) },
+      { key: 'local|s-work', id: 's-work', name: 'demo-work', host: 'local', engine: 'claude', lane: 'work', state: 'working', stateSource: 'engine', stateWhy: 'its engine reports busy', channels: ['inbox', 'pane'], project: 'demo', status: 'busy', kind: 'session', headline: 'Compiling the parser', tmux: 'work:2', cwd: '~/code/demo', since: ago(40), tail: ['Compiling the parser'] },
+      { key: 'local|s-idle', id: 's-idle', name: 'demo-idle', host: 'local', engine: 'codex', lane: 'idle', state: 'idle', stateSource: 'engine', channels: ['inbox'], project: 'demo', status: 'idle', kind: 'session', headline: 'Done.', since: ago(600) },
     ],
     totals: { waiting: 1, working: 1, idle: 1, hosts: 2 },
     manager: { up: true, host: 'local', lastNoteAt: ago(120) },
   };
+}
+
+/** The herd fleet: the base board plus a done agent here, and a second host (up) with working and idle agents. */
+function herdBase() {
+  const b = boardBase();
+  b.hosts = [{ name: 'local', up: true, waiting: 1, working: 1, idle: 2 }, { name: 'box-a', up: true, waiting: 0, working: 1, idle: 2 }];
+  b.strips.push(
+    { key: 'local|s-done', id: 's-done', name: 'api-migrate', host: 'local', engine: 'claude', lane: 'idle', state: 'done', stateSource: 'report', stateWhy: 'it finished its turn and you have not looked', channels: ['inbox', 'pane'], project: 'api', status: 'idle', kind: 'session', headline: 'Migrated the users table; 12 tests pass.', tmux: 'api:1', cwd: '~/code/api', since: ago(300) },
+    { key: 'box-a|s-far1', id: 's-far1', name: 'web-lint', host: 'box-a', engine: 'claude', lane: 'work', state: 'working', stateSource: 'engine', channels: ['inbox', 'pane'], project: 'web', status: 'busy', kind: 'session', headline: 'Running eslint --fix', tmux: 'web:1', cwd: '~/code/web', since: ago(20) },
+    { key: 'box-a|s-far2', id: 's-far2', name: 'web-docs', host: 'box-a', engine: 'codex', lane: 'idle', state: 'idle', stateSource: 'engine', channels: ['inbox'], project: 'web', status: 'idle', kind: 'session', headline: 'Ready.', cwd: '~/code/web', since: ago(3600) },
+    { key: 'box-a|web:3', id: 'web:3', name: 'shell-tail', host: 'box-a', engine: 'shell', lane: 'idle', state: 'idle', stateSource: 'screen', channels: ['pane'], project: 'web', status: 'idle', kind: 'window', headline: 'tail -f server.log', tmux: 'web:3', cwd: '~/code/web', since: ago(7200) },
+  );
+  b.totals = { waiting: 1, working: 2, idle: 4, hosts: 2 };
+  return b;
 }
 
 /** The same world as fleet.summary, for the old mode (ui/lanes.js turns it into the same strips). */
@@ -79,14 +94,15 @@ const SESSION_TURNS = [
   { role: 'tool_result', ts: ago(269), uuid: 'r2', results: [{ toolUseId: 't2', isError: true, text: '1 failing: parser keeps line numbers' }] },
 ];
 
-export async function startFakeDaemon({ token = 'test-token', mode = 'new', port = 0, replyDelayMs = 120 } = {}) {
+export async function startFakeDaemon({ token = 'test-token', mode = 'new', port = 0, replyDelayMs = 120, herd = false } = {}) {
   const calls = [], streams = [];
   const old = mode === 'old';
   const manager = { main: [] };
   let seq = 0;
   const emit = (type, data) => { for (const c of streams) if (!c.topics || c.topics.has(type)) c.res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`); };
   for (const k of Object.keys(world)) delete world[k];
-  const unknown = new Set(old ? ['focus.set', 'focus.get', 'native.board', 'sessions.answer', 'openclaw.threads', 'prompts.list', 'tmux.captureMany', 'openclaw.settings', 'openclaw.settings.set', 'openclaw.settings.reset'] : []);
+  if (herd) world.herd = true;
+  const unknown = new Set(old ? ['agents.send', 'agents.answer', 'agents.keys', 'agents.read', 'agents.seen', 'agents.explain', 'agents.attach', 'agents.get', 'focus.set', 'focus.get', 'native.board', 'sessions.answer', 'openclaw.threads', 'prompts.list', 'tmux.captureMany', 'openclaw.settings', 'openclaw.settings.set', 'openclaw.settings.reset'] : []);
   const prompts = promptRecords();
   const marks = new Map();   // id -> true | false, from prompts.mark; absent = automatic (MINE_VIA)
   const mineOf = (p) => (marks.has(p.id) ? marks.get(p.id) : MINE_VIA.has(p.via));
@@ -150,7 +166,31 @@ export async function startFakeDaemon({ token = 'test-token', mode = 'new', port
     return new Promise((resolve) => setTimeout(() => resolve({ ok: true, reply: replyText, event: id, thread: th }), replyDelayMs * (words.length + 4)));
   }
 
+  // The agents.* ops of core/agents.js in miniature: one id (session id, name or tmux target) for every agent.
+  const agentOf = (id) => board().strips.find((s) => (s.sessionId ?? s.id) === id || s.id === id || s.name === id || s.tmux === id) ?? null;
+  const askOf = (s) => ({ ask: s.ask ?? null, answer: s.answer ?? null, keys: s.keys ?? null, hash: s.hash ?? null, dialog: s.dialog ?? null });
+  const agentOps = {
+    'agents.send': ({ id, text, queue }) => {
+      const s = agentOf(id); if (!s) throw new Error(`no agent ${id}`);
+      if (s.state === 'blocked' && !queue) return { ok: false, refused: true, blocked: true, reason: 'a dialog is open on its screen: answer it first, or send with queue', ...askOf(s), hint: 'agents.answer' };
+      const command = /^\/[a-z]/i.test(String(text ?? '').trim()) ? String(text).trim().split(/\s+/)[0] : null;
+      if (command && (s.channels ?? []).includes('pane')) return { ok: true, via: 'pane', agent: s.id, command };
+      return { ok: true, via: (s.channels ?? ['inbox']).includes('inbox') ? 'inbox' : 'pane', agent: s.id, ...(s.state === 'working' || queue ? { queued: true } : {}) };
+    },
+    'agents.answer': ({ id, key, expect }) => (expect && expect !== HASH ? { ok: false, refused: true, reason: 'the screen changed since you read it; read it again', hash: HASH } : { ok: true, key, agent: agentOf(id)?.id ?? id, hash: HASH }),
+    'agents.keys': ({ id, keys }) => ({ ok: true, agent: agentOf(id)?.id ?? id, keys }),
+    'agents.read': ({ id, source = 'chat' }) => (source === 'screen' ? { ok: true, agent: agentOf(id)?.id ?? id, source, text: CAPTURE, screen: { state: agentOf(id)?.state === 'blocked' ? 'dialog' : 'idle', reason: 'claude prompt footer visible' } } : { ok: true, source, turns: SESSION_TURNS }),
+    'agents.seen': ({ id }) => ({ ok: true, agent: agentOf(id)?.id ?? id }),
+    'agents.get': ({ id }) => agentOf(id),
+    'agents.explain': ({ id }) => {
+      const s = agentOf(id) ?? {};
+      return { agent: s.id ?? id, decided: { state: s.state ?? 'unknown', by: s.stateSource ?? 'engine', why: s.stateWhy ?? 'its engine reports it', verified: s.state === 'blocked' }, evidence: { engine: { status: s.status ?? 'idle', since: s.since ?? null }, report: null, transcript: { writtenAgoS: 42, openTool: s.state === 'blocked' ? 'Bash' : null, pendingAsk: null }, screen: s.tmux ? { state: s.state === 'blocked' ? 'dialog' : 'idle', reason: 'claude prompt footer visible', question: s.dialog?.question ?? null } : null, seenAt: null }, boardReadsItsScreen: { yes: Boolean(s.tmux), why: s.tmux ? 'it runs in a tmux pane on this host' : 'it has no terminal' }, reach: { channels: s.channels ?? [], aMessage: { channel: (s.channels ?? ['inbox'])[0], why: 'its engine takes messages in its inbox' }, aCommand: { channel: 'pane', why: 'a /command is typed into its terminal' } }, scrape: null };
+    },
+    'agents.attach': ({ id }) => { const s = agentOf(id) ?? {}; const t = String(s.tmux ?? 'work:1'); const [sess, w] = t.split(':'); return { ok: true, id: s.id ?? id, name: s.name ?? id, host: s.host ?? 'local', session: sess, window: `${sess}:@${w}`, pane: `%${w}`, target: `${sess}:@${w}.%${w}` }; },
+  };
+
   const ops = {
+    ...agentOps,
     'native.board': () => board(),
     'fleet.summary': () => fleet(),
     'host.list': () => [{ name: 'local', display: 'fakehost', source: 'local' }, { name: 'box-a', display: 'box-a', source: 'fleet' }],
@@ -243,7 +283,7 @@ export async function startFakeDaemon({ token = 'test-token', mode = 'new', port
 if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
   const arg = (k) => { const i = process.argv.indexOf(`--${k}`); return i >= 0 ? process.argv[i + 1] : undefined; };
   const dir = arg('state'); if (!dir) { process.stderr.write('usage: fake-daemon.js --state DIR [--port N] [--old]\n'); process.exit(2); }
-  const d = await startFakeDaemon({ mode: process.argv.includes('--old') ? 'old' : 'new', port: Number(arg('port') ?? 0) });
+  const d = await startFakeDaemon({ mode: process.argv.includes('--old') ? 'old' : 'new', port: Number(arg('port') ?? 0), herd: process.argv.includes('--herd') });
   d.writeState(dir);
   process.stdout.write(`fake daemon on ${d.url} (state ${dir})\n`);
 }

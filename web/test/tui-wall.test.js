@@ -55,7 +55,7 @@ test('a tile: exact width on every row, the lane colour on its border, a heavy b
     for (const r of rows) assert.equal(rowWidth(r), w, `${w}x${h}: ${rowText(r)}`);
   }
   const rows = tileRows(s, cap, 44, 8, { hostLabel: () => 'fakehost' });
-  assert.match(rowText(rows[0]), /^╭ ● agent-x · fakehost · waiting \d+[smhd] ─+╮$/, 'the state is spelled out before the age');
+  assert.match(rowText(rows[0]), /^╭ ◉ agent-x · fakehost · needs you \d+[smhd] ─+╮$/, 'the state is spelled out before the age, glyph and word as the agent frame draws them');
   assert.equal(rows[0][0][1].fg, THEME.wait.fg, 'the waiting lane\'s colour');
   assert.match(rowText(rows.at(-1)), /^╰─ run it\? ─+╯$/, 'a waiting tile says what it asks');
   const red = rows.flat().find((seg) => seg[0] === 'red bold');
@@ -63,8 +63,8 @@ test('a tile: exact width on every row, the lane colour on its border, a heavy b
   assert.equal(rows.flat().find((seg) => seg[0] === 'orange')[1].fg, '#ff8700');
   assert.match(rowText(rows[1]), /│plain\s+│/); assert.match(rowText(rows[2]), /│red bold and orange\s+│/, 'what the pane says, from the top of the tile');
   // Narrow: the host goes first, then the state word; the name is the last thing cut.
-  assert.match(rowText(tileRows(s, cap, 30, 8, { hostLabel: () => 'fakehost' })[0]), /^╭ ● agent-x · waiting \d+[smhd] ─+╮$/);
-  assert.match(rowText(tileRows(s, cap, 19, 4, { hostLabel: () => 'fakehost' })[0]), /^╭ ● agent-x · \d+[smhd] ─*╮$/);
+  assert.match(rowText(tileRows(s, cap, 30, 8, { hostLabel: () => 'fakehost' })[0]), /^╭ ◉ agent-x · needs you \d+[smhd] ─+╮$/);
+  assert.match(rowText(tileRows(s, cap, 19, 4, { hostLabel: () => 'fakehost' })[0]), /^╭ ◉ agent-x · \d+[smhd] ─*╮$/);
   const sel = tileRows(s, cap, 40, 8, { selected: true });
   assert.ok(rowText(sel[0]).startsWith('┏') && rowText(sel[1]).startsWith('┃'), 'selected: heavy border');
   const a = tileRows(s, cap, 40, 8, { pulse: false })[0][0][1]; const b = tileRows(s, cap, 40, 8, { pulse: true })[0][0][1];
@@ -186,7 +186,7 @@ test('keys and clicks: move, select (shared), zoom with z or a second click, Esc
   v.key({ id: 'r' }); assert.deepEqual(app.replied, ['local|a']);
   v.key({ id: 'z' }); let rows = v.render(160, 40);
   assert.equal(v.zoomed, true);
-  assert.match(rowText(rows[1]), /^┏ ● agent-a .*━┓$/); assert.equal(rowText(rows[1]).length, 160, 'zoomed: the whole width');
+  assert.match(rowText(rows[1]), /^┏ ◉ agent-a .*━┓$/); assert.equal(rowText(rows[1]).length, 160, 'zoomed: the whole width');
   assert.equal(v.placed.length, 1);
   assert.equal(v.key({ id: 'escape' }), true); assert.equal(v.zoomed, false);
   assert.equal(v.key({ id: 'escape' }), false, 'not zoomed: Esc is the app\'s');

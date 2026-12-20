@@ -1,20 +1,20 @@
 // One session or tmux window, opened from the board, Sessions or Tmux: Chat (the transcript by the shared chat
 // rule, new turns from `turn` events and `since` reads, an answer card when it waits on a dialog), Screen (the
-// pane, captured every 1.5 s while shown), Info. The composer sends to the session's inbox (sessions.message) or
-// pastes into its pane (tmux.send, which refuses while a dialog is on screen unless forced); K sends one raw key.
+// pane, captured every 1.5 s while shown), Info. The composer sends through the one send helper (agent-send.js:
+// agents.send, which picks the inbox or the terminal by one rule; on an older daemon the same rule picks
+// sessions.message or tmux.send), never by a mode the owner has to set; K sends one raw key. The agent frame
+// (views/herd.js) reuses the transcript half of this view: chatBody, screenBody, scrollKey.
 // The mouse: a click on Chat, Screen or Info switches to it, on a chat item selects it (again: expands a tool group,
 // as Enter), on the composer types there; the wheel scrolls without selecting.
 import { Composer } from '../composer.js';
 import { chatItems, chatRows, answerCardRows, keyHints } from '../chat.js';
-import { answerKeys, pressDrawn, messageToast, notSentText } from '../board.js';
+import { answerKeys, pressDrawn, notSentText } from '../board.js';
+import { sendToAgent, seeFinish } from '../agent-send.js';
 import { rule, hints, block, kvRows, ago, tilde, spansOf, hitAt } from '../ui.js';
 import { sanitize, truncate, oneLine } from '../width.js';
 import { renderMarkdown } from '../markdown.js';
 
 const TABS = [['chat', 'Chat'], ['screen', 'Screen'], ['info', 'Info']];
-// Engines sessions.message reaches: Antigravity too (the daemon pastes into the pane its process holds, found by pid,
-// guarded against an open dialog), which a raw tmux.send would skip.
-const INBOX = new Set(['claude', 'codex', 'headless', 'openclaw', 'grok', 'hermes', 'antigravity']);
 const winTarget = (t) => { const m = String(t ?? '').match(/^(.+?):(@\d+)/); return m ? `${m[1]}:${m[2]}` : (t || null); };
 // As the web UI's turnKey (ui/chat-model.js): without an id, a turn's calls and results are part of what it is, so two
 // tool-only turns (Codex's thread/read gives them no id and maybe no time) stay two.
@@ -36,8 +36,10 @@ export class SessionView {
     this.turns = []; this.seen = new Set(); this.offset = 0; this.limit = 300; this.chatLoaded = false; this.chatError = null;
     this.expanded = new Map(); this.sel = -1; this.top = 0; this.follow = true;
     this.screen = null; this.screenError = null; this.sTop = 0; this.sFollow = true;
-    this.composer = new Composer({ history: app.history('session') }); this.focus = 'normal'; this.mode = null; this.pendingForce = null; this.keysMode = false;
+    this.composer = new Composer({ history: app.history('session') }); this.focus = 'normal'; this.keysMode = false;
     this.tab = target.tab ?? (this.sid() ? 'chat' : 'screen');
+    // Opened as its own view (not the frame's pane, which watches for itself): a finished turn on screen is seen.
+    this.seesFinish = true; this.finish = { key: null };
     this.timers = []; this.followed = null;
   }
   get title() { return oneLine(this.t.name ?? this.session?.name ?? this.t.id); }
@@ -46,7 +48,6 @@ export class SessionView {
   sid() { return this.t.kind === 'session' ? this.t.id : this.t.sessionId ?? this.session?.sessionId ?? this.window?.agent?.sessionId ?? null; }
   win() { return this.t.kind === 'window' ? this.t.id : winTarget(this.session?.tmux ?? this.t.tmux); }
   engine() { return this.session?.engine ?? this.t.engine ?? this.window?.agent?.engine ?? null; }
-  canInbox() { return Boolean(this.sid()) && INBOX.has(this.engine() ?? (this.t.kind === 'session' ? 'claude' : '')); }
   /**
    * This session's strip on the board: on its own host only (two hosts can both have a work:1), the session itself
    * first, its window only when no strip names the session.
@@ -62,7 +63,10 @@ export class SessionView {
   show() {
     this.loadMeta();
     this.#arm();
+    this.onBoard();
   }
+  /** A new board: while this view is the one in front, a turn its agent finished is seen (once per finish). */
+  onBoard() { if (this.seesFinish && this.app.overlay === this) { const s = this.strip(); if (s) seeFinish(this.app, s, this.finish); } }
   hide() { for (const t of this.timers) clearInterval(t); this.timers = []; if (this.followed) { this.app.client.follow(this.followed, false); this.followed = null; } }
   #arm() {
     for (const t of this.timers) clearInterval(t); this.timers = [];
@@ -76,7 +80,6 @@ export class SessionView {
       if (this.t.kind === 'session') { const s = await this.app.client.call('sessions.get', { id: this.t.id, ...this.hostArg }); if (s) this.session = s; }
       else { const wins = await this.app.client.call('tmux.windows', { classify: false, ...this.hostArg }); this.window = (wins ?? []).find((w) => w.target === this.t.id || `${w.session}:${w.windowId}` === this.t.id) ?? null; }
     } catch (e) { this.metaError = e.message; }
-    if (this.mode === null) this.mode = this.canInbox() ? 'inbox' : 'pane';
     if (this.tab === 'chat' && !this.chatLoaded) this.loadChat();
     this.app.invalidate();
   }
@@ -131,28 +134,19 @@ export class SessionView {
   }
 
   // ------------------------------------------------------------ actions
+  /** The strip this view sends to: the board's, else one made from what the view knows (an agent the board has not listed). */
+  sendStrip() {
+    return this.strip() ?? { kind: this.t.kind, id: this.t.id, sessionId: this.sid() ?? undefined, host: this.t.host, engine: this.engine() ?? (this.t.kind === 'session' ? 'claude' : 'shell'), tmux: this.win() ?? undefined, name: this.title };
+  }
   async send(text) {
     if (!text.trim()) return;
-    const sid = this.sid(), win = this.win();
     try {
-      if (this.mode === 'inbox' && this.canInbox()) {
-        const r = await this.app.client.call('sessions.message', { id: sid, text, ...this.hostArg }, { timeoutMs: this.engine() === 'openclaw' ? 16 * 60_000 : 30_000 });
-        const [said, style] = messageToast(r, this.title);
-        this.app.toast(said, style, style === 'ok' ? 4000 : 10_000);
-      } else {
-        if (!win) throw new Error('this session has no pane');
-        const r = await this.app.client.call('tmux.send', { target: win, text, enter: true, ...this.hostArg });
-        if (r?.refused) { this.pendingForce = text; this.app.toast('refused: a dialog is on screen. Read it (Screen), then F forces the paste', 'err', 8000); return; }
-        this.app.toast('pasted into the pane', 'ok');
-      }
-      this.pendingForce = null;
+      const r = await sendToAgent(this.app, this.sendStrip(), text);
+      const [said, style] = r.receipt;
+      this.app.toast(r.ok === false ? said : `${oneLine(this.title)}: ${said}`, style, style === 'ok' ? 4000 : 10_000);
+      if (r.ok === false) { this.composer.set(text); this.focus = 'input'; return; }
       setTimeout(() => (this.tab === 'chat' ? this.loadChat({ incremental: true }) : this.loadScreen()), 600);
     } catch (e) { this.app.toast(`not sent: ${notSentText(e)}`, 'err', 10_000); this.composer.set(text); this.focus = 'input'; }
-  }
-  async force() {
-    const text = this.pendingForce; if (!text) return;
-    try { await this.app.client.call('tmux.send', { target: this.win(), text, enter: true, force: true, ...this.hostArg }); this.pendingForce = null; this.app.toast('forced into the pane', 'ok'); }
-    catch (e) { this.app.toast(`force: ${e.message}`, 'err'); }
   }
   async paneKey(name) {
     const win = this.win(); if (!win) { this.app.toast('no pane to send keys to', 'err'); return; }
@@ -173,8 +167,8 @@ export class SessionView {
     }
     if (this.focus === 'input') {
       if (ev.id === 'escape') { this.focus = 'normal'; return true; }
-      if (ev.id === 'C-t') { this.toggleMode(); return true; }
-      if (ev.id === 'pgup' || ev.id === 'pgdn') return this.#scrollKey(ev);
+      if (ev.id === 'C-t') { this.setTab(this.tab === 'chat' ? 'screen' : 'chat'); return true; }
+      if (ev.id === 'pgup' || ev.id === 'pgdn') return this.scrollKey(ev);
       const r = this.composer.handle(ev, this.inputW ?? 80);
       if (r === 'submit') { const v = this.composer.commit(); this.app.saveHistory('session', this.composer.history); this.send(v); return true; }
       return r;
@@ -190,9 +184,8 @@ export class SessionView {
       case 'I': this.setTab('info'); return true;
       case 'i': case 'r': case 'a': if (ev.id === 'a' && this.cardIndex >= 0) { this.sel = this.cardIndex; this.follow = false; return true; } if (!this.sid() && !this.win()) return true; this.focus = 'input'; return true;
       case 'paste': this.focus = 'input'; this.composer.handle(ev); return true;
-      case 't': this.toggleMode(); return true;
+      case 't': case 'C-t': this.setTab(this.tab === 'chat' ? 'screen' : 'chat'); return true;
       case 'K': this.keysMode = true; return true;
-      case 'F': this.force(); return true;
       case 'R': case 'C-r': if (this.tab === 'chat') this.loadChat(); else if (this.tab === 'screen') this.loadScreen(); else this.loadMeta(); return true;
       case 'enter': {
         if (this.tab !== 'chat') return true;
@@ -200,10 +193,10 @@ export class SessionView {
         if (it?.kind === 'tools') { const l = this.expanded.get(it.key) ?? 0; this.expanded.set(it.key, (l + 1) % 3); return true; }
         return true;
       }
-      default: return this.#scrollKey(ev);
+      default: return this.scrollKey(ev);
     }
   }
-  #scrollKey(ev) {
+  scrollKey(ev) {
     const page = Math.max(3, (this.bodyH ?? 20) - 3);
     if (this.tab === 'screen') {
       const max = Math.max(0, (this.screenRows ?? 0) - (this.bodyH ?? 20));
@@ -224,13 +217,9 @@ export class SessionView {
     if (ev.id === 'pgdn' || ev.id === 'space') { this.sel = -1; this.top += page; return true; }
     return false;
   }
-  toggleMode() {
-    if (!this.canInbox() || !this.win()) { this.app.toast(this.canInbox() ? 'no pane: messages go to the inbox' : 'no inbox: text goes to the pane', 'dim'); return; }
-    this.mode = this.mode === 'inbox' ? 'pane' : 'inbox';
-  }
   mouse(ev) {
     if (ev.kind === 'wheel') {
-      if (this.tab === 'screen') { for (let n = 0; n < 3; n++) this.#scrollKey({ id: ev.wheel < 0 ? 'k' : 'j' }); return true; }
+      if (this.tab === 'screen') { for (let n = 0; n < 3; n++) this.scrollKey({ id: ev.wheel < 0 ? 'k' : 'j' }); return true; }
       if (this.tab !== 'chat') return false;
       this.sel = -1; this.follow = false; this.top = Math.max(0, this.top + 3 * ev.wheel);
       if (this.top === 0 && ev.wheel < 0 && this.limit < 3000 && this.turns.length >= this.limit * 0.9) { this.limit *= 3; this.loadChat(); }
@@ -255,10 +244,10 @@ export class SessionView {
 
   hints() {
     if (this.keysMode) return hints([['any key', 'goes to the pane: Enter Esc arrows digits y n C-c'], ['K', 'cancel']]);
-    if (this.focus === 'input') return hints([['Enter', this.mode === 'pane' ? 'paste into the pane' : 'send to the session'], ['C-j', 'new line'], ['C-t', this.mode === 'pane' ? 'to session' : 'to pane'], ['↑↓', 'history'], ['Esc', 'keys']]);
+    if (this.focus === 'input') return hints([['Enter', 'send'], ['C-j', 'new line'], ['C-t', this.tab === 'chat' ? 'screen' : 'chat'], ['↑↓', 'history'], ['Esc', 'keys']]);
     const card = this.cardIndex >= 0 && this.sel === this.cardIndex ? this.waitingStrip() : null;
     if (card) return [...keyHints(answerKeys(card)).map(([t, st]) => [t, st === 'key' ? 'barKey' : 'bar']), ['   ', 'barDim'], ...hints([['k', 'up'], ['Esc', 'back']])];
-    return hints([['Tab', 'chat/screen/info'], ['r', 'reply'], ['j/k', 'select'], ['Enter', 'expand'], ...(this.cardIndex >= 0 ? [['a', 'answer']] : []), ['K', 'key to pane'], ['t', this.mode === 'pane' ? 'to session' : 'to pane'], ['Esc', 'back']]);
+    return hints([['Tab', 'chat/screen/info'], ['r', 'reply'], ['j/k', 'select'], ['Enter', 'expand'], ...(this.cardIndex >= 0 ? [['a', 'answer']] : []), ['K', 'key to pane'], ['t', this.tab === 'chat' ? 'screen' : 'chat'], ['Esc', 'back']]);
   }
 
   // ------------------------------------------------------------ render
@@ -272,9 +261,7 @@ export class SessionView {
     const tabs = [[' ', null]]; const tabIds = [null];
     for (const [id, label] of TABS) { tabs.push([` ${label} `, id === this.tab ? 'tabOn' : 'dim'], [' ', null]); tabIds.push(id, null); }
     this.tabHits = spansOf(tabs).map(([x0, x1], i) => (tabIds[i] ? { x0, x1, id: tabIds[i] } : null)).filter(Boolean);
-    if (this.pendingForce) tabs.push(['  refused paste waiting: F forces it', 'err']);
-    // Composer.
-    const target = this.mode === 'pane' ? `pane ${this.win() ?? ''}` : 'session';
+    // Composer: one target, the agent; the send helper picks the channel.
     const inputW = Math.max(10, width - 3); this.inputW = inputW;
     const L = this.composer.layout(inputW);
     const maxIn = Math.max(1, Math.min(6, Math.floor(height / 4)));
@@ -283,13 +270,13 @@ export class SessionView {
     const canSend = this.sid() || this.win();
     const bodyH = Math.max(1, height - 3 - (canSend ? inRows.length + 1 : 0)); this.bodyH = bodyH;
     const out = [head, tabs, rule(width)];
-    if (this.tab === 'chat') out.push(...this.#chat(width, bodyH));
-    else if (this.tab === 'screen') out.push(...this.#screen(width, bodyH));
+    if (this.tab === 'chat') out.push(...this.chatBody(width, bodyH));
+    else if (this.tab === 'screen') out.push(...this.screenBody(width, bodyH));
     else out.push(...block(this.#info(width), bodyH));
     if (canSend) {
-      out.push(rule(width, `to ${target}`, this.focus === 'input' ? 'accent' : 'dim'));
+      out.push(rule(width, `to ${this.title}`, this.focus === 'input' ? 'accent' : 'dim'));
       inRows.forEach((r, i) => out.push([[i === 0 && inTop === 0 ? '› ' : '  ', this.focus === 'input' ? 'accent' : 'dim'], [r, null]]));
-      if (!this.composer.value) out[out.length - 1] = [['› ', this.focus === 'input' ? 'accent' : 'dim'], [this.focus === 'input' ? `message the ${target}` : 'r to reply', 'dim']];
+      if (!this.composer.value) out[out.length - 1] = [['› ', this.focus === 'input' ? 'accent' : 'dim'], [this.focus === 'input' ? `message ${this.title}` : 'r to reply', 'dim']];
       this.inLayout = { inStart: out.length - inRows.length, inTop, L };
     } else this.inLayout = null;
     return block(out, height);
@@ -300,11 +287,12 @@ export class SessionView {
     return { row: inStart + (L.cursorRow - inTop), col: 2 + L.cursorCol };
   }
 
-  #chat(width, h) {
+  /** The transcript as h rows: turns by the chat rule, the answer card of a waiting dialog unless noCard (the frame shows it under the pane). */
+  chatBody(width, h) {
     if (!this.sid()) return block([[[' No agent session in this window: Screen shows the pane (Tab).', 'dim']]], h);
     if (this.chatError && !this.turns.length) return block([[[` could not read the transcript: ${this.chatError}`, 'err']]], h);
     const items = chatItems(this.turns);
-    const ws = this.waitingStrip();
+    const ws = this.noCard ? null : this.waitingStrip();
     this.drawnCard = ws ? { key: ws.key, strip: ws } : null;
     this.cardIndex = -1;
     if (ws) { this.cardIndex = items.length; items.push({ kind: 'card', key: `card|${ws.hash ?? ''}`, rows: answerCardRows(ws, answerKeys(ws), width - 1) }); }
@@ -327,7 +315,8 @@ export class SessionView {
     return block(view, h);
   }
 
-  #screen(width, h) {
+  /** The pane as h rows: a state line, then the capture, following its end unless scrolled up. */
+  screenBody(width, h) {
     if (!this.win()) return block([[[' No tmux window: headless sessions have no pane.', 'dim']]], h);
     if (!this.screen) return block([[[this.screenError ? ` could not capture the pane: ${this.screenError}` : ' capturing the pane…', this.screenError ? 'err' : 'dim']]], h);
     const lines = this.screen.text.split('\n');

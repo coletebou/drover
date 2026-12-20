@@ -14,8 +14,10 @@
 // session; the pointer highlights a tile.
 import { parseAnsi } from '../../ui/ansi.js';
 import { paneContent, tailContent, keepsShape, hangingIndent, lastText } from '../../ui/pane-content.js';
-import { wallTiles, stateWord, wantsReply, repliesDue, replyText, SCOPES } from '../../ui/wall-model.js';
+import { wallTiles, wantsReply, repliesDue, replyText, SCOPES } from '../../ui/wall-model.js';
 import { THEME } from '../style.js';
+import { agentStateOf, glyphSet } from '../herd-model.js';
+import { stateGlyph, stateLabel } from '../../ui/agents.js';
 import { stripKey } from '../board.js';
 import { rowWidth } from '../screen.js';
 import { renderMarkdown } from '../markdown.js';
@@ -156,7 +158,7 @@ function bodyRows(strip, cap, reply, w, h, raw) {
  * marker when the last capture failed), what the agent says from the top (bodyRows), and the footer: what a waiting
  * tile asks, else the engine and the working directory.
  */
-export function tileRows(strip, cap, w, h, { selected = false, hovered = false, pulse = false, hostLabel = (x) => x, now = Date.now(), reply = null, raw = false } = {}) {
+export function tileRows(strip, cap, w, h, { selected = false, hovered = false, pulse = false, hostLabel = (x) => x, now = Date.now(), reply = null, raw = false, set = glyphSet() } = {}) {
   const color = laneColor(strip);
   const waiting = strip.lane === 'wait';
   const tint = hovered ? { bg: THEME.hover.bg } : {};
@@ -164,10 +166,12 @@ export function tileRows(strip, cap, w, h, { selected = false, hovered = false, 
   const [tl, tr, bl, br, hz, vt] = selected ? ['┏', '┓', '┗', '┛', '━', '┃'] : ['╭', '╮', '╰', '╯', '─', '│'];
   const inner = Math.max(0, w - 2);
   const head = [];
-  const dot = strip.lane === 'work' ? '◐' : '●';
+  // Its one state (the agent frame's glyph and word); the border keeps the lane colour.
+  const st = agentStateOf(strip);
+  const dot = stateGlyph(st, set);
   const name = oneLine(strip.name ?? strip.id ?? '');
   // The name comes first: on a narrow tile the host goes, then the state word, before the name is cut.
-  const age = ago(strip.since, now); const state = stateWord(strip); const stale = cap?.stale ? ' · stale' : '';
+  const age = ago(strip.since, now); const state = stateLabel(st); const stale = cap?.stale ? ' · stale' : '';
   const when = `${state}${age ? ` ${age}` : ''}`;
   const room = inner - 3 - strWidth(name);
   const meta = [` · ${hostLabel(strip.host)} · ${when}${stale} `, ` · ${when}${stale} `].find((m) => room >= strWidth(m)) ?? ` · ${age || state}${stale} `;
@@ -175,7 +179,7 @@ export function tileRows(strip, cap, w, h, { selected = false, hovered = false, 
   head.push([tl, border], [' ', border], [dot, { fg: color, bold: true, ...tint }], [' ', border], [truncate(name, nameRoom), { bold: true, ...(hovered ? { fg: THEME.hover.fg, bg: THEME.hover.bg } : {}) }]);
   const used = 3 + strWidth(truncate(name, nameRoom));
   const metaT = truncate(meta, Math.max(0, inner - used));
-  head.push([metaT, { fg: cap?.stale || state === 'failed' || state === 'dead' ? THEME.err.fg : THEME.dim.fg, ...tint }]);
+  head.push([metaT, { fg: cap?.stale || st === 'error' || st === 'ended' ? THEME.err.fg : THEME.dim.fg, ...tint }]);
   head.push([hz.repeat(Math.max(0, inner - used - strWidth(metaT))), border], [tr, border]);
   const rows = [head];
   const bodyH = Math.max(0, h - 2);
@@ -184,7 +188,7 @@ export function tileRows(strip, cap, w, h, { selected = false, hovered = false, 
   for (const l of lines) rows.push([[vt, border], ...l, [vt, border]]);
   const labRoom = Math.max(0, inner - 2);
   let label = '';
-  if (waiting) label = ` ${oneLine(strip.dialog?.question ?? strip.ask?.label ?? 'waiting on you')} `;
+  if (waiting) label = ` ${oneLine(strip.dialog?.question ?? strip.ask?.label ?? 'needs you')} `;
   else {
     const eng = strip.engine ? String(strip.engine) : ''; const tag = !strip.tmux && strip.kind !== 'window' ? ' · no pane' : '';
     const cwdRoom = labRoom - 2 - strWidth(eng) - strWidth(tag) - (eng ? 3 : 0);

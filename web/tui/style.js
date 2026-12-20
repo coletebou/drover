@@ -37,6 +37,8 @@ export const THEME = {
   wait: { fg: C.wait }, waitBold: { fg: C.wait, bold: true },
   work: { fg: C.work }, idle: { fg: C.idle }, ok: { fg: C.okFg },
   err: { fg: C.err }, errBold: { fg: C.err, bold: true },
+  // A finished turn the owner has not seen (the agent frame's done glyph and name): news, so bold.
+  done: { fg: C.idle }, doneBold: { fg: C.idle, bold: true },
   you: { fg: C.you, bold: true }, mgr: { fg: C.mgr, bold: true }, other: { fg: C.wait, bold: true },
   code: { fg: C.code }, link: { fg: C.link, underline: true },
   key: { fg: C.key, bold: true },
@@ -50,9 +52,12 @@ export const THEME = {
   tabHover: { fg: C.selFg, bg: C.barHoverBg }, tabOnHover: { fg: C.tabOn, bg: C.tabOnBg, bold: true, underline: true },
   sub: { fg: C.faint }, subOn: { fg: C.tabOn, bg: C.subOnBg, bold: true }, subHover: { fg: C.hoverFg, bg: C.hoverBg }, subOnHover: { fg: C.tabOn, bg: C.subOnBg, bold: true, underline: true },
   cursor: { reverse: true },
+  // The agent frame's mode badge, left of the footer: which keys the next press goes to.
+  modeNav: { fg: '#1b1f24', bg: C.accent, bold: true }, modePrompt: { fg: '#1b1f24', bg: C.idle, bold: true },
+  modeBlocked: { fg: '#1b1f24', bg: C.wait, bold: true }, modeFilter: { fg: '#1b1f24', bg: C.work, bold: true },
 };
 // What a style becomes with no color: emphasis through attributes alone.
-const MONO = { hover: { underline: true }, barHover: { underline: true }, barKeyHover: { bold: true, underline: true }, barDimHover: { underline: true }, tabHover: { underline: true }, tabOnHover: { reverse: true, bold: true, underline: true }, sub: { dim: true }, subOn: { reverse: true }, subHover: { underline: true }, subOnHover: { reverse: true, underline: true }, sel: { reverse: true }, tabOn: { reverse: true, bold: true }, bar: {}, barDim: { dim: true }, barKey: { bold: true }, barOk: {}, barWait: { bold: true }, barErr: { bold: true }, tab: {}, tabNum: { dim: true }, dim: { dim: true }, wait: { bold: true }, waitBold: { bold: true }, err: { bold: true }, errBold: { bold: true }, you: { bold: true }, mgr: { bold: true }, other: { bold: true }, link: { underline: true }, key: { bold: true } };
+const MONO = { hover: { underline: true }, barHover: { underline: true }, barKeyHover: { bold: true, underline: true }, barDimHover: { underline: true }, tabHover: { underline: true }, tabOnHover: { reverse: true, bold: true, underline: true }, sub: { dim: true }, subOn: { reverse: true }, subHover: { underline: true }, subOnHover: { reverse: true, underline: true }, sel: { reverse: true }, tabOn: { reverse: true, bold: true }, bar: {}, barDim: { dim: true }, barKey: { bold: true }, barOk: {}, barWait: { bold: true }, barErr: { bold: true }, tab: {}, tabNum: { dim: true }, dim: { dim: true }, wait: { bold: true }, waitBold: { bold: true }, err: { bold: true }, errBold: { bold: true }, you: { bold: true }, mgr: { bold: true }, other: { bold: true }, link: { underline: true }, key: { bold: true }, doneBold: { bold: true }, modeNav: { reverse: true, bold: true }, modePrompt: { reverse: true, bold: true }, modeBlocked: { reverse: true, bold: true }, modeFilter: { reverse: true, bold: true } };
 
 const hex = (c) => { const n = parseInt(c.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; };
 const CUBE = [0, 95, 135, 175, 215, 255];
