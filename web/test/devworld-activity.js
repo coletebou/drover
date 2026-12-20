@@ -156,16 +156,17 @@ export class ActivityWorld extends EventEmitter {
     return { ok: true, via: 'keys' };
   }
   /**
-   * sessions.message { id, text, force }: refused while a request waits (unless force); typed for "/..." text and the
-   * window agent; else null, so the daemon delivers it (its inbox), and decorate() adds how it went.
+   * sessions.message { id, text, force }: typed for "/..." text and the window agent, and then refused while a request
+   * waits (unless force: never typed into it); else null, so the daemon delivers it (its inbox: a plain message to a
+   * waiting session still queues, decorateSend names the request in waitingOn).
    */
   async message({ id, host, text, force }) {
     const a = this.find(host, id);
     if (!a) return null;
     const req = this.requestOf(a);
-    if (req && !force) return { ok: false, refused: 'request', request: req, reason: `${a.name} waits on ${req.kind === 'question' ? 'a question' : 'an approval'}: answer it first` };
     const s = String(text ?? '');
     if (a.kind === 'window' || s.trimStart().startsWith('/')) {
+      if (req && !force) return { ok: false, refused: 'request', request: req, reason: `${a.name} waits on ${req.kind === 'question' ? 'a question' : 'an approval'}: answer it first` };
       await this.type(a, s);
       if (a.kind === 'window') a.typedAt = this.now();
       else this.note(a, { type: 'user', message: { role: 'user', content: `<command-name>${s.trim().split(/\s+/)[0]}</command-name>\n<command-args>${s.trim().split(/\s+/).slice(1).join(' ')}</command-args>` } }), this.note(a, { type: 'user', message: { role: 'user', content: `<local-command-stdout>${s.trim().split(/\s+/)[0]} ran (dev world)</local-command-stdout>` } });
@@ -178,7 +179,8 @@ export class ActivityWorld extends EventEmitter {
   decorateSend({ id, host }, r) {
     const a = this.find(host, id);
     if (!a || !r || r.refused) return r;
-    return { ...r, via: r.via ?? 'inbox', ...(this.activityOf(a).state === 'working' ? { queuedBehindTurn: true } : {}) };
+    const req = this.requestOf(a);
+    return { ...r, via: r.via ?? 'inbox', ...(this.activityOf(a).state === 'working' ? { queuedBehindTurn: true } : {}), ...(req ? { waitingOn: { id: req.id, kind: req.kind, tool: req.tool, summary: req.summary } } : {}) };
   }
   /** A row (session, strip or window agent) of `host`, with the activity of the agent it is, if scripted. */
   decorate(row, host, ids = [row?.sessionId, row?.id, row?.tmux, row?.target]) {

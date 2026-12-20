@@ -56,15 +56,18 @@ test('a dialog drawn again is a new request with a new id', async () => {
   assert.equal(APPROVAL.kind, 'approval');
 });
 
-test('sessions.message: refused while a request waits (unless force), typed for a slash command and a window, else the inbox', async () => {
+test('sessions.message: typed for a slash command and a window (refused while a request waits, unless force), else the inbox', async () => {
   const { w, typed, notes } = world();
-  const refused = await w.message({ id: 's-dialog', host: 'studio', text: 'go on' });
+  const refused = await w.message({ id: 's-dialog', host: 'studio', text: '/compact' });
   assert.deepEqual([refused.ok, refused.refused, refused.request.kind], [false, 'request', 'approval']);
-  assert.equal(await w.message({ id: 's-dialog', host: 'studio', text: 'go on', force: true }), null, 'forced: the daemon delivers it');
+  assert.deepEqual(await w.message({ id: 's-dialog', host: 'studio', text: '/compact', force: true }), { ok: true, via: 'typed' }, 'forced: typed anyway');
+  // A plain message to a waiting session still queues (the daemon's inbox), naming the request it waits behind.
+  assert.equal(await w.message({ id: 's-question', host: 'studio', text: 'go on' }), null);
+  assert.equal(w.decorateSend({ id: 's-question', host: 'studio' }, { ok: true, via: 'inbox' }).waitingOn.kind, 'question');
   assert.deepEqual(await w.message({ id: 's-idle', host: 'studio', text: '/compact keep notes' }), { ok: true, via: 'typed' });
   assert.match(notes.at(-2)[1], /<command-name>\/compact<\/command-name>/);
   assert.deepEqual(await w.message({ id: 'work:6', text: 'list issues' }), { ok: true, via: 'typed' });
-  assert.deepEqual(typed, [['idle', '/compact keep notes'], ['demo-cli', 'list issues']]);
+  assert.deepEqual(typed, [['dialog', '/compact'], ['idle', '/compact keep notes'], ['demo-cli', 'list issues']]);
   assert.equal(w.activityOf(w.find('studio', 'work:6')).state, 'working');
   assert.equal(await w.message({ id: 's-idle', host: 'studio', text: 'hello' }), null);
   assert.deepEqual(w.decorateSend({ id: 's-busy', host: 'studio' }, { ok: true }), { ok: true, via: 'inbox', queuedBehindTurn: true });

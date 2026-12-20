@@ -623,7 +623,9 @@ export class Drawer {
         r = { ...p, ok: true, via: 'typed' };
       }
       // An older daemon's offline mailbox answers ok:false with queued (and why): it is waiting there, not delivered.
-      const [said, kind] = receiptText(r?.ok === false && r.queued ? { ...r, mailbox: true } : r);
+      let [said, kind] = receiptText(r?.ok === false && r.queued ? { ...r, mailbox: true } : r);
+      // A plain message to a session that waits on a request still queues behind it (the daemon names the request).
+      if (r?.waitingOn && kind === 'ok') { said = `queued: it waits on ${r.waitingOn.kind === 'question' ? 'a question' : `an approval${r.waitingOn.tool ? ` (${r.waitingOn.tool})` : ''}`}, answered first`; kind = 'queued'; }
       this.turns = this.turns.map((x) => (x.localId === echo.localId ? { ...x, delivery: { text: said, kind }, ...(r?.event ? { serverId: r.event } : {}) } : x));
       this.#updateChat();
       this.lastReadAt = 0;   // the next poll tick reads (an unfollowed session's copy arrives by reading)
