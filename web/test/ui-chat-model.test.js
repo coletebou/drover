@@ -214,3 +214,20 @@ describe('verb lines and helpers', () => {
     assert.notEqual(itemSig(g2), before, 'a result arriving changes the group signature');
   });
 });
+
+test('a sent turn keeps its delivery receipt when the server copy replaces the echo, a slash command included', async () => {
+  const { mergeTurns, chatItems } = await import('../ui/chat-model.js');
+  const echo = { role: 'user', ts: '2026-12-20T06:00:00Z', text: 'run the tests', local: true, localId: 'local:1', delivery: { text: 'queued: it runs after the current turn', kind: 'queued' } };
+  const merged = mergeTurns([echo], [{ role: 'user', uuid: 'u1', ts: '2026-12-20T06:00:02Z', text: 'run the tests' }]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].uuid, 'u1');
+  assert.deepEqual(merged[0].delivery, echo.delivery);
+  assert.deepEqual(chatItems(merged)[0].delivery, echo.delivery);
+  // Typed into the pane, a slash command comes back as Claude Code's command markup: one item, with the receipt.
+  const cmd = { ...echo, localId: 'local:2', text: '/compact keep the notes', delivery: { text: 'typed into the pane', kind: 'ok' } };
+  const back = mergeTurns([cmd], [{ role: 'user', uuid: 'u2', ts: '2026-12-20T06:00:03Z', text: '<command-name>/compact</command-name>\n<command-args>keep the notes</command-args>' }]);
+  assert.equal(back.length, 1);
+  const items = chatItems(back);
+  assert.deepEqual(items.map((i) => [i.kind, i.sub, i.text]), [['system', 'command', '/compact keep the notes']]);
+  assert.deepEqual(items[0].delivery, cmd.delivery);
+});

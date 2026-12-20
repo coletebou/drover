@@ -699,8 +699,9 @@ input[type=checkbox] { accent-color: var(--ink-2); width: 16px; height: 16px; }
   .resizer { display: none; }
   .drawer { border-left: 0; }
   .drawer-head { padding: 10px 12px 0; grid-template-columns: 1fr; }
-  .drawer-head .actions { grid-row: 2; justify-content: flex-start; }
-  .drawer-head .sub { grid-row: 3; }
+  .drawer-head .status-line { grid-row: 2; }
+  .drawer-head .actions { grid-row: 3; justify-content: flex-start; }
+  .drawer-head .sub { grid-row: 4; }
   .drawer-head .title h2 { white-space: normal; overflow: visible; }
   .drawer-body, .drawer-foot { padding-left: 12px; padding-right: 12px; }
   .drawer-head .title h2 { font-size: var(--fs-3); }
@@ -1001,7 +1002,7 @@ iframe.drawer-term { height: calc(100% - 44px); min-height: 360px; }
 .answer-card .ac-note { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: var(--fs-0); color: var(--ink-3); }
 .ac-term { margin-left: auto; }
 /* The Terminal tab: the pane in colour on a terminal's ground, the keys and the paste box in its foot. */
-.screen.term-screen { background: var(--term-bg); color: var(--term-fg); border-color: var(--line); }
+.screen.term-screen { background: var(--term-bg); color: var(--term-fg); border-color: var(--line); white-space: pre; overflow-x: auto; word-break: normal; }   /* a terminal's columns: scrolled, never wrapped */
 .term-foot { display: grid; gap: 6px; }
 .term-foot .keys { align-items: center; }
 .paste-row { display: flex; gap: 6px; align-items: center; }

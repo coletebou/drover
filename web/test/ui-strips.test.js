@@ -30,3 +30,11 @@ test('applyActivity reaches a window agent by its window target, and ignores wha
   assert.equal(applyActivity(b, { host: 'studio', id: 's1' }, 'studio'), null, 'no activity, no change');
   assert.equal(applyActivity(null, { host: 'studio', id: 's1', activity: { state: 'idle' } }, 'studio'), null);
 });
+
+test('applyActivity: a strip that stops needing you drops the dialog its last read saw', () => {
+  const b = normalizeBoard({ strips: [{ key: 'studio|s1', id: 's1', host: 'studio', kind: 'session', engine: 'claude', lane: 'wait', screen: 'dialog', ask: { label: 'needs a decision', text: 'Do you want to proceed?' }, dialog: { question: 'Do you want to proceed?' }, hash: 'abc', keys: ['1'], answer: 'keys' }] }, 'studio');
+  const s = applyActivity(b, { host: 'studio', id: 's1', activity: { state: 'working' } }, 'studio');
+  assert.equal(s.lane, 'work');
+  for (const k of ['ask', 'dialog', 'hash', 'keys', 'answer']) assert.equal(s[k], undefined, k);
+  assert.equal(s.screen, null);
+});

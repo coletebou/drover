@@ -35,8 +35,15 @@ export function unwrapPeer(text) {
   const attrs = Object.fromEntries([...m[1].matchAll(/([\w-]+)="([^"]*)"/g)].map((x) => [x[1], x[2]]));
   return { from: attrs['from-name'] ?? null, mode: attrs['from-mode'] ?? null, body: m[2].replace(/<\\(?=\/cross-session-message)/g, '<') };
 }
-/** What a user turn says, for matching a local echo to its server copy. */
-export function echoText(t) { const p = unwrapPeer(t?.text); return norm(p ? p.body : t?.text); }
+/**
+ * What a user turn says, for matching a local echo to its server copy. A slash command typed into the pane comes back
+ * as Claude Code's command markup: it says the command and its arguments.
+ */
+export function echoText(t) {
+  const c = /<command-name>/.test(String(t?.text ?? '')) ? commandOf(t.text) : null;
+  if (c?.kind === 'command') return norm(c.text);
+  const p = unwrapPeer(t?.text); return norm(p ? p.body : t?.text);
+}
 
 /**
  * Who sent a user turn: { label, actor, via? }. The owner (or Drover relaying the owner) reads "you"; another actor (mcp, a bot,
@@ -281,7 +288,7 @@ export function chatItems(turns, { showMeta = false } = {}) {
     if (role === 'user') {
       if (t.meta && !showMeta) continue;
       const cmd = commandOf(t.text);
-      if (cmd) { if (cmd.kind === 'stdout' && !cmd.text && !showMeta) continue; group = null; items.push({ kind: 'system', key: turnKey(t), turn: t, sub: cmd.kind, text: cmd.text }); continue; }
+      if (cmd) { if (cmd.kind === 'stdout' && !cmd.text && !showMeta) continue; group = null; items.push({ kind: 'system', key: turnKey(t), turn: t, sub: cmd.kind, text: cmd.text, ...(t.delivery ? { delivery: t.delivery } : {}) }); continue; }
       const sp = speaker(t);
       const peer = unwrapPeer(t.text);
       const text = peer ? peer.body : String(t.text ?? '');
@@ -374,6 +381,6 @@ export function itemSig(it) {
     case 'tools': return `t|${it.calls.length}|${it.calls.map((c) => `${c.key}:${c.result ? (c.result.isError ? 'e' : 'r') + c.result.text.length : '-'}`).join(',')}`;
     case 'assistant': return `a|${it.pending ? 1 : 0}|${it.error ?? ''}|${it.text.length}|${it.text.slice(-64)}|${receiptSig(it.receipt)}`;
     case 'user': return `u|${it.local ? 1 : 0}|${it.failed ?? ''}|${it.label}|${it.text.length}|${it.text.slice(0, 64)}|${receiptSig(it.receipt)}|${it.delivery ? `${it.delivery.kind}:${it.delivery.text}` : ''}`;
-    default: return `${it.kind}|${it.text.length}|${String(it.text).slice(0, 64)}`;
+    default: return `${it.kind}|${it.text.length}|${String(it.text).slice(0, 64)}|${it.delivery ? `${it.delivery.kind}:${it.delivery.text}` : ''}`;
   }
 }

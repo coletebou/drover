@@ -9,13 +9,18 @@
 // checkout (so its web UI too) on --port. Tokens are copied from the real state dir so clients reuse them.
 // --showcase builds the showcase world instead (test/showcase/world.js): three hosts, every engine, docker stacks and
 // a truth file with history, under a HOME of its own, for screenshots and demos.
+// In front of the daemon runs the "one session" layer (test/devworld-activity.js): the pretend sessions carry live
+// `activity` (working with a tool in flight, an approval with a multi-line command, a question with three options, idle
+// with a background job, an error, and demo-cli, a window with no engine), their requests are answered by id, Stop
+// interrupts, sends say how they went, and the stream carries `activity` events. The daemon itself listens on
+// --port + 20000; clients use --port.
 // --bots PORT also runs the Grok bot gateway (server/botgate.js) on that loopback port, as its own public origin (plain
 // http to loopback, as the tests use), and keeps the bots in the world's state: a script can then be a Grok bot end to
 // end (OAuth sign-in, approval with the world's `drover bots`, the MCP tools, a Routine webhook on loopback).
 //   node test/devworld.js [--port 7338] [--gateway 18799] [--dir DIR] [--showcase] [--bots PORT]
 // Ctrl-C (or SIGTERM) stops the daemon, the gateway and the private tmux servers.
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, rmSync, writeFileSync, copyFileSync, existsSync, chmodSync, readFileSync, realpathSync, lstatSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync, copyFileSync, existsSync, chmodSync, readFileSync, realpathSync, lstatSync, appendFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { randomUUID, createHash } from 'node:crypto';
 import path from 'node:path';
@@ -24,11 +29,15 @@ import { fileURLToPath } from 'node:url';
 import { startFakeGateway } from './fake-gateway.js';
 import { startFakeHermes } from './fake-hermes.js';
 import * as install from '../core/openclaw-install.js';
+import { ActivityWorld, startActivityProxy } from './devworld-activity.js';
+import { readScreen } from '../ui/answer-model.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(HERE, '..');
 const arg = (k, d) => { const i = process.argv.indexOf(`--${k}`); return i >= 0 ? process.argv[i + 1] : d; };
 const PORT = Number(arg('port', 7338)), GW = Number(arg('gateway', 18799));
+// The daemon's own port: the one-session layer answers on PORT and sends the rest on to it.
+const DPORT = PORT + 20000;
 const SHOWCASE = process.argv.includes('--showcase');
 const BOTS = arg('bots', null) === null ? null : Number(arg('bots'));
 if (BOTS !== null && !(Number.isInteger(BOTS) && BOTS > 0 && BOTS < 65536)) { console.error('[devworld] --bots takes a port'); process.exit(2); }
@@ -136,12 +145,15 @@ const show = SHOWCASE ? (await import('./showcase/world.js')).prepare({ dir: DIR
 
 // ------------------------------------------------------------ synthetic history
 const sid = () => randomUUID();
-const AGENTS = (show?.front.agents ?? [
+const AGENTS = [...(show?.front.agents ?? [
   { name: 'demo-build', mode: 'dialog' },
   { name: 'demo-review', mode: 'question' },
   { name: 'demo-work', mode: 'busy' },
   { name: 'demo-idle', mode: 'idle' },
-]).map((a) => ({ ...a, sid: sid() }));
+]),
+// A session whose last turn failed (its activity says error; the one-session layer scripts it).
+{ name: 'demo-api', mode: 'idle', script: 'error', title: 'Load test the API', ...(show ? { cwd: path.join(show.home, 'code/api') } : {}), done: 'API Error: usage limit reached (resets at 14:00).' },
+].map((a) => ({ ...a, sid: sid() }));
 /** A Claude transcript for one agent, in the Claude config dir of its host. */
 function seed({ name, sid, cwd = path.join(DIR, 'work', name), title = `${name}: parser work` }, claudeDir = path.join(DIR, 'claude')) {
   mkdirSync(cwd, { recursive: true });
@@ -189,7 +201,17 @@ function startAgents(env, agents, hostDir, session, home, socks) {
     tmux(['new-window', '-d', '-t', `${session}:`, '-n', a.name, '-c', cwd, process.execPath, path.join(HERE, 'fake-agent.js'), '--mode', a.mode, '--name', a.name, '--sid', a.sid, '--dir', hostDir, '--cwd', cwd, ...(socks ? ['--socks', socks] : []), ...extra]);
   }
 }
-startAgents(tmuxEnv, AGENTS, DIR, show ? 'work' : 'demo', show?.home ?? DIR);
+const FRONT_SESSION = show ? 'work' : 'demo';
+startAgents(tmuxEnv, AGENTS, DIR, FRONT_SESSION, show?.home ?? DIR);
+// demo-cli: an agent window with no engine Drover knows (a CLI of its own): a session whose id is its window target.
+writeFileSync(path.join(DIR, 'bin', 'demo-cli.mjs'), `// The dev world's window agent with no engine: a prompt that answers each line it is given.
+import { createInterface } from 'node:readline';
+process.stdout.write('demo-cli 0.3: an agent CLI Drover has no adapter for\\n\\n');
+const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: 'demo-cli> ' });
+rl.prompt();
+rl.on('line', (l) => { if (!l.trim()) { rl.prompt(); return; } process.stdout.write('\\x1b[2m  thinking…\\x1b[0m\\n'); setTimeout(() => { process.stdout.write(\`\\x1b[32m●\\x1b[0m done: \${l.trim()}\\n\`); rl.prompt(); }, 2000); });
+`);
+tmuxIn(tmuxEnv)(['new-window', '-d', '-t', `${FRONT_SESSION}:`, '-n', 'demo-cli', '-c', show?.home ?? DIR, process.execPath, path.join(DIR, 'bin', 'demo-cli.mjs')]);
 // The showcase's other hosts: their own Claude config dir, tmux server and agents, reached through the stand-in ssh.
 const remotes = (show?.remotes ?? []).map((r) => ({ ...r, agents: r.agents.map((a) => ({ ...a, sid: sid() })) }));
 for (const r of remotes) {
@@ -277,14 +299,16 @@ if (BOTS !== null) mkdirSync(path.join(DIR, 'state', 'bots'), { recursive: true,
 // server), no TMUX_PANE and no GIT_* (a GIT_DIR would point the CLI's look at a stack's code at the shell's own repository).
 const shq = (v) => `'${String(v).replaceAll("'", "'\\''")}'`;
 writeFileSync(path.join(DIR, 'env.sh'), 'unset TMUX TMUX_PANE\nfor v in $(env | awk -F= \'/^GIT_/ { print $1 }\'); do unset "$v"; done\n' + Object.entries(env).filter(([k, v]) => inherited[k] !== v).map(([k, v]) => `export ${k}=${shq(v)}`).join('\n') + '\n', { mode: 0o600 });
-const daemon = spawn(process.execPath, [path.join(ROOT, 'bin', 'drover'), 'serve', '--port', String(PORT)], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+const daemon = spawn(process.execPath, [path.join(ROOT, 'bin', 'drover'), 'serve', '--port', String(DPORT)], { env, stdio: ['ignore', 'pipe', 'pipe'] });
 daemon.stdout.on('data', (d) => process.stdout.write(`[daemon] ${d}`));
 daemon.stderr.on('data', (d) => process.stderr.write(`[daemon] ${d}`));
 daemon.on('exit', (code) => { console.log(`[devworld] daemon exited ${code}`); stop(1); });
 
-let stopped = false;
+let stopped = false; let poller = null; let proxy = null;   // the one-session layer's, started once the daemon answers
 async function stop(code = 0) {
   if (stopped) return; stopped = true;
+  clearInterval(poller);
+  await proxy?.close().catch(() => {});
   try { daemon.kill('SIGTERM'); } catch { /* gone */ }
   for (const e of [tmuxEnv, ...remotes.map((r) => r.env)]) { try { killTmux(e.TMUX_TMPDIR); } catch { /* gone */ } }
   for (const r of remotes) rmSync(r.run, { recursive: true, force: true });
@@ -300,29 +324,65 @@ process.on('SIGTERM', () => stop(0));
 const token = existsSync(path.join(DIR, 'state', 'token')) ? readFileSync(path.join(DIR, 'state', 'token'), 'utf8').trim() : null;
 // The daemon that answers must be the one started here: its pid in its own daemon.json, the port its URL. Another
 // daemon already on the port (this one then fails to bind and exits) would pass every check below with the copied token.
-const ownDaemon = () => { try { const d = JSON.parse(readFileSync(path.join(DIR, 'state', 'daemon.json'), 'utf8')); return d.pid === daemon.pid && new URL(d.url).port === String(PORT); } catch { return false; } };
+const ownDaemon = () => { try { const d = JSON.parse(readFileSync(path.join(DIR, 'state', 'daemon.json'), 'utf8')); return d.pid === daemon.pid && new URL(d.url).port === String(DPORT); } catch { return false; } };
 for (let i = 0; i < 100 && daemon.exitCode === null; i++) {
-  try { const r = await fetch(`http://127.0.0.1:${PORT}/api/op/host.identity`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: '{}' }); if (r.ok && ownDaemon()) break; } catch { /* not yet */ }
+  try { const r = await fetch(`http://127.0.0.1:${DPORT}/api/op/host.identity`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: '{}' }); if (r.ok && ownDaemon()) break; } catch { /* not yet */ }
   await new Promise((r) => setTimeout(r, 200));
 }
-if (daemon.exitCode !== null || !ownDaemon()) { console.error(`[devworld] the daemon started here is not the one answering on port ${PORT}, stopping`); await stop(1); }
+if (daemon.exitCode !== null || !ownDaemon()) { console.error(`[devworld] the daemon started here is not the one answering on port ${DPORT}, stopping`); await stop(1); }
 // It runs only isolated: its own hosts alone (this one, and the showcase's pretend ones), no plugin loaded, and its
 // own tmux server alone (a daemon that reached the owner's would answer and type into their real sessions),
 // whatever the daemon's own defaults become.
 const op = async (name) => {
-  try { return await (await fetch(`http://127.0.0.1:${PORT}/api/op/${name}`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: '{}' })).json(); }
+  try { return await (await fetch(`http://127.0.0.1:${DPORT}/api/op/${name}`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: '{}' })).json(); }
   catch (e) { return { ok: false, error: String(e?.message ?? e) }; }
 };
 const seen = (await op('host.list')).result?.map((h) => h.name) ?? null;
 let loaded = null;
-try { loaded = (await (await fetch(`http://127.0.0.1:${PORT}/api/ops`, { headers: { authorization: `Bearer ${token}` } })).json()).plugins?.map((p) => p.name) ?? null; } catch { /* no answer: not isolated */ }
+try { loaded = (await (await fetch(`http://127.0.0.1:${DPORT}/api/ops`, { headers: { authorization: `Bearer ${token}` } })).json()).plugins?.map((p) => p.name) ?? null; } catch { /* no answer: not isolated */ }
 const sessions = (await op('tmux.sessions')).result?.map((x) => x.name) ?? null;
 if (JSON.stringify(seen) !== JSON.stringify(show?.expectedHosts ?? ['local']) || !Array.isArray(loaded) || loaded.length || JSON.stringify(sessions) !== JSON.stringify([show ? 'work' : 'demo'])) {
   console.error(`[devworld] not isolated, stopping: hosts ${JSON.stringify(seen)}, plugins ${JSON.stringify(loaded)}, tmux sessions ${JSON.stringify(sessions)}`);
   await stop(1);
 }
-writeFileSync(path.join(DIR, 'devworld.json'), JSON.stringify({ port: PORT, gateway: gateway.port, dir: DIR, daemonPid: daemon.pid, tmuxTmpdir: tmuxEnv.TMUX_TMPDIR, agents: AGENTS, showcase: SHOWCASE, ...(show ? { home: show.home, remotes: remotes.map((r) => ({ name: r.name, tmuxTmpdir: r.env.TMUX_TMPDIR, run: r.run, agents: r.agents })) } : {}) }, null, 2));
-console.log(`[devworld] daemon http://127.0.0.1:${PORT} (token: the real token file, copied), fake manager gateway :${gateway.port}`);
+// ------------------------------------------------------------ the one-session layer (test/devworld-activity.js)
+// Each scripted agent, where its pane is (its window, by name, on its host's private server), its transcript and registry.
+const frontName = show?.front?.env?.DROVER_HOST ?? localShortName();
+const hostsOf = [{ name: frontName, env: tmuxEnv, session: FRONT_SESSION, claude: path.join(DIR, 'claude'), agents: AGENTS, dir: DIR }, ...remotes.map((r) => ({ name: r.name, env: r.env, session: 'work', claude: r.env.CLAUDE_CONFIG_DIR, agents: r.agents, dir: r.dir }))];
+const scriptOf = (a) => a.script ?? ({ dialog: 'dialog', question: 'question', busy: 'busy', idle: 'idle' }[a.mode] ?? 'idle');
+const transcriptOf = (h, a) => path.join(h.claude, 'projects', (a.cwd ?? path.join(h.dir, 'work', a.name)).replace(/[\\/:]/g, '-'), `${a.sid}.jsonl`);
+const world = new ActivityWorld({
+  press: async (a, key) => { tmuxAt(a.tmuxDir, ['send-keys', '-t', a.pane, key], a.env); },
+  type: async (a, text) => { tmuxAt(a.tmuxDir, ['send-keys', '-t', a.pane, '-l', text], a.env); await new Promise((r) => setTimeout(r, 120)); tmuxAt(a.tmuxDir, ['send-keys', '-t', a.pane, 'Enter'], a.env); },
+  note: (a, rec) => { if (a.transcript) appendFileSync(a.transcript, `${JSON.stringify({ sessionId: a.id, cwd: a.cwd, version: '2.1.304', timestamp: new Date().toISOString(), uuid: randomUUID(), ...rec })}\n`); },
+});
+for (const hh of hostsOf) {
+  for (const a of hh.agents) world.add({ id: a.sid, name: a.name, host: hh.name, script: scriptOf(a), tmuxDir: hh.env.TMUX_TMPDIR, env: hh.env, pane: `${hh.session}:${a.name}`, transcript: transcriptOf(hh, a), cwd: a.cwd ?? path.join(hh.dir, 'work', a.name) });
+}
+{
+  const win = tmuxIn(tmuxEnv)(['display-message', '-p', '-t', `${FRONT_SESSION}:demo-cli`, '#{session_name}:#{window_index}']).trim();
+  world.add({ id: win, tmux: win, name: 'demo-cli', host: frontName, script: 'window', kind: 'window', tmuxDir: tmuxEnv.TMUX_TMPDIR, env: tmuxEnv, pane: `${FRONT_SESSION}:demo-cli` });
+}
+// Once a second: what each pane shows (a dialog drawn or not) and what each registry says (busy or not).
+poller = setInterval(() => {
+  for (const hh of hostsOf) {
+    const reg = new Map();
+    try { for (const f of readdirSync(path.join(hh.claude, 'sessions'))) { try { const j = JSON.parse(readFileSync(path.join(hh.claude, 'sessions', f), 'utf8')); reg.set(j.sessionId, j.status); } catch { /* being written */ } } } catch { /* none yet */ }
+    for (const a of hh.agents) {
+      const s = scriptOf(a);
+      let dialog;
+      if (s === 'dialog' || s === 'question') { const cap = tmuxAt(hh.env.TMUX_TMPDIR, ['capture-pane', '-p', '-t', `${hh.session}:${a.name}`], hh.env); if (cap.status === 0) dialog = Boolean(readScreen(cap.stdout)); }
+      world.observe(a.sid, { host: hh.name, dialog, busy: reg.get(a.sid) === 'busy' });
+    }
+  }
+  world.refresh();
+}, 1000);
+poller.unref?.();
+proxy = await startActivityProxy({ port: PORT, upstream: DPORT, world, front: frontName }).catch((e) => { console.error(`[devworld] the one-session layer could not listen on ${PORT}: ${e.message}`); return null; });
+if (!proxy) await stop(1);
+
+writeFileSync(path.join(DIR, 'devworld.json'), JSON.stringify({ port: PORT, daemonPort: DPORT, gateway: gateway.port, dir: DIR, daemonPid: daemon.pid, tmuxTmpdir: tmuxEnv.TMUX_TMPDIR, agents: AGENTS, showcase: SHOWCASE, ...(show ? { home: show.home, remotes: remotes.map((r) => ({ name: r.name, tmuxTmpdir: r.env.TMUX_TMPDIR, run: r.run, agents: r.agents })) } : {}) }, null, 2));
+console.log(`[devworld] daemon http://127.0.0.1:${PORT} (token: the real token file, copied; the daemon itself on :${DPORT}, behind the one-session layer), fake manager gateway :${gateway.port}`);
 console.log(`[devworld] agents in a private tmux server: ${AGENTS.map((a) => `${a.name} (${a.mode})`).join(', ')}`);
 for (const r of remotes) console.log(`[devworld] ${r.name}: ${r.agents.map((a) => `${a.name} (${a.mode})`).join(', ')} (tmux -S ${socketOf(r.env.TMUX_TMPDIR)} attach -t work)`);
 // Named by socket: pasted inside the owner's tmux, TMUX would beat TMUX_TMPDIR and attach their own session of that name.

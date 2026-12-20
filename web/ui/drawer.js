@@ -882,7 +882,7 @@ export class Drawer {
     if (m) foot.append(h('div', { class: 'term-ask' }, h('span', { class: 'glyph state-attention', 'aria-hidden': 'true' }, glyphOf('needs-you')), h('span', { class: 'trunc' }, m.mode === 'request' ? (m.kind === 'question' ? `Asks: ${m.questions[0]?.question ?? m.summary}` : `Asks to run ${m.tool ?? 'a tool'}${m.summary ? `: ${m.summary}` : ''}`) : `Waits on you: ${m.question ?? 'a dialog is open'}`), btn('Answer in Chat', () => this.#switchTab('chat'), { cls: 'sm' })));
     if (this.termLive) { foot.append(h('div', { class: 'muted small' }, 'Keys go straight to the pane in the terminal above.')); return; }
     const keys = h('div', { class: 'keys', role: 'group', 'aria-label': 'Keys into the pane' }, h('span', { class: 'keys-label' }, 'keys'), ...KEYS.map(([k, label]) => btn(label, () => this.keys(k), { cls: 'sm', title: `Press ${k} in the pane` })));
-    const box = h('textarea', { rows: 1, class: 'paste-box', placeholder: `Paste into ${win} (Enter sends; this is typed into the pane as it is)`, 'aria-label': 'Text to paste into the pane' });
+    const box = h('textarea', { rows: 1, class: 'paste-box', placeholder: `Type into ${win} as it is (Enter sends)`, 'aria-label': 'Text to paste into the pane' });
     const enter = h('input', { type: 'checkbox', checked: true });
     const go = async (force = false) => { const v = force ? this.pasteRefused?.text ?? box.value : box.value; if (!v) return; if (await this.paste(v, { enter: enter.checked, force })) { box.value = ''; } };
     box.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); go(); } });

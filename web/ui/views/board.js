@@ -197,7 +197,9 @@ export default {
       // A request's headline is its summary ("asks to run Bash: npm test"); a working strip says what it runs now.
       const req = s.activity?.request ? activityText(s, Date.now(), { width: 200 }) : null;
       const work = workLine(s);
-      const tail = req ? [req] : keys ? [s.ask?.text ?? s.dialog?.question].filter(Boolean) : (s.tail?.length ? s.tail : s.aiGist ? [s.aiGist] : s.tail);
+      // The live state says it waits on nothing: a dialog the last pane read saw (its ask, its lines) is over.
+      const over = Boolean(s.activity) && state !== 'needs-you' && (Boolean(s.ask) || Boolean(s.dialog) || s.screen === 'dialog');
+      const tail = req ? [req] : keys ? [s.ask?.text ?? s.dialog?.question].filter(Boolean) : over ? (s.aiGist ? [s.aiGist] : []) : (s.tail?.length ? s.tail : s.aiGist ? [s.aiGist] : s.tail);
       const idn = identityOf(s, { frontHost: ctx.frontHost?.(), window: true });
       const el = h('article', {
         class: `strip ${color}${s.faded ? ' faded' : ''}${s.stale ? ' stale' : ''}${isNew && s.lane === 'wait' ? ' new' : ''}${busy.has(s.key) ? ' sending' : ''}`, tabindex: 0, 'data-key': s.key,
@@ -205,12 +207,12 @@ export default {
         'data-peek': `${idn.primary}: ${(s.ask?.text ?? s.aiGist ?? s.tail?.filter(Boolean).at(-1) ?? s.status ?? '').toString().split('\n').filter(Boolean).at(-1) ?? ''}`,
         onclick: () => open(s), onkeydown: (e) => { if (e.key === 'Enter' && e.target === el) open(s); },
       },
-      h('div', { class: 'title' }, h('span', { class: `glyph state-${STATE_TOKEN[state] ?? 'muted'}${state === 'working' ? ' pulse' : ''}`, role: 'img', 'aria-label': STATE_WORDS[state] ?? state, title: `${STATE_WORDS[state] ?? state}${s.activity?.source ? ` (from ${s.activity.source})` : ''}` }, glyphOf(state)), engine(s.engine), h('span', { class: 'name', title: idn.tooltip }, idn.primary),
+      h('div', { class: 'title' }, h('span', { class: `glyph state-${STATE_TOKEN[state] ?? 'muted'}${state === 'working' ? ' pulse' : ''}`, role: 'img', 'aria-label': STATE_WORDS[state] ?? state, title: `${STATE_WORDS[state] ?? state}${s.activity?.source ? ` (from ${s.activity.source})` : ''}` }, glyphOf(state)), s.engine ? engine(s.engine) : h('span', { class: 'engine shell', title: 'An agent window with no engine Drover knows' }, 'cli'), h('span', { class: 'name', title: idn.tooltip }, idn.primary),
         // A Grok bot's replies the owner has not read yet (read receipts): opening its chat reads them.
         s.unread ? h('span', { class: 'unread', title: `${plural(s.unread, 'reply', 'replies')} you have not read; open the chat to read them` }, `${s.unread} unread`) : null),
       h('span', { class: 'age', title: s.since ? new Date(ms(s.since)).toLocaleString() : '' }, s.since ? ago(s.since) : ''),
       h('div', { class: 'where' }, [idn.secondary, s.windowName && s.windowName !== s.name && s.windowName !== idn.primary ? s.windowName : null, s.stale ? 'last known' : null].filter(Boolean).join('  ')),
-      s.ask && !req ? h('div', { class: 'ask-label' }, s.ask.label) : req ? h('div', { class: 'ask-label' }, s.activity.request.kind === 'question' ? 'question' : 'approval') : state === 'done' ? h('div', { class: 'ask-label quiet state-info' }, 'done since you looked') : state === 'error' ? h('div', { class: 'ask-label state-error' }, activityText(s, Date.now(), { width: 160 })) : s.finished ? h('div', { class: 'ask-label quiet' }, 'finished') : null,
+      s.ask && !req && !over ? h('div', { class: 'ask-label' }, s.ask.label) : req ? h('div', { class: 'ask-label' }, s.activity.request.kind === 'question' ? 'question' : 'approval') : state === 'done' ? h('div', { class: 'ask-label quiet state-info' }, 'done since you looked') : state === 'error' ? h('div', { class: 'ask-label state-error' }, activityText(s, Date.now(), { width: 160 })) : s.finished ? h('div', { class: 'ask-label quiet' }, 'finished') : null,
       work ? h('div', { class: 'work-line trunc', title: work }, work) : null,
       // An approval's question is read whole (its buttons answer all of it): never clipped like a pane's tail.
       tail?.length ? h('div', { class: s.answer === 'approval' ? 'tail whole' : 'tail' }, tail.join('\n')) : null,

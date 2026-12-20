@@ -62,5 +62,8 @@ export function applyActivity(board, ev, frontHost) {
   if (!s) return null;
   s.activity = ev.activity;
   if (s.engine !== 'openclaw') s.lane = laneOfState(ev.activity.state === 'done' ? 'idle' : ev.activity.state);
+  // Out of "needs you": what the last read said it waited on (a dialog, an ask, its keys) is over.
+  if (ev.activity.state !== 'needs-you') for (const k of ['ask', 'dialog', 'hash', 'keys', 'answer', 'held', 'heldFrom', 'question']) delete s[k];
+  if (ev.activity.state !== 'needs-you' && s.screen === 'dialog') s.screen = null;
   return s;
 }

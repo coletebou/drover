@@ -66,7 +66,7 @@ export function answerCard({ call, toast, onDone, onRefresh, approve, onType, on
     el.setAttribute('aria-label', m.kind === 'question' ? 'Answer the question' : `Approve or deny ${m.tool ?? 'the tool'}`);
     const off = busy || m.stale ? true : null;
     el.append(h('div', { class: 'ac-q' }, h('span', { class: 'glyph state-attention', 'aria-hidden': 'true' }, '◉'),
-      h('b', null, m.kind === 'question' ? 'Asks you' : 'Asks to run'), h('span', { class: 'ac-title' }, m.title),
+      h('b', null, m.kind === 'question' ? 'Asks you' : 'Needs a decision'), h('span', { class: 'ac-title' }, m.title),
       m.tool && m.kind !== 'question' ? h('span', { class: 'chip ac-tool' }, m.tool) : null));
     if (m.kind === 'approval') {
       if (m.summary) el.append(h('div', { class: 'ac-summary mono' }, m.summary));
