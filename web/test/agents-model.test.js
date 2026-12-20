@@ -149,6 +149,9 @@ test('sendPlan: one rule for every channel', () => {
   assert.equal(sendPlan(blockedBoth, 'yes', { queue: true }).channel, 'inbox');
   assert.equal(sendPlan(blockedBoth, 'yes', { via: 'pane', queue: true }).refused, true, 'queue is the inbox; a paste needs force');
   assert.equal(sendPlan(blockedBoth, 'yes', { via: 'pane', force: true }).refused, undefined);
+  assert.deepEqual([sendPlan(blockedBoth, 'yes', { force: true }).channel, sendPlan(blockedBoth, 'yes', { force: true }).refused], ['pane', undefined], 'force alone types: the dialog is in the terminal');
+  assert.equal(sendPlan(blockedBoth, 'yes', { force: true, queue: true }).channel, 'inbox', 'both: the inbox, which touches nothing on screen');
+  assert.equal(sendPlan({ engine: 'claude', channels: ['inbox'], reported: true, hash: 'h' }, 'x', { force: true }).channel, 'inbox', 'no terminal to type into');
   assert.equal(sendPlan({ ...paneOnly, held: true }, 'hi').refused, true);
   assert.equal(sendPlan(blockedBoth, '/compact').refused, true);
   // An ask answered with words (a question in its last reply, a Hermes clarify) is not a dialog.

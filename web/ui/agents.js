@@ -240,7 +240,8 @@ export function sendPlan(agent = {}, text = '', { via = 'auto', force = false, q
     if (blocked && !force) return { channel: 'pane', text: body, command, refused: true, reason: 'a dialog is on its screen: answer that first', ask: true, why: 'blocked' };
     return { channel: 'pane', text: body, command, why: `${command} is typed into its terminal, where commands run` };
   }
-  const channel = via === 'auto' ? (has('inbox') ? 'inbox' : 'pane') : via;
+  // force means "type it anyway": past a dialog it goes to the terminal, where the dialog is (queue is the inbox's way past).
+  const channel = via === 'auto' ? (blocked && force && !queue && has('pane') ? 'pane' : has('inbox') ? 'inbox' : 'pane') : via;
   if (blocked) {
     if (channel === 'pane' && !force) return { channel, text: body, refused: true, reason: 'a dialog is on its screen: answer that first (or send anyway: Enter would answer the dialog)', ask: true, why: 'blocked' };
     if (channel === 'inbox' && !queue && !force) return { channel, text: body, refused: true, reason: 'a dialog is on its screen: answer that first (or queue the message: it is read once the dialog is answered)', ask: true, why: 'blocked' };
