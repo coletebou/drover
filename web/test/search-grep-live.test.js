@@ -10,7 +10,7 @@ import path from 'node:path';
 import { zstdCompressSync } from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 import { grepTranscripts, findRg, lineParts, liveLabel, agentKey } from '../core/search/grep.js';
-import { liveAgents, codexThreadArg, codexStateDb, codexThreads, _deps } from '../core/search/live.js';
+import { liveAgents, codexThreadArg, codexStateDb, codexThreads, isCodexAgent, codexInPane, _deps } from '../core/search/live.js';
 import { formatGrep, liveLine } from '../core/search/format.js';
 
 const rg = findRg();
@@ -34,6 +34,24 @@ describe('which agents run now (live.js)', () => {
     assert.equal(codexThreadArg('codex exec "resume the work"'), null);
   });
 
+  test('a Codex agent is the binary or its npm launcher running a conversation, never its other commands', () => {
+    assert.equal(isCodexAgent(`/x/vendor/aarch64-apple-darwin/bin/codex resume ${CODEX_LIVE}`), true);
+    assert.equal(isCodexAgent('node /usr/lib/node_modules/@openai/codex/bin/codex.js --model gpt-6'), true, 'the launcher tmux shows as node on Linux');
+    assert.equal(isCodexAgent('codex'), true);
+    assert.equal(isCodexAgent('codex app-server --listen stdio'), false);
+    assert.equal(isCodexAgent('codex-transcripts tail'), false);
+    assert.equal(isCodexAgent('node /home/u/.dotfiles/scripts/claude-space -- --model x'), false);
+  });
+  test('a pane runs Codex when its process, child or grandchild is Codex; deeper is another agent\'s tool', () => {
+    const procs = new Map([
+      [10, { ppid: 1, args: '-zsh' }], [11, { ppid: 10, args: 'node /usr/lib/node_modules/@openai/codex/bin/codex.js' }], [12, { ppid: 11, args: '/usr/lib/codex/bin/codex' }],
+      [20, { ppid: 1, args: 'node /home/u/.local/bin/claude-space -- --model x' }], [21, { ppid: 20, args: 'claude --settings s.json' }], [22, { ppid: 21, args: '/bin/bash -c codex exec review' }], [23, { ppid: 22, args: 'codex exec review' }],
+    ]);
+    const kids = new Map();
+    for (const [pid, p] of procs) kids.set(p.ppid, [...(kids.get(p.ppid) ?? []), pid]);
+    assert.equal(codexInPane(10, procs, kids), 11, 'a shell, then the launcher: the launcher is the agent');
+    assert.equal(codexInPane(20, procs, kids), null, 'codex exec three levels down is a tool a Claude session ran');
+  });
   test('the Codex state database: the highest-numbered one, threads by id and newest first by directory, archived ones left out', async () => {
     const home = await mkdtemp(path.join(tmpdir(), 'drover-codexhome-'));
     try {
@@ -71,11 +89,18 @@ describe('which agents run now (live.js)', () => {
       agyTranscript: (s) => (s.id === AGY ? '/agy/t.jsonl' : null),
       panes: async () => [
         { target: 'main:@5.%5', panePid: 31, cmd: 'codex', cwd: '/w' },
-        { target: 'main:@6.%6', panePid: 32, cmd: 'codex', cwd: '/w2' },
+        { target: 'main:@6.%6', panePid: 32, cmd: 'node', cwd: '/w2' },   // the npm launcher, as tmux names it on Linux
         { target: 'main:@7.%7', panePid: 33, cmd: 'zsh', cwd: '/w' },
+        { target: 'main:@1.%1', panePid: 34, cmd: 'claude', cwd: '/w' },  // the Claude session's own pane
+        { target: 'main:@8.%8', panePid: 35, cmd: 'codex', cwd: '/w' },   // a Codex server, no conversation
       ],
-      subtree: async (pid) => [pid, pid + 100],
-      argsOf: async (pids) => new Map(pids.map((p) => [p, p === 131 ? `/bin/codex resume ${CODEX_LIVE}` : p === 132 ? '/bin/codex' : 'node codex.js'])),
+      processes: async () => new Map([
+        [31, { ppid: 1, args: '-zsh' }], [131, { ppid: 31, args: `/bin/codex resume ${CODEX_LIVE}` }],
+        [32, { ppid: 1, args: 'node /usr/lib/node_modules/@openai/codex/bin/codex.js' }], [132, { ppid: 32, args: '/usr/lib/codex/bin/codex' }],
+        [33, { ppid: 1, args: '-zsh' }],
+        [34, { ppid: 1, args: 'codex --model x' }],   // whatever runs there, the pane is the Claude session's
+        [35, { ppid: 1, args: 'codex app-server --listen stdio' }],
+      ]),
       codexThreads: () => ({
         byId: (id) => (id === CODEX_LIVE ? [{ id, rolloutPath: '/r/live.jsonl' }] : []),
         byCwd: (cwd) => (cwd === '/w2' ? [{ id: CODEX_OLD, rolloutPath: '/r/guess.jsonl' }] : []),
@@ -96,12 +121,13 @@ describe('which agents run now (live.js)', () => {
       assert.equal(by[RUNNING].tmux, 'main:@1.%1'); assert.equal(by[OUTSIDE].tmux, null);
       assert.deepEqual(by[AGY], { engine: 'antigravity', sessionId: AGY, name: 'agy one', status: 'idle', tmux: 'main:@4', pid: 21, cwd: null, via: 'lock', files: ['/agy/t.jsonl'] });
       assert.deepEqual({ ...by[CODEX_LIVE] }, { engine: 'codex', sessionId: CODEX_LIVE, name: null, status: null, tmux: 'main:@5.%5', pid: 131, cwd: '/w', via: 'args', files: ['/r/live.jsonl.zst'] }, 'the rollout Codex compressed in place');
-      assert.equal(by[CODEX_OLD].via, 'cwd', 'a pane that names no thread is matched by its directory, and says so');
+      assert.deepEqual({ via: by[CODEX_OLD].via, tmux: by[CODEX_OLD].tmux, pid: by[CODEX_OLD].pid }, { via: 'cwd', tmux: 'main:@6.%6', pid: 32 }, 'a launcher pane that names no thread is matched by its directory, and says so');
+      assert.equal(agents.filter((a) => a.engine === 'codex').length, 2, 'not the Claude pane, the shell, or the server');
     } finally { await rm(home, { recursive: true, force: true }); Object.assign(_deps, saved); }
   });
 
   test('an engine that fails to list adds a note and no agents', async () => {
-    Object.assign(_deps, { claudeSessions: async () => { throw new Error('registry gone'); }, agySessions: async () => [], panes: async () => [] });
+    Object.assign(_deps, { claudeSessions: async () => { throw new Error('registry gone'); }, agySessions: async () => [], panes: async () => [], processes: async () => new Map() });
     try {
       const r = await liveAgents();
       assert.deepEqual(r.agents, []);

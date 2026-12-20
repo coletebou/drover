@@ -4,16 +4,18 @@
 //   Claude Code   the session registry: a pid file whose process is alive (claude.running), with its tmux pane.
 //                 Background agents known only to `claude agents` are left out: that listing can take 15 s.
 //   Antigravity   conversations whose presence lock is held (antigravity.listSessions), with their pane.
-//   Codex         TUIs in tmux panes: the thread a pane's process names (codex resume <id>), else the newest thread
-//                 Codex's state database has for the pane's working directory (via: cwd, a best guess). Threads that
-//                 only the app-server holds, with no pane, are not listed.
+//   Codex         TUIs in tmux panes, found in the process tree (one ps call): the codex binary or its npm launcher
+//                 (node .../codex.js, which tmux shows as node) as the pane's process, child or grandchild. The thread
+//                 is the one its command line names (codex resume <id>), else the newest thread Codex's state database
+//                 has for the pane's working directory (via: cwd, a best guess). Threads that only the app-server
+//                 holds, with no pane, are not listed.
 // Everything fails soft: an engine that cannot be read adds a note and no agents, never an error.
 import { existsSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import * as claude from '../claude.js';
 import * as antigravity from '../antigravity.js';
-import { serverUp, subtreePids, SEP } from '../tmux.js';
+import { serverUp, SEP } from '../tmux.js';
 import { tryRun } from '../proc.js';
 
 /** The newest Codex state database (state_<n>.sqlite, highest n) in a Codex home, or null. */
@@ -58,13 +60,37 @@ async function listAllPanes() {
   });
 }
 
-/** pid -> argv string for the given pids, from one ps call. */
-async function argsOf(pids) {
-  if (!pids.length) return new Map();
-  const r = await tryRun('ps', ['-o', 'pid=,args=', '-p', pids.join(',')], { timeoutMs: 5_000 });
+/** Every process on this host: pid -> { ppid, args }, from one ps call (-ww: whole command lines, never cut). */
+async function processTable() {
+  const r = await tryRun('ps', ['-A', '-ww', '-o', 'pid=,ppid=,args='], { timeoutMs: 5_000 });
   const out = new Map();
-  for (const line of r.stdout.split('\n')) { const m = line.match(/^\s*(\d+)\s+(.*)$/); if (m) out.set(Number(m[1]), m[2]); }
+  for (const line of r.stdout.split('\n')) { const m = line.match(/^\s*(\d+)\s+(\d+)\s+(.*)$/); if (m) out.set(Number(m[1]), { ppid: Number(m[2]), args: m[3] }); }
   return out;
+}
+
+// Codex commands that run no conversation: a pane running one of them is no Codex agent.
+const NOT_AGENT = new Set(['app-server', 'mcp-server', 'mcp', 'login', 'logout', 'completion', 'sandbox', 'debug', 'apply', 'cloud', 'features', 'generate-ts', 'responses-api-proxy', 'stdio-to-uds', 'update', 'doctor', 'queue']);
+
+/** A command line that runs a Codex conversation: the codex binary, or its npm launcher (node <path>/codex.js). Pure. */
+export function isCodexAgent(args) {
+  const words = String(args ?? '').trim().split(/\s+/);
+  const at = /(^|\/)(node|bun)$/.test(words[0] ?? '') ? 1 : 0;
+  if (!/(^|\/)codex(\.js)?$/.test(words[at] ?? '')) return false;
+  return !NOT_AGENT.has(words.slice(at + 1).find((w) => !w.startsWith('-')) ?? '');
+}
+
+/**
+ * The Codex process a pane runs, or null: the pane's own process, a child or a grandchild (a shell, the launcher, the
+ * binary). One deeper is a tool another agent started (a Claude session running codex exec), not the pane's agent.
+ */
+export function codexInPane(panePid, procs, kids) {
+  let level = [panePid];
+  for (let depth = 0; depth <= 2 && level.length; depth++) {
+    const hit = level.find((pid) => isCodexAgent(procs.get(pid)?.args));
+    if (hit) return hit;
+    level = level.flatMap((pid) => kids.get(pid) ?? []);
+  }
+  return null;
 }
 
 /** The thread id a Codex command line names (codex resume <id>, codex fork <id>), or null. Pure. */
@@ -79,8 +105,7 @@ export const _deps = {
   agySessions: () => (antigravity.configured() ? antigravity.listSessions({ includeRecent: false }) : []),
   agyTranscript: (s) => antigravity.transcriptPath(s),
   panes: listAllPanes,
-  subtree: (pid) => subtreePids(pid, { maxDepth: 3 }),
-  argsOf,
+  processes: processTable,
   codexThreads,
   exists: existsSync,
 };
@@ -116,35 +141,41 @@ async function agyAgents(notes) {
 }
 
 /**
- * Codex TUIs in tmux panes and their threads. A pane counts when its foreground command is codex; the thread is the
- * one its process tree names on the command line, else the newest the state database has for the pane's directory.
- * Panes that share a directory and name no thread take that directory's newest threads in turn (still a guess).
+ * Codex TUIs in tmux panes and their threads, leaving out panes another engine's agent holds (claimed: a Claude
+ * session's "session:@window.%pane", an agy window's "session:@window"). The thread is the one the Codex process (or
+ * the launcher it runs under) names on its command line, else the newest the state database has for the pane's
+ * directory; panes that share a directory and name no thread take that directory's newest threads in turn.
  */
-async function codexAgents(notes) {
-  let panes;
-  try { panes = (await _deps.panes()).filter((p) => /codex/i.test(p.cmd ?? '')); } catch (e) { notes.push(`tmux panes not read: ${e.message}`); return []; }
+async function codexAgents(notes, claimedP) {
+  let panes, procs;
+  try { panes = await _deps.panes(); } catch (e) { notes.push(`tmux panes not read: ${e.message}`); return []; }
   if (!panes.length) return [];
+  try { procs = await _deps.processes(); } catch (e) { notes.push(`processes not read: ${e.message}`); return []; }
+  const kids = new Map();
+  for (const [pid, p] of procs) kids.set(p.ppid, [...(kids.get(p.ppid) ?? []), pid]);
+  const claimed = await claimedP;
+  const held = (t) => claimed.has(t) || claimed.has(t.replace(/\.%\d+$/, ''));
+  const rows = [];
+  for (const p of panes) {
+    if (held(p.target)) continue;
+    const pid = codexInPane(p.panePid, procs, kids);
+    if (!pid) continue;
+    const id = [pid, ...(kids.get(pid) ?? [])].map((k) => codexThreadArg(procs.get(k)?.args)).find(Boolean) ?? null;
+    rows.push({ p, id, pid });
+  }
+  if (!rows.length) return [];
   const env = _deps.env();
   const home = env.CODEX_HOME ?? path.join(env.HOME ?? '', '.codex');
   const file = codexStateDb(home);
   const db = file ? _deps.codexThreads(file) : null;
   if (!db) notes.push(`Codex state database not read in ${home}: Codex panes are listed without their transcripts`);
   try {
-    const rows = [];
-    for (const p of panes) {
-      const pids = await _deps.subtree(p.panePid).catch(() => [p.panePid]);
-      const argv = await _deps.argsOf(pids).catch(() => new Map());
-      let id = null, pid = null;
-      for (const [k, a] of argv) { const t = codexThreadArg(a); if (t) { id = t; pid = k; break; } }
-      if (!pid) pid = [...argv].find(([, a]) => /codex/i.test(a))?.[0] ?? p.panePid;
-      rows.push({ p, id, pid });
-    }
-    const claimed = new Set(rows.filter((r) => r.id).map((r) => r.id));
+    const taken = new Set(rows.filter((r) => r.id).map((r) => r.id));
     const byCwd = new Map();
     for (const r of rows) if (!r.id) byCwd.set(r.p.cwd, [...(byCwd.get(r.p.cwd) ?? []), r]);
     for (const [cwd, group] of byCwd) {
-      const free = (db?.byCwd(cwd, group.length + claimed.size) ?? []).filter((t) => !claimed.has(lower(t.id)));
-      group.forEach((r, i) => { if (free[i]) { r.id = lower(free[i].id); r.rollout = free[i].rolloutPath; r.via = 'cwd'; claimed.add(r.id); } });
+      const free = (db?.byCwd(cwd, group.length + taken.size) ?? []).filter((t) => !taken.has(lower(t.id)));
+      group.forEach((r, i) => { if (free[i]) { r.id = lower(free[i].id); r.rollout = free[i].rolloutPath; r.via = 'cwd'; taken.add(r.id); } });
     }
     return rows.map((r) => {
       const rollout = r.rollout ?? (r.id && db ? db.byId(r.id)[0]?.rolloutPath : null) ?? null;
@@ -161,6 +192,9 @@ async function codexAgents(notes) {
  */
 export async function liveAgents() {
   const notes = [];
-  const lists = await Promise.all([claudeAgents(notes), agyAgents(notes), codexAgents(notes)]);
+  const claudeP = claudeAgents(notes), agyP = agyAgents(notes);
+  // Codex reads the panes and processes meanwhile, then leaves out the panes these two hold.
+  const claimedP = Promise.all([claudeP, agyP]).then((l) => new Set(l.flat().map((a) => a.tmux).filter(Boolean)));
+  const lists = await Promise.all([claudeP, agyP, codexAgents(notes, claimedP)]);
   return { agents: lists.flat(), notes };
 }
