@@ -66,10 +66,17 @@ import { stallsFor, launchDeclarations } from '../ui/stalls.js';
  * message) and its transcript tail (an unanswered AskUserQuestion, or a last
  * reply that ends with a question). { kind, label, text, options, lastText }.
  */
-export async function askContextFor({ transcript, tmux: pane } = {}) {
+export async function askContextFor({ transcript, tmux: pane, session = null } = {}) {
   // The session's own pane (session:@win.%pane): a window's active pane may be another one.
-  const win = pane ? String(pane) : null;
+  let win = pane ? String(pane) : null;
   let screen = null, held = null, dialog = null, hash = null;
+  // What the session reports needs no screen read (docs/specs/2026-12-20-one-session.md): a request its hook holds is
+  // the dialog; a registry that says busy or idle has none on screen (it says waiting while one is up). Only waiting
+  // with no request (what is asked is on the screen alone), or nothing known, reads the pane. sessions.waitReply asks
+  // this every 2 s per waiter, so the reported state spares a capture each time.
+  const a = session?.sessionId ? activity.activityOf(session.sessionId, session) : null;
+  if (a?.request) { screen = { state: 'dialog' }; dialog = a.request.dialog; hash = a.request.hash; win = null; }
+  else if (a && (a.state === 'working' || a.state === 'idle' || a.state === 'ended') && (a.source === 'registry' || a.source === 'hook')) { screen = { state: a.state === 'working' ? 'busy' : 'idle' }; win = null; }
   // 60 lines, as tmux.answer reads: the hash of this screen is what an answer from the alert passes as expect.
   if (win) { try { const text = await tmux.capture(win, { lines: 60 }); screen = tmux.classifyScreen(text); held = tmux.heldMessage(text); if (screen.state === 'dialog' || held) { dialog = tmux.dialogSummary(text); hash = tmux.screenHash(text); } } catch { /* window gone */ } }
   const t = transcript ? await claude.askContext(transcript).catch(() => null) : null;
@@ -83,7 +90,7 @@ async function enrichHookNotify(ev) {
   try {
     const s = await claude.findSession(ev.sessionId);
     if (!s) return ev;
-    const ask = await askContextFor({ transcript: s.transcript, tmux: s.tmux ?? ev.tmux });
+    const ask = await askContextFor({ transcript: s.transcript, tmux: s.tmux ?? ev.tmux, session: s });
     const { lastText, lastTs, hash, ...rest } = ask;
     // A dialog on screen: its hash goes with the alert, so a notification can answer that dialog and no other.
     return { ...ev, category: ask.kind === 'finished' ? 'finished' : 'needs-you', sessionName: ev.sessionName ?? s.name ?? null, tmuxTarget: ev.tmuxTarget ?? (s.tmux ? String(s.tmux).replace(/\.%\d+$/, '') : null), ask: { ...rest, options: rest.options.slice(0, 9) }, ...(hash ? { meta: { ...(ev.meta ?? {}), hash, options: rest.options.slice(0, 9) } } : {}) };
@@ -947,7 +954,7 @@ export const local = {
       if (file) { const t = (await codex.readRollout(file, { limit: 40 })).turns?.filter((x) => x.role === 'assistant' && x.text?.trim()).at(-1); if (t) r = { text: t.text, ts: t.ts ?? null }; }
     }
     let ask = null;
-    if (s.engine === 'claude' && !s.headless) { const a = await askContextFor({ transcript: s.transcript, tmux: s.tmux }); const { lastText, lastTs, ...rest } = a; ask = rest; }
+    if (s.engine === 'claude' && !s.headless) { const a = await askContextFor({ transcript: s.transcript, tmux: s.tmux, session: s }); const { lastText, lastTs, ...rest } = a; ask = rest; }
     // A prompt the Hermes gateway holds is what it waits on, whatever its last reply said.
     else if (s.engine === hermes.ENGINE && s.dialog) ask = classifyAsk({ screenState: 'dialog', dialog: s.dialog });
     else if (r?.text) ask = classifyAsk({ text: r.text });
