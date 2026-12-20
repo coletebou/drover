@@ -202,12 +202,20 @@ describe('the hook and the route', () => {
       assert.equal(byAgent.ok, false, JSON.stringify(byAgent));
       assert.match(byAgent.reason, /only the owner answers it.*pane cannot be found/);
       assert.equal((await heldFor(SID))?.id, req.id, 'the request is still open');
+      // The owner is never held: it answers what the agent may not.
+      const byOwner = await dispatch('sessions.answer', { id: SID, request: req.id, decision: 'deny', actor: 'owner' });
+      assert.equal(byOwner.ok, true, JSON.stringify(byOwner));
+      assert.match((await a.done).out, /"deny"/);
+    } finally { requests.settle(SID, 'test over'); await a.done; }
+    const a2 = hook('permission', perm(SID, 'Bash', { command: 'touch paneless-1b.txt' }));
+    try {
+      const req = await heldFor(SID);
       // Once that hold names the session in its pane, no hold can be SID's: an agent (the manager here) answers it.
       items._reset(fixture.map((it) => (it.id === 'dl_test' ? { ...it, sessionId: HELD } : it)));
       const byManager = await dispatch('sessions.answer', { id: SID, request: req.id, decision: 'deny', actor: 'manager' });
       assert.equal(byManager.ok, true, JSON.stringify(byManager));
-      assert.match((await a.done).out, /"deny"/);
-    } finally { items._reset(fixture); requests.settle(SID, 'test over'); await a.done; }
+      assert.match((await a2.done).out, /"deny"/);
+    } finally { items._reset(fixture); requests.settle(SID, 'test over'); await a2.done; }
     // With no delegate item at all (no delegate set up), a session with no pane is answered by id like any other.
     const c = hook('permission', perm(SID, 'Bash', { command: 'touch paneless-2.txt' }));
     try {
