@@ -267,6 +267,10 @@ const env = {
   ...tmuxEnv,
   DROVER_STATE: path.join(DIR, 'state'), DROVER_CACHE: path.join(DIR, 'cache'), DROVER_SHARE: path.join(DIR, 'share'),
   CODEX_HOME: path.join(DIR, 'codex'),
+  // The engines that find their sessions under the owner's home: pointed at folders of this world (empty unless the
+  // showcase fills them), so the world never lists a real Antigravity or Hermes session.
+  DROVER_ANTIGRAVITY_CLI_HOME: tmuxEnv.DROVER_ANTIGRAVITY_CLI_HOME ?? path.join(DIR, 'antigravity'),
+  HERMES_HOME: tmuxEnv.HERMES_HOME ?? path.join(DIR, 'hermes'),
   OPENCLAW_MANAGER_STATE_DIR: MANAGER, OPENCLAW_GATEWAY_URL: `http://127.0.0.1:${gateway.port}`, OPENCLAW_GATEWAY_TOKEN: 'dev',
   // No macOS banner for a bot asking to connect here: the world's own `drover bots approve` answers it.
   ...(BOTS !== null ? { DROVER_BOTS_URL: `http://127.0.0.1:${BOTS}`, DROVER_BOTS_PORT: String(BOTS), DROVER_PAIR_NOTIFY: 'off' } : {}),

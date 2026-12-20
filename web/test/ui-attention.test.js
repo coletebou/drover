@@ -12,13 +12,13 @@ test('the server count is the count, never the strips', () => {
   const board = normalizeBoard(raw({ attention: { count: 7, waiting: 2, stalled: 5, oldestSince: '2026-12-16T10:00:00Z', items: [{ id: 'a', host: 'box-a', kind: 'decision', name: 'a' }, { id: 'z', host: 'box-a', kind: 'unsent-input', name: 'z' }] } }), 'box-a');
   const a = attentionOf({ board });
   assert.deepEqual([a.count, a.waiting, a.stalled, a.fromServer], [7, 2, 5, true]);
-  assert.equal(splitText(a), '2 waiting · 5 stalled');
+  assert.equal(splitText(a), '2 blocked · 5 stalled');
   assert.deepEqual(board.attention.items.map((i) => i.host), ['local', 'local'], 'the daemon\'s own host name is "local" in the UI');
 });
 
 test('only stalled: the waiting part is left out; nothing: no text', () => {
   assert.equal(splitText({ count: 3, waiting: 0, stalled: 3 }), '3 stalled');
-  assert.equal(splitText({ count: 2, waiting: 2, stalled: 0 }), '2 waiting');
+  assert.equal(splitText({ count: 2, waiting: 2, stalled: 0 }), '2 blocked');
   assert.equal(splitText({ count: 0, waiting: 0, stalled: 0 }), '');
 });
 

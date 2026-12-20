@@ -326,7 +326,7 @@ function drawAlertsBtn() {
   const on = notifier.settings.master !== false;
   const a = attentionOf(state); const n = a.count;
   clear(b);
-  b.append(h('span', { class: `dot ${on ? (n ? 'wait' : 'idle') : ''}`, 'aria-hidden': 'true' }), h('span', { class: 'bell-label' }, on ? (n ? (a.stalled ? `${n} need you` : `${n} waiting`) : 'alerts') : 'alerts off'), ...(n ? [h('span', { class: 'bell-n' }, String(n))] : []));
+  b.append(h('span', { class: `dot ${on ? (n ? 'wait' : 'idle') : ''}`, 'aria-hidden': 'true' }), h('span', { class: 'bell-label' }, on ? (n ? `${n} ${n === 1 ? 'needs' : 'need'} you` : 'alerts') : 'alerts off'), ...(n ? [h('span', { class: 'bell-n' }, String(n))] : []));
   b.title = `Alerts are ${on ? 'on' : 'off'}${n ? `; ${splitText(a)} on you` : ''}. Click for the quick menu.`;
   b.setAttribute('aria-pressed', on ? 'true' : 'false');
 }

@@ -599,7 +599,8 @@ export async function replyBrief(file) {
   if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) return hit.value;
   const a = await claude.askContext(file, { tailBytes: 256 * 1024 }).catch(() => null);
   const ask = a?.text ? ownerAsk(a.text, { owner: OWNER_NAME }) : null;
-  const value = a?.text ? { ts: a.ts ?? null, end: a.text.slice(-300), ...(ask ? { ask } : {}) } : null;
+  // pendingAsk: a question it asked that nobody answered (AskUserQuestion with no result), whatever its status says.
+  const value = a?.text || a?.pendingAsk ? { ts: a.ts ?? null, end: (a.text ?? '').slice(-300), ...(ask ? { ask } : {}), ...(a.pendingAsk ? { pendingAsk: a.pendingAsk } : {}) } : null;
   replyMemo.delete(file);
   replyMemo.set(file, { size: st.size, mtimeMs: st.mtimeMs, value });
   if (replyMemo.size > REPLY_MEMO_MAX) replyMemo.delete(replyMemo.keys().next().value);
@@ -636,7 +637,9 @@ async function withReplies(list) {
       return turn ? { ...s, transcriptAt: turn.at, ...(turn.pendingAsk ? { pendingAsk: turn.pendingAsk } : {}), ...(turn.line ? { activity: turn.line } : {}) } : s;
     }
     const reply = await replyBrief(s.transcript);
-    return reply ? { ...s, reply } : s;
+    if (!reply) return s;
+    const { pendingAsk, ...said } = reply;
+    return { ...s, ...(said.end ? { reply: said } : {}), ...(pendingAsk ? { pendingAsk } : {}) };
   }));
 }
 

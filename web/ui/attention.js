@@ -28,11 +28,11 @@ export function attentionOf(state) {
   };
 }
 
-/** "2 waiting · 5 stalled" (the stalled part only when there is some), or "" for nothing. */
+/** "2 blocked · 5 stalled" (the stalled part only when there is some), or "" for nothing: blocked is the agents' own state word. */
 export function splitText(a) {
   if (!a?.count) return '';
-  if (!a.stalled) return `${a.waiting} waiting`;
-  return [a.waiting ? `${a.waiting} waiting` : null, `${a.stalled} stalled`].filter(Boolean).join(' · ');
+  if (!a.stalled) return `${a.waiting} blocked`;
+  return [a.waiting ? `${a.waiting} blocked` : null, `${a.stalled} stalled`].filter(Boolean).join(' · ');
 }
 
 /** The items to show, stalled ones marked: waiting first (as the server ordered them), then stalled. */
