@@ -169,6 +169,36 @@ const hostAge = (hs, now = Date.now()) => {
 };
 
 const YN = /\(y\/n\)|\[Y\/n\]|\[y\/N\]/i;
+
+/**
+ * A strip's activity, text cleaned (docs/specs/2026-12-20-one-session.md): the board (main token) keeps the request
+ * whole; brief keeps only what a widget may show (state, since, the request's id, kind, tool and one-line summary).
+ */
+export function activityFields(a, { brief = false, pathless = false } = {}) {
+  if (!a || typeof a !== 'object' || typeof a.state !== 'string') return null;
+  const text = (s, max) => clean(pathless ? noPaths(s) : s, max);
+  const r = a.request;
+  if (brief) return { state: a.state, ...(a.since ? { since: toIso(a.since) } : {}), ...(r?.id ? { request: { id: String(r.id), kind: r.kind, tool: r.tool ?? null, summary: text(r.summary, 140) } } : {}) };
+  const out = { state: a.state, source: a.source ?? null };
+  if (a.since) out.since = toIso(a.since);
+  if (a.turn) out.turn = { startedAt: toIso(a.turn.startedAt), ...(a.turn.prompt ? { prompt: text(a.turn.prompt, 200) } : {}) };
+  if (a.tool) out.tool = { name: clean(a.tool.name, 60), ...(a.tool.summary ? { summary: text(a.tool.summary, 200) } : {}), ...(a.tool.startedAt ? { startedAt: toIso(a.tool.startedAt) } : {}) };
+  if (Number(a.background) > 0) out.background = Number(a.background);
+  if (a.error) out.error = { kind: a.error.kind ?? 'api', text: text(a.error.text, 300) };
+  if (a.hooks) out.hooks = true;
+  if (r?.id) {
+    const lines = (s, max) => { const t = String(s ?? ''); return t.length > max ? `${t.slice(0, max - 1)}…` : t; };
+    out.request = {
+      id: String(r.id), kind: r.kind, tool: r.tool ?? null, title: text(r.title, 120), summary: text(r.summary, 300),
+      ...(r.detail ? { detail: lines(r.detail, 4000) } : {}),
+      ...(Array.isArray(r.questions) ? { questions: r.questions.map((q) => ({ question: text(q.question, 500), header: q.header ? text(q.header, 60) : null, multiSelect: Boolean(q.multiSelect), options: (q.options ?? []).slice(0, 9).map((o) => ({ label: text(o.label, 120), ...(o.description ? { description: text(o.description, 240) } : {}) })) })) } : {}),
+      ...(Array.isArray(r.choices) ? { choices: r.choices.map((c) => ({ id: String(c.id), label: text(c.label, 40) })) } : {}),
+      askedAt: toIso(r.askedAt), via: r.via ?? 'hook', answer: r.answer ?? 'hook', hash: String(r.hash ?? r.id),
+      ...(Array.isArray(r.keys) ? { keys: r.keys.map(String) } : {}), ...(r.dialog ? { dialog: r.dialog } : {}),
+    };
+  }
+  return out;
+}
 const OWN_KEYS = /^(?:[1-9]|Enter|Escape|Space|y|n)$/;
 
 /**
@@ -270,9 +300,11 @@ export function buildSummary(fleet, alerts = [], { now = Date.now(), managerLast
       const engine = st.engine ?? 'claude';
       if (st.lane === 'wait') {
         counts.waiting++;
-        const item = { id: st.sessionId ?? st.id, name: displayName(st), host: hs.host, engine, since: toIso(st.since), kind: st.ask?.kind === 'question' ? 'question' : 'decision', headline: headline(st.ask?.text || st.question || (st.tail ?? []).join(' ')) };
+        const req = st.activity?.request;
+        const item = { id: st.sessionId ?? st.id, name: displayName(st), host: hs.host, engine, since: toIso(st.since), kind: req?.kind === 'question' || st.ask?.kind === 'question' ? 'question' : 'decision', headline: headline(req ? `${req.title}: ${req.summary}` : st.ask?.text || st.question || (st.tail ?? []).join(' ')) };
         attnWaiting.push({ ...item, kind: st.held ? 'held' : item.kind, headline: headline(noPaths(st.ask?.text || st.question || (st.tail ?? []).join(' '))) });
-        waiting.push({ ...item, identity: identityOf(st, hs.host, { pathless: true }), ...(hs.stale ? { stale: true } : {}), ...statusCaveats(st, byId), ...answerFields(st, { pathless: true }), ...approvalFields(st.approval, { pathless: true, detailsMax: 300, more: st.moreApprovals }) });
+        const brief = activityFields(st.activity, { brief: true, pathless: true });
+        waiting.push({ ...item, identity: identityOf(st, hs.host, { pathless: true }), ...(hs.stale ? { stale: true } : {}), ...statusCaveats(st, byId), ...answerFields(st, { pathless: true }), ...approvalFields(st.approval, { pathless: true, detailsMax: 300, more: st.moreApprovals }), ...(brief?.request ? { request: brief.request } : {}) });
       } else if (st.lane === 'work') {
         counts.working++;
         const last = [...(st.tail ?? [])].reverse().find((l) => l && String(l).trim());
@@ -364,6 +396,8 @@ export function boardStrip(st, host, byId = null, numbers = null) {
   if (st.faded) out.faded = true;
   if (st.reported) out.reported = true;   // its dialog is the session's own (a Hermes prompt), not drawn in its pane
   if (st.unread) out.unread = st.unread;   // a Grok bot's replies the owner has not read
+  const activity = activityFields(st.activity);
+  if (activity) out.activity = activity;
   Object.assign(out, statusCaveats(st, byId));
   // The board is the owner's (main token): it carries the whole request, so its card can answer it.
   if (st.lane === 'wait') Object.assign(out, answerFields(st), approvalFields(st.approval, { more: st.moreApprovals, detailsMax: 2000 }));

@@ -163,6 +163,19 @@ export function warm(key, loader, { every, onValue, persist: persistIt = true } 
   return () => { if (onValue) w.listeners.delete(onValue); };
 }
 
+/**
+ * Run a warmer now, when something it reads just changed (a hook reported a request): its listeners get the new value
+ * at once instead of on the next tick. A kick while one runs waits for it and runs once more.
+ */
+export function kick(key) {
+  const w = warmers.get(key);
+  if (!w) return false;
+  if (w.kicking) { w.again = true; return true; }
+  w.kicking = true;
+  refresh(key, w.loader, {}).catch(() => {}).finally(() => { w.kicking = false; if (w.again) { w.again = false; kick(key); } });
+  return true;
+}
+
 export function stopWarmers() { for (const w of warmers.values()) { clearInterval(w.timer); w.timer = null; } }
 
 export async function stats() {

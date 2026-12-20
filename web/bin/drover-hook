@@ -1,0 +1,28 @@
+#!/bin/sh
+# drover-hook: Drover's hook for Claude Code and Codex (docs/specs/2026-12-20-one-session.md).
+#
+#   drover-hook claude          any hook event: tells this machine's Drover daemon, prints nothing
+#   drover-hook claude wait     a PermissionRequest: waits for an answer from any Drover client (the web, the TUI,
+#                               a phone, an agent) and prints the decision Claude reads; the dialog stays usable in
+#                               the pane meanwhile, and whoever answers first wins
+#
+# It never blocks or breaks a session: with no daemon, curl missing, or DROVER_HOOKS=0 it reads its input, prints
+# nothing and exits 0; a refused or failed request prints nothing (curl's own exit code, a non-blocking hook error that
+# Claude shows only in verbose mode). Either way the session goes on exactly as if it were not installed. The bearer token never reaches
+# argv: the daemon writes the header into $DROVER_STATE/hook-auth (mode 0600) and curl reads it from there.
+engine=${1:-claude}
+mode=${2:-}
+case $engine in claude|codex) ;; *) cat >/dev/null; exit 0 ;; esac
+[ "${DROVER_HOOKS:-1}" = 0 ] && { cat >/dev/null; exit 0; }
+state=${DROVER_STATE:-${APXW_STATE:-$HOME/.local/state/drover}}
+auth=$state/hook-auth
+if [ ! -r "$auth" ] || [ ! -r "$state/daemon.json" ] || ! command -v curl >/dev/null 2>&1; then cat >/dev/null; exit 0; fi
+url=$(sed -n 's/.*"url"[[:space:]]*:[[:space:]]*"\(https\{0,1\}:\/\/[^"]*\)".*/\1/p' "$state/daemon.json" | head -n 1)
+[ -n "$url" ] || { cat >/dev/null; exit 0; }
+case $url in */) ;; *) url=$url/ ;; esac
+if [ "$mode" = wait ]; then max=3560; q='?wait=1'; else max=3; q=''; fi
+# exec: curl is the hook's process, so when Claude ends the hook (its timeout, the session exiting) the request ends
+# with it and the daemon stops waiting at once (a curl left behind a killed shell would hold it open for an hour).
+# The daemon's answer body is exactly what Claude reads: a decision, or nothing. A daemon that is not answering makes
+# curl exit non-zero with nothing printed, which Claude treats as no decision (the dialog stays as it is).
+exec curl -sf -m "$max" -X POST -H @"$auth" -H 'content-type: application/json' --data-binary @- "${url}api/hook/${engine}${q}" 2>/dev/null

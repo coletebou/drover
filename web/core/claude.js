@@ -7,7 +7,7 @@
 //   {"type":"auth","token":<peerToken>}
 //   {"type":"user","message":{"role":"user","content":"..."}}
 import { readdir, readFile, stat, open } from 'node:fs/promises';
-import { existsSync, createReadStream } from 'node:fs';
+import { existsSync, createReadStream, watch as fsWatch } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { connect } from 'node:net';
 import path from 'node:path';
@@ -68,6 +68,35 @@ export async function listRegistry() {
     });
   }
   return out.sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
+}
+
+/**
+ * Watch the registry (the daemon, core/activity.js): onRow(row) for each pid file that changed, with the fields the
+ * activity needs (sessionId, status, alive, statusUpdatedAt, tmux, pid). Claude Code rewrites its file on every status
+ * change (busy, waiting while a dialog is up, idle, shell), so a change reaches clients in well under a second instead
+ * of on the next poll. Coalesced per file (100 ms). Returns a stop(); a directory that cannot be watched stops nothing.
+ */
+export function watchRegistry(onRow, { dir = SESSIONS_DIR, watch = fsWatch } = {}) {
+  if (!existsSync(dir)) return () => {};
+  const due = new Map();
+  let w;
+  const read = async (name) => {
+    due.delete(name);
+    try {
+      const d = JSON.parse(await readFile(path.join(dir, name), 'utf8'));
+      if (!d?.pid || !d.sessionId) return;
+      const alive = pidAlive(d.pid);
+      onRow({ sessionId: d.sessionId, pid: d.pid, status: alive ? (d.status ?? 'unknown') : 'dead', alive, statusUpdatedAt: d.statusUpdatedAt ?? null, tmux: d.tmux ?? null, name: d.name ?? null, cwd: d.cwd ?? null });
+    } catch { /* half written, or removed: the next change, or the next list, reads it */ }
+  };
+  try {
+    w = watch(dir, { persistent: false }, (_type, name) => {
+      if (!name || !/^\d+\.json$/.test(String(name)) || due.has(name)) return;
+      due.set(name, setTimeout(() => read(String(name)), 100));
+    });
+    w.on?.('error', () => {});
+  } catch { return () => {}; }
+  return () => { for (const t of due.values()) clearTimeout(t); due.clear(); try { w?.close(); } catch { /* closed */ } };
 }
 
 // After a timed-out `claude agents` (a hung keychain makes every call hang), skip the CLI for a doubling pause
@@ -147,7 +176,7 @@ export async function reconcileStaleBusy(list = [], { now = Date.now(), staleMs 
     let hit = staleMemo.get(s.sessionId);
     if (!hit || hit.key !== key || now - hit.at > STALE_MEMO_MS) {
       let state = 'unknown';
-      try { state = classify(await capture(String(s.tmux).replace(/\.%\d+$/, ''), { lines: 40 })).state; } catch { /* window gone */ }
+      try { state = classify(await capture(String(s.tmux), { lines: 60 })).state; } catch { /* window gone */ }
       hit = { key, at: now, state };
       staleMemo.set(s.sessionId, hit);
       if (staleMemo.size > 500) staleMemo.delete(staleMemo.keys().next().value);
@@ -646,6 +675,11 @@ export class HeadlessClaude {
   }
   send(text) {
     const msg = { type: 'user', message: { role: 'user', content: text } };
+    this.child.stdin.write(JSON.stringify(msg) + '\n');
+  }
+  /** End the running turn and keep the session (the stream-json control protocol's interrupt, as the Agent SDK sends it). */
+  interrupt() {
+    const msg = { type: 'control_request', request_id: `drover-${Date.now().toString(36)}`, request: { subtype: 'interrupt' } };
     this.child.stdin.write(JSON.stringify(msg) + '\n');
   }
   stop() { try { this.child.stdin.end(); } catch { /* already closed */ } setTimeout(() => this.child.kill('SIGTERM'), 2000).unref(); }

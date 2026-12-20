@@ -73,13 +73,15 @@ overrides a fresher stronger one:
 | Source | Gives | Latency |
 |---|---|---|
 | Drover hook (`drover hook claude`, below) | turn start/end, tool approvals and questions with their exact content, turn failure, session start/end | ~0.1 s |
-| Claude registry `~/.claude/sessions/<pid>.json`, watched | `busy` / `idle` / `shell`, pid liveness, the pane | ~0.2 s |
+| Claude registry `~/.claude/sessions/<pid>.json`, watched | `busy` / `waiting` (a dialog is on screen) / `idle` / `shell`, pid liveness, the pane | ~0.2 s |
 | Transcript JSONL, followed | the prompt, tool in flight, the final reply, a pending AskUserQuestion | ~0.5 s |
 | Hermes gateway, Codex app-server, Antigravity DB | their own states and prompts (unchanged) | poll |
 | Screen (`tmux capture-pane`) | only when none of the above knows: no hook, an engine without a reporter, or a dialog that is not a tool request | 15 s poll |
 
-Registry mapping: `busy` → working; `idle` → idle; `shell` → idle with `background` (the turn ended; a background
-shell may wake it); a dead pid → ended. A busy registry older than its transcript's last `Stop` is idle (no hour-long
+Registry mapping (verified on 2.1.353): `busy` → working; `waiting` → needs-you (Claude writes it while a permission
+dialog or an AskUserQuestion is on screen, so a session with no hook still waits on the owner at once; the screen then
+only supplies what it asks); `idle` → idle; `shell` → idle with `background` (the turn ended; a background shell may
+wake it); a dead pid → ended. After an answer the registry goes waiting → busy → idle; after Escape waiting → idle. A busy registry older than its transcript's last `Stop` is idle (no hour-long
 wait any more when a hook reported the end).
 
 "Done" (a turn that finished since the owner last looked) is client-side, per client, as in herder: a client that
@@ -149,11 +151,14 @@ for every other event it does not wait (100 ms budget, fire and forget).
 `SessionStart`, `SessionEnd`, `PostToolUse` (only to release a request answered in the pane). Not `PreToolUse`
 (the transcript has the tool) and not `Notification` (the registry has idle; the request has the approval).
 
-**Install.** Three ways, one command line: `drover hook claude`.
-- Launches: a Claude launch from Drover (tmux or headless) passes the hooks inline with `--settings`, which adds them
-  to the user's own hooks (herder does the same). Opt out with `DROVER_HOOKS=0`.
-- Every other session: `drover hooks install` adds them to `~/.claude/settings.json` (marked, idempotent; `status`
-  and `uninstall` too). A settings file another tool generates (dotfiles) adds the same entries at its source.
+**Install.** One command line, `web/bin/drover-hook claude` (`drover hooks print` shows the entries).
+- Per machine: `drover hooks install` adds them to `~/.claude/settings.json` (marked by the command, idempotent, a
+  backup kept; `status` and `uninstall` too; `--codex` for `~/.codex/hooks.json`). Every session on the machine gets
+  them, started by hand, by a wrapper or by Drover. A settings file another tool generates (dotfiles) adds the same
+  entries at its source.
+- Launches stay exactly the argv asked for. `DROVER_LAUNCH_HOOKS=1` makes a plain `claude` launch (no wrapper, no
+  `--settings` of its own, which a second one would replace) pass them inline with `--settings` when the user's
+  settings lack them, as herder does. `DROVER_HOOKS=0` turns the hook off on a machine.
 - Codex 0.171 reads Claude-shaped hooks from `~/.codex/hooks.json` (it knows `PermissionRequest`); `drover hook
   codex` is the same command. The Codex TUI's handling of a late decision is verified separately before it is used to
   answer; until then a Codex request is reported (`via: "hook"`) and answered with keys (`answer: "keys"`).
@@ -184,9 +189,10 @@ except its outcome (`answered`, by whom, how), so the WAL no longer fills with `
 | any | Antigravity, Cursor, a window with no engine | `typed` into the pane (guarded) |
 | any | a host that cannot be reached | `mailbox` (queued) |
 
-`via: "inbox" | "typed"` on the request overrides the choice (an agent that knows what it wants). A send while the
-session waits on a request is refused with the request in the error (`refused: "request"`, `request`), never typed into
-it. `force: true` types anyway (the old Force).
+`via: "inbox" | "typed"` on the request overrides the choice (an agent that knows what it wants). A typed send is
+refused rather than typed into a dialog (`refused: "request" | "dialog" | "input"`, with the request or the reason);
+`force: true` types anyway (the old Force). A plain inbox message to a session that waits on a request is delivered (it
+runs after the dialog) and says so (`waitingOn`).
 
 **Answer** (`sessions.answer`). `{ id, host?, request, decision: "allow" | "deny", message? }` for an approval;
 `{ id, host?, request, answers: { "<question>": "<label>" | ["<label>", ...] } }` (or `choice: n`, or `text` for

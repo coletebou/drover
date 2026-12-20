@@ -53,7 +53,7 @@ describe('real tmux: sessions.answer presses one key on the dialog the session s
     const [winId, paneId] = tmuxCmd(['display-message', '-p', '-t', `${SESSION}:${name}`, '#{window_id} #{pane_id}']).stdout.trim().split(' ');
     for (let i = 0; i < 100 && !(await capture(`${SESSION}:${name}`, { lines: 60 })).includes('Esc to cancel'); i++) await new Promise((r) => setTimeout(r, 50));
     if (sid) await writeFile(path.join(tmp, 'claude', 'sessions', `${process.pid}.json`), JSON.stringify({ pid: process.pid, sessionId: sid, cwd: tdir, name, status: 'idle', tmux: `${SESSION}:${winId}.${paneId}` }));
-    return { window: `${SESSION}:${winId}`, keys: async () => { await new Promise((r) => setTimeout(r, 300)); return readFileSync(log, 'utf8'); } };
+    return { window: `${SESSION}:${winId}`, pane: `${SESSION}:${winId}.${paneId}`, keys: async () => { await new Promise((r) => setTimeout(r, 300)); return readFileSync(log, 'utf8'); } };
   };
 
   test('by session id, with the hash of the screen it was read on: the digit is typed', async () => {
@@ -61,9 +61,25 @@ describe('real tmux: sessions.answer presses one key on the dialog the session s
     const hash = screenHash(await capture(s.window, { lines: 60 }));
     const r = await dispatch('sessions.answer', { id: '11111111-1111-4111-8111-111111111111', key: '1', expect: hash });
     assert.equal(r.ok, true, r.reason);
-    assert.equal(r.target, s.window, 'the window from the registry, not the pane');
+    // The session's own pane from the registry (session:@win.%pane): a split window's active pane may be another one,
+    // and the board's hash is read off the same pane (2026-12-20; before, the window's active pane was read and keyed).
+    assert.equal(r.target, s.pane, 'the pane from the registry');
     assert.equal(r.dialog.question, 'Do you want to proceed?');
     assert.equal(await s.keys(), '1');
+  });
+  test('a split window whose active pane is another one: the key reaches the session\'s own pane only', async () => {
+    const s = await dialogSession('split1', '33333333-3333-4333-8333-333333333333');
+    const other = path.join(tdir, 'split1-other.keys'), otherScript = path.join(tdir, 'split1-other.cjs');
+    await writeFile(other, '');
+    await writeFile(otherScript, `const fs = require('node:fs'); process.stdout.write('$ '); process.stdin.setRawMode?.(true); process.stdin.on('data', (b) => fs.appendFileSync(${JSON.stringify(other)}, b)); setInterval(() => {}, 1000);`);
+    // split-window without -d: the new pane (a shell-like prompt) becomes the window's active pane.
+    assert.equal(tmuxCmd(['split-window', '-t', s.window, process.execPath, otherScript]).status, 0);
+    await new Promise((r) => setTimeout(r, 300));
+    const hash = screenHash(await capture(s.pane, { lines: 60 }));
+    const r = await dispatch('sessions.answer', { id: '33333333-3333-4333-8333-333333333333', key: '1', expect: hash });
+    assert.equal(r.ok, true, r.reason);
+    assert.equal(await s.keys(), '1', 'the dialog\'s pane got the key');
+    assert.equal(readFileSync(other, 'utf8'), '', 'the active pane beside it got nothing');
   });
   test('a screen that changed since it was read, and y on a Claude dialog: refused, nothing typed', async () => {
     const s = await dialogSession('perm2', '22222222-2222-4222-8222-222222222222');
