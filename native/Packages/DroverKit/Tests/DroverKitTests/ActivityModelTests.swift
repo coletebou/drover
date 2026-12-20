@@ -212,6 +212,10 @@ private func act(_ state: ActivityState, request: SessionRequest? = nil) -> Sess
         #expect(ActivityModel.receiptText(MessageDelivery(ok: false, refused: "request", request: approval)).kind == .refused)
         #expect(ActivityModel.receiptText(MessageDelivery(ok: true)) == Receipt("sent", .ok))
         #expect(ActivityModel.receiptText(nil) == Receipt("sent", .ok))
+        // An engine's own method names are read too.
+        #expect(ActivityModel.receiptText(MessageDelivery(ok: true, via: "tmux paste")) == Receipt("typed into the pane", .ok))
+        #expect(ActivityModel.receiptText(MessageDelivery(ok: true, via: "codex queue")) == Receipt("queued for the thread", .queued))
+        #expect(ActivityModel.receiptText(MessageDelivery(ok: true, via: "hermes prompt.submit", status: "queued")) == Receipt("queued: it runs after the current turn", .queued))
     }
 
     @Test func aRefusalForARequestWithoutAReasonSaysToAnswerIt() {

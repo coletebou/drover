@@ -202,15 +202,17 @@ public struct MessageDelivery: Sendable, Hashable, Codable {
     /// Delivered to the inbox of a session that waits on a request: it runs once that request is answered (`{ id, kind,
     /// tool, summary }`).
     public var waitingOn: SessionRequest?
+    /// The delivery's own status (`queued`: it runs after the current turn, as a Hermes gateway says it).
+    public var status: String?
 
-    public init(ok: Bool, via: String? = nil, queuedBehindTurn: Bool? = nil, event: String? = nil, error: String? = nil, reply: String? = nil, session: SessionRef? = nil, warning: String? = nil, queued: Bool? = nil, pending: Bool? = nil, turnId: String? = nil, resolvedFrom: String? = nil, resolvedTo: JSONValue? = nil, resolvedWhy: String? = nil, refused: String? = nil, reason: String? = nil, request: SessionRequest? = nil, mailbox: String? = nil, host: String? = nil, waitingOn: SessionRequest? = nil) {
+    public init(ok: Bool, via: String? = nil, queuedBehindTurn: Bool? = nil, event: String? = nil, error: String? = nil, reply: String? = nil, session: SessionRef? = nil, warning: String? = nil, queued: Bool? = nil, pending: Bool? = nil, turnId: String? = nil, resolvedFrom: String? = nil, resolvedTo: JSONValue? = nil, resolvedWhy: String? = nil, refused: String? = nil, reason: String? = nil, request: SessionRequest? = nil, mailbox: String? = nil, host: String? = nil, waitingOn: SessionRequest? = nil, status: String? = nil) {
         self.ok = ok; self.via = via; self.queuedBehindTurn = queuedBehindTurn; self.event = event; self.error = error; self.reply = reply; self.session = session
         self.warning = warning; self.queued = queued; self.pending = pending; self.turnId = turnId; self.resolvedFrom = resolvedFrom; self.resolvedTo = resolvedTo; self.resolvedWhy = resolvedWhy
         self.refused = refused; self.reason = reason; self.request = request; self.mailbox = mailbox; self.host = host
-        self.waitingOn = waitingOn
+        self.waitingOn = waitingOn; self.status = status
     }
 
-    private enum CodingKeys: String, CodingKey { case ok, via, queuedBehindTurn, event, error, reply, session, warning, queued, pending, turnId, resolvedFrom, resolvedTo, resolvedWhy, refused, reason, request, mailbox, host, waitingOn }
+    private enum CodingKeys: String, CodingKey { case ok, via, queuedBehindTurn, event, error, reply, session, warning, queued, pending, turnId, resolvedFrom, resolvedTo, resolvedWhy, refused, reason, request, mailbox, host, waitingOn, status }
     /// `ok` may be missing (the manager's `{pending, event, turnId}`): then it is "no error".
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -236,6 +238,7 @@ public struct MessageDelivery: Sendable, Hashable, Codable {
         mailbox = try? c.decodeIfPresent(String.self, forKey: .mailbox)
         host = try? c.decodeIfPresent(String.self, forKey: .host)
         waitingOn = try? c.decodeIfPresent(SessionRequest.self, forKey: .waitingOn)
+        status = try? c.decodeIfPresent(String.self, forKey: .status)
     }
 
     /// The daemon did not send it (a request is pending, or another refusal).

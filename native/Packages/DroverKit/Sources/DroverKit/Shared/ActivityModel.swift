@@ -384,9 +384,10 @@ public enum ActivityModel {
             return Receipt("waiting in \(nonEmpty(r.host).map { "\($0)'s" } ?? "the") mailbox until it is collected", .queued)
         }
         if let w = nonEmpty(r.warning) { return Receipt(w, .warn) }
-        if r.via == "typed" { return Receipt("typed into the pane", .ok) }
-        if r.queuedBehindTurn == true { return Receipt("queued: it runs after the current turn", .queued) }
-        if r.via == "queue" { return Receipt("queued for the thread", .queued) }
+        // The daemon's transport words, and an engine's own method names for the same thing.
+        if r.via == "typed" || r.via == "tmux paste" { return Receipt("typed into the pane", .ok) }
+        if r.queuedBehindTurn == true || r.status == "queued" { return Receipt("queued: it runs after the current turn", .queued) }
+        if r.via == "queue" || r.via == "codex queue" { return Receipt("queued for the thread", .queued) }
         if r.pending == true { return Receipt("sent, the reply streams", .ok) }
         return Receipt("sent", .ok)
     }
