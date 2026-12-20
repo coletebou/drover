@@ -31,6 +31,7 @@ import {
   ago,
   agoAt,
   attachLine,
+  bandRows,
   byAttention,
   clip,
   engineLabel,
@@ -657,6 +658,8 @@ function detail(m: PaneModel, target: Target, now: number): RenderElement {
   const need =
     m.fleet?.waiting.find(one => one.key === target.key) ??
     m.extras?.stalls.find(one => one.key === target.key) ??
+    // A stall opened from the band before the pane's own stall read lands.
+    m.fleet?.attention?.stalls?.find(one => one.key === target.key) ??
     m.extras?.features.find(one => one.key === target.key)
   const session = m.roster?.rows.find(row => row.key === target.key)
   const whole: Target = {
@@ -850,8 +853,9 @@ export function bandTree(b: BandModel): RenderElement | undefined {
   const { Box, Button, Text } = b.kit
 
   if (b.mode === 'off' || b.hasSurvey || b.fleet === null) return undefined
-  const waiting = others(b.fleet, b.self)
-  const [first] = waiting
+  // Who waits or, when nobody does, what stalled: the same sessions the meter's number counts.
+  const rows = bandRows(b.fleet, b.self)
+  const [first] = rows
   const isLive = b.link.status === 'live'
   // The daemon stopped answering: the last read stays, dimmed, with how old it is, and it is not offered for answering.
   const old = isLive ? '' : ` ${MARK.bad} offline, ${agoAt(b.fleet.at, b.now)}`
@@ -869,17 +873,21 @@ export function bandTree(b: BandModel): RenderElement | undefined {
     ) : undefined
   }
   // Hidden until who is waiting changes, and never said twice beside the pane.
-  if (b.isPaneUp || signature(waiting) === b.quiet) return undefined
-  const many = Math.max(waiting.length, needCount(b.fleet, b.self))
-  const count = many === 1 ? 'needs you' : `${many} need you`
-  const lead = `${MARK.wait} ${count}`
+  if (b.isPaneUp || signature(rows) === b.quiet) return undefined
+  const isStall = first.source === 'stall'
+  const many = Math.max(rows.length, needCount(b.fleet, b.self))
+  const count = isStall ? `${many} stalled` : many === 1 ? 'needs you' : `${many} need you`
+  const lead = `${isStall ? MARK.stall : MARK.wait} ${count}`
   const room = Math.max(10, b.columns - lead.length - old.length - 22)
+  // A stall says what kind it is: an ask left unanswered reads differently from input never sent.
+  const what = isStall ? `${titleOf(first)} · ${KIND[first.kind] ?? first.kind}` : titleOf(first)
+  const line = first.headline === '' ? what : `${what}: ${first.headline}`
 
   if (!isLive) {
     return (
       <Box flexDirection="row" gap={1}>
         <Text dimColor>{lead}</Text>
-        <Text dimColor wrap="truncate-end">{clip(`${titleOf(first)}: ${first.headline}`, room)}</Text>
+        <Text dimColor wrap="truncate-end">{clip(line, room)}</Text>
         <Text dimColor>{old.trim()}</Text>
       </Box>
     )
@@ -890,7 +898,7 @@ export function bandTree(b: BandModel): RenderElement | undefined {
       <Text bold color="warning">
         {lead}
       </Text>
-      <Text wrap="truncate-end">{clip(`${titleOf(first)}: ${first.headline}`, room)}</Text>
+      <Text wrap="truncate-end">{clip(line, room)}</Text>
       <Button key="open" hotkey="o" label="Open" onPress={() => b.onOpen(first)} />
       <Button key="hide" hotkey="h" label="Hide" onPress={b.onHide} />
     </Box>

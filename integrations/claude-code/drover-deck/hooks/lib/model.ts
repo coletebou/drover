@@ -246,19 +246,44 @@ function attentionOf(value: unknown): Attention | undefined {
   const block = rec(value)
 
   if (typeof block.count !== 'number' || !Number.isFinite(block.count)) return undefined
-  const items = list(block.items)
-  const order = items
-    .map(item => rec(item))
-    .map(item => keyOf(oneLine(item.host, 120) || 'local', oneLine(item.id, 200)))
+  const items = list(block.items).map(item => rec(item))
+  const order = items.map(item => keyOf(oneLine(item.host, 120) || 'local', oneLine(item.id, 200)))
   const since = text(block.oldestSince, 40)
+  const waiting = num(block.waiting)
+  // The daemon lists the waiting items first, so what follows them is the stalled work.
+  const stalls = items.slice(waiting).map(stallItemOf).filter(defined)
 
   return {
     count: Math.max(0, Math.round(block.count)),
-    waiting: num(block.waiting),
+    waiting,
     stalled: num(block.stalled),
     ...(since === undefined ? {} : { oldestSince: since }),
     order,
     ...(order.length >= 50 ? { isCut: true } : {}),
+    ...(stalls.length === 0 ? {} : { stalls }),
+  }
+}
+
+/** A stalled item of `attention.items`: kind, id, name, host, engine, since and its asking line, path-free. */
+function stallItemOf(item: Record<string, unknown>): Need | undefined {
+  const id = oneLine(item.id, 200)
+
+  if (id === '') return undefined
+  const host = oneLine(item.host, 120) || 'local'
+  const since = text(item.since, 40)
+
+  return {
+    key: keyOf(host, id),
+    id,
+    name: oneLine(item.name, 120) || id,
+    host,
+    engine: oneLine(item.engine, 40) || 'claude',
+    ...identityOf(item),
+    source: 'stall',
+    kind: oneLine(item.kind, 40) || 'stalled',
+    headline: oneLine(item.headline, 600),
+    answer: 'reply',
+    ...(since === undefined ? {} : { since }),
   }
 }
 
@@ -604,8 +629,21 @@ export function spark(values: readonly number[]): string {
 }
 
 /**
- * The waiting sessions the band's row stands for as it is drawn now (views.tsx bandTree): none while it is off, the
- * pane is up (it shows them), or the person hid this same set. The toast stays quiet about what the band already says.
+ * What the band's row can stand for: the sessions waiting on the owner other than this one or, when none waits, the
+ * work that stalled (an ask left unanswered, input never sent, a launch that ended unfinished), oldest first. The
+ * stalls are the daemon's own `attention` items, so the band names what the meter counts.
+ */
+export function bandRows(fleet: Fleet, self: { id: string }): Need[] {
+  const waiting = fleet.waiting.filter(need => need.id !== self.id)
+
+  if (waiting.length > 0) return waiting
+
+  return (fleet.attention?.stalls ?? []).filter(need => need.id !== self.id)
+}
+
+/**
+ * The sessions the band's row stands for as it is drawn now (views.tsx bandTree): none while it is off, the pane is
+ * up (it shows them), or the person hid this same set. The toast stays quiet about what the band already says.
  */
 export function bandNeeds(b: {
   mode: 'waiting' | 'always' | 'off'
@@ -615,12 +653,12 @@ export function bandNeeds(b: {
   quiet: string
 }): Need[] {
   if (b.mode === 'off' || b.fleet === null || b.isPaneUp) return []
-  const waiting = b.fleet.waiting.filter(need => need.id !== b.self.id)
+  const rows = bandRows(b.fleet, b.self)
 
-  return signature(waiting) === b.quiet ? [] : waiting
+  return signature(rows) === b.quiet ? [] : rows
 }
 
-/** The waiting rows as one string: it changes when who is waiting changes. */
+/** The band's rows as one string: it changes when who waits or stalls changes. */
 export function signature(needs: readonly Need[]): string {
   return needs
     .map(need => `${need.key}#${need.hash ?? need.approval?.id ?? need.since ?? ''}`)
