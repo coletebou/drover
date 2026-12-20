@@ -234,6 +234,59 @@ so (`routedTo`). `fleet.summary` and `fleet.vitals` take `compact: true` (the MC
 **Daemon health.** `daemon.perf { top? }`: event-loop delay (p50, p99, max per five-minute window), each hold of
 half a second or more with what was in flight, and per-op count, failures and p50 / p99 / max.
 
+## One session (added 2026-12-20; design: `docs/specs/2026-12-20-one-session.md`)
+
+An agent is **one session**: one identity (`host|id`), one live state, one conversation, one composer. tmux is where
+it lives (`tmux`), never a second identity or a send mode. Every client follows these; all of it is additive.
+
+**Activity.** `sessions.list` / `sessions.get` rows, `native.board` strips and `tmux.windows` agents carry
+`activity: { state, since, source, turn?, tool?, background?, request?, error?, hooks? }`. `state` is `working`,
+`needs-you`, `idle`, `error`, `ended` or `unknown` (tolerate others as unknown); `source` is `hook`, `registry`,
+`transcript`, `gateway`, `app-server` or `screen` (screen: read from the pane because nothing structured knew).
+`turn: { startedAt, prompt? }`, `tool: { name, summary?, startedAt }`, `background` (background shells or agents still
+running), `error: { kind, text }`, `hooks: true` when the session reports through Drover's hook. Show the state as a
+glyph plus a colour (`web/ui/activity-model.js` `GLYPHS`, `STATE_TOKEN`; never colour alone), roll groups up with
+`rollup` (needs-you > error > done > working > idle > ended), and keep **done** per client (`DoneTracker`: a session
+that went working -> idle since the owner last opened it). A row without `activity` (an older daemon): `stateOf`
+reads its lane and status.
+
+**Requests.** `activity.request` is what a `needs-you` session waits on: `{ id, kind: "approval" | "question", tool,
+title, summary, detail?, questions?, choices?, askedAt, via: "hook" | "screen" | "gateway", answer: "hook" | "keys" |
+"gateway", hash, keys, dialog }`. An approval has `choices` (`allow`, `deny`); a question has `questions[{ question,
+header, multiSelect, options[{ label, description }] }]`. `detail` (the whole command or diff) is redacted and at most
+4000 characters; it is never on the widget-token payloads (`native.summary`, `native.notifications` carry `request: {
+id, kind, tool, summary }`, the summary at most 140 characters). Render it as a panel that replaces the composer:
+the title, the summary, the detail (folded past 15 lines), then the choices. Answer it with **`sessions.answer { id,
+host?, request, decision: "allow" | "deny", message?, actor }`** (approval) or **`{ id, host?, request, answers: {
+"<question>": "<label>" | ["<label>", ...] }, actor }`** (question; free text is a label of its own). The result is `{
+ok, via: "hook" | "keys" | "gateway" }`, or a refusal `{ ok: false, refused: true, reason }` (answered already,
+elsewhere or in the pane: drop the card and refresh). `hash` and `keys` are filled for every request so an older
+client's `{ key, expect: hash }` still lands (`1`/`y`/Enter allow, `n`/Escape deny, digits pick an option). Board
+strips for a request carry `answer: "request"`; `kind` stays `decision` or `question` and `lane` `wait`.
+
+**Send.** `sessions.message { id, text, via?, force?, actor }` picks the transport; never offer a Session/Pane choice.
+The result's `via` says which: `inbox` (Claude's socket; `queuedBehindTurn` while a turn runs), `typed` (pasted into
+the pane: a Claude slash command, or an agent with no inbox), `queue` / `turn` (Codex), `gateway` (Hermes), `http`
+(the manager), `stdin` (headless), `mailbox` (queued for a host that cannot be reached). `id` may be a window target
+(an agent window with no engine): it is typed. A send to a session that waits on a request is refused, `{ ok: false,
+refused: "request", request, reason }`: show the request, never type into it; `force: true` sends anyway. Show the
+receipt (`receiptText`) on the sent turn: "typed into the pane", "queued: it runs after the current turn".
+
+**Stop.** `sessions.interrupt { id, host?, actor }` ends the running turn (Escape into a Claude or Codex pane when it was
+working, the gateway for Hermes, a control request for headless) and answers `{ ok, via }`. Offer it as one Stop
+button while `state` is `working`, in place of Esc and Ctrl-C keys.
+
+**The terminal.** The live pane (`tmux.capture`, `tmux.captureMany`) is one view of the session, named **Terminal**
+(not Screen), and the only place raw keys (`tmux.keys`) and pasting (`tmux.send`) are offered. It never changes what
+the composer does.
+
+**Push.** SSE `activity` (topic `activity`): `{ host, id, activity }` whenever a session's activity changes, at most one
+per session per 250 ms. A client with a session open reads `sessions.get` once, then lives on `activity` and `turn`.
+
+**Hooks.** `hooks.status { host? }` answers `{ claude: { installed, where, command }, codex: {...}, sessions: { "<id>":
+lastEventAt } }`: whether the host's sessions report through Drover's hook. Clients may show "screen" sessions as
+less certain. `hooks.ingest` is the hook command's own op; clients never call it.
+
 ## Grok bot read receipts (added 2026-10-27)
 - A Grok bot's `sessions.transcript` (`id` `grok:<name>`) turns carry `id` (their event) and `receipt`: a user turn (a
   message to the bot) `{state: queued|delivered|read|answered, delivered?{at,via}, read?{at,via}, answered?{at,event},
