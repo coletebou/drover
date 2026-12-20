@@ -47,6 +47,22 @@ export type Approval = {
 export type NeedSource = 'waiting' | 'stall' | 'feature'
 
 /** Something that waits on the owner: a session, a stall or a feature. */
+/** What a session waits on (one session): an approval or a question the daemon holds, answered by its id. */
+export type SessionRequest = {
+  id: string
+  kind: 'approval' | 'question'
+  tool?: string
+  title?: string
+  /** One line: the command, the file, the URL, or the question. */
+  summary: string
+  /** The whole command or diff, redacted (board strips only; the summary sends the line). */
+  detail?: string
+  /** An approval's choices; Allow and Deny when the daemon names none. */
+  choices: { id: string; label: string }[]
+  /** A question's questions, with their options (board strips only). */
+  questions: { question: string; header?: string; multiSelect: boolean; options: { label: string; description?: string }[] }[]
+}
+
 export type Need = {
   /** `<host>|<id>`, unique in the fleet. */
   key: string
@@ -73,6 +89,8 @@ export type Need = {
   reported?: boolean
   approval?: Approval
   moreApprovals?: number
+  /** The request the session waits on, when the daemon holds one (answered by its id, not with keys). */
+  request?: SessionRequest
   /** Features only. */
   repo?: string
   notes?: string
@@ -137,6 +155,8 @@ export type Session = {
   statusStale?: boolean
   /** Why Drover corrected a stale busy status to idle. */
   reconciled?: string
+  /** The request it waits on, in full (the board strip's activity.request). */
+  request?: SessionRequest
 }
 
 /** Every session on every host, read at `at`. */

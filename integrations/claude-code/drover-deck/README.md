@@ -30,7 +30,7 @@ r: refresh  g: manager  q: close
 | | |
 | --- | --- |
 | `/fleet` | A pane beside the conversation: **Needs you** (waiting sessions, stalled work, decision features), **Working**, and **Fleet** (every host and session, with a filter). |
-| Open a row | The dialog it shows with one button per key, its last reply, a field to message it as if typed there (what you send is echoed under its reply at once, marked sent, queued or not delivered, and the pane then follows the session: it says while it works and shows each reply as it lands), **jump to it** (its tmux window, here or over ssh), **to prompt** (name it to Claude) and **copy attach**. |
+| Open a row | What it waits on: a request the daemon holds (an approval's command and detail with **Allow** and **Deny**, `y` / `n`; a question with one button per option, `1`–`9`), answered by the request's id so the dialog closes by itself; or, for a dialog only its screen shows, one button per key. Then its last reply, a field to message it as if typed there (what you send is echoed under its reply at once, marked sent, queued or not delivered, and the pane then follows the session: it says while it works and shows each reply as it lands), **jump to it** (its tmux window, here or over ssh), **to prompt** (name it to Claude) and **copy attach**. |
 | The band | One row above the prompt while an agent waits on you: who, and what it asks. **Open** goes straight to the session it names, also when more wait; **Hide** silences it until who is waiting changes. |
 | The meter | `◆2 ●5` beside the prompt: agents that need you and agents working. The first number is the daemon's own `attention.count` when it sends one (waiting plus stalled work); an older daemon gets the waiting count. While the daemon does not answer, the last read stays, dimmed, as `◆2 ●5 · 3m ago ✕`; nothing is drawn only if it never answered. The band does the same. |
 | `/tell <who> <message>` | Message a session, a Grok bot or the fleet manager from the prompt. |
@@ -120,4 +120,4 @@ tsc -p integrations/claude-code/drover-deck                    # once the types 
 | `types/index.d.ts` | The state contract. |
 | `tests/deck.test.tsx` | What the mod promises. Every name in it is invented. |
 
-The mod is a client of `native/CONTRACT.md`, like the native apps: a change to an op it calls (`native.summary`, `native.board`, `native.notifications`, `fleet.summary`, `events.state`, `sessions.lastReply`, `sessions.waitReply`, `sessions.message`, `sessions.answer`, `launch.start`, `focus.set`, `/api/approvals`) can break it.
+The mod is a client of `native/CONTRACT.md`, like the native apps: a change to an op it calls (`native.summary`, `native.board`, `native.notifications`, `fleet.summary`, `events.state`, `sessions.lastReply`, `sessions.waitReply`, `sessions.message`, `sessions.answer` (by key, and by request id: `request` with `decision` or `answers`), `launch.start`, `focus.set`, `/api/approvals`) can break it.

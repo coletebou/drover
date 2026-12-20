@@ -7,7 +7,7 @@
 
 import type { PluginOptions, RenderSurface } from 'claude-code'
 
-import type { Approval, Core, Echo, Extras, Flash, Fleet, Link, Need, Roster, Tab, Target } from '../../types'
+import type { Approval, Core, Echo, Extras, Flash, Fleet, Link, Need, Roster, SessionRequest, Tab, Target } from '../../types'
 import { callOp, findEndpoint, request } from './daemon'
 import type { Answer, Endpoint, Failure } from './daemon'
 import type { Io } from './io'
@@ -747,6 +747,39 @@ export function createDeck(options: Options) {
     await refresh(io)
   }
 
+  /**
+   * Answers the request a session waits on, by its id (one session): a decision for an approval, an answer for a
+   * question. The daemon closes the dialog itself (through its hook) or presses its keys; a refusal means it was
+   * answered elsewhere, in the pane or on another screen.
+   */
+  async function answerRequest(
+    io: Io,
+    who: { id: string; host: string; name: string },
+    request: SessionRequest,
+    choice: { decision: 'allow' | 'deny'; message?: string } | { answers: Record<string, string> },
+  ): Promise<void> {
+    const answered = await op(
+      io,
+      'sessions.answer',
+      { id: who.id, request: request.id, ...choice, actor: 'owner', ...hostArg(who.host) },
+      30_000,
+    )
+    const said =
+      'decision' in choice
+        ? `${choice.decision === 'allow' ? 'Allowed' : 'Denied'} ${request.tool ?? 'it'} for ${who.name}.`
+        : `Answered ${who.name}: ${Object.values(choice.answers).join(', ')}.`
+
+    await (answered.ok
+      ? say(io, said)
+      : say(
+          io,
+          `${who.name} was not answered: ${answered.failure.message}`,
+          answered.failure.kind === 'refused' ? 'warn' : 'error',
+        ))
+    await refresh(io)
+    await loadRoster(io, true)
+  }
+
   /** Answers a Grok bot's approval request by its id. */
   async function approve(io: Io, approval: Approval, choice: number): Promise<void> {
     const answered = await route(io, 'api/approvals/answer', {
@@ -874,6 +907,7 @@ export function createDeck(options: Options) {
       patch(io, core => ({ view: { ...core.view, isUnfolded: !core.view.isUnfolded } })),
     send,
     answer,
+    answerRequest,
     approve,
     jump,
     toPrompt,

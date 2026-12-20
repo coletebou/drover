@@ -1261,3 +1261,77 @@ test('following ends when the pane goes back, shows another row, or closes', asy
   expect(state.looks).toHaveLength(before)
   await ui.unmount()
 })
+
+// One session: a request the daemon holds is answered by its id, not with keys.
+const REQUEST = { id: 'rq_1', kind: 'approval', tool: 'Bash', title: 'Bash command', summary: 'npm run deploy -- --env staging' }
+const DETAIL = Array.from({ length: 18 }, (_, i) => `step ${i + 1}`).join('\n')
+const withRequest = (strip: Record<string, unknown>, activity: Record<string, unknown>) => ({
+  ...BOARD,
+  strips: BOARD.strips.map(one => (one.id === strip.id ? { ...one, ...strip, activity } : one)),
+})
+
+test('a request the daemon holds shows its summary and detail, and Allow answers it by its id', async ($, on) => {
+  const daemon = world(on, {
+    routes: {
+      'op/native.summary': () => ok({ ...SUMMARY, waiting: [{ ...WAITING, request: REQUEST }] }),
+      'op/native.board': () => ok(withRequest({ id: 's-1' }, { state: 'needs-you', request: { ...REQUEST, detail: DETAIL, choices: [{ id: 'allow', label: 'Allow' }, { id: 'deny', label: 'Deny' }] } })),
+      'op/sessions.answer': () => ok({ ok: true, via: 'hook' }),
+    },
+  })
+
+  await $.session.start(START)
+  await $.command.run({ command: 'fleet', args: 'needs', ...TYPED })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  await ui.press({ key: 'row-box-a_s-1' })
+  expect(await ui.find({ type: 'Text', text: /It asks to run Bash/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /npm run deploy -- --env staging/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /3 more lines/ })).toBeDefined()
+  // The request's own choices, not the dialog's keys; and no message field while it waits.
+  expect(await ui.find({ key: 'key-1' })).toBeUndefined()
+  expect(await ui.find({ key: 'reply-0' })).toBeUndefined()
+  expect((await ui.find({ key: 'req-deny' }))?.props.label).toBe('Deny')
+
+  await ui.press({ key: 'req-allow' })
+  expect(daemon.calls.find(call => call.path === 'op/sessions.answer')?.body).toEqual({
+    id: 's-1',
+    request: 'rq_1',
+    decision: 'allow',
+    actor: 'owner',
+    host: 'box-a',
+  })
+  expect(await ui.find({ type: 'Text', text: /Allowed Bash for deploy-api\./ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a question the daemon holds is answered with one of its options, and a refusal says it was answered elsewhere', async ($, on) => {
+  const question = { id: 'rq_2', kind: 'question', title: 'Question', summary: 'Which fixtures?', questions: [{ question: 'Which fixtures?', header: 'Fixtures', multiSelect: false, options: [{ label: 'All', description: 'every fixture' }, { label: 'New only' }] }] }
+  let answers = 0
+  const daemon = world(on, {
+    routes: {
+      'op/native.summary': () => ok({ ...SUMMARY, waiting: [{ ...WAITING, kind: 'question', request: { id: 'rq_2', kind: 'question', summary: 'Which fixtures?' } }] }),
+      'op/native.board': () => ok(withRequest({ id: 's-1' }, { state: 'needs-you', request: question })),
+      'op/sessions.answer': () => (++answers === 1 ? ok({ ok: true, via: 'hook' }) : ok({ ok: false, refused: true, reason: 'it was answered in the pane' })),
+    },
+  })
+
+  await $.session.start(START)
+  await $.command.run({ command: 'fleet', args: 'needs', ...TYPED })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  await ui.press({ key: 'row-box-a_s-1' })
+  expect(await ui.find({ type: 'Text', text: /It asks you/ })).toBeDefined()
+  expect((await ui.find({ key: 'req-1' }))?.props.label).toBe('1. All (every fixture)')
+  await ui.press({ key: 'req-2' })
+  expect(daemon.calls.find(call => call.path === 'op/sessions.answer')?.body).toEqual({
+    id: 's-1',
+    request: 'rq_2',
+    answers: { 'Which fixtures?': 'New only' },
+    actor: 'owner',
+    host: 'box-a',
+  })
+  expect(await ui.find({ type: 'Text', text: /Answered deploy-api: New only\./ })).toBeDefined()
+  await ui.press({ key: 'req-1' })
+  expect(await ui.find({ type: 'Text', text: /deploy-api was not answered: it was answered in the pane/ })).toBeDefined()
+  await ui.unmount()
+})
