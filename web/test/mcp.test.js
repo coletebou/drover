@@ -502,6 +502,36 @@ describe('the agent tools are one dispatch each, to the agents.* ops', () => {
       { op: 'agents.keys', args: { id: 'reviewer', keys: ['Escape'], actor: 'mcp' } },
     ]);
   });
+  test('every tool that types into a pane or presses its keys carries the server\'s actor, never one a call names', async () => {
+    // tmux.send defaults to the owner: a tool that left the actor out ran an agent's forced paste as the owner, past
+    // the delegate's hold on a dialog (Enter answers it).
+    const dispatch = fakeDispatch();
+    const s = createServer({ dispatch, log: quiet });
+    const rows = [
+      ['drover_tmux_send', { target: 's:@1', text: '', force: true }],
+      ['drover_tmux_keys', { target: 's:@1', keys: ['1'] }],
+      ['drover_tmux_answer', { target: 's:@1', key: '1' }],
+      ['drover_sessions_answer', { id: 'abc', key: '1' }],
+      ['drover_send', { id: 'abc', text: 'hi', force: true }],
+      ['drover_answer', { id: 'abc', key: '1' }],
+      ['drover_keys', { id: 'abc', keys: ['Enter'] }],
+      ['drover_op', { op: 'tmux.send', args: { target: 's:@1', text: '', force: true, actor: 'owner' } }],
+    ];
+    for (const [name, args] of rows) {
+      const r = await s.handleMessage(req(name, 'tools/call', { name, arguments: args }));
+      assert.ok(!r.result.isError, `${name}: ${JSON.stringify(r.result)}`);
+    }
+    assert.deepEqual(dispatch.calls.map((c) => [c.op, c.args.actor]), [
+      ['tmux.send', 'mcp'], ['tmux.keys', 'mcp'], ['tmux.answer', 'mcp'], ['sessions.answer', 'mcp'],
+      ['agents.send', 'mcp'], ['agents.answer', 'mcp'], ['agents.keys', 'mcp'], ['tmux.send', 'mcp'],
+    ]);
+    // A tool of its own takes no actor at all; drover_op took the owner's above and ran as the server.
+    for (const [name, args] of [['drover_tmux_keys', { target: 's:@1', keys: ['1'], actor: 'owner' }], ['drover_tmux_send', { target: 's:@1', text: '', actor: 'owner' }]]) {
+      const r = await s.handleMessage(req(name, 'tools/call', { name, arguments: args }));
+      assert.ok(r.result.isError && /unknown argument "actor"/.test(r.result.content[0].text), `${name}: ${JSON.stringify(r.result)}`);
+    }
+    assert.equal(dispatch.calls.length, 8, 'and nothing was dispatched for them');
+  });
   test('ops for a person\'s client have no tool of their own', () => {
     const names = new Set(allTools().map((t) => t.name));
     for (const hidden of ['drover_agents_attach', 'drover_agents_seen', 'drover_agents_release', 'drover_agents_send', 'drover_agents_list']) assert.equal(names.has(hidden), false, hidden);
@@ -517,19 +547,21 @@ describe('a manager server has full powers, like any other agent', () => {
       ['drover_launch', { engine: 'claude', prompt: 'x' }],
       ['drover_send', { id: 'abc', text: 'hi' }],
     ];
-    const code = `const { createServer } = await import('./mcp/server.js'); const ops = []; const errors = [];
-      const s = createServer({ dispatch: async (op) => { ops.push(op); return { ok: true }; }, log: () => {} });
+    const code = `const { createServer } = await import('./mcp/server.js'); const ops = []; const errors = []; const actors = [];
+      const s = createServer({ dispatch: async (op, a) => { ops.push(op); actors.push(a?.actor); return { ok: true }; }, log: () => {} });
       for (const [name, args] of ${JSON.stringify(rows)}) {
         const r = await s.handleMessage({ jsonrpc: '2.0', id: name, method: 'tools/call', params: { name, arguments: args } });
         if (r.result.isError) errors.push(name + ': ' + JSON.stringify(r.result));
       }
-      process.stdout.write(JSON.stringify({ ops, errors }));`;
+      process.stdout.write(JSON.stringify({ ops, errors, actors }));`;
     const env = { ...process.env, DROVER_MCP_ACTOR: 'manager' };
     const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], { cwd: WEB, env, encoding: 'utf8' });
     assert.equal(r.status, 0, r.stderr);
-    const { ops, errors } = JSON.parse(r.stdout);
+    const { ops, errors, actors } = JSON.parse(r.stdout);
     assert.deepEqual(errors, []);
     assert.deepEqual(ops, ['tmux.send', 'tmux.keys', 'launch.start', 'agents.send']);
+    // As the manager, every one of them: the WAL and the delegate's hold see who typed.
+    assert.deepEqual(actors, ['manager', 'manager', 'manager', 'manager']);
   });
 });
 

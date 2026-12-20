@@ -304,7 +304,9 @@ export const TOOLS = [
       enter: { type: 'boolean', description: 'Press Enter after pasting. Default true.' },
       force: { type: 'boolean', description: 'Bypass the dialog guard. Default false. Only after reading the screen with drover_capture.' },
     }, ['target', 'text']),
-    run: (dispatch, args) => dispatch('tmux.send', pick(args, ['target', 'text', 'enter', 'force', 'host'])),
+    // The server's actor, as drover_send and drover_keys carry: a forced paste that would answer a dialog the owner's
+    // delegate holds is refused to an agent, not run as the owner.
+    run: (dispatch, args) => dispatch('tmux.send', { ...pick(args, ['target', 'text', 'enter', 'force', 'host']), actor: ACTOR }),
   },
   {
     name: 'drover_launch',
