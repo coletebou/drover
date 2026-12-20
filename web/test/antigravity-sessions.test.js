@@ -42,7 +42,8 @@ process.env.PATH = `${bin}:${process.env.PATH}`;
 const antigravity = await import('../core/antigravity.js');
 const api = await import('../core/api.js');
 const remote = await import('../core/remote.js');
-const { classifyScreen } = await import('../core/tmux.js');
+const { classifyScreen, listWindows } = await import('../core/tmux.js');
+const { startPrivateTmux, hasTmux } = await import('./private-tmux.js');
 
 const NOW_MS = 1_800_000_000_000;   // fixed clock; rows are written relative to it
 antigravity._deps.now = () => NOW_MS;
@@ -50,12 +51,14 @@ const realEnv = antigravity._deps.env;
 let locks = new Map();     // full presence path -> { pid }
 let scanCalls = [];        // the file lists _deps.scanLocks was called with
 let wins = [];             // tmux windows
+let procs = new Map();     // pid -> { ppid, pgid, tpgid }: the process table paneOf walks
 let sent = [];             // messages written to a pane
 let sendResult = { ok: true };
 antigravity._deps.scanLocks = async (files) => { scanCalls.push(files); const m = new Map(); for (const f of files) if (locks.has(f)) m.set(f, locks.get(f)); return m; };
 antigravity._deps.windows = async () => wins;
+antigravity._deps.processes = async () => procs;
 antigravity._deps.sendText = async (target, text, opts) => { sent.push({ target, text, opts }); return sendResult; };
-beforeEach(() => { antigravity.clearCaches(); antigravity._deps.env = realEnv; locks = new Map(); scanCalls = []; wins = []; sent = []; sendResult = { ok: true }; });
+beforeEach(() => { antigravity.clearCaches(); antigravity._deps.env = realEnv; locks = new Map(); scanCalls = []; wins = []; procs = new Map(); sent = []; sendResult = { ok: true }; });
 after(async () => { remote.stopAll(); await rm(tmp, { recursive: true, force: true }); });
 
 const id = (n) => `11111111-2222-3333-4444-${String(n).padStart(12, '0')}`;
@@ -228,6 +231,45 @@ describe('state: listSessions, findSession, live locks, tmux match', () => {
     assert.equal(s.tmux, undefined, 'no verified binding, and no cwd fallback for a single lookup');
   });
 
+  test('agy typed into a pane\'s shell is in that pane: the holder descends from it and is its foreground job', async () => {
+    // pane shell 4242 -> the agy launcher 7000 (the job, its own process group) -> antigravity 7001, which holds the lock.
+    locks = new Map([[path.join(presenceDir(DIR), `${A.idle}.lock`), { pid: 7001 }]]);
+    procs = new Map([[7001, { ppid: 7000, pgid: 7000, tpgid: 7000 }], [7000, { ppid: 4242, pgid: 7000, tpgid: 7000 }], [4242, { ppid: 1, pgid: 4242, tpgid: 7000 }]]);
+    wins = [{ session: 'work', windowId: '@9', panePid: 4242, cmd: 'antigravity', cwd: '/elsewhere' }];   // not its cwd: no heuristic
+    const list = await antigravity.listSessions({ includeRecent: false });
+    assert.equal(list.find((s) => s.id === A.idle).tmux, 'work:@9');
+    antigravity.clearCaches();
+    assert.equal((await antigravity.findSession(A.idle)).tmux, 'work:@9', 'a single lookup, which never uses the cwd heuristic, finds it too');
+  });
+
+  test('an agy under a pane is not in it when it is a background or stopped job, or the pane runs another program', async () => {
+    const lock = path.join(presenceDir(DIR), `${A.idle}.lock`);
+    const cases = [
+      ['a stopped or background job: the terminal\'s foreground group is the shell', 'antigravity', { ppid: 4242, pgid: 7001, tpgid: 4242 }],
+      ['a headless agy started by a coding agent\'s tool, in that agent\'s foreground group', 'claude', { ppid: 4242, pgid: 4242, tpgid: 4242 }],
+      ['no terminal at all (a daemon\'s child)', 'antigravity', { ppid: 4242, pgid: 7001, tpgid: 0 }],
+    ];
+    for (const [why, cmd, proc] of cases) {
+      antigravity.clearCaches();
+      locks = new Map([[lock, { pid: 7001 }]]);
+      procs = new Map([[7001, proc], [4242, { ppid: 1, pgid: 4242, tpgid: proc.tpgid }]]);
+      wins = [{ session: 'work', windowId: '@9', panePid: 4242, cmd, cwd: '/elsewhere' }];
+      const s = (await antigravity.listSessions({ includeRecent: false })).find((x) => x.id === A.idle);
+      assert.equal(s.live, true, why);
+      assert.equal(s.tmux, undefined, why);
+    }
+  });
+
+  test('the process table is read only when a holder is not itself a pane\'s process', async () => {
+    let reads = 0;
+    antigravity._deps.processes = async () => { reads++; return procs; };
+    try {
+      wins = [{ session: 'agents', windowId: '@1', panePid: 5001, cmd: 'agy', cwd: '/work/a' }, { session: 'agents', windowId: '@2', panePid: 5002, cmd: 'agy', cwd: '/work/b' }, { session: 'agents', windowId: '@3', panePid: 5003, cmd: 'agy', cwd: '/work/b' }];
+      await antigravity.listSessions({});
+      assert.equal(reads, 0, 'every holder is a pane\'s own process (the launch.start case): no ps');
+    } finally { antigravity._deps.processes = async () => procs; }
+  });
+
   test('paneAgents lists the live sessions that are in a tmux window, for tmux.windows', async () => {
     wins = [{ session: 'agents', windowId: '@1', panePid: 5001, cmd: 'agy', cwd: '/work/a' }];
     const a = await antigravity.paneAgents();
@@ -386,6 +428,21 @@ describe('acting: message and answer reach the tmux pane', () => {
     assert.equal(s.live, true);
     await assert.rejects(antigravity.send(s, 'hello'), /no tmux pane is running this Antigravity session/);
     assert.deepEqual(sent, []);
+  });
+
+  test('a message reaches agy typed into the pane\'s shell, since the pane\'s keystrokes go to that foreground job', async () => {
+    wins = [{ session: 'agents', windowId: '@1', paneId: '%11', panePid: 4242, cmd: 'antigravity', cwd: '/work/a' }];
+    procs = new Map([[6001, { ppid: 4242, pgid: 6001, tpgid: 6001 }], [4242, { ppid: 1, pgid: 4242, tpgid: 6001 }]]);
+    const r = await antigravity.send(await antigravity.findSession(A.running), 'carry on');
+    assert.equal(r.ok, true);
+    assert.deepEqual(sent, [{ target: '%11', text: 'carry on', opts: { enter: true } }]);
+  });
+
+  test('a stopped agy job under the pane\'s shell is refused: what is typed would reach the foreground program instead', async () => {
+    wins = [{ session: 'agents', windowId: '@1', paneId: '%11', panePid: 4242, cmd: 'antigravity', cwd: '/work/a' }];   // another agy in front
+    procs = new Map([[6001, { ppid: 4242, pgid: 6001, tpgid: 6100 }], [6100, { ppid: 4242, pgid: 6100, tpgid: 6100 }]]);
+    await assert.rejects(antigravity.send(await antigravity.findSession(A.running), 'hello'), /no tmux pane is running this Antigravity session/);
+    assert.deepEqual(sent, [], 'nothing was typed into the other agy');
   });
 
   test('sent.rejects on an empty message', async () => {
@@ -631,6 +688,50 @@ describe('scan: reads lock state, not openers, in one bounded pass', () => {
       assert.equal(held.get(f).pid, holder.pid, 'the flock holder, not the ordinary opener');
       assert.equal(held.get(f).ambiguous, false);
     } finally { closeSync(fd); holder.kill('SIGKILL'); }
+  });
+});
+
+// ---------------------------------------------------------------- a real pane
+
+describe('a real tmux pane: agy typed into its shell', () => {
+  const cc = spawnSync('sh', ['-c', 'command -v cc'], { encoding: 'utf8' }).stdout.trim();
+  const lsofOk = process.platform === 'linux' || spawnSync('lsof', ['-h'], { stdio: 'ignore' }).error == null;
+  const skip = !hasTmux || !cc || !lsofOk || !['linux', 'darwin'].includes(process.platform);
+
+  test('is found in that pane and can be messaged; stopped with ctrl-z, it is in no pane', { skip, timeout: 30_000 }, async () => {
+    const dir = path.join(tmp, 'real-pane'), app = path.join(dir, 'agy');
+    mkdirSync(path.join(app, 'presence'), { recursive: true });
+    // A stand-in for the agy binary: one process named antigravity that takes its presence lock and waits, as agy does.
+    const src = path.join(dir, 'hold.c'), holder = path.join(dir, 'antigravity');
+    writeFileSync(src, '#include <fcntl.h>\n#include <sys/file.h>\n#include <unistd.h>\nint main(int c, char **v) { int fd = c > 1 ? open(v[1], O_RDWR | O_CREAT | O_CLOEXEC, 0644) : -1; if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB)) return 1; for (;;) pause(); }\n');
+    const built = spawnSync(cc, ['-o', holder, src], { encoding: 'utf8' });
+    assert.equal(built.status, 0, built.stderr);
+    const sid = id(90), lock = path.join(app, 'presence', `${sid}.lock`);
+    // The pane runs an interactive shell (job control on), so what is typed at it runs as its own foreground job.
+    const t = await startPrivateTmux({ session: 'agy', cmd: ['sh', '-i'], restoreEnv: true });
+    const seams = { ...antigravity._deps };
+    Object.assign(antigravity._deps, { env: () => envWith(app), windows: () => listWindows(), processes: () => antigravity.processTable(), scanLocks: (files) => antigravity.defaultScanLocks(files) });
+    const find = async () => { antigravity.clearCaches(); return antigravity.findSession(sid); };
+    const until = async (ok) => { for (let i = 0; i < 50; i++) { const s = await find(); if (ok(s)) return s; await new Promise((r) => setTimeout(r, 100)); } return find(); };
+    let pid = null;
+    try {
+      t.tmux(['send-keys', '-t', '=agy:', `${holder} ${lock}`, 'Enter']);
+      const s = await until((x) => x?.live && x.tmux);
+      pid = s?.pid ?? null;
+      const [windowId, paneId, panePid] = t.tmux(['display', '-p', '-t', '=agy:', '#{window_id} #{pane_id} #{pane_pid}']).stdout.trim().split(' ');
+      assert.ok(Number.isInteger(s?.pid) && s.pid !== Number(panePid), 'the lock holder is a job under the pane\'s shell, not the pane\'s own process');
+      assert.equal(s.tmux, `agy:${windowId}`, 'a single lookup, so this is the process tree, never the cwd heuristic');
+      assert.equal(await antigravity.verifiedPane(s), paneId);
+      t.tmux(['send-keys', '-t', '=agy:', 'C-z']);   // stopped: the shell is the foreground job again
+      const stopped = await until((x) => x?.live && !x.tmux);
+      assert.equal(stopped?.live, true, 'still holding its lock');
+      assert.equal(stopped.tmux, undefined);
+      assert.equal(await antigravity.verifiedPane(stopped), null, 'nothing would be typed into it');
+    } finally {
+      Object.assign(antigravity._deps, seams);
+      if (pid) try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+      await t.stop();
+    }
   });
 });
 

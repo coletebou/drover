@@ -58,11 +58,12 @@ export function interactiveArgv(profile, { model, effort, prompt, resume, env = 
 
 // ---------------------------------------------------------------- the app data dir and its database
 
-/** Test seams: the environment, the clock, the tmux window list, the coalesced presence-lock scan and the pane writer. */
+/** Test seams: the environment, the clock, the tmux window list, the process table, the coalesced presence-lock scan and the pane writer. */
 export const _deps = {
   env: () => process.env,
   now: () => Date.now(),
   windows: () => tmux.listWindows(),
+  processes: () => processTable(),
   scanLocks: (files) => defaultScanLocks(files),
   sendText: (target, text, opts) => tmux.send(target, text, opts),
 };
@@ -393,9 +394,43 @@ function rowsForIds(dir, ids) {
 
 const isAgyCmd = (cmd) => /\bagy\b/.test(String(cmd ?? '')) || /antigravity/i.test(String(cmd ?? ''));
 
+/** Every process's parent, process group and its terminal's foreground group, from one `ps`: Map<pid, { ppid, pgid, tpgid }>. Empty when ps fails. */
+export async function processTable() {
+  const r = await tryRun('ps', ['-axo', 'pid=,ppid=,pgid=,tpgid='], { timeoutMs: 3_000 });
+  const out = new Map();
+  if (r.code !== 0) return out;
+  for (const line of r.stdout.split('\n')) {
+    const [pid, ppid, pgid, tpgid] = line.trim().split(/\s+/).map(Number);
+    if (Number.isInteger(pid) && pid > 0) out.set(pid, { ppid, pgid, tpgid });
+  }
+  return out;
+}
+
+// A pane's shell -> a launcher -> a runtime -> agy is three hops; a holder further down is not that pane's own job.
+const PANE_DEPTH = 6;
+
 /**
- * id -> tmux window ("session:@id") for live sessions: the pane whose pid is the conversation's lock holder, else,
- * when one live conversation and one antigravity pane share a cwd, that pane. cwdFallback is the batch callers'
+ * The window row a lock holder runs in, else null. Either the holder is the pane's own process (agy started as the
+ * window's command, as launch.start does), or the holder descends from it, is its terminal's foreground job, and the
+ * pane's current command is agy: agy typed into the pane's shell, or started through a launcher. The last two checks
+ * keep out an agy that only runs under some other program's pane: a headless agy started by a coding agent's tool,
+ * or by a daemon that was started from tmux, or a stopped or background job. procs is processTable(); null skips the walk.
+ */
+function paneOf(pid, byPid, procs) {
+  const own = byPid.get(pid);
+  if (own) return own;
+  const me = procs?.get(pid);
+  if (!me || !(me.pgid > 0) || me.pgid !== me.tpgid) return null;
+  for (let p = me.ppid, hops = 0; p > 1 && hops < PANE_DEPTH; p = procs.get(p)?.ppid, hops++) {
+    const w = byPid.get(p);
+    if (w) return isAgyCmd(w.cmd) ? w : null;
+  }
+  return null;
+}
+
+/**
+ * id -> tmux window ("session:@id") for live sessions: the pane that runs the conversation's lock holder (paneOf),
+ * else, when one live conversation and one antigravity pane share a cwd, that pane. cwdFallback is the batch callers'
  * cross-checked heuristic; a single-session lookup (findSession) turns it off, since it cannot cross-check.
  */
 async function panesFor(items, winsIn, { cwdFallback = true } = {}) {
@@ -407,12 +442,17 @@ async function panesFor(items, winsIn, { cwdFallback = true } = {}) {
   const target = (w) => `${w.session}:${w.windowId}`;
   const byPid = new Map();
   for (const w of wins) if (Number.isInteger(w.panePid)) byPid.set(w.panePid, w);
+  let procs = null;   // one ps, read only when a holder is not itself a pane's process
   const remaining = [];
   for (const s of items) {
     // An ambiguous holder (more than one process on the lock file) is not pinned to a pane by pid: rely on the cwd check.
     const pids = s.ambiguous ? [] : s.pids ?? (s.pid != null ? [s.pid] : []);
     let hit = null;
-    for (const pid of pids) { const w = byPid.get(pid); if (w) { hit = w; break; } }
+    for (const pid of pids) {
+      if (!byPid.has(pid)) procs ??= await _deps.processes().catch(() => new Map());
+      hit = paneOf(pid, byPid, procs);
+      if (hit) break;
+    }
     if (hit) out.set(s.id, target(hit)); else remaining.push(s);
   }
   if (!cwdFallback) return out;
@@ -600,16 +640,20 @@ export function recentTranscripts({ days = 4, limit = 200 } = {}) {
 // ---------------------------------------------------------------- acting on a session
 
 /**
- * The pane a live session runs in, verified: the tmux pane whose process is the session's lock holder pid, as a pane
- * id ("%7") so focus or window-renumbering cannot redirect it, else null. Never falls back to cwd: a heuristic that is
- * fine for a listing (it cross-checks every live session) would let one stored session's message land in another agy.
- * Ownership must be unambiguous — one process both holds the lock and owns the pane — or nothing is returned.
+ * The pane a live session runs in, verified: the tmux pane that runs the session's lock holder pid (paneOf: the pane's
+ * own process, or its foreground agy job), as a pane id ("%7") so focus or window-renumbering cannot redirect it, else
+ * null. Never falls back to cwd: a heuristic that is fine for a listing (it cross-checks every live session) would let
+ * one stored session's message land in another agy. Ownership must be unambiguous (one process holds the lock, and it
+ * is the pane's process or the job the pane's keystrokes go to) or nothing is returned.
  */
 export async function verifiedPane(s) {
   if (!s?.live || s.ambiguous || !Number.isInteger(s.pid)) return null;
   let wins = [];
   try { wins = await _deps.windows(); } catch { return null; }
-  const w = (wins ?? []).find((x) => Number.isInteger(x.panePid) && x.panePid === s.pid);
+  const byPid = new Map();
+  for (const x of wins ?? []) if (Number.isInteger(x.panePid)) byPid.set(x.panePid, x);
+  const procs = byPid.has(s.pid) ? null : await _deps.processes().catch(() => new Map());
+  const w = paneOf(s.pid, byPid, procs);
   return w ? (w.paneId ?? `${w.session}:${w.windowId}`) : null;
 }
 

@@ -244,10 +244,15 @@ Drover was called apx-web (CLI `apxw`) until 2026-10-15. The compatibility shim 
   never one process per file and never "the file is open" (an open fd is not a lock). The holder's pid is used to match
   the tmux window. A conversation is **busy** while its status is `CASCADE_RUN_STATUS_RUNNING` or `not_fully_idle` is set
   (a background command can still be running inside an otherwise idle turn), **idle** while live and not busy, and
-  `stored` or `ended` once the process is gone. Its tmux window comes from that pid, or a lone `agy` pane in its cwd. Its
+  `stored` or `ended` once the process is gone. Its tmux window is the pane whose own process is that pid (agy started
+  as the window's command, as `launch.start` does), or the pane that pid runs under as its terminal's foreground job
+  while the pane shows agy (agy typed into the pane's shell, or started by a launcher), else a lone `agy` pane in its
+  cwd. A stopped or background agy job, or an agy started under another program's pane (a coding agent's tool, a
+  daemon started from tmux), is in no pane. Its
   transcript is `brain/<id>/.system_generated/logs/transcript.jsonl`, read as turns, or as messages/calls/full/raw like
   any other engine; `sessions.lastReply` reads it too. `sessions.message` pastes into the tmux pane the session's
-  process holds — a live session only, resolved by that process's pid to a pane id so a focus change cannot redirect it,
+  process runs in — a live session only, resolved by that process's pid to a pane id (the same two rules, so the pane's
+  keystrokes reach that agy) so a focus change cannot redirect it,
   never by cwd — guarded so an on-screen dialog is not answered by accident; `sessions.answer` presses a key on the
   pane's dialog. Both say so cleanly when the session is not running or in no pane. Everything fails soft: a missing or locked database, an unknown schema or a
   missing presence dir lists nothing and never breaks the rest of the list. The binary is `agy` on the PATH, or
