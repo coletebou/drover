@@ -48,7 +48,7 @@ test('rows: the owner\'s bar with the receipt and QUEUED, Markdown text indented
   const items = transcriptItems([...TURNS, { role: 'user', uuid: 'local-1', text: 'and run them again', local: true, receipt: ['queued: it runs after the current turn', 'queued'], queued: true }]);
   let { rows, spans } = transcriptRows(items, 80);
   let text = rows.map(rowText);
-  assert.match(text[0], /^ ┃ Make the parser keep line numbers\.$/);
+  assert.match(text[0], /^ ┃ Make the parser keep line numbers\.\s+(\w{3} \d+ )?\d\d:\d\d$/, 'the time right of the first line');
   assert.ok(text.some((r) => /^ {3}∴ Thinking$/.test(r)), 'thinking folded into one line');
   assert.ok(text.some((r) => /^ {3}I will read it first\.$/.test(r)), 'Markdown, no frame');
   assert.ok(text.some((r) => /^ {3}→ Read src\/parser\.js ▸$/.test(r)), 'a done call can expand');

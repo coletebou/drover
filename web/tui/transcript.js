@@ -178,9 +178,17 @@ export function transcriptRows(items, width, { expanded = new Map(), selected = 
       const body = text.split('\n').flatMap((l) => (l ? wrap(l, W - 3) : ['']));
       const badge = it.queued ? [['  ', null], [' QUEUED ', 'badgeRequest']] : [];
       if (it.who !== 'you') out.push([[`${bar} `, style], [`from ${it.who}`, 'dim']]);
-      body.forEach((l, j) => out.push([[`${bar} `, style], [l, null], ...(j === 0 ? badge : [])]));
+      // The time sits right of the first line when there is room; a receipt (what the daemon did with a send made
+      // here), "sending…" or why it was not sent gets a row of its own under the message.
+      const time = clock(it.ts);
+      body.forEach((l, j) => {
+        const segs = [[`${bar} `, style], [l, null], ...(j === 0 ? badge : [])];
+        const used = segs.reduce((n, [t]) => n + strWidth(t), 0);
+        if (j === 0 && time && used + strWidth(time) + 2 <= W) segs.push([' '.repeat(W - used - strWidth(time)), null], [time, 'dim']);
+        out.push(segs);
+      });
       if (it.attachment) out.push([[`${bar} `, style], [`+ attached ${it.attachment}`, 'dim']]);
-      const meta = [clock(it.ts), it.pending ? 'sending…' : null, it.error ? null : it.receipt?.[0] ?? null].filter(Boolean).join(' · ');
+      const meta = [it.pending ? 'sending…' : null, it.error ? null : it.receipt?.[0] ?? null].filter(Boolean).join(' · ');
       if (it.error) out.push([[`${bar} `, 'err'], [`not sent: ${oneLine(it.error)}`, 'err']]);
       else if (meta) out.push([[`${bar} `, style], [meta, it.receipt?.[1] === 'warn' || it.receipt?.[1] === 'refused' ? 'wait' : 'dim']]);
     } else if (it.kind === 'text') {

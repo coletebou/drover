@@ -403,7 +403,7 @@ export class SessionView {
     }
     if (L.inStart != null && ev.y >= L.inStart && ev.y < L.inStart + (L.inCount ?? 1)) {
       if (this.mode !== 'prompt') this.mode = 'prompt';
-      this.composer.moveTo(L.inTop + ev.y - L.inStart, ev.x - 2, this.inputW);
+      this.composer.moveTo(L.inTop + ev.y - L.inStart, ev.x - 3, this.inputW);
       return true;
     }
     if (ev.y < 1 || ev.y >= 1 + (this.bodyH ?? 0)) return false;
@@ -462,7 +462,7 @@ export class SessionView {
   cursor() {
     if (this.mode !== 'prompt' || !this.layout || this.layout.inStart == null) return null;
     const { inStart, inTop, L } = this.layout;
-    return { row: inStart + (L.cursorRow - inTop), col: 2 + L.cursorCol };
+    return { row: inStart + (L.cursorRow - inTop), col: 3 + L.cursorCol };
   }
 
   #tabRow(width, row) {
@@ -494,7 +494,7 @@ export class SessionView {
       this.slashSel = Math.min(this.slashSel, slash.length - 1);
       for (let i = 0; i < slash.length; i++) out.push({ segs: [['  ', null], [slash[i].padEnd(14), i === this.slashSel ? 'accentBold' : null], [i === this.slashSel ? '  Tab completes · sent as typed' : '', 'dim']], bg: i === this.slashSel ? 'hover' : null });
     }
-    const inputW = Math.max(10, width - 3); this.inputW = inputW;
+    const inputW = Math.max(10, width - 4); this.inputW = inputW;
     const L = this.composer.layout(inputW);
     const maxIn = Math.max(1, Math.min(Math.max(6, Math.floor(height / 3)), height - 6));
     const inTop = Math.max(0, Math.min(L.rows.length - maxIn, L.cursorRow - maxIn + 1));
@@ -504,11 +504,11 @@ export class SessionView {
     const start = out.length;
     if (!this.composer.value) {
       const ph = this.answering ? `your answer to: ${oneLine(this.answering.question)}` : !on ? 'i to write · Esc again: the sidebar' : this.windowOnly ? `typed into its pane (${this.win()})` : `message ${this.title} · / for its commands`;
-      out.push([[`${bar} `, bs], [truncate(ph, inputW), 'dim']]);
-    } else inRows.forEach((r) => out.push([[`${bar} `, bs], [r, null]]));
+      out.push([[` ${bar} `, bs], [truncate(ph, inputW), 'dim']]);
+    } else inRows.forEach((r) => out.push([[` ${bar} `, bs], [r, null]]));
     const inCount = out.length - start;
     const meta = [this.answering ? 'answering the question' : null, this.engine() ?? (this.windowOnly ? 'window' : null), this.session?.model ?? row.model ?? null, this.app.hostLabel?.(this.t.host) ?? this.t.host].filter(Boolean).join(' · ');
-    out.push([[`${bar} `, bs], [truncate(meta, inputW), 'dim']]);
+    out.push([[` ${bar} `, bs], [truncate(meta, inputW), 'dim']]);
     out.push(this.#status(width, row, state, ascii));
     // inStart is relative to the bottom block's first row until render adds where the block starts.
     this.layout.inStart = start; this.layout.inTop = inTop; this.layout.L = L; this.layout.inCount = inCount;

@@ -618,6 +618,12 @@ export class App {
       this.key({ ...ev, alt: false, id: ev.ch, name: ev.ch });
       return;
     }
+    // Esc then Tab in one read is Alt-Tab, which means nothing here: it is the two keys.
+    if ((ev.id === 'M-tab' || ev.id === 'M-S-tab') && !(v === this.overlay && v.mode === 'term')) {
+      this.key({ name: 'escape', id: 'escape', ctrl: false, alt: false, shift: false });
+      this.key({ name: 'tab', id: ev.id === 'M-tab' ? 'tab' : 'S-tab', ctrl: false, alt: false, shift: ev.id !== 'M-tab' });
+      return;
+    }
     if (this.modal) { this.modal.key(ev); this.invalidate(); return; }
     if (this.leader) { this.#leaderKey(ev); return; }
     const inTerm = v === this.overlay && v.mode === 'term';
