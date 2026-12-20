@@ -54,7 +54,7 @@ import * as vitals from './vitals.js';
 import * as placement from './placement.js';
 import { mergeHosts, boundHits, snippetMax } from './search/query.js';
 import * as remoteSearch from './search/remote.js';
-import { OWNER, OWNER_NAME } from './owner.js';
+import { OWNER, OWNER_NAME, isReservedActor } from './owner.js';
 import { UPDATE_HINT } from './util.js';
 import { classifyAsk, ASK_LABELS, ownerAsk } from '../ui/notify-policy.js';
 import { stallsFor, launchDeclarations } from '../ui/stalls.js';
@@ -552,6 +552,32 @@ export async function targetSpellings(target) {
   return [...out].filter(Boolean);
 }
 
+/**
+ * Why actor may not act on the dialog a pane shows, or null: the owner's delegate holds it, or sent it on to the owner
+ * (core/delegate-items.js answerBlock). The hold is filed under the window as its alert named it ("work:3"), or under
+ * the session; it is looked up under every spelling of the pane ("work:@12", "work:@12.%40", "%40") and the session.
+ * expect is the screen the caller acts on; since leaves out holds filed before a request's dialog came up.
+ */
+async function delegateHold(target, actor, { expect, since, sessionId } = {}) {
+  if (isReservedActor(actor)) return null;
+  for (const t of target ? await targetSpellings(target) : [null]) {
+    const blocked = delegateItems.answerBlock(t, actor, expect, { since, sessionId });
+    if (blocked) return blocked;
+  }
+  return null;
+}
+
+/**
+ * The hold, for what does not name a dialog (raw keys, a forced paste): it applies while a dialog is on the pane,
+ * checked against the screen that shows now. A pane with no dialog holds nothing, and Escape to stop a turn is not held.
+ */
+async function delegateHoldOnScreen(target, actor) {
+  if (isReservedActor(actor)) return null;
+  const text = await tmux.capture(target, { lines: tmux.SCREEN_LINES }).catch(() => null);
+  if (text == null || (tmux.classifyScreen(text).state !== 'dialog' && !tmux.heldMessage(text))) return null;
+  return delegateHold(target, actor, { expect: tmux.screenHash(text) });
+}
+
 const NO_PANE = 'this session has no tmux pane; reply with a message instead';
 /**
  * The window a session's dialog is on: a window target as given, else a Claude session's registry tmux field. Only
@@ -582,12 +608,12 @@ async function answerRequest(sid, { key, expect, request, decision, message, ans
   if (!r) return requests.answer(sessionId, byId, {});   // the refusal that says why (settled, unknown, several open)
   // Its pane: the one its registry row named (the registry watch), else looked up.
   const target = requests.paneOf(sessionId) ?? await answerTarget(sessionId).catch(() => null);
-  // The hold is filed under the window as its alert named it; checked under every spelling of the session's pane, for
-  // holds filed since this dialog came up (one from before was about another dialog).
-  if (target) for (const t of await targetSpellings(target)) {
-    const blocked = delegateItems.answerBlock(t, actor, undefined, { since: r.askedAt - 5000 });
-    if (blocked) return { ok: false, refused: true, reason: blocked, request: r.id };
-  }
+  // By id no screen is needed, so the hold is what stops another agent: a pane that cannot be found is a hold that
+  // cannot be checked, and only the owner (or the delegate) answers then.
+  if (!target && !isReservedActor(actor)) return { ok: false, refused: true, request: r.id, reason: 'the pane this session runs in cannot be found, so a hold on this dialog by the owner\'s delegate cannot be ruled out: only the owner answers it' };
+  // Holds filed since this dialog came up (one from before was about another dialog).
+  const blocked = await delegateHold(target, actor, { since: r.askedAt - 5000, sessionId });
+  if (blocked) return { ok: false, refused: true, reason: blocked, request: r.id };
   const d = decision || answers != null ? { decision, message, answers, interrupt } : requests.decisionForKey(r, String(key ?? ''));
   if (!d) return { ok: false, refused: true, request: r.id, reason: `${key} does not answer this request: ${r.kind === 'question' ? 'a digit picks an option, Escape dismisses it' : '1, y or Enter allows; 2, n or Escape denies'}` };
   const res = requests.answer(sessionId, r.id, { ...d, by: actor });
@@ -844,17 +870,22 @@ export const local = {
     return { captures: await tmux.captureMany(targets, { lines, escapes: !(escapes === false || escapes === 'false') }) };
   },
   async 'tmux.send'({ target, text, enter = true, force = false, actor = OWNER }) {
+    // Without force a dialog refuses the paste (tmux.send); forced into one, its Enter answers it, so the hold applies.
+    const blocked = force ? await delegateHoldOnScreen(target, actor) : null;
+    if (blocked) return { ok: false, refused: true, reason: blocked };
     const r = await tmux.send(target, str(text, 'text', { allowEmpty: true }), { enter, force });
     if (r.ok) await events.append({ type: 'message', to: { kind: 'tmux', host: hosts.localShortName(), id: target }, text, delivery: { ok: true, via: 'tmux paste' } }, { actor });
     return r;
   },
-  async 'tmux.keys'({ target, keys }) { return tmux.sendKeys(target, keys); },
+  async 'tmux.keys'({ target, keys, actor = OWNER }) {
+    // A digit, Enter or Escape on a dialog answers it as surely as tmux.answer does: the same hold applies.
+    const blocked = await delegateHoldOnScreen(target, actor);
+    if (blocked) return { ok: false, refused: true, reason: blocked };
+    return tmux.sendKeys(target, keys);
+  },
   async 'tmux.answer'({ target, key, expect, actor = OWNER }) {
     // A dialog the owner's delegate holds, or sent on to the owner, is not another agent's to answer (core/delegate-items.js).
-    // The hold is recorded under the window as its alert named it ("work:3"); the key may be aimed at the same pane by
-    // another spelling ("work:@12", "work:@12.%40", "%40"), so every spelling of the target is checked.
-    let blocked = null;
-    for (const t of await targetSpellings(target)) if ((blocked = delegateItems.answerBlock(t, actor, expect))) break;
+    const blocked = await delegateHold(target, actor, { expect });
     if (blocked) return { ok: false, refused: true, reason: blocked };
     const r = await tmux.answer(target, str(key, 'key', { max: 20 }), { expect });
     if (r.ok) await events.append({ type: 'message', to: { kind: 'tmux', host: hosts.localShortName(), id: target }, text: `[key ${key}]`, delivery: { ok: true, via: 'tmux answer', question: r.dialog?.question ?? null } }, { actor });

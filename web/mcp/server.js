@@ -243,7 +243,7 @@ export const TOOLS = [
       id: { type: 'string', description: 'The agent: its id, an id prefix (4 or more characters), its name, or the tmux window or pane it runs in (work:3, work:@12, %40). From drover_agents.' },
       keys: { type: 'array', items: { type: 'string' }, description: 'tmux key names, e.g. ["Escape"].' },
     }, ['id', 'keys']),
-    run: (dispatch, args) => dispatch('agents.keys', pick(args, ['id', 'keys', 'host'])),
+    run: (dispatch, args) => dispatch('agents.keys', { ...pick(args, ['id', 'keys', 'host']), actor: ACTOR }),
   },
   {
     name: 'drover_ask',

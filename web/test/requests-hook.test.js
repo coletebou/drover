@@ -13,12 +13,20 @@ import { fileURLToPath } from 'node:url';
 
 const tmp = await mkdtemp(path.join(tmpdir(), 'drover-reqhook-'));
 const STATE = path.join(tmp, 'state');
-Object.assign(process.env, { DROVER_STATE: STATE, DROVER_EVENTS: path.join(tmp, 'events.jsonl'), DROVER_DOTFILES: path.join(tmp, 'dotfiles'), DROVER_PLUGINS: '' });
+Object.assign(process.env, { DROVER_STATE: STATE, DROVER_EVENTS: path.join(tmp, 'events.jsonl'), DROVER_DOTFILES: path.join(tmp, 'dotfiles'), DROVER_PLUGINS: '', CLAUDE_CONFIG_DIR: path.join(tmp, 'claude') });
 await mkdir(STATE, { recursive: true });
 await writeFile(process.env.DROVER_EVENTS, '');
 const now = Date.now();
-// A hold the owner's delegate sent on to the owner, on the window the test session runs in (core/delegate-items.js).
-await writeFile(path.join(STATE, 'delegate-items.json'), JSON.stringify({ items: { dl_test: { id: 'dl_test', target: 'work:@11', host: null, state: 'escalated', hash: 'h-screen', createdAt: new Date(now + 60_000).toISOString(), closedAt: new Date(now + 60_000).toISOString() } } }));
+const SID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+const HELD = 'ffffffff-1111-4222-8333-444444444444';   // the session on the held window
+const PANED = '12121212-3434-4565-8787-909090909090';  // a session whose hold was filed under it, not its pane
+// Holds the owner's delegate sent on to the owner (core/delegate-items.js): one on the window HELD runs in, one filed
+// under the session PANED (its alert named no pane).
+const future = new Date(now + 60_000).toISOString();
+await writeFile(path.join(STATE, 'delegate-items.json'), JSON.stringify({ items: {
+  dl_test: { id: 'dl_test', target: 'work:@11', host: null, state: 'escalated', hash: 'h-screen', createdAt: future, closedAt: future },
+  dl_sid: { id: 'dl_sid', target: null, sessionId: PANED, host: null, state: 'escalated', hash: 'h-sid', createdAt: future, closedAt: future },
+} }));
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOOK = path.join(HERE, '..', '..', 'integrations', 'claude-code', 'drover-hooks', 'hooks', 'report.sh');
@@ -27,8 +35,6 @@ const { dispatch, _sessionLookup } = await import('../core/api.js');
 const requests = await import('../core/requests.js');
 const { setAnswers } = await import('../core/integration.js');
 
-const SID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
-const HELD = 'ffffffff-1111-4222-8333-444444444444';   // the session on the held window
 let srv, port;
 
 /** Run report.sh as Claude Code runs a hook: the payload on stdin. Resolves { code, out, ms, child }. */
@@ -57,7 +63,8 @@ before(async () => {
   port = srv.server.address().port;
   await writeFile(path.join(STATE, 'daemon.json'), JSON.stringify({ url: `http://127.0.0.1:${port}/`, pid: process.pid }));
   _sessionLookup.override = async (id) => (id === SID ? { engine: 'claude', id: SID, sessionId: SID, name: 'probe', status: 'waiting', alive: true }
-    : id === HELD ? { engine: 'claude', id: HELD, sessionId: HELD, name: 'held', status: 'waiting', alive: true, tmux: 'work:@11.%40' } : null);
+    : id === HELD ? { engine: 'claude', id: HELD, sessionId: HELD, name: 'held', status: 'waiting', alive: true, tmux: 'work:@11.%40' }
+    : id === PANED ? { engine: 'claude', id: PANED, sessionId: PANED, name: 'paned', status: 'waiting', alive: true, tmux: 'work:@12.%41' } : null);
 });
 after(async () => {
   _sessionLookup.override = null;
@@ -142,6 +149,34 @@ describe('the hook and the route', () => {
       assert.equal(byOwner.ok, true, JSON.stringify(byOwner));
       assert.match((await done).out, /"allow"/);
     } finally { requests.settle(HELD, 'test over'); await done; }
+  });
+
+  test('by id, an agent is held where Drover cannot look: a session with no pane it can find, and a hold filed under the session', async () => {
+    await setAnswers(true);
+    // SID runs in no pane Drover can find, so whether the delegate holds its dialog cannot be checked.
+    const a = hook('permission', perm(SID, 'Bash', { command: 'touch paneless.txt' }));
+    try {
+      const req = await heldFor(SID);
+      const byAgent = await dispatch('agents.answer', { id: SID, request: req.id, decision: 'allow', actor: 'mcp' });
+      assert.equal(byAgent.ok, false, JSON.stringify(byAgent));
+      assert.match(byAgent.reason, /pane this session runs in cannot be found/);
+      assert.equal((await heldFor(SID))?.id, req.id, 'the request is still open');
+      const byOwner = await dispatch('sessions.answer', { id: SID, request: req.id, decision: 'deny', actor: 'owner' });
+      assert.equal(byOwner.ok, true, JSON.stringify(byOwner));
+      assert.match((await a.done).out, /"deny"/);
+    } finally { requests.settle(SID, 'test over'); await a.done; }
+    // PANED runs in a pane, but its hold names the session: found all the same.
+    requests.noteRow({ sessionId: PANED, status: 'waiting', alive: true, statusUpdatedAt: Date.now(), tmux: 'work:@12.%41' });
+    const b = hook('permission', perm(PANED, 'Bash', { command: 'git push --force' }));
+    try {
+      const req = await heldFor(PANED);
+      const byAgent = await dispatch('agents.answer', { id: PANED, request: req.id, decision: 'allow', actor: 'manager' });
+      assert.equal(byAgent.ok, false, JSON.stringify(byAgent));
+      assert.match(byAgent.reason, /only the owner answers it/);
+      const byOwner = await dispatch('agents.answer', { id: PANED, request: req.id, decision: 'deny', actor: 'owner' });
+      assert.equal(byOwner.ok, true, JSON.stringify(byOwner));
+      assert.match((await b.done).out, /"deny"/);
+    } finally { requests.settle(PANED, 'test over'); await b.done; }
   });
 
   test('the hook went away (Claude ended it): the request stays, to be answered with keys', async () => {

@@ -498,7 +498,8 @@ describe('the agent tools are one dispatch each, to the agents.* ops', () => {
       { op: 'agents.answer', args: { id: 'reviewer', key: '1', expect: 'h1', actor: 'mcp' } },
       { op: 'agents.read', args: { id: 'reviewer', source: 'screen', lines: 50 } },
       { op: 'agents.wait', args: { id: 'reviewer', until: 'idle,blocked', timeoutSec: 120 } },
-      { op: 'agents.keys', args: { id: 'reviewer', keys: ['Escape'] } },
+      // Keys carry the server's actor, as a send and an answer do: a dialog the owner's delegate holds is refused to them.
+      { op: 'agents.keys', args: { id: 'reviewer', keys: ['Escape'], actor: 'mcp' } },
     ]);
   });
   test('ops for a person\'s client have no tool of their own', () => {

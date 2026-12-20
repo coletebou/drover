@@ -1149,6 +1149,15 @@ destroy, a deploy script, a publish, and the rest of `DESTRUCTIVE`) is refused u
 No, cancel, reject and Escape are allowed. A refused answer goes to the owner at once. Text an agent or a bot wrote
 is wrapped in an untrusted fence; strings shaped like Drover's own verified headers are defused inside it.
 
+**What no one else may press.** While the delegate holds a notice for a dialog, and for six hours after it sent that
+dialog to the owner, every caller but the owner's own clients and the delegate is refused on it (`answerBlock`):
+a key (`agents.answer`, `sessions.answer`, `tmux.answer`), an answer by request id, raw keys (`agents.keys`,
+`tmux.keys`, a forced `agents.interrupt`) and a forced paste (`tmux.send` with `force`) while a dialog shows. The
+hold is found under every spelling of the pane and under the session. Sent on to the owner, it covers that screen
+only; a new dialog on the pane is not held. An agent's answer by request id is refused when the session's pane
+cannot be found, since the hold cannot be checked then. Over MCP a caller cannot name the owner's or the delegate's
+actor: the server writes those as itself.
+
 **Limits.** Per delegate, sliding windows. Passing one refuses that call. Twenty refusals in an hour, or two
 different limits passed within an hour, suspends the delegate until the owner resumes it.
 

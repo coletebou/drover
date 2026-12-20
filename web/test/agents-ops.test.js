@@ -226,6 +226,41 @@ describe('real tmux: agents.* reach an agent by one rule set, whatever names it 
     assert.equal((await dispatch('agents.interrupt', { id: rest.sid, force: true })).ok, true);
   });
 
+  test('the delegate hold covers raw keys, a forced paste and a forced interrupt: an agent\'s are refused on the dialog it holds; the owner\'s are not', async () => {
+    const items = await import('../core/delegate-items.js');
+    const dlg = await agent({ sid: uuid('c'), status: 'busy', screen: PERMISSION });
+    const at = new Date().toISOString(), until = new Date(Date.now() + 600_000).toISOString();
+    const hold = (over = {}) => ({ id: 'dn_keys1', target: dlg.window, host: null, state: 'open', createdAt: at, holdUntil: until, ...over });
+    try {
+      items._reset([hold()]);
+      // Every route that can press a key into the pane, by every spelling of it: the hold is filed under the window id.
+      for (const [op, args] of [['agents.keys', { id: dlg.sid, keys: ['1'] }], ['agents.keys', { id: dlg.pane, keys: ['Enter'] }], ['agents.interrupt', { id: dlg.sid, force: true }],
+        ['tmux.keys', { target: dlg.target, keys: ['1'] }], ['tmux.send', { target: `${dlg.window}.${dlg.pane}`, text: 'yes', force: true }]]) {
+        const r = await dispatch(op, { ...args, actor: 'mcp' });
+        assert.equal(r.ok, false, `${op} ${JSON.stringify(args)}: ${JSON.stringify(r)}`);
+        assert.match(r.reason ?? '', /with the owner's delegate/, op);
+        if (op === 'agents.interrupt') assert.equal(r.interrupted, false, 'a refused interrupt did not interrupt');
+      }
+      assert.equal(await dlg.typed(), '', 'nothing reached the dialog');
+      // Sent on to the owner: held for that screen only; the CLI is an agent here too.
+      items._reset([hold({ state: 'escalated', closedAt: at, hash: screenHash(await capture(dlg.window, { lines: 60 })) })]);
+      assert.match((await dispatch('tmux.keys', { target: dlg.window, keys: ['1'], actor: 'cli' })).reason, /only the owner answers it/);
+      items._reset([hold({ state: 'escalated', closedAt: at, hash: '0000000000000000' })]);
+      assert.equal((await dispatch('tmux.keys', { target: dlg.window, keys: ['2'], actor: 'cli' })).ok, true, 'another screen than the one sent on is fair game');
+      // The owner (no actor, or one of the owner's clients) is never held.
+      items._reset([hold()]);
+      assert.equal((await dispatch('agents.keys', { id: dlg.sid, keys: ['3'] })).ok, true);
+      assert.equal((await dispatch('tmux.keys', { target: dlg.window, keys: ['Escape'], actor: 'web' })).ok, true);
+      assert.equal(await dlg.typed(), '23\x1b');
+      // A pane with no dialog holds nothing: an agent's Escape stops a running turn there.
+      const busy = await agent({ sid: uuid('d'), status: 'busy', screen: BUSY });
+      items._reset([hold({ target: busy.window })]);
+      const stop = await dispatch('agents.keys', { id: busy.sid, keys: ['Escape'], actor: 'mcp' });
+      assert.equal(stop.ok, true, JSON.stringify(stop));
+      assert.match(await busy.typed(), /\x1b$/);
+    } finally { items._reset(); }
+  });
+
   test('the same key is one message', async () => {
     const a = await agent({ sid: uuid(7) });
     const first = await dispatch('agents.send', { id: a.sid, text: 'once', key: 'job-41-step-2' });

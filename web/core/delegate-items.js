@@ -49,7 +49,8 @@ function saveItems() {
   writeFileSync(tmp, JSON.stringify({ items: Object.fromEntries(items) }, null, 1), { mode: 0o600 });
   renameSync(tmp, file());
 }
-export function _reset() { items = new Map(); }
+/** Tests: start over with no items, or with these (as the file holds them). */
+export function _reset(list = []) { items = new Map(list.map((it) => [it.id, it])); }
 
 // ------------------------------------------------------------------ the answer rules
 // An option that grants more than this one answer: it changes how every later prompt is asked.
@@ -193,13 +194,14 @@ export const get = (id) => loadItems().get(String(id ?? '')) ?? null;
 /**
  * Why another agent may not press a key on this pane now, or null. While the delegate holds a dialog it answers
  * first; once it sent the dialog to the owner, only the owner answers that screen (a manager or an agent that answers
- * it anyway would undo the escalation). The owner and the delegate itself are never stopped here.
+ * it anyway would undo the escalation). The owner and the delegate itself are never stopped here. sessionId also
+ * finds a hold filed under the session rather than the pane (its alert named the session; the window was renumbered).
  */
-export function answerBlock(target, actor, expect, { since } = {}) {
-  if (!target || isReservedActor(actor)) return null;
+export function answerBlock(target, actor, expect, { since, sessionId } = {}) {
+  if ((!target && !sessionId) || isReservedActor(actor)) return null;
   const now = _deps.now();
   for (const it of loadItems().values()) {
-    if (it.target !== target || !isLocal(it.host)) continue;
+    if (!isLocal(it.host) || !((target && it.target === target) || (sessionId && it.sessionId === sessionId))) continue;
     // since: an answer by request id names no screen hash; a hold filed before its dialog came up was about another one.
     if (Number.isFinite(since) && Date.parse(it.createdAt) < since) continue;
     if (it.state === 'open') return `refused: this dialog is with the owner's delegate (${it.id}), which answers it first`;

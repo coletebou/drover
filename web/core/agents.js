@@ -270,10 +270,10 @@ export function agentOps(deps) {
     },
 
     /** Raw keys to an agent's terminal (Escape to interrupt a turn, C-c, Up ...): tmux key names, in order. */
-    async 'agents.keys'({ id, keys } = {}) {
+    async 'agents.keys'({ id, keys, actor = OWNER } = {}) {
       const h = await find(id);
       if (!h.target) throw new Error('this agent has no terminal (it runs without a tmux pane): keys cannot reach it');
-      const r = await local['tmux.keys']({ target: h.target, keys });
+      const r = await local['tmux.keys']({ target: h.target, keys, actor });
       tmux.forgetScreen(h.target);
       return { ...r, agent: { id: h.id, name: h.name, host: hosts.localShortName(), engine: h.engine } };
     },
@@ -283,7 +283,7 @@ export function agentOps(deps) {
      * clear what is typed there, and on a dialog it would answer it: that is agents.answer's to do). force presses it
      * whatever its state.
      */
-    async 'agents.interrupt'({ id, force = false } = {}) {
+    async 'agents.interrupt'({ id, force = false, actor = OWNER } = {}) {
       const h = await find(id);
       if (!h.target) throw new Error('this agent has no terminal (it runs without a tmux pane): nothing here can interrupt it');
       const d = await describe(h, { read: true });
@@ -291,9 +291,9 @@ export function agentOps(deps) {
       if (!yes(force) && d.row.state !== 'working') {
         return { ok: false, refused: true, reason: d.row.state === 'blocked' ? 'it is not working, it waits on a dialog: answer it (Escape there denies or cancels)' : `it is not working (it is ${d.row.state}): there is no turn to stop`, agent: who, ...(d.row.state === 'blocked' ? blockedFields(d.row) : {}) };
       }
-      const r = await local['tmux.keys']({ target: h.target, keys: ['Escape'] });
+      const r = await local['tmux.keys']({ target: h.target, keys: ['Escape'], actor });
       tmux.forgetScreen(h.target);
-      return { ...r, ok: r?.ok !== false, interrupted: true, agent: who };
+      return { ...r, ok: r?.ok !== false, interrupted: r?.ok !== false, agent: who };
     },
 
     /**
@@ -468,9 +468,9 @@ export async function legacy(op, args, call, host) {
     if (args.request || args.decision || args.answers != null) throw new Error(`${host} runs Drover code from before answers by request id: answer its dialog with a key (update Drover there: ${UPDATE_HINT})`);
     return TMUX_TARGET.test(id) ? call('tmux.answer', { target: id, key: args.key, expect: args.expect, actor: args.actor }) : call('sessions.answer', { id, key: args.key, expect: args.expect, actor: args.actor });
   }
-  if (op === 'agents.keys' && TMUX_TARGET.test(id)) return call('tmux.keys', { target: id, keys: args.keys });
+  if (op === 'agents.keys' && TMUX_TARGET.test(id)) return call('tmux.keys', { target: id, keys: args.keys, actor: args.actor });
   // The older host cannot say whether a turn is running: only a named terminal is interrupted there, as before.
-  if (op === 'agents.interrupt' && TMUX_TARGET.test(id)) return { ...(await call('tmux.keys', { target: id, keys: ['Escape'] })), interrupted: true, legacy: `${host} runs Drover code from before agents.interrupt: Escape was sent without checking that a turn is running` };
+  if (op === 'agents.interrupt' && TMUX_TARGET.test(id)) return { ...(await call('tmux.keys', { target: id, keys: ['Escape'], actor: args.actor })), interrupted: true, legacy: `${host} runs Drover code from before agents.interrupt: Escape was sent without checking that a turn is running` };
   if (op === 'agents.read') return TMUX_TARGET.test(id) || args.source === 'screen' ? call('tmux.capture', { target: id, lines: args.lines }) : call('sessions.lastReply', { id });
   if (op === 'agents.wait' && !TMUX_TARGET.test(id)) {
     const r = await call('sessions.waitReply', { id, since: args.since, timeoutSec: args.timeoutSec });
