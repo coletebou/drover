@@ -16,15 +16,21 @@ enum SidebarItem: Hashable, Sendable {
     case prompts
 }
 
+/// The session's views (one session, one conversation): Chat (the composer), Terminal (the live pane: the only place for
+/// raw keys and pasting), Info.
 enum DetailTab: String, CaseIterable, Identifiable, Sendable {
-    case chat, screen, info
+    case chat, terminal, info
     var id: String { rawValue }
     var title: String {
         switch self {
         case .chat: "Chat"
-        case .screen: "Screen"
+        case .terminal: "Terminal"
         case .info: "Info"
         }
+    }
+    /// `screen` was this tab's name until 2026-12 (dev hooks and saved state may still say it).
+    init?(name: String) {
+        if name == "screen" { self = .terminal } else if let t = DetailTab(rawValue: name) { self = t } else { return nil }
     }
 }
 
@@ -102,8 +108,26 @@ final class AppModel {
     /// drops them: the daemon's board can lag an answer by seconds, and must not invite a second one meanwhile.
     private(set) var settledApprovals: [String: String] = [:]
     private(set) var toast: Toast?
-    /// Bumped after a key press so Screen captures again at once.
+    /// Bumped after a key press so Terminal captures again at once.
     private(set) var screenPoke = 0
+
+    // One session (CONTRACT "One session")
+    /// Requests answered here or gone (request id -> what the card says instead of its buttons), until the board and the
+    /// activity stream stop showing them: a second answer must not be invited meanwhile.
+    private(set) var settledRequests: [String: String] = [:]
+    /// Session key -> the request a send ran into (`refused: "request"`), shown before the board or an `activity` event
+    /// carries it.
+    private(set) var refusedRequests: [String: SessionRequest] = [:]
+    /// Session key -> how its last send went (the receipt under the sent turn).
+    private(set) var receipts: [String: SentReceipt] = [:]
+    /// Session keys being stopped.
+    private(set) var stopping: Set<String> = []
+    /// Sessions whose turn finished since the owner last opened them ("done", per client), as the tracker says.
+    private(set) var doneKeys: Set<String> = []
+    @ObservationIgnored private var doneTracker = DoneTracker()
+    @ObservationIgnored private let doneDefaults: UserDefaults?
+    /// Text the composer handed to Terminal's paste field ("Open in Terminal" after a warning).
+    var terminalDraft: [String: String] = [:]
     /// The main window is on screen (Screen polls only then).
     var isMainWindowVisible = true
 
@@ -134,7 +158,9 @@ final class AppModel {
 
     init(settings: AppSettings, tokens: TokenStore, widgetTokens: TokenStore = KeychainTokenStore(account: "widget"),
          service: (any DroverService)? = nil, pairing: PairingController = PairingController(),
-         managerDefaults: UserDefaults? = nil) {
+         managerDefaults: UserDefaults? = nil, doneDefaults: UserDefaults?? = nil) {
+        // "Done" is kept in the App Group defaults (this app's own key); a harness (no bundle) keeps it in memory only.
+        self.doneDefaults = doneDefaults ?? (Bundle.main.bundleIdentifier == nil ? nil : UserDefaults(suiteName: DroverIdentifiers.appGroup))
         self.settings = settings
         self.tokens = tokens
         self.widgetTokens = widgetTokens
@@ -147,7 +173,12 @@ final class AppModel {
         notifications.model = self
         manager.app = self
         prompts.app = self
+        doneTracker = DoneTracker.load(self.doneDefaults, key: Self.doneKey)
+        doneKeys = Set(doneTracker.done)
     }
+
+    /// This app's App Group defaults key for "done" (each client keeps its own).
+    static let doneKey = "drover.done.mac"
 
     // MARK: derived
 
@@ -200,6 +231,21 @@ final class AppModel {
     func sessions(in lane: Lane) -> [SessionItem] { visibleSessions.filter { $0.lane == lane } }
 
     func session(forKey key: String) -> SessionItem? { board.sessions.first { $0.key == key } }
+
+    /// The state to show for `s`: its state, or done (its turn finished since the owner last opened it).
+    func shownState(_ s: SessionItem) -> SessionState {
+        let st = s.state
+        return st == .idle && doneKeys.contains(s.key) ? .done : st
+    }
+
+    /// The request card for `s`: the one the daemon holds for it, or the one a send ran into; none once answered here.
+    func requestCard(for s: SessionItem) -> RequestCard? {
+        let card = s.requestCard ?? refusedRequests[s.key].flatMap {
+            ActivityModel.requestModel(ActivityRow(host: s.host, id: s.transcriptId, request: $0))
+        }
+        guard let card, settledRequests[card.id] == nil else { return nil }
+        return card
+    }
 
     /// The answer card for `s` shows: the screen (as last read, or as the board says) has a dialog that takes keys, or
     /// its "Type something" field is open.
@@ -322,6 +368,9 @@ final class AppModel {
         chatCache = [:]; chatOrder = []
         approvalReviews = [:]
         settledApprovals = [:]
+        settledRequests = [:]
+        refusedRequests = [:]
+        receipts = [:]
         manager.reset()
         prompts.reset()
         start()
@@ -367,6 +416,7 @@ final class AppModel {
             board = snap
             updateDockBadge()
             pruneLiveDialogs(snap)
+            pruneRequests()
             if !approvalReviews.isEmpty || !settledApprovals.isEmpty {
                 // Reviews and settled answers of requests the board no longer shows (decided, withdrawn, expired) go.
                 let shown = Set(snap.sessions.compactMap { $0.approval?.id })
@@ -377,7 +427,140 @@ final class AppModel {
             handOffToWidgets(snap)
             #endif
         }
+        observeDone(snap.sessions)
         PerfLog.log("apply board", since: t0, "\(snap.sessions.count) sessions, source \(snap.source.rawValue)")
+    }
+
+    // MARK: one session: live activity, done, requests, Stop
+
+    /// An `activity` event: the session's new state, moved to its lane at once, before the next board. A session the board
+    /// does not show yet is left for the board.
+    func apply(activity e: ActivityEvent) {
+        let id = e.id
+        guard let i = board.sessions.firstIndex(where: { ($0.id == id || $0.sessionId == id) && hostMatches(e.host, $0.host) }) else { return }
+        var s = board.sessions[i]
+        s.activity = e.activity
+        let state = s.state
+        if e.activity?.state.flatMap({ SessionState(rawValue: $0.rawValue) }) != nil {
+            s.lane = Lane(state: state)
+            if state == .needsYou {
+                s.waitKind = s.activity?.request?.kind == .question ? .question : (s.waitKind ?? .decision)
+                if s.requestCard != nil { s.answerMode = .request }
+            } else {
+                // The dialog the board last read is gone: nothing to press any more.
+                s.waitKind = nil
+                if s.answerMode == .request || s.answerMode == .keys { s.answerMode = nil }
+                s.dialog = nil; s.keys = []; s.hash = nil; s.held = false
+                if s.screen == .dialog { s.screen = state == .working ? .busy : .idle }
+                refusedRequests[s.key] = nil
+            }
+        }
+        guard s != board.sessions[i] else { return }
+        board.sessions[i] = s
+        if state != .needsYou { liveDialogs[s.key] = nil; typingAnswer[s.key] = nil }
+        dataAsOf = Date()
+        observeDone([s])
+        updateDockBadge()
+    }
+
+    /// Feed the "done" tracker what arrived; publish only a real change (every board would redraw otherwise).
+    private func observeDone(_ sessions: [SessionItem]) {
+        let open = isMainWindowVisible ? selectedSessionKey : nil
+        for s in sessions where !s.isManager { doneTracker.observe(s.key, s.state, focused: s.key == open) }
+        let now = Set(doneTracker.done)
+        if now != doneKeys {
+            doneKeys = now
+            doneTracker.save(doneDefaults, key: Self.doneKey)
+        }
+    }
+
+    /// The owner opened `key`: it is no longer done.
+    private func markSeen(_ key: String) {
+        guard doneKeys.contains(key) else { return }
+        doneTracker.seen(key)
+        doneKeys.remove(key)
+        doneTracker.save(doneDefaults, key: Self.doneKey)
+    }
+
+    /// Settled and refused requests the board no longer shows go.
+    private func pruneRequests() {
+        guard !settledRequests.isEmpty || !refusedRequests.isEmpty else { return }
+        let shown = Set(board.sessions.compactMap { $0.activity?.request?.id })
+        settledRequests = settledRequests.filter { shown.contains($0.key) }
+        let waiting = Set(board.sessions.filter { $0.state == .needsYou }.map(\.key))
+        refusedRequests = refusedRequests.filter { waiting.contains($0.key) }
+    }
+
+    /// A send ran into a request (`refused: "request"`): show its card until it is answered or gone.
+    func noteRefusal(_ request: SessionRequest?, for s: SessionItem) {
+        guard let request, request.isCard else { return }
+        refusedRequests[s.key] = request
+    }
+
+    /// The receipt under `s`'s sent turn.
+    func noteReceipt(_ r: Receipt, text: String, for s: SessionItem) {
+        receipts[s.key] = SentReceipt(receipt: r, text: text, at: Date())
+    }
+
+    func clearReceipt(for s: SessionItem) { receipts[s.key] = nil }
+
+    /// Answer `card` with `choice` (Allow, Deny, an option, the typed text, every question's answers): `sessions.answer` by
+    /// its id, delivered through the hook (or keys after a screen check). The card goes at once; a refusal (answered
+    /// already, elsewhere or in the pane) says so and drops it too.
+    func answerRequest(_ s: SessionItem, _ card: RequestCard, _ choice: RequestChoice, message: String? = nil) async {
+        guard answering[s.key] == nil, settledRequests[card.id] == nil else { return }
+        let args: RequestAnswer
+        do { args = try ActivityModel.requestAnswer(card, choice, message: message) }
+        catch { answerNotice[s.key] = AnswerNote(text: error.localizedDescription, isError: true); return }
+        answering[s.key] = "request:\(card.id)"
+        answerNotice[s.key] = nil
+        let service = self.service, gen = generation
+        do {
+            let r = try await service.answerRequest(args)
+            answering[s.key] = nil
+            guard gen == generation else { return }
+            if r.ok {
+                settledRequests[card.id] = Self.answeredText(card, args)
+                refusedRequests[s.key] = nil
+                show(Toast(text: "\(s.name): \(Self.answeredText(card, args))", kind: .info))
+            } else {
+                settledRequests[card.id] = "Not answered here: \(r.reason ?? "the request is gone")"
+                refusedRequests[s.key] = nil
+                show(Toast(text: "\(s.name): \(r.reason ?? "that request is gone")", kind: .info))
+            }
+        } catch {
+            answering[s.key] = nil
+            guard gen == generation else { return }
+            answerNotice[s.key] = AnswerNote(text: error.localizedDescription, isError: true)
+        }
+        scheduleRefresh(after: 0.5)
+    }
+
+    /// "allowed", "denied", "answered Amber": what a request's answer did, in a few words.
+    static func answeredText(_ card: RequestCard, _ a: RequestAnswer) -> String {
+        if let d = a.decision { return d == "allow" ? "allowed" : d == "deny" ? "denied" : d }
+        let labels = (a.answers ?? [:]).values.map { v -> String in
+            switch v {
+            case .label(let l): l
+            case .labels(let ls): ls.joined(separator: ", ")
+            }
+        }
+        return labels.isEmpty ? "answered" : "answered \(labels.sorted().joined(separator: "; "))"
+    }
+
+    /// Stop: end `s`'s running turn (`sessions.interrupt`, or Escape in its pane on an older daemon).
+    func interrupt(_ s: SessionItem) async {
+        guard !stopping.contains(s.key) else { return }
+        stopping.insert(s.key)
+        defer { stopping.remove(s.key) }
+        do {
+            _ = try await service.interrupt(s)
+            show(Toast(text: "\(s.name): stopped", kind: .info))
+        } catch {
+            show(Toast(text: "\(s.name): not stopped. \(error.localizedDescription)", kind: .error))
+        }
+        screenPoke &+= 1
+        scheduleRefresh(after: 0.7)
     }
 
     /// The Dock icon counts what needs you (`attention.count`, else the sessions waiting).
@@ -444,6 +627,8 @@ final class AppModel {
             manager.apply(sweep: e)
         case .focus(let f):
             apply(focus: f)
+        case .activity(let e):
+            apply(activity: e)
         case .changed:
             if !usesBoardEvents { scheduleRefresh(after: 1, minGap: 5) }
         case .settings, .unknown:
@@ -668,7 +853,10 @@ final class AppModel {
         scheduleRefresh(after: 0.3)
     }
 
-    /// Press a key in a pane that shows no dialog (Enter, Esc, Ctrl-C, arrows): `tmux.keys`.
+    /// Capture Terminal again at once (after a paste).
+    func pokeScreen() { screenPoke &+= 1 }
+
+    /// Press a key in a pane that shows no dialog (Enter, Esc, Ctrl-C, arrows): `tmux.keys`. Terminal's key row only.
     func press(_ key: PaneKey, in s: SessionItem) {
         guard let target = s.tmuxTarget else { return }
         let service = self.service
@@ -753,6 +941,7 @@ final class AppModel {
 
     func select(_ session: SessionItem?) {
         selectedSessionKey = session?.key
+        if let key = session?.key { markSeen(key) }
         if session != nil && (sidebarSelection == .manager || sidebarSelection == .prompts) { sidebarSelection = .all }
         if let session { announceFocus(session) }
     }
@@ -787,6 +976,7 @@ final class AppModel {
         remoteFocus = nil
         if let match = board.sessions.first(where: { f.names(id: $0.transcriptId, host: $0.host) || f.names(id: $0.id, host: $0.host) }) {
             selectedSessionKey = match.key
+            markSeen(match.key)
             if sidebarSelection == .manager || sidebarSelection == .prompts { sidebarSelection = .all }
             // Following is the owner's choice here too, but it is not an announcement from this window of something new.
         }
@@ -845,6 +1035,7 @@ final class AppModel {
         }
         if !visibleSessions.contains(match) { sidebarSelection = .all }
         selectedSessionKey = match.key
+        markSeen(match.key)
         return true
     }
 

@@ -1,27 +1,30 @@
+import DroverKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Composer: send to session vs to pane, key buttons, file drop -> uploads.put. The keys are the dialog's own when one
-/// is up (pressed through `sessions.answer`, so only on the screen they were drawn from), else Enter, Esc, Ctrl-C and
-/// the arrows for the pane (`tmux.keys`).
+/// The one composer (CONTRACT "One session"): Send always calls `sessions.message`, and the daemon picks the transport
+/// (the inbox, typed into the pane for a slash command or an agent with no inbox, a queue, a gateway, a mailbox) and says
+/// which; the receipt shows under the sent turn. There is no Session/Pane choice and no key row: raw keys and pasting
+/// live in Terminal. While the session works, its status row offers Stop (`sessions.interrupt`). A send that runs into a
+/// request is not typed into it: the request card takes the composer's place. Files drop in through `uploads.put`.
 struct ComposerView: View {
     let session: SessionItem
+    /// The owner chose to write while a request waits ("Write a message instead"): the send goes past it (`force`).
+    var forceSend = false
     @Environment(AppModel.self) private var model
 
-    enum SendTarget: String, Hashable { case session, pane }
     struct Notice: Equatable {
         enum Kind { case info, warning, error }
         var kind: Kind
         var text: String
         var offersForce = false
-        /// Offer "Send to pane": type this text into the session's pane (a daemon warning said the inbox cannot run it).
-        var paneText: String? = nil
+        /// Offer "Open in Terminal" with this text in its paste field (an older daemon's warning: the inbox cannot run it).
+        var terminalText: String? = nil
     }
 
     @State private var text = ""
     /// Bumped on every edit, so a finished send clears the editor only if nothing was typed meanwhile.
     @State private var editRevision = 0
-    @State private var target: SendTarget = .session
     @FocusState private var focused: Bool
     @State private var attachments: [Attachment] = []
     @State private var notice: Notice?
@@ -34,7 +37,6 @@ struct ComposerView: View {
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false).count
         return min(160, max(44, CGFloat(lines) * 20 + 14))
     }
-    private var hasPane: Bool { session.tmuxTarget != nil }
     private var readyPaths: [String] { attachments.compactMap(\.readyPath) }
     private var canSend: Bool {
         let hasText = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -45,7 +47,11 @@ struct ComposerView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            topRow
+            ActivityStatusRow(session: session)
+            if forceSend, let card = model.requestCard(for: session) {
+                Text("\(session.name) waits on \(card.isApproval ? "an approval" : "a question"): this message goes anyway.")
+                    .font(.caption).foregroundStyle(Theme.amber)
+            }
             if let notice { noticeView(notice) }
             if !attachments.isEmpty { chips }
             HStack(alignment: .bottom, spacing: 8) {
@@ -57,7 +63,7 @@ struct ComposerView: View {
                     Button { send() } label: { Image(systemName: "paperplane.fill") }
                         .keyboardShortcut(.return, modifiers: .command)
                         .disabled(!canSend)
-                        .help("Send (Return)")
+                        .help("Send (Return). Drover picks how it gets there and says so under the message.")
                 }
                 .buttonStyle(.bordered).controlSize(.regular)
             }
@@ -65,7 +71,6 @@ struct ComposerView: View {
         .padding(12)
         .background(Theme.bg)
         .onAppear {
-            if session.windowOnly && hasPane { target = .pane }
             // No focus grab here: a focused editor swallows the board's j/k/r keys. Focus comes from
             // `model.focusComposer()` (r, Reply, notification reply) or a click.
             text = model.composerDraft[session.key] ?? ""
@@ -85,7 +90,6 @@ struct ComposerView: View {
         .onChange(of: session.key) { _, _ in
             text = model.composerDraft[session.key] ?? ""
             attachments = []; notice = nil
-            if !hasPane { target = .session }
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.image, .pdf, .plainText, .data],
                       allowsMultipleSelection: true) { result in
@@ -97,39 +101,6 @@ struct ComposerView: View {
     }
 
     // MARK: pieces
-
-    private var topRow: some View {
-        HStack(spacing: 8) {
-            Picker("Send to", selection: $target) {
-                Text("Session").tag(SendTarget.session)
-                Text("Pane").tag(SendTarget.pane)
-            }
-            .pickerStyle(.segmented).labelsHidden().frame(width: 150)
-            .help(hasPane ? "Send to the session or paste into its tmux pane" : "This session has no tmux pane")
-            .onChange(of: hasPane) { _, has in if !has { target = .session } }
-            .onChange(of: target) { _, new in
-                if new == .pane && !hasPane { target = .session }
-                if new == .session && session.windowOnly && hasPane { target = .pane }
-            }
-            Spacer(minLength: 8)
-            if let state = model.dialogState(session) {
-                ForEach(DialogKeys.buttons(dialog: state.dialog, keys: state.keys, held: state.held)) { b in
-                    Button(b.kind == .option ? b.key : b.label) { answer(b.key) }
-                        .buttonStyle(.bordered).controlSize(.small)
-                        .disabled(model.answering[session.key] != nil)
-                        .help(b.kind == .option ? "Pick \(b.label)" : "Press \(b.label) on the dialog")
-                }
-            } else {
-                ForEach(PaneKey.basic) { key in
-                    Button(key.label) { press(key) }
-                        .buttonStyle(.bordered).controlSize(.small)
-                        .disabled(!hasPane)
-                        .help(hasPane ? "Press \(key.spokenName) in the pane" : "This session has no tmux pane")
-                        .accessibilityLabel("Press \(key.spokenName)")
-                }
-            }
-        }
-    }
 
     private var editor: some View {
         let base = ZStack(alignment: .topLeading) {
@@ -217,9 +188,9 @@ struct ComposerView: View {
             if n.offersForce {
                 Button("Send anyway") { send(force: true) }.controlSize(.small)
             }
-            if let paneText = n.paneText {
-                Button("Send to pane") { sendToPane(paneText) }.controlSize(.small)
-                    .help("Type the same text into the session's tmux pane")
+            if let terminalText = n.terminalText {
+                Button("Open in Terminal") { openInTerminal(terminalText) }.controlSize(.small)
+                    .help("Terminal, with this text in its paste field: pasting there types it into the pane")
             }
             Button { notice = nil } label: { Image(systemName: "xmark") }
                 .buttonStyle(.plain).foregroundStyle(fg).help("Dismiss")
@@ -230,28 +201,8 @@ struct ComposerView: View {
 
     // MARK: actions
 
-    private func press(_ key: PaneKey) {
-        model.press(key, in: session)
-    }
-
-    private func answer(_ key: String) {
-        let s = session
-        Task { await model.answer(s, key: key) }
-    }
-
     private func send(force: Bool = false) {
         guard canSend else { return }
-        if target == .session && session.windowOnly {
-            notice = Notice(kind: .error, text: "This agent has no session inbox. Send to its pane instead.")
-            if hasPane { target = .pane }
-            return
-        }
-        if target == .pane && session.tmuxTarget == nil {
-            // Never fall through to sessions.message: the user asked for the pane.
-            notice = Notice(kind: .error, text: "This session has no tmux pane")
-            target = .session
-            return
-        }
         let submittedRevision = editRevision
         let submittedIDs = Set(attachments.filter { $0.readyPath != nil }.map(\.id))
         let body = ComposerLogic.compose(
@@ -259,28 +210,26 @@ struct ComposerView: View {
             attachmentPaths: readyPaths, host: session.host)
         let service = model.service
         let session = session
-        let toPane = target == .pane
+        let model = model
+        let force = force || forceSend
         sending = true
         notice = nil
         Task {
             defer { sending = false; model.scheduleRefresh() }
             do {
-                if toPane, let pane = session.tmuxTarget {
-                    let r = try await service.sendToPane(target: pane, host: session.host, text: body, enter: true, force: force)
-                    if r.refused {
-                        notice = Notice(kind: .warning, text: "A dialog is on screen. Answer it with its buttons, or send anyway.", offersForce: true)
-                        return
-                    }
+                let r = try await service.sendMessage(to: session, text: body, force: force)
+                switch ComposerLogic.outcome(r, body: body, hasPane: session.tmuxTarget != nil) {
+                case .request(let request):
+                    // Never typed into the request: its card takes the composer's place; the draft stays for later.
+                    model.noteRefusal(request, for: session)
+                    model.noteReceipt(r.receipt, text: body, for: session)
+                case .refused(let why):
+                    notice = Notice(kind: .warning, text: why, offersForce: true)
+                case .sent(let warning):
                     sent(submittedRevision, submittedIDs)
-                } else {
-                    let r = try await service.sendMessage(to: session, text: body)
-                    sent(submittedRevision, submittedIDs)
-                    if r.queuedBehindTurn { notice = Notice(kind: .info, text: "Queued behind the current turn") }
+                    model.noteReceipt(r.receipt, text: body, for: session)
                     if let reply = r.reply, !reply.isEmpty { notice = Notice(kind: .info, text: reply) }
-                    // Delivered, but the daemon says it may not do what was meant (a slash command is plain text in the inbox).
-                    if let w = ComposerLogic.warningNotice(r.warning, body: body, hasPane: session.tmuxTarget != nil) {
-                        notice = Notice(kind: .warning, text: w.text, paneText: w.paneText)
-                    }
+                    if let w = warning { notice = Notice(kind: .warning, text: w.text, terminalText: w.terminalText) }
                 }
             } catch {
                 notice = Notice(kind: .error, text: error.localizedDescription)
@@ -288,25 +237,11 @@ struct ComposerView: View {
         }
     }
 
-    /// "Send to pane" on a warning: the same text, typed into the pane (the dialog guard still applies).
-    private func sendToPane(_ paneText: String) {
-        guard let pane = session.tmuxTarget, !sending else { return }
-        let service = model.service, session = session
-        sending = true
+    /// "Open in Terminal" on an older daemon's warning: the text waits in Terminal's paste field, where pasting types it.
+    private func openInTerminal(_ text: String) {
+        model.terminalDraft[session.key] = text
+        model.detailTab = .terminal
         notice = nil
-        Task {
-            defer { sending = false; model.scheduleRefresh() }
-            do {
-                let r = try await service.sendToPane(target: pane, host: session.host, text: paneText, enter: true, force: false)
-                if r.refused {
-                    notice = Notice(kind: .warning, text: "A dialog is on screen. Answer it with its buttons, then send again.")
-                } else {
-                    notice = Notice(kind: .info, text: "Sent to the pane")
-                }
-            } catch {
-                notice = Notice(kind: .error, text: error.localizedDescription)
-            }
-        }
     }
 
     /// Clear only what was sent: the user may have typed the next message or added files meanwhile.

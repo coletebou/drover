@@ -17,6 +17,7 @@ await ApprovalTests.run()
 await PromptsTests.run()
 await ParityTests.run()
 await CohesionTests.run()
+await OneSessionTests.run()
 
 print("harness: \(T.passes) passed, \(T.failures) failed")
 exit(Int32(min(T.failures, 255)))

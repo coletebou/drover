@@ -14,6 +14,15 @@ protocol DroverService: Sendable {
     func capture(target: String, host: String, lines: Int) async throws -> ScreenCapture
     /// Deliver a message into the session (inbox socket / Codex thread), as if typed.
     func sendMessage(to session: SessionItem, text: String) async throws -> MessageResult
+    /// The one composer's Send (`sessions.message`): the daemon picks the transport and says which (`delivery.via`). A
+    /// window-only agent goes by its window target; an older daemon that cannot find it gets `tmux.send` for that case
+    /// only. `force` sends past a pending request (the daemon refuses otherwise, `refused: "request"`).
+    func sendMessage(to session: SessionItem, text: String, force: Bool) async throws -> MessageResult
+    /// Answer a request the daemon holds, by its id (`sessions.answer { request, decision | answers }`).
+    func answerRequest(_ answer: RequestAnswer) async throws -> AnswerResult
+    /// Stop: `sessions.interrupt` ends the running turn; an older daemon gets Escape in the session's pane (`tmux.keys`).
+    /// Returns how it went (`via`).
+    func interrupt(_ session: SessionItem) async throws -> String
     /// Paste text into the session's pane. `force` overrides the dialog guard.
     func sendToPane(target: String, host: String, text: String, enter: Bool, force: Bool) async throws -> PaneSendResult
     /// Press raw keys in a pane (`tmux.keys`; no dialog guard, so not for answering dialogs).
@@ -80,6 +89,12 @@ extension DroverService {
     func answerApproval(id: String, choice: Int) async throws -> ApprovalAnswerResult {
         throw DroverError.unsupported("Answering approval requests")
     }
+    /// A double without the one-session ops: Send is the plain message, force or not.
+    func sendMessage(to session: SessionItem, text: String, force: Bool) async throws -> MessageResult {
+        try await sendMessage(to: session, text: text)
+    }
+    func answerRequest(_ answer: RequestAnswer) async throws -> AnswerResult { throw DroverError.unsupported("Answering requests") }
+    func interrupt(_ session: SessionItem) async throws -> String { throw DroverError.unsupported("Stop") }
     func approval(id: String) async throws -> ApprovalInfo? { throw DroverError.unsupported("Approval requests") }
     func follow(id: String, host: String, on: Bool) async {}
     func managerTranscript(thread: String, host: String?) async throws -> TranscriptPage { TranscriptPage(turns: [], offset: nil, incremental: false) }
@@ -118,5 +133,14 @@ enum DroverError: LocalizedError, Equatable {
     var isUnknownOp: Bool {
         if case .server(let m) = self { return m.localizedCaseInsensitiveContains("unknown op") }
         return false
+    }
+
+    /// The daemon could not find the session (an older daemon asked to message a window target).
+    var isNotFound: Bool {
+        switch self {
+        case .server(let m): m.range(of: "not found|no such session|unknown session", options: [.regularExpression, .caseInsensitive]) != nil
+        case .http(let code, _): code == 404
+        default: false
+        }
     }
 }

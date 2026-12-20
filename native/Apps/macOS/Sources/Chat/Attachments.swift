@@ -1,3 +1,4 @@
+import DroverKit
 import Foundation
 
 /// A file queued in the composer.
@@ -25,12 +26,32 @@ enum ComposerLogic {
         host.isEmpty || host == "local" ? "this machine" : host
     }
 
-    /// What the composer says after a delivered message the daemon warned about (`MessageResult.warning`): the warning
-    /// as shown, and the text to offer to type into the pane instead ("Send to pane": `tmux.send` of the same text),
-    /// only when the session has a pane. nil when there is no warning.
+    /// What the composer says after a delivered message the daemon warned about (`MessageResult.warning`, an older
+    /// daemon's slash command through the inbox): the warning as shown, and the text to offer for the pane (Terminal's
+    /// paste field, the one place pasting is offered), only when the session has a pane. nil when there is no warning.
     static func warningNotice(_ warning: String?, body: String, hasPane: Bool) -> (text: String, paneText: String?)? {
         guard let warning = warning?.trimmingCharacters(in: .whitespacesAndNewlines), !warning.isEmpty else { return nil }
         return (warning, hasPane ? body : nil)
+    }
+
+    /// What came of a send, for the composer: the request it ran into (its card takes the composer's place), another
+    /// refusal (offer Send anyway), or sent, with an older daemon's warning (offer the text to Terminal's paste field).
+    enum SendOutcome: Equatable {
+        case request(SessionRequest)
+        case refused(String)
+        case sent(warning: SendWarning?)
+    }
+
+    struct SendWarning: Equatable {
+        var text: String
+        var terminalText: String?
+    }
+
+    static func outcome(_ r: MessageResult, body: String, hasPane: Bool) -> SendOutcome {
+        if r.refusedForRequest, let request = r.delivery?.request, request.isCard { return .request(request) }
+        if r.refused { return .refused(r.receipt.text) }
+        let w = warningNotice(r.warning, body: body, hasPane: hasPane)
+        return .sent(warning: w.map { SendWarning(text: $0.text, terminalText: $0.paneText) })
     }
 
     /// Same wording as the web UI: the text, then a pointer to the uploaded files.

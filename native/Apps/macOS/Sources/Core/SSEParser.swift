@@ -59,7 +59,7 @@ struct SSEParser: Sendable {
 /// actor). Unknown names pass through as `.unknown`.
 enum ServerEventMapper {
     /// What the Mac app subscribes to (ux spec "SSE: topics"). Older daemons ignore `topics` and send everything.
-    static let topics = ["board", "alerts", "turn", "manager", "mutation", "settings", "focus"]
+    static let topics = ["board", "alerts", "turn", "manager", "mutation", "settings", "focus", "activity"]
     /// Events whose data is never read: decoding them would be wasted work.
     static let skipData: Set<String> = ["fleet", "snapshot", "probe", "codex", "headless", "summary", "pair", "botauth"]
 
@@ -90,6 +90,8 @@ enum ServerEventMapper {
             return managerEvent(json).map(ServerEvent.manager) ?? .unknown(name: m.event)
         case "focus":
             return (try? JSONDecoder().decode(Focus.self, from: Data(m.data.utf8))).map(ServerEvent.focus) ?? .unknown(name: m.event)
+        case "activity":
+            return (try? JSONDecoder().decode(ActivityEvent.self, from: Data(m.data.utf8))).map(ServerEvent.activity) ?? .unknown(name: m.event)
         case "settings": return .settings
         case "snapshot", "fleet", "probe", "notify", "summary": return .changed(name: m.event)
         default: return .unknown(name: m.event)

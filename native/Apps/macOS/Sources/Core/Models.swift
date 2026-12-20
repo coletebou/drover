@@ -42,10 +42,11 @@ struct DialogInfo: Hashable, Sendable {
     var options: [DialogOption]
 }
 
-/// How a waiting session is answered: press one of its `keys`, reply with a message (a question asked in text), or
-/// pick an option of a Grok bot's approval request (answered by its id, never on a screen).
+/// How a waiting session is answered: press one of its `keys`, reply with a message (a question asked in text), pick an
+/// option of a Grok bot's approval request (answered by its id, never on a screen), or answer the request the daemon
+/// holds (`activity.request`, by its id with `sessions.answer`).
 enum AnswerMode: String, Sendable, Hashable {
-    case keys, reply, approval
+    case keys, reply, approval, request
 }
 
 /// One option of an approval request: its number (what the answer sends as `choice`) and label.
@@ -201,9 +202,25 @@ struct SessionItem: Identifiable, Hashable, Sendable {
     var stale = false
     /// Title, folder, host and window as the daemon names them (`identity`); nil on an older daemon.
     var identity: SessionIdentity? = nil
+    /// What the session is doing and what it waits on (CONTRACT "One session"); nil on an older daemon. SSE `activity`
+    /// events replace it between boards (`AppModel.apply(activity:)`).
+    var activity: SessionActivity? = nil
 
     /// Stable key across hosts (ids can collide between machines).
     var key: String { "\(host)|\(id)" }
+    /// What the shared activity model reads of this row.
+    var activityRow: ActivityRow {
+        ActivityRow(activity: activity, lane: lane.wire, status: status, live: live, askText: askText, host: host, id: id,
+                    sessionId: sessionId ?? id)
+    }
+    /// The state every client shows for it (before "done", which `AppModel.shownState` adds).
+    var state: SessionState { ActivityModel.stateOf(activityRow) }
+    /// The request card, when the daemon holds a request for this session (an approval or a question).
+    var requestCard: RequestCard? { ActivityModel.requestModel(activityRow) }
+    /// One line of what it is doing ("working · 1m 12s · Bash npm test"); '' when there is nothing to say.
+    func activityLine(now: Date = Date(), width: Int = 90) -> String { ActivityModel.activityText(activityRow, now: now, width: width) }
+    /// The id `sessions.message` and `sessions.interrupt` take: the session, or a window-only agent's window target.
+    var messageId: String { windowOnly ? (tmuxTarget ?? id) : transcriptId }
     var isManager: Bool { engine == "openclaw" || id == "manager" }
     /// The two lines every surface shows for this session: its title, then `folder · host` (one rule, DroverKit).
     var label: SessionLabel {
@@ -212,13 +229,34 @@ struct SessionItem: Identifiable, Hashable, Sendable {
     /// The id transcript, message and follow calls use (a window strip's session, else `id`).
     var transcriptId: String { sessionId ?? id }
     /// A dialog or held message is up and answers to keys (the answer card and the board buttons show). Never for an
-    /// approval request: it is answered by its id.
+    /// approval request or a request the daemon holds: those are answered by their id.
     var answersWithKeys: Bool {
         if answerMode == .reply || answerMode == .approval || approval != nil { return false }
+        if requestCard != nil { return false }
         return !keys.isEmpty || dialog != nil || held
     }
-    /// Working right now (the chat's "working" line).
-    var isWorking: Bool { lane == .working || status == "busy" }
+    /// Working right now (the chat's "working" line, the Stop button).
+    var isWorking: Bool { activity?.state != nil ? state == .working : (lane == .working || status == "busy") }
+}
+
+extension Lane {
+    /// The board's own word for the lane (`native.board` `lane`).
+    var wire: String {
+        switch self {
+        case .waiting: "wait"
+        case .working: "work"
+        case .idle: "idle"
+        }
+    }
+
+    /// The lane a session sits in for a state (an `activity` event moves it before the next board).
+    init(state: SessionState) {
+        switch state {
+        case .needsYou: self = .waiting
+        case .working: self = .working
+        default: self = .idle
+        }
+    }
 }
 
 /// `statusReconciled {from, why}`: the registry said `from`, the screen said otherwise.
@@ -428,6 +466,14 @@ struct MessageResult: Sendable, Equatable {
     /// The daemon delivered the message but says it may not do what was meant (a slash command that arrives through the
     /// inbox is plain text to Claude Code). Show it next to the send.
     var warning: String? = nil
+    /// The whole result as DroverKit reads it: how it went (`via`), or why it was not sent (`refused`, the `request`).
+    var delivery: MessageDelivery? = nil
+
+    /// What the sent turn's receipt says (the shared rule).
+    var receipt: Receipt { ActivityModel.receiptText(delivery) }
+    /// Not sent: the session waits on a request (show it), or another refusal (offer Send anyway).
+    var refused: Bool { delivery?.isRefused == true }
+    var refusedForRequest: Bool { delivery?.isRefusedForRequest == true }
 }
 
 /// `sessions.answer` / `tmux.answer` result. A refusal is a normal answer: show `reason`, or the dialog it carries.
@@ -439,6 +485,15 @@ struct AnswerResult: Sendable, Equatable {
     var hash: String?
     var dialog: DialogInfo? = nil
     var keys: [String] = []
+    /// How a request's answer went (`hook`, `keys`, `gateway`).
+    var via: String? = nil
+}
+
+/// How a send went, shown under the sent turn: the daemon's receipt, the start of the text sent, and when.
+struct SentReceipt: Equatable, Sendable {
+    var receipt: Receipt
+    var text: String
+    var at: Date
 }
 
 /// What a press left to say on its card: a refusal (an error), or a note (the dialog moved on).
@@ -546,6 +601,8 @@ enum ServerEvent: Sendable {
     case sweep(SweepEvent)
     /// The session the owner opened on some surface (`focus`).
     case focus(Focus)
+    /// A session's activity changed (`activity`: `{host, id, activity}`), between boards.
+    case activity(ActivityEvent)
     /// The daemon's settings changed.
     case settings
     /// Board-ish data changed on a daemon without `board` events (`snapshot`, `fleet`, `probe`, `notify`, `summary`).

@@ -21,7 +21,7 @@ enum DevHooks {
             router.toggleManagerPanel()
         case "select":
             if let name = q["name"], let s = model.board.sessions.first(where: { $0.name == name }) { model.select(s) }
-            if let tab = q["tab"].flatMap(DetailTab.init(rawValue:)) { model.detailTab = tab }
+            if let tab = q["tab"].flatMap(DetailTab.init(name:)) { model.detailTab = tab }
             if q["manager"] == "1" { model.showManagerInWindow() }
             if let thread = q["thread"] { model.manager.switchThread(thread) }
         case "send":

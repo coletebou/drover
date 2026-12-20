@@ -175,16 +175,75 @@ final class LiveDroverService: DroverService, @unchecked Sendable {
     // MARK: messages and keys
 
     func sendMessage(to session: SessionItem, text: String) async throws -> MessageResult {
-        if session.isManager { return try await messageManager(text: text, thread: "main", host: session.host) }
-        var args: [String: JSONValue] = ["id": .string(session.transcriptId), "text": .string(text), "actor": .string(Owner.alias)]
-        hostArg(session.host, into: &args)
-        return Self.messageResult(try await call("sessions.message", args))
+        try await sendMessage(to: session, text: text, force: false)
     }
 
-    /// `sessions.message` result: queued behind a turn, an inline reply, and the daemon's `warning` (delivered, but maybe
-    /// not as meant).
+    /// One composer, one call: `sessions.message`, and the daemon picks the transport (`via`). A window-only agent goes by
+    /// its window target; an older daemon that cannot find a window answers "not found", and only then is the text typed
+    /// into the pane (`tmux.send`), which is what that daemon's Pane send did.
+    func sendMessage(to session: SessionItem, text: String, force: Bool) async throws -> MessageResult {
+        if session.isManager { return try await messageManager(text: text, thread: "main", host: session.host) }
+        var args: [String: JSONValue] = ["id": .string(session.messageId), "text": .string(text), "actor": .string(Owner.alias)]
+        if force { args["force"] = .bool(true) }
+        hostArg(session.host, into: &args)
+        do {
+            return Self.messageResult(try await call("sessions.message", args))
+        } catch let e as DroverError where Self.typesIntoWindow(session, after: e) {
+            guard let target = session.tmuxTarget else { throw e }
+            let r = try await sendToPane(target: target, host: session.host, text: text, enter: true, force: force)
+            return Self.typedResult(r)
+        }
+    }
+
+    /// The one case a send becomes `tmux.send`: a window-only agent (no session record) on a daemon that cannot message a
+    /// window target yet.
+    static func typesIntoWindow(_ session: SessionItem, after error: DroverError) -> Bool {
+        session.windowOnly && session.tmuxTarget != nil && (error.isNotFound || error.isUnknownOp)
+    }
+
+    /// What a fallback paste came to, said the way a daemon says it: typed, or refused by the pane's dialog guard.
+    static func typedResult(_ r: PaneSendResult) -> MessageResult {
+        let delivery = r.refused
+            ? MessageDelivery(ok: false, refused: "true", reason: "A dialog is on screen in its pane: answer it in Terminal, or send anyway.")
+            : MessageDelivery(ok: true, via: "typed")
+        return MessageResult(queuedBehindTurn: false, reply: nil, delivery: delivery)
+    }
+
+    /// `sessions.message` result: queued behind a turn, an inline reply, the daemon's `warning` (delivered, but maybe not
+    /// as meant), and the whole result as DroverKit reads it (`via`, `refused`, the `request`) for the receipt.
     static func messageResult(_ r: JSONValue) -> MessageResult {
-        MessageResult(queuedBehindTurn: r["queuedBehindTurn"]?.bool ?? false, reply: r["reply"]?.text, warning: r["warning"]?.text)
+        let delivery = (try? JSONEncoder().encode(r)).flatMap { try? JSONDecoder().decode(MessageDelivery.self, from: $0) }
+        return MessageResult(queuedBehindTurn: r["queuedBehindTurn"]?.bool ?? false, reply: r["reply"]?.text, warning: r["warning"]?.text,
+                             delivery: delivery)
+    }
+
+    /// `sessions.answer { id, request, decision | answers }`: the request card's buttons. A refusal (answered already,
+    /// elsewhere or in the pane) is a result, not an error.
+    @concurrent
+    func answerRequest(_ answer: RequestAnswer) async throws -> AnswerResult {
+        let body = try JSONEncoder().encode(answer.arguments(actor: Owner.alias))
+        let r = try await decoded("sessions.answer", body: body, as: DroverKit.AnswerResult.self)
+        return AnswerResult(ok: !r.wasRefused, refused: r.wasRefused, reason: r.reason, hash: r.hash, via: r.via)
+    }
+
+    /// Stop: `sessions.interrupt`. An older daemon ("unknown op"), and a window-only agent it cannot find, get Escape in the
+    /// pane instead, which is what Esc beside the composer used to do.
+    func interrupt(_ session: SessionItem) async throws -> String {
+        var args: [String: JSONValue] = ["id": .string(session.messageId), "actor": .string(Owner.alias)]
+        hostArg(session.host, into: &args)
+        do {
+            let r = try await call("sessions.interrupt", args)
+            if r["refused"].map({ $0.isPresent && $0.bool != false }) == true || r["ok"]?.bool == false {
+                throw DroverError.server(r["reason"]?.text ?? "The session was not working.")
+            }
+            return r["via"]?.text ?? "interrupt"
+        } catch let e as DroverError where e.isUnknownOp || (session.windowOnly && e.isNotFound) {
+            guard let target = session.tmuxTarget else {
+                throw DroverError.server("This daemon cannot stop a session that has no pane. Update the Drover daemon.")
+            }
+            try await sendKeys(target: target, host: session.host, keys: [.escape])
+            return "keys"
+        }
     }
 
     func sendToPane(target: String, host: String, text: String, enter: Bool, force: Bool) async throws -> PaneSendResult {

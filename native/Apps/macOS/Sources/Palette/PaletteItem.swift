@@ -77,24 +77,44 @@ enum PaletteCatalog {
         }
 
         if let s = selected {
-            for t in [("Open chat", DetailTab.chat, "bubble.left"), ("Open screen", .screen, "rectangle.on.rectangle"),
+            for t in [("Open chat", DetailTab.chat, "bubble.left"), ("Open terminal", .terminal, "terminal"),
                       ("Open info", .info, "info.circle")] {
                 out.append(PaletteItem(id: "tab:\(t.1.rawValue)", title: t.0, subtitle: s.name, kind: .tab, tint: nil,
                                        symbol: t.2, perform: { $0.detailTab = t.1 }))
             }
-            if let state = model.dialogState(s) {
+            if let card = model.requestCard(for: s) {
+                // The request the daemon holds, answered by its id.
+                if card.isApproval {
+                    for c in card.choices {
+                        out.append(PaletteItem(id: "request:\(c.id)", title: "\(c.label ?? c.id) \(s.name): \(card.summary)", subtitle: card.title,
+                                               kind: .key, tint: Theme.amber, symbol: "hand.raised",
+                                               perform: { m in Task { await m.answerRequest(s, card, .decision(c.id)) } }))
+                    }
+                } else if card.questions.count == 1, !card.questions[0].multiSelect {
+                    for o in card.questions[0].options {
+                        out.append(PaletteItem(id: "request:\(o.n)", title: "Answer \(s.name): \(o.label)", subtitle: card.questions[0].question,
+                                               kind: .key, tint: Theme.amber, symbol: "questionmark.bubble",
+                                               perform: { m in Task { await m.answerRequest(s, card, .option(o.n)) } }))
+                    }
+                }
+            } else if let state = model.dialogState(s) {
                 // The dialog's own keys, answered only on the screen they were read from.
                 for b in DialogKeys.buttons(dialog: state.dialog, keys: state.keys, held: state.held) {
                     out.append(PaletteItem(id: "answer:\(b.key)", title: "Answer \(s.name): \(b.label)", subtitle: state.dialog?.question,
                                            kind: .key, tint: Theme.amber, symbol: "hand.raised",
                                            perform: { m in Task { await m.answer(s, key: b.key) } }))
                 }
-            } else if let target = s.tmuxTarget {
+            } else if let target = s.tmuxTarget, model.detailTab == .terminal {
+                // Raw keys are Terminal's: offered here only while Terminal is open.
                 for k in PaneKey.basic {
                     out.append(PaletteItem(id: "key:\(k.rawValue)", title: "Press \(k.label) in \(s.name)", subtitle: "\(s.host) · \(target)",
                                            kind: .key, tint: nil, symbol: "keyboard",
                                            perform: { m in m.press(k, in: s) }))
                 }
+            }
+            if s.isWorking && !s.isManager {
+                out.append(PaletteItem(id: "action:stop", title: "Stop \(s.name)", subtitle: "End the running turn", kind: .action,
+                                       tint: Theme.steel, symbol: "stop.fill", perform: { m in Task { await m.interrupt(s) } }))
             }
             out.append(PaletteItem(id: "action:reply", title: "Reply to \(s.name)", subtitle: nil, kind: .action, tint: nil,
                                    symbol: "arrowshape.turn.up.left", perform: { $0.focusComposer() }))

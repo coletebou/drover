@@ -64,8 +64,10 @@ final class MockDroverService: DroverService, @unchecked Sendable {
         manager: ManagerInfo(up: true, host: "devbox", lastNoteAt: Date(timeIntervalSinceNow: -600)), source: .mock)
 
     var messagesSent: [String] { lock.withLock { sent } }
+    /// What `board()` answers (snapshots of the request card use `oneSessionSnapshot`).
+    var boardSnapshot = MockDroverService.snapshot
 
-    func board() async throws -> BoardSnapshot { Self.snapshot }
+    func board() async throws -> BoardSnapshot { boardSnapshot }
 
     /// A session's synthetic transcript: a request, a run of tool calls with results, Markdown text, a question.
     static func transcript(t0: Date = Date(timeIntervalSinceNow: -600)) -> [TranscriptTurn] {
@@ -148,6 +150,77 @@ final class MockDroverService: DroverService, @unchecked Sendable {
         lock.withLock { sent.append("message \(session.id): \(text)") }
         return MessageResult(queuedBehindTurn: session.lane == .working, reply: nil)
     }
+
+    /// One composer: a session that waits on a request refuses a send unless forced (CONTRACT "One session").
+    func sendMessage(to session: SessionItem, text: String, force: Bool) async throws -> MessageResult {
+        if session.isManager { return try await messageManager(text: text, thread: "main", host: session.host) }
+        lock.withLock { sent.append("message \(session.messageId)\(force ? " force" : ""): \(text)") }
+        if !force, let request = session.activity?.request, request.isCard {
+            return MessageResult(queuedBehindTurn: false, reply: nil,
+                                 delivery: MessageDelivery(ok: false, refused: "request", reason: "\(session.name) is waiting on a request: answer it first", request: request))
+        }
+        let via = text.hasPrefix("/") || session.windowOnly ? "typed" : "inbox"
+        let busy = session.isWorking && via == "inbox"
+        return MessageResult(queuedBehindTurn: busy, reply: nil,
+                             delivery: MessageDelivery(ok: true, via: via, queuedBehindTurn: busy))
+    }
+
+    func answerRequest(_ answer: RequestAnswer) async throws -> AnswerResult {
+        let what = answer.decision ?? answer.answers.map { a in a.keys.sorted().map { k in "\(k)=\(a[k]!)" }.joined(separator: ",") } ?? "-"
+        lock.withLock { sent.append("request \(answer.id ?? "-") \(answer.request) \(what)\(answer.message.map { " (\($0))" } ?? "")") }
+        if answer.request == Self.goneRequestId {
+            return AnswerResult(ok: false, refused: true, reason: "that request was already answered in the pane", hash: nil)
+        }
+        return AnswerResult(ok: true, refused: false, reason: nil, hash: nil, via: "hook")
+    }
+
+    func interrupt(_ session: SessionItem) async throws -> String {
+        lock.withLock { sent.append("interrupt \(session.messageId)") }
+        return "keys"
+    }
+
+    // MARK: one session (requests the daemon holds, live activity)
+
+    /// A request id the mock says was already answered in the pane.
+    static let goneRequestId = "rq_demo_gone"
+    static let approvalRequest = SessionRequest(
+        id: "rq_demo_0001", kind: .approval, tool: "Bash", title: "Bash command", summary: "rm -rf dist && npm run build",
+        detail: "rm -rf dist && npm run build\n# clean the demo build output, then build it again",
+        choices: [.init(id: "allow", label: "Allow"), .init(id: "deny", label: "Deny")],
+        askedAt: DroverTimestamp(Date(timeIntervalSinceNow: -45)), via: "hook", answer: "hook", hash: "rq_demo_0001", keys: ["1", "2", "3"])
+    static let questionRequest = SessionRequest(
+        id: "rq_demo_0002", kind: .question, tool: "AskUserQuestion", title: "Question", summary: "Which color should the demo badge be?",
+        questions: [.init(question: "Which color should the demo badge be?", header: "Color", multiSelect: false,
+                          options: [.init(label: "Amber", description: "Matches the attention colour"),
+                                    .init(label: "Steel", description: "Matches the working colour")])],
+        askedAt: DroverTimestamp(Date(timeIntervalSinceNow: -30)), via: "hook", answer: "hook", hash: "rq_demo_0002")
+    /// A Claude session waiting on a tool approval its hook holds.
+    static let requestSession = SessionItem(
+        id: "66666666-demo-clean", name: "demo-clean", host: "studio", engine: "claude", status: "waiting", cwd: "~/code/demo",
+        tmuxTarget: "work:6", live: true, updatedAt: Date(timeIntervalSinceNow: -45), lane: .waiting, waitKind: .decision,
+        headline: "asks to run Bash: rm -rf dist && npm run build", hash: "rq_demo_0001", keys: ["1", "2", "3"], answerMode: .request,
+        activity: SessionActivity(state: .needsYou, since: DroverTimestamp(Date(timeIntervalSinceNow: -45)), source: .hook,
+                                  request: approvalRequest, hooks: true))
+    /// A Claude session asking a question (AskUserQuestion) through its hook.
+    static let questionSession = SessionItem(
+        id: "77777777-demo-badge", name: "demo-badge", host: "devbox", engine: "claude", status: "waiting", cwd: "~/code/badge",
+        tmuxTarget: "badge:0", live: true, updatedAt: Date(timeIntervalSinceNow: -30), lane: .waiting, waitKind: .question,
+        headline: "asks: Which color should the demo badge be?", hash: "rq_demo_0002", answerMode: .request,
+        activity: SessionActivity(state: .needsYou, since: DroverTimestamp(Date(timeIntervalSinceNow: -30)), source: .hook,
+                                  request: questionRequest, hooks: true))
+    /// A Claude session in a turn, with a tool in flight.
+    static let workingSession = SessionItem(
+        id: "88888888-demo-tests", name: "demo-tests", host: "studio", engine: "claude", status: "busy", cwd: "~/code/demo",
+        tmuxTarget: "work:8", live: true, updatedAt: Date(timeIntervalSinceNow: -72), lane: .working, waitKind: nil,
+        headline: "Running the demo tests", screen: .busy,
+        activity: SessionActivity(state: .working, since: DroverTimestamp(Date(timeIntervalSinceNow: -72)), source: .hook,
+                                  turn: .init(startedAt: DroverTimestamp(Date(timeIntervalSinceNow: -72))),
+                                  tool: .init(name: "Bash", summary: "npm test"), hooks: true))
+    /// The mock board plus the one-session rows (previews and snapshots of the request card).
+    static let oneSessionSnapshot = BoardSnapshot(
+        generatedAt: Date(), hosts: snapshot.hosts,
+        sessions: [requestSession, questionSession] + sessions + [workingSession], usedNativeSummary: true,
+        manager: snapshot.manager, source: .mock)
 
     func sendToPane(target: String, host: String, text: String, enter: Bool, force: Bool) async throws -> PaneSendResult {
         lock.withLock { sent.append("pane \(target): \(text)") }

@@ -14,14 +14,21 @@ struct SessionRow: View {
     /// "last known 3 min ago" when this row is the last good read of a host that did not answer now.
     private var staleNote: String? { BoardFormat.staleNote(session, hosts: model.board.hosts) }
 
+    /// The state to show (done included) and the request card, if the daemon holds one.
+    private var state: SessionState { model.shownState(session) }
+    private var card: RequestCard? { model.requestCard(for: session) }
+
     private var spoken: String {
-        let base = "\(session.label.primary), \(staleNote.map { $0 + ", " } ?? "")\(session.lane.title), \(session.headline ?? BoardFormat.statusText(session))"
+        let base = "\(session.label.primary), \(staleNote.map { $0 + ", " } ?? "")\(state.words), \(session.headline ?? BoardFormat.statusText(session))"
         return session.unread > 0 ? base + ", \(session.unread) unread" : base
     }
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            StateDot(color: dotColor).padding(.top, 6)
+            Group {
+                if session.isManager { StateDot(color: dotColor).padding(.top, 6) }
+                else { StateGlyph(state: state, size: 12, uncertain: session.activity?.isFromScreen == true).padding(.top, 2) }
+            }
             VStack(alignment: .leading, spacing: 2) {
                 Text(session.label.primary).font(.body).foregroundStyle(Theme.ink).lineLimit(1)
                 Text(BoardFormat.rowSubtitle(session)).font(Theme.mono).foregroundStyle(Theme.ink3).lineLimit(1)
@@ -32,6 +39,10 @@ struct SessionRow: View {
                 if session.lane == .waiting, let approval = session.approval {
                     // One view per request: the bot's next request starts afresh, and a press on the last one's buttons ends with it.
                     ApprovalAnswerView(session: session, approval: approval, style: .inline).id(approval.id)
+                        .padding(.top, 4)
+                } else if let card {
+                    // One view per request: the next one starts afresh.
+                    RequestCardView(session: session, card: card, style: .inline).id(card.id)
                         .padding(.top, 4)
                 } else if session.lane == .waiting && model.showsAnswerCard(session) {
                     DialogAnswerView(session: session, style: .inline)

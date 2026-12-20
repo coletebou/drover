@@ -1,7 +1,9 @@
 import AppKit
+import DroverKit
 import SwiftUI
 
-/// Transcript of `session` with the dialog answer card and ComposerView pinned at the bottom.
+/// Transcript of `session` with the composer pinned at the bottom, or, while the session waits on you, the request card
+/// (or a screen dialog's keys) in the composer's place.
 ///
 /// Live updates: the daemon follows the transcript while the chat is open (`POST /api/follow`) and `turn` events land
 /// in the ChatModel; an incremental read closes the gap after the follow starts and runs on reconnect and lane
@@ -10,28 +12,49 @@ import SwiftUI
 struct ChatView: View {
     let session: SessionItem
     @Environment(AppModel.self) private var model
+    /// The card that replaced the composer was set aside ("Write a message instead"), for this card only.
+    @State private var writingPast: String?
 
     var body: some View {
         let chat = model.chatModel(for: session)
+        let card = model.requestCard(for: session)
+        // What takes the composer's place: the request the daemon holds, else a screen dialog that takes keys (an older
+        // daemon, a session with no hook). Its id: set aside for that card only.
+        let blocker: String? = card.map { "request:\($0.id)" } ?? (model.showsAnswerCard(session) ? "keys:\(model.dialogState(session)?.hash ?? "-")" : nil)
+        let composerHidden = blocker != nil && writingPast != blocker
         VStack(spacing: 0) {
             if let err = chat.error { errorBanner(err) }
-            ChatTranscriptView(rows: chat.rows, working: session.isWorking && !session.answersWithKeys,
+            ChatTranscriptView(rows: chat.rows, working: session.isWorking && card == nil && !session.answersWithKeys,
                                emptyText: emptyText(chat), resetKey: session.key,
                                earlier: chat.hasEarlier ? { loadEarlier(chat) } : nil, loadingEarlier: chat.isLoading)
                 .environment(\.chatSessionWorking, session.isWorking)
+            if let sent = model.receipts[session.key], Date().timeIntervalSince(sent.at) < ReceiptLine.keepSeconds {
+                ReceiptLine(sent: sent)
+            }
             if session.lane == .waiting, let approval = session.approval {
                 // A bot's approval request: answered by its options, not with the composer below.
                 // One view per request: the bot's next request starts afresh, and a press on the last one's buttons ends with it.
                 ApprovalAnswerView(session: session, approval: approval, style: .card).id(approval.id)
                     .padding(.horizontal, 12).padding(.bottom, 10)
-            } else if model.showsAnswerCard(session) {
-                DialogAnswerView(session: session, style: .card)
+            } else if let card, composerHidden {
+                // One view per request: the next one starts with nothing picked.
+                RequestCardView(session: session, card: card, style: .card, onWriteInstead: { writingPast = blocker })
+                    .id(card.id)
                     .padding(.horizontal, 12).padding(.bottom, 10)
-            } else if session.lane == .waiting, session.answerMode == .reply || session.waitKind == .question {
+            } else if card == nil, model.showsAnswerCard(session), composerHidden {
+                VStack(alignment: .trailing, spacing: 4) {
+                    DialogAnswerView(session: session, style: .card)
+                    Button("Write a message instead") { writingPast = blocker }.buttonStyle(.link).font(.caption)
+                        .help("Show the composer: a message sent now goes past the dialog")
+                }
+                .padding(.horizontal, 12).padding(.bottom, 10)
+            } else if session.lane == .waiting, card == nil, session.answerMode == .reply || session.waitKind == .question {
                 replyHint
             }
-            Divider().overlay(Theme.line)
-            ComposerView(session: session)
+            if !composerHidden {
+                Divider().overlay(Theme.line)
+                ComposerView(session: session, forceSend: blocker != nil)
+            }
         }
         .background(Theme.bg)
         .task(id: session.key) { await run(chat) }
@@ -85,8 +108,9 @@ struct ChatView: View {
             let current = model.session(forKey: session.key) ?? session
             // A dialog the session reports itself (a Hermes approval) is not on the pane: reading the pane would find none and
             // wipe the card every 2 s. The board carries it.
-            if model.isMainWindowVisible, !current.reported, current.lane == .waiting || model.showsAnswerCard(current),
-               model.answering[current.key] == nil {
+            // A request the daemon holds is answered by id: its pane need not be read for it.
+            if model.isMainWindowVisible, !current.reported, model.requestCard(for: current) == nil,
+               current.lane == .waiting || model.showsAnswerCard(current), model.answering[current.key] == nil {
                 await model.readScreen(current)
             }
             try? await Task.sleep(for: .seconds(2))
@@ -95,7 +119,7 @@ struct ChatView: View {
 
     private func emptyText(_ chat: ChatModel) -> String {
         if session.windowOnly {
-            return "This agent runs in a tmux window without a session record, so there is no transcript. Use the Screen tab, or send to its pane below."
+            return "This agent runs in a tmux window without a session record, so there is no transcript. Messages below are typed into its window; Terminal shows it live."
         }
         return chat.isLoading || !chat.loaded ? "Loading" : "No messages yet"
     }

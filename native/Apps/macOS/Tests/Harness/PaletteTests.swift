@@ -63,8 +63,12 @@ enum PaletteTests {
             T.check(items.contains { $0.title == "Answer demo-build: Esc" })
             T.check(!items.contains { $0.title.hasPrefix("Press ") }, "no raw pane keys on a dialog")
             T.check(items.contains { $0.title == "Reply to demo-build" })
-            // A session without one: the pane keys.
+            // A session without one: Stop while it works; raw keys are Terminal's, so only while Terminal is open.
             model.select(model.board.sessions.first { $0.name == "demo-docs" })
+            let chatTab = PaletteCatalog.items(for: model)
+            T.check(!chatTab.contains { $0.title.hasPrefix("Press ") }, "no raw keys beside Chat")
+            T.check(chatTab.contains { $0.title == "Stop demo-docs" }, "Stop while it works")
+            model.detailTab = .terminal
             let pane = PaletteCatalog.items(for: model)
             T.check(pane.contains { $0.title == "Press Enter in demo-docs" }, "key item")
             T.check(pane.contains { $0.title == "Press Ctrl-C in demo-docs" })

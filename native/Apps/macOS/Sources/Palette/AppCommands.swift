@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Menu bar commands (Cmd+K palette, refresh, tabs, dialog answers, pane keys, the manager).
+/// Menu bar commands (Cmd+K palette, refresh, tabs, Stop, request and dialog answers, Terminal's keys, the manager).
 struct AppCommands: Commands {
     let model: AppModel
 
@@ -25,11 +25,30 @@ struct AppCommands: Commands {
             Divider()
             Button("Chat") { model.detailTab = .chat }
                 .keyboardShortcut("1", modifiers: .command).disabled(!hasSelection)
-            Button("Screen") { model.detailTab = .screen }
+            Button("Terminal") { model.detailTab = .terminal }
                 .keyboardShortcut("2", modifiers: .command).disabled(!hasSelection)
             Button("Info") { model.detailTab = .info }
                 .keyboardShortcut("3", modifiers: .command).disabled(!hasSelection)
             Divider()
+            Button("Stop") { if let s = selected { Task { await model.interrupt(s) } } }
+                .keyboardShortcut(".", modifiers: .command)
+                .disabled(!(selected.map { $0.isWorking && !$0.isManager } ?? false))
+            Menu("Answer the request") {
+                if let s = selected, let card = model.requestCard(for: s) {
+                    if card.isApproval {
+                        ForEach(card.choices, id: \.id) { c in
+                            Button(c.label ?? c.id) { Task { await model.answerRequest(s, card, .decision(c.id)) } }
+                        }
+                    } else if card.questions.count == 1, !card.questions[0].multiSelect {
+                        ForEach(card.questions[0].options) { o in
+                            Button(o.label) { Task { await model.answerRequest(s, card, .option(o.n)) } }
+                        }
+                    } else {
+                        Button("Open the questions") { model.detailTab = .chat }
+                    }
+                }
+            }
+            .disabled(!(selected.map { model.requestCard(for: $0) != nil } ?? false))
             Menu("Answer the dialog") {
                 if let s = selected, let state = model.dialogState(s) {
                     ForEach(DialogKeys.buttons(dialog: state.dialog, keys: state.keys, held: state.held)) { b in
@@ -38,14 +57,15 @@ struct AppCommands: Commands {
                 }
             }
             .disabled(!(selected.map(model.showsAnswerCard) ?? false))
-            Menu("Press in pane") {
+            // Raw keys are Terminal's (CONTRACT "One session"): on while Terminal is open.
+            Menu("Press in terminal") {
                 if let s = selected {
                     ForEach(PaneKey.basic) { key in
                         Button(key.spokenName) { model.press(key, in: s) }
                     }
                 }
             }
-            .disabled(!hasPane)
+            .disabled(!hasPane || model.detailTab != .terminal)
         }
         // Command F on the Prompts screen: its search field. Elsewhere the item is off and the key goes on as usual.
         CommandGroup(after: .textEditing) {

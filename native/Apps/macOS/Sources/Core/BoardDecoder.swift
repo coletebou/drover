@@ -36,6 +36,14 @@ enum BoardDecoder {
         return id
     }
 
+    /// `activity {state, since, source, turn?, tool?, background?, request?, error?, hooks?}`: decoded by DroverKit's lenient
+    /// model, as every client reads it. Anything malformed reads as absent (the lane and status decide, as on an older
+    /// daemon).
+    static func activity(_ v: JSONValue?) -> SessionActivity? {
+        guard let v, v.object != nil, let data = try? JSONEncoder().encode(v) else { return nil }
+        return try? JSONDecoder().decode(SessionActivity.self, from: data)
+    }
+
     /// A JSON boolean, or nil for anything else (absent, null, a string).
     static func flagOrNil(_ v: JSONValue?) -> Bool? {
         if case .bool(let b)? = v { return b }
@@ -106,7 +114,8 @@ enum BoardDecoder {
             statusReconciled: statusReconciled(s["statusReconciled"]),
             unread: max(0, s["unread"]?.int ?? 0),
             stale: flag(s["stale"]),
-            identity: identity(s["identity"]))
+            identity: identity(s["identity"]),
+            activity: activity(s["activity"]))
     }
 
     /// A JSON boolean that is true. Anything else (absent, null, a string) reads as false, so an older daemon's strip is

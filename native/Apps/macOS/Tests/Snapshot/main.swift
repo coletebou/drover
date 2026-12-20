@@ -92,8 +92,29 @@ func main() async {
             let m = await makeModel { $0.select(MockDroverService.sessions[0]); $0.isMainWindowVisible = false }
             return AnyView(ContentView().environment(m))
         }),
-        ("screen", main, true, {
-            let m = await makeModel { $0.select(MockDroverService.sessions[0]); $0.detailTab = .screen }
+        ("terminal", main, true, {
+            let m = await makeModel { $0.select(MockDroverService.sessions[0]); $0.detailTab = .terminal }
+            return AnyView(ContentView().environment(m))
+        }),
+        ("request-approval", main, true, {
+            // One session: the approval its hook holds, in the composer's place (answered by id, nothing typed).
+            let mock = MockDroverService()
+            mock.boardSnapshot = MockDroverService.oneSessionSnapshot
+            let m = await makeModel(service: mock) { $0.select(MockDroverService.requestSession); $0.isMainWindowVisible = false }
+            return AnyView(ContentView().environment(m))
+        }),
+        ("request-question", main, true, {
+            let mock = MockDroverService()
+            mock.boardSnapshot = MockDroverService.oneSessionSnapshot
+            let m = await makeModel(service: mock) { $0.select(MockDroverService.questionSession); $0.isMainWindowVisible = false }
+            return AnyView(ContentView().environment(m))
+        }),
+        ("chat-working", main, true, {
+            // A turn in flight: the header's live line, the composer's status row with Stop, and the last send's receipt.
+            let mock = MockDroverService()
+            mock.boardSnapshot = MockDroverService.oneSessionSnapshot
+            let m = await makeModel(service: mock) { $0.select(MockDroverService.workingSession) }
+            m.noteReceipt(Receipt("queued: it runs after the current turn", .queued), text: "Then update the changelog", for: MockDroverService.workingSession)
             return AnyView(ContentView().environment(m))
         }),
         ("chat-tools", main, true, {

@@ -1,16 +1,23 @@
 import AppKit
 import SwiftUI
 
-/// Live tmux pane for a session: captured about every 1.5 s while visible (and the window is on screen), drawn by an
-/// NSTextView (no wrapping by default, horizontal scroll) that keeps your scroll position unless you are at the
-/// bottom. Each capture is also the session's newest screen reading (AppModel.note), so the answer bar here, the
-/// card in Chat and the board row all show the dialog that is really up.
-struct ScreenView: View {
+/// Terminal: the session's live tmux pane, one view of the session (CONTRACT "One session"), and the only place raw keys
+/// (`tmux.keys`: Enter, Esc, Ctrl-C, the arrows) and pasting (`tmux.send`) are offered. It never changes what the
+/// composer does. Captured about every 1.5 s while visible (and the window is on screen), drawn by an NSTextView (no
+/// wrapping by default, horizontal scroll) that keeps your scroll position unless you are at the bottom. Each capture is
+/// also the session's newest screen reading (AppModel.note), so a screen dialog's bar here, its card in Chat and the
+/// board row all show the dialog that is really up.
+struct TerminalView: View {
     let session: SessionItem
     @Environment(AppModel.self) private var model
     @State private var capture: ScreenCapture?
     @State private var errorText: String?
     @AppStorage("drover.screenWrap") private var wrap = false
+    /// The paste field: typed into the pane as it is (with Enter after, unless that is off).
+    @State private var paste = ""
+    @AppStorage("drover.terminalPasteEnter") private var pasteEnter = true
+    @State private var pasting = false
+    @State private var pasteNotice: (text: String, offersForce: Bool)?
 
     static let pollSeconds = 1.5
 
@@ -33,12 +40,15 @@ struct ScreenView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Theme.bg2)
                     .accessibilityLabel("Pane \(target)")
+                Divider().overlay(Theme.line)
+                keyBar(target)
             }
+            .onAppear { if let draft = model.terminalDraft.removeValue(forKey: session.key) { paste = draft } }
             // Restarts on another session or after a key press (a capture right away), never per server event.
             .task(id: "\(session.key)#\(model.screenPoke)") { await poll(target: target) }
         } else {
-            ContentUnavailableView("No pane", systemImage: "terminal",
-                                   description: Text("This session has no tmux pane to show."))
+            ContentUnavailableView("No terminal", systemImage: "terminal",
+                                   description: Text("This session has no tmux pane to show. Chat and its composer still reach it."))
         }
     }
 
@@ -86,6 +96,64 @@ struct ScreenView: View {
         }
         .padding(.horizontal, 16).padding(.vertical, 8)
         .accessibilityElement(children: .combine)
+    }
+
+    /// Raw keys and the paste field: what used to sit beside the composer, here only.
+    private func keyBar(_ target: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                ForEach(PaneKey.basic) { key in
+                    Button(key.label) { model.press(key, in: session) }
+                        .buttonStyle(.bordered).controlSize(.small)
+                        .help("Press \(key.spokenName) in the pane")
+                        .accessibilityLabel("Press \(key.spokenName)")
+                }
+                Spacer(minLength: 8)
+                Toggle("Enter after", isOn: $pasteEnter).toggleStyle(.checkbox).controlSize(.small)
+                    .help("Press Enter after the pasted text")
+            }
+            HStack(spacing: 6) {
+                TextField("Paste into the pane", text: $paste, axis: .vertical)
+                    .textFieldStyle(.roundedBorder).font(Theme.monoSmall).lineLimit(1...4)
+                    .onSubmit { pasteNow(target, force: false) }
+                Button("Paste") { pasteNow(target, force: false) }
+                    .controlSize(.small)
+                    .disabled(paste.isEmpty || pasting)
+                    .help("Type this into the pane as it is (tmux.send): for what the composer does not cover")
+            }
+            if let n = pasteNotice {
+                HStack(spacing: 8) {
+                    Text(n.text).font(.caption).foregroundStyle(n.offersForce ? Theme.amber : Theme.ink3).textSelection(.enabled)
+                    if n.offersForce { Button("Paste anyway") { pasteNow(target, force: true) }.controlSize(.small) }
+                    Spacer(minLength: 0)
+                    Button { pasteNotice = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain).foregroundStyle(Theme.ink3)
+                }
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(Theme.bg)
+    }
+
+    private func pasteNow(_ target: String, force: Bool) {
+        guard !paste.isEmpty, !pasting else { return }
+        let text = paste, service = model.service, host = session.host, enter = pasteEnter
+        pasting = true
+        pasteNotice = nil
+        Task {
+            defer { pasting = false; model.scheduleRefresh(after: 1) }
+            do {
+                let r = try await service.sendToPane(target: target, host: host, text: text, enter: enter, force: force)
+                if r.refused {
+                    pasteNotice = ("A dialog is on screen: answer it first, or paste anyway.", true)
+                } else {
+                    if paste == text { paste = "" }
+                    pasteNotice = ("Pasted into \(target)", false)
+                    model.pokeScreen()
+                }
+            } catch {
+                pasteNotice = (error.localizedDescription, false)
+            }
+        }
     }
 
     static func badge(for state: ScreenState) -> (text: String, color: Color) {
