@@ -1,0 +1,348 @@
+// `drover agent ...`, `drover agents`, `drover integration` and `drover tmux`: the agent ops (core/agents.js) from a
+// shell. One noun, the agent, named by its id, an id prefix, its name or the tmux window or pane it runs in.
+//
+// Exit codes, for scripts: 0 done; 1 an error; 2 usage; 3 refused (the agent is blocked: a dialog is on its screen);
+// 4 a wait that timed out.
+import { spawnSync, spawn } from 'node:child_process';
+import { stateGlyph, stateLabel, stateOf, summaryLine, STATES } from '../ui/agents.js';
+
+export const USAGE = `  drover agents [--state S,..] [--host H] [--engine E] [--project P] [--all] [--json] [words...]
+                                                            every agent on the fleet, most urgent first (blocked, failed, done, working;
+                                                            --all adds the idle ones). Alias: drover agent list
+  drover agent send <agent> <text...|-> [--via inbox|pane] [--queue] [--force] [--key K] [--wait [SEC]] [--host H] [--json]
+                                                            message an agent by the best channel: its inbox, else its terminal. A slash
+                                                            command is typed into its terminal (// sends the words). A dialog on its screen
+                                                            refuses (exit 3) with what it asks. - reads the text from stdin. Alias: prompt
+  drover agent answer <agent> <key> [--expect HASH]           one key for the dialog it shows: Enter, Escape, 1..9, y, n
+  drover agent keys <agent> <key...> | interrupt <agent>      raw keys to its terminal (Escape, C-c ...); interrupt is Escape
+  drover agent read <agent> [--screen | --chat] [--turns N] [--lines N] [--json]
+                                                            what it last said, or what its terminal shows
+  drover agent wait <agent> [--until idle,blocked,..] [--timeout SEC] [--since T] [--json]
+                                                            until it is idle, done, blocked or failed (exit 4 at the timeout)
+  drover agent get <agent> | explain <agent> [--json]         its state now; and the evidence behind it
+  drover agent attach <agent>                                 jump to its terminal: switch this tmux client there, or attach (ssh for
+                                                            another machine). Alias: jump
+  drover agent seen <agent>                                   mark its finished turn looked at
+  drover agent report --state blocked|working|idle|error [--session ID | --pane %N] [--event E] [--message M] [--agent NAME]
+                                                            an agent says what it is doing (for its hooks; inside tmux its pane names it)
+  drover agent release [--session ID | --pane %N]             stop reporting for it
+  drover integration status | install claude [--print] [--settings FILE] | uninstall claude [--settings FILE] | help
+                                                            wire an agent's hooks to Drover, so it reports its state and its terminal is
+                                                            read only as a fallback
+  drover tmux status [--long]                                 the fleet in a tmux status line: #(drover tmux status)
+  drover tmux install [--print]                               that status segment and a key (prefix + a) for the agent picker
+`;
+
+const C = { blocked: '33;1', error: '31;1', done: '32', working: '36', idle: '2', unknown: '2', ended: '2' };
+const paint = (on, code, s) => (on ? `\x1b[${code}m${s}\x1b[0m` : s);
+const pad = (s, n) => { const t = String(s ?? ''); return t.length > n ? `${t.slice(0, Math.max(1, n - 1))}…` : t.padEnd(n); };
+
+/** Flags and words of a command line: { flags: { name: value | true }, words: [...] }. valued: the flags that take a value. */
+export function parseArgs(args, valued = []) {
+  const flags = {}, words = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--') { words.push(...args.slice(i + 1)); break; }
+    if (a.startsWith('--') && a.length > 2) {
+      const [name, inline] = a.slice(2).split(/=(.*)/s);
+      if (inline !== undefined) flags[name] = inline;
+      else if (valued.includes(name) && i + 1 < args.length) flags[name] = args[++i];
+      else flags[name] = true;
+    } else words.push(a);
+  }
+  return { flags, words };
+}
+
+/** The list as text: a summary line, then one row per agent (glyph, state, name, engine, host, window, what it is on). */
+export function formatList(r, { color = false, width = 120, all = false } = {}) {
+  const rows = r.agents ?? [];
+  const shown = all ? rows : rows.filter((a) => { const s = stateOf(a); return s !== 'idle' && s !== 'unknown' && s !== 'ended'; });
+  const hidden = rows.length - shown.length;
+  const out = [`${summaryLine(rows)}${r.hosts?.length ? `   ${r.hosts.filter((h) => h.up !== false).length}/${r.hosts.length} hosts` : ''}`];
+  const down = (r.hosts ?? []).filter((h) => h.up === false).map((h) => h.name);
+  if (down.length) out.push(paint(color, '31', `not answering: ${down.join(', ')}`));
+  if (shown.length) out.push('');
+  const nameW = Math.min(28, Math.max(8, ...shown.map((a) => String(a.name ?? '').length)));
+  const hostW = Math.min(14, Math.max(4, ...shown.map((a) => String(a.host ?? '').length)));
+  const winW = Math.min(16, Math.max(4, ...shown.map((a) => String(a.window ?? a.tmux ?? '').length)));
+  for (const a of shown) {
+    const s = stateOf(a);
+    const head = `${paint(color, C[s], `${stateGlyph(s)} ${pad(stateLabel(s), 9)}`)}  ${pad(a.name, nameW)}  ${pad(a.engine, 9)}  ${pad(a.host, hostW)}  ${pad(a.window ?? a.tmux ?? '', winW)}  `;
+    const room = Math.max(10, width - (13 + nameW + 9 + hostW + winW + 10));
+    const text = String(s === 'blocked' ? a.ask?.text ?? a.headline ?? '' : a.headline ?? '').replace(/\s+/g, ' ');
+    out.push(head + (text.length > room ? `${text.slice(0, room - 1)}…` : text));
+  }
+  if (hidden > 0) out.push('', paint(color, '2', `${hidden} idle: --all shows them`));
+  if (r.truncated) out.push(paint(color, '2', `${r.truncated} more: narrow it with --state, --host or words`));
+  return out.join('\n') + '\n';
+}
+
+/** What a blocked agent asks, with the keys that answer it, as lines. */
+export function formatAsk(r, { color = false } = {}) {
+  const out = [];
+  const q = r.ask?.text ?? r.dialog?.question;
+  if (q) out.push(paint(color, C.blocked, `  ${q}`));
+  for (const o of r.dialog?.options ?? r.ask?.options ?? []) out.push(`    ${o.n}  ${o.label}`);
+  if (r.keys?.length) out.push(paint(color, '2', `  keys: ${r.keys.join(' ')}`));
+  return out;
+}
+
+const who = (a) => (a ? `${a.name ?? a.id}${a.host ? `@${a.host}` : ''}` : 'the agent');
+
+/** One line for a send's result (and the ask, when it was refused). */
+export function formatSend(r, { color = false, id = '' } = {}) {
+  if (r.refused) {
+    const lines = [`${paint(color, C.blocked, `${stateGlyph('blocked')} not sent`)}: ${who(r.agent)} ${r.blocked ? 'is blocked' : 'cannot take it'}. ${r.reason ?? ''}`.trim(), ...formatAsk(r, { color })];
+    if (r.blocked) lines.push(`  answer it:        drover agent answer ${id || r.agent?.id} <key>`, '  or send anyway:   --queue (its inbox: read once the dialog is answered)   --force (typed into its terminal)');
+    return lines.join('\n') + '\n';
+  }
+  if (r.queued && !r.ok) return `queued for ${r.host ?? who(r.agent)}: ${r.why ?? 'it is not reachable; the message waits in the mailbox'}\n`;
+  const how = r.command ? (r.via === 'pane' ? `ran ${r.command} in its terminal` : `sent ${r.command} as words`) : r.via === 'pane' ? 'typed into its terminal' : 'through its inbox';
+  const extra = [r.queued ? 'it is mid-turn: read at its next step' : null, r.fallback ? `its inbox did not take it (${r.fallback.why})` : null, r.routedTo ? `on ${r.routedTo.host}` : null, r.duplicate ? 'already sent with this key' : null, r.legacy ?? null].filter(Boolean);
+  return `${paint(color, C.done, 'sent')} to ${who(r.agent)} ${how}${extra.length ? ` (${extra.join('; ')})` : ''}\n`;
+}
+
+function formatRow(a, { color = false } = {}) {
+  const s = stateOf(a);
+  const out = [`${paint(color, C[s], `${stateGlyph(s)} ${stateLabel(s)}`)}  ${who(a)}  ${a.engine ?? ''}${a.tmux ? `  ${a.tmux}${a.pane ? ` ${a.pane}` : ''}` : ''}`];
+  if (a.stateWhy) out.push(paint(color, '2', `  ${a.stateWhy} (${a.stateSource ?? 'engine'}${a.verified ? ', and its screen shows it' : ''})`));
+  if (a.activity) out.push(`  ${a.activity}`);
+  out.push(...formatAsk(a, { color }));
+  if (a.channels) out.push(paint(color, '2', `  reached by: ${a.channels.join(', ') || 'nothing'}${a.cwd ? `   in ${a.cwd}` : ''}`));
+  return out;
+}
+
+/** Switch this terminal to an agent's tmux window: inside tmux, switch the client; outside, attach; another machine, over ssh. */
+export function attachPlan(where, { remote = null, insideTmux = false } = {}) {
+  const win = where.window, pane = where.pane ? `${where.window}.${where.pane}` : null;
+  if (remote) return [{ argv: ['ssh', '-t', remote, 'tmux', 'attach-session', '-t', win], tty: true }];
+  if (insideTmux) return [{ argv: ['tmux', 'switch-client', '-t', win] }, ...(pane ? [{ argv: ['tmux', 'select-pane', '-t', pane] }] : [])];
+  return [...(pane ? [{ argv: ['tmux', 'select-pane', '-t', pane] }] : []), { argv: ['tmux', 'attach-session', '-t', win], tty: true }];
+}
+
+/** The fleet as a few characters for a tmux status line: "◉2 ✓1 ●5" (long: with words). Empty when nothing is going on. */
+export function statusSegment(r, { long = false } = {}) {
+  const c = r.counts ?? {};
+  const part = (s) => (c[s] ? (long ? `${stateGlyph(s)} ${c[s]} ${stateLabel(s)}` : `${stateGlyph(s)}${c[s]}`) : null);
+  return ['blocked', 'error', 'done', 'working'].map(part).filter(Boolean).join(long ? '  ' : ' ');
+}
+
+/** What `drover tmux install` adds to a tmux config. */
+export const TMUX_SNIPPET = `# Drover: the fleet in the status line, and a key for the agent picker.
+set -ga status-right ' #(drover tmux status)'
+bind-key a display-popup -E -w 85% -h 80% 'drover tui --view agents'
+`;
+
+/**
+ * Run the command. io: { run(op, args, opts) -> result (the daemon when one answers, else here), out(text), err(text),
+ * stdin() -> text, tty: bool, env, columns }. Returns the exit code.
+ */
+export async function agentCli(cmd, args, io) {
+  const color = io.tty && !io.env.NO_COLOR;
+  const json = (r) => io.out(JSON.stringify(r, null, 2) + '\n');
+  const usage = (line) => { io.err(`usage: ${line}\n`); return 2; };
+
+  if (cmd === 'agents' || (cmd === 'agent' && (args[0] === 'list' || args[0] === 'ls' || args[0] === undefined))) {
+    const { flags, words } = parseArgs(cmd === 'agent' ? args.slice(1) : args, ['state', 'host', 'engine', 'project', 'limit']);
+    for (const s of String(flags.state === true ? '' : flags.state ?? '').split(',').filter(Boolean)) if (!STATES.includes(s)) return usage(`drover agents --state ${STATES.slice(0, 6).join('|')}`);
+    const r = await io.run('agents.list', { ...(flags.state && flags.state !== true ? { state: flags.state } : {}), ...(flags.host ? { host: flags.host } : {}), ...(flags.engine ? { engine: flags.engine } : {}), ...(flags.project ? { project: flags.project } : {}), ...(words.length ? { q: words.join(' ') } : {}), ...(flags.limit ? { limit: Number(flags.limit) } : {}), ...(flags.fresh ? { fresh: true } : {}) });
+    if (flags.json) json(r); else io.out(formatList(r, { color, width: io.columns ?? 120, all: Boolean(flags.all || flags.state || words.length) }));
+    return 0;
+  }
+
+  if (cmd === 'tmux') {
+    const sub = args[0] ?? 'status';
+    if (sub === 'status') {
+      // A status line asks every few seconds: only the daemon's cached board answers it, and silence when there is none.
+      try { io.out(statusSegment(await io.run('agents.list', {}, { daemonOnly: true, timeoutMs: 4000 }), { long: args.includes('--long') }) + '\n'); } catch { io.out('\n'); }
+      return 0;
+    }
+    if (sub === 'install') {
+      if (args.includes('--print')) { io.out(TMUX_SNIPPET); return 0; }
+      const file = await io.tmuxInstall(TMUX_SNIPPET);
+      io.out(`wrote ${file}\nadd to ~/.tmux.conf:   source-file ${file}\nthen:                 tmux source-file ~/.tmux.conf\n`);
+      return 0;
+    }
+    return usage('drover tmux status [--long] | install [--print]');
+  }
+
+  if (cmd === 'integration' || cmd === 'integrations') {
+    const integ = await import('./integration.js');
+    const reports = await import('./agent-reports.js');
+    const { flags, words } = parseArgs(args, ['settings']);
+    const sub = words[0] ?? 'status';
+    const file = flags.settings && flags.settings !== true ? flags.settings : integ.claudeSettingsFile(io.env);
+    if (sub === 'help') { io.out(integ.GENERIC); return 0; }
+    if (sub === 'status') {
+      const st = await integ.claudeStatus({ file });
+      const n = (await reports.readReports().catch(() => ({ count: 0 }))).count;
+      if (flags.json) { json({ claude: st, reporting: n }); return 0; }
+      io.out(`claude   ${st.installed ? 'hooks installed' : st.events.length ? `partly installed (missing ${st.missing.join(', ')})` : 'no hooks'} in ${st.file}${st.error ? ` (${st.error})` : ''}\n`);
+      io.out(`         the drover-hooks plugin does the same: /plugin install drover-hooks\n`);
+      io.out(`${n} agent${n === 1 ? '' : 's'} reporting now (${reports.reportsDir()})\n`);
+      io.out(`others   drover integration help\n`);
+      return 0;
+    }
+    if ((sub === 'install' || sub === 'uninstall') && words[1] === 'claude') {
+      if (flags.print) { io.out(JSON.stringify(integ.claudeHooks(), null, 2) + '\n'); return 0; }
+      const r = await integ.installClaude({ file, remove: sub === 'uninstall' });
+      if (flags.json) json(r);
+      else io.out(r.changed ? `${sub === 'install' ? 'installed' : 'removed'} Drover's hooks in ${r.file}${r.backup ? `\nthe file as it was: ${r.backup}` : ''}\n${sub === 'install' ? 'sessions started from now on report their state; running ones do after /hooks reloads or a restart\n' : ''}` : `nothing to change in ${r.file}\n`);
+      return 0;
+    }
+    return usage('drover integration status | install claude [--print] [--settings FILE] | uninstall claude | help');
+  }
+
+  // ---- drover agent <verb> <agent> ...
+  const verb = { prompt: 'send', tell: 'send', jump: 'attach', open: 'attach', show: 'get', why: 'explain' }[args[0]] ?? args[0];
+  const rest = args.slice(1);
+
+  if (verb === 'report' || verb === 'release') {
+    const { flags } = parseArgs(rest, ['state', 'session', 'pane', 'event', 'message', 'agent']);
+    const reports = await import('./agent-reports.js');
+    const named = { session: flags.session && flags.session !== true ? flags.session : undefined, pane: flags.pane && flags.pane !== true ? flags.pane : (!flags.session && /^%\d+$/.test(io.env.TMUX_PANE ?? '') ? io.env.TMUX_PANE : undefined) };
+    // Straight to the report file: a hook must work with no daemon, and must never hold a turn on one.
+    if (verb === 'release') { const r = await reports.releaseReport(named); if (flags.json) json(r); return 0; }
+    if (!flags.state || flags.state === true) return usage('drover agent report --state blocked|working|idle|error [--session ID | --pane %N] [--event E] [--message M] [--agent NAME]');
+    const r = await reports.writeReport({ ...named, state: flags.state, event: flags.event === true ? undefined : flags.event, message: flags.message === true ? undefined : flags.message, agent: flags.agent === true ? undefined : flags.agent, source: 'cli' });
+    if (flags.json) json(r.report);
+    return 0;
+  }
+
+  const valued = { send: ['via', 'key', 'host', 'wait', 'actor'], answer: ['expect', 'host'], keys: ['host'], interrupt: ['host'], read: ['turns', 'lines', 'host'], wait: ['until', 'timeout', 'since', 'host'], get: ['host'], explain: ['host'], attach: ['host'], seen: ['host'] }[verb];
+  if (!valued) return usage('drover agent list | send | answer | keys | interrupt | read | wait | get | explain | attach | seen | report | release   (drover help shows each)');
+  // --wait takes its seconds only when a number follows: `send x --wait hello` is a wait and the word hello.
+  const pre = verb === 'send' ? rest.flatMap((a, i) => (a === '--wait' && !/^\d+$/.test(rest[i + 1] ?? '') ? ['--wait=60'] : [a])) : rest;
+  const { flags, words } = parseArgs(pre, valued);
+  const id = words[0];
+  if (!id) return usage(`drover agent ${verb} <agent> ...   (an id, an id prefix, a name, or a tmux window or pane)`);
+  const host = flags.host && flags.host !== true ? { host: flags.host } : {};
+
+  if (verb === 'send') {
+    let text = words.slice(1).join(' ');
+    if (text === '-' || (!text && !io.tty)) text = (await io.stdin()).replace(/\n+$/, '');
+    if (!text.trim()) return usage('drover agent send <agent> <text...|->');
+    const waitFor = flags.wait === undefined ? 0 : Number(flags.wait) || 60;
+    const r = await io.run('agents.send', { id, text, ...host, ...(flags.via && flags.via !== true ? { via: flags.via } : {}), ...(flags.queue ? { queue: true } : {}), ...(flags.force ? { force: true } : {}), ...(flags.key && flags.key !== true ? { key: flags.key } : {}), ...(waitFor ? { waitFor } : {}) }, { timeoutMs: (waitFor + 120) * 1000 });
+    if (flags.json) json(r); else {
+      io.out(formatSend(r, { color, id }));
+      if (r.waited) { const w = r.waited; io.out(w.state === 'blocked' ? [`${paint(color, C.blocked, `${stateGlyph('blocked')} it stopped on a question`)}`, ...formatAsk(w, { color })].join('\n') + '\n' : w.done ? `${w.reply?.text ?? '(it said nothing)'}\n` : `still ${w.state} after ${waitFor} s${w.note ? `: ${w.note}` : ''}\n`); }
+    }
+    return r.refused ? 3 : r.ok === false && !r.queued ? 1 : r.waited && !r.waited.done ? 4 : 0;
+  }
+  if (verb === 'answer') {
+    const key = words[1];
+    if (!key) return usage('drover agent answer <agent> <key> [--expect HASH]');
+    const r = await io.run('agents.answer', { id, key, ...host, ...(flags.expect && flags.expect !== true ? { expect: flags.expect } : {}) });
+    if (flags.json) json(r); else io.out(r.ok ? `pressed ${key} for ${who(r.agent)}${r.dialog?.question ? `: ${r.dialog.question}` : ''}\n` : `not pressed: ${r.reason ?? 'refused'}\n${formatAsk(r, { color }).join('\n')}${r.dialog ? '\n' : ''}`);
+    return r.ok ? 0 : 3;
+  }
+  if (verb === 'keys' || verb === 'interrupt') {
+    const keys = verb === 'interrupt' ? ['Escape'] : words.slice(1);
+    if (!keys.length) return usage('drover agent keys <agent> <key...>   (tmux key names: Escape, C-c, Enter, Up)');
+    const r = await io.run('agents.keys', { id, keys, ...host });
+    if (flags.json) json(r); else io.out(`sent ${keys.join(' ')} to ${who(r.agent)}\n`);
+    return 0;
+  }
+  if (verb === 'read') {
+    const r = await io.run('agents.read', { id, ...host, source: flags.screen ? 'screen' : flags.chat ? 'chat' : 'auto', ...(flags.turns && flags.turns !== true ? { limit: Number(flags.turns) } : {}), ...(flags.lines && flags.lines !== true ? { lines: Number(flags.lines) } : {}) });
+    if (flags.json) { json(r); return 0; }
+    io.out(formatRow(r, { color }).join('\n') + '\n\n');
+    if (r.source === 'screen') io.out(`${r.text}\n`);
+    else if (r.turns) for (const t of r.turns) io.out(`${paint(color, '1', t.role ?? '')}${t.ts ? paint(color, '2', `  ${t.ts}`) : ''}\n${t.text ?? ''}\n\n`);
+    else io.out(`${r.reply?.text ?? '(it has said nothing yet)'}\n`);
+    return 0;
+  }
+  if (verb === 'wait') {
+    const timeoutSec = flags.timeout && flags.timeout !== true ? Number(flags.timeout) : 60;
+    const r = await io.run('agents.wait', { id, ...host, timeoutSec, ...(flags.until && flags.until !== true ? { until: flags.until } : {}), ...(flags.since && flags.since !== true ? { since: flags.since } : {}) }, { timeoutMs: (timeoutSec + 90) * 1000 });
+    if (flags.json) json(r); else {
+      io.out(`${paint(color, C[r.state] ?? '2', `${stateGlyph(r.state)} ${stateLabel(r.state)}`)}  ${who(r.agent)}${r.done ? '' : `  (still waiting after ${timeoutSec} s)`}\n`);
+      if (r.state === 'blocked') io.out(formatAsk(r, { color }).join('\n') + '\n'); else if (r.reply?.text) io.out(`\n${r.reply.text}\n`);
+      if (r.note) io.out(paint(color, '2', `${r.note}\n`));
+    }
+    return r.done ? 0 : 4;
+  }
+  if (verb === 'get') { const r = await io.run('agents.get', { id, ...host }); if (flags.json) json(r); else io.out(formatRow(r, { color }).join('\n') + '\n'); return 0; }
+  if (verb === 'explain') {
+    const r = await io.run('agents.explain', { id, ...host });
+    if (flags.json) { json(r); return 0; }
+    const e = r.evidence ?? {};
+    io.out([
+      ...formatRow(r.agent, { color }), '',
+      `decided by ${r.decided.by}: ${r.decided.why}${r.decided.verified ? ` (${r.decided.verified})` : ''}`,
+      `  engine      ${e.engine?.status ?? 'says nothing'}${e.engine?.since ? ` since ${e.engine.since}` : ''}`,
+      `  report      ${e.report ? `${e.report.state}${e.report.event ? ` (${e.report.event})` : ''}${e.report.at ? ` at ${e.report.at}` : ''}, from ${e.report.source}` : 'none: nothing reports on this agent (drover integration status)'}`,
+      `  transcript  ${e.transcript ? `written ${e.transcript.writtenAgoS} s ago${e.transcript.openTool ? `; open: ${e.transcript.openTool}` : ''}${e.transcript.pendingAsk ? `; asks: ${e.transcript.pendingAsk}` : ''}` : 'none read'}`,
+      `  screen      ${e.screen ? (e.screen.error ? e.screen.error : `${e.screen.state}${e.screen.reason ? ` (${e.screen.reason})` : ''}`) : 'it has no terminal'}`,
+      `the board ${r.boardReadsItsScreen.yes ? 'reads' : 'does not read'} its pane: ${r.boardReadsItsScreen.why}`,
+      `a message goes by ${r.reach.aMessage.channel ?? 'nothing'}${r.reach.aMessage.refused ? ` (refused now: ${r.reach.aMessage.reason})` : ''}; a /command by ${r.reach.aCommand.channel ?? 'nothing'}${r.reach.aCommand.refused ? ` (refused now: ${r.reach.aCommand.reason})` : ''}`,
+    ].join('\n') + '\n');
+    return 0;
+  }
+  if (verb === 'seen') { const r = await io.run('agents.seen', { id, ...host }); if (flags.json) json(r); else io.out(`marked ${r.id} seen\n`); return 0; }
+  if (verb === 'attach') {
+    const r = await io.run('agents.attach', { id, ...host });
+    const remote = r.routedTo?.host ?? (host.host && host.host !== 'local' ? host.host : null);
+    if (flags.json || flags.print) { json({ ...r, commands: attachPlan(r, { remote, insideTmux: Boolean(io.env.TMUX) }).map((s) => s.argv) }); return 0; }
+    for (const step of attachPlan(r, { remote, insideTmux: Boolean(io.env.TMUX) })) {
+      const code = await io.exec(step.argv, { tty: Boolean(step.tty) });
+      if (code !== 0 && step.argv[1] !== 'select-pane') { io.err(`${step.argv.join(' ')} exited ${code}\n`); return 1; }
+    }
+    return 0;
+  }
+  return usage('drover agent <verb> <agent>');
+}
+
+const WRITES = new Set(['agents.send', 'agents.answer', 'agents.keys', 'agents.seen', 'agents.report', 'agents.release']);
+
+/**
+ * The real io for agentCli. An op goes to the daemon when one answers (its board is already read, and a write is
+ * recorded once, there); with no daemon, or one started before this checkout knew the op, it runs in this process,
+ * which only then loads the op table, the secrets and the plugins.
+ */
+export async function realIo() {
+  const { daemonEndpoint, callDaemon } = await import('./daemon-client.js');
+  let here = null;
+  const inProcess = async (op, args) => {
+    if (!here) {
+      const env = await import('./env.js');
+      await env.loadEnvFile({ file: env.secretsFile() });
+      const api = await import('./api.js');
+      await api.loadPlugins();
+      here = api;
+    }
+    return here.dispatchRecorded(op, args, { actor: 'cli' });
+  };
+  const run = async (op, args, { timeoutMs = 60_000, daemonOnly = false } = {}) => {
+    const ep = await daemonEndpoint().catch(() => null);
+    if (!ep) { if (daemonOnly) throw new Error('no daemon'); return inProcess(op, args); }
+    try { return await callDaemon(ep, op, WRITES.has(op) && !args.actor ? { ...args, actor: 'cli' } : args, { timeoutMs }); }
+    catch (e) {
+      if (daemonOnly || !String(e?.message ?? '').includes(`unknown op ${op}`)) throw e;
+      return inProcess(op, args);
+    }
+  };
+  const close = async () => {
+    if (!here) return;
+    (await import('./remote.js')).stopAll();
+    const codex = await import('./codex.js'); codex.sharedClient().stop(); codex.stopReadClient();
+  };
+  return {
+    run, close, env: process.env, tty: Boolean(process.stdout.isTTY), columns: process.stdout.columns,
+    out: (s) => process.stdout.write(s), err: (s) => process.stderr.write(s),
+    stdin: async () => { let s = ''; for await (const c of process.stdin) s += c; return s; },
+    exec: (argv, { tty } = {}) => (tty
+      ? new Promise((resolve) => { const p = spawn(argv[0], argv.slice(1), { stdio: 'inherit' }); p.on('exit', (c) => resolve(c ?? 1)); p.on('error', () => resolve(127)); })
+      : Promise.resolve(spawnSync(argv[0], argv.slice(1), { stdio: 'ignore' }).status ?? 1)),
+    tmuxInstall: async (snippet) => {
+      const { mkdir, writeFile } = await import('node:fs/promises');
+      const path = (await import('node:path')).default;
+      const dir = path.join(process.env.XDG_CONFIG_HOME || path.join(process.env.HOME ?? '', '.config'), 'drover');
+      await mkdir(dir, { recursive: true });
+      const file = path.join(dir, 'agents.tmux.conf');
+      await writeFile(file, snippet);
+      return file;
+    },
+  };
+}

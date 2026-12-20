@@ -1,0 +1,185 @@
+// `drover agent ...`, `drover agents`, `drover tmux` and `drover integration` (core/agent-cli.js, core/integration.js):
+// what they ask the ops for, what they print, and their exit codes. A fake io stands in for the daemon and the terminal.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, writeFile, readdir } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { agentCli, parseArgs, formatList, formatSend, attachPlan, statusSegment, USAGE } from '../core/agent-cli.js';
+import { mergeClaudeHooks, installedEvents, installClaude, claudeStatus, claudeHooks, CLAUDE_EVENTS, HOOK_SCRIPT } from '../core/integration.js';
+
+const tmp = await mkdtemp(path.join(tmpdir(), 'drover-agentcli-'));
+const BLOCKED = { ok: false, refused: true, blocked: true, via: 'inbox', reason: 'a dialog is on its screen: answer that first', agent: { id: 'abc12345', name: 'reviewer', host: 'box-a', engine: 'claude', state: 'blocked' }, ask: { kind: 'decision', text: 'Do you want to proceed?', options: [] }, dialog: { question: 'Do you want to proceed?', options: [{ n: 1, label: 'Yes' }, { n: 2, label: 'No' }] }, keys: ['1', '2', 'Enter', 'Escape'], hash: 'h1' };
+const SENT = { ok: true, via: 'inbox', agent: { id: 'abc12345', name: 'reviewer', host: 'box-a', engine: 'claude', state: 'working' }, queued: true };
+/** A fake io: answers[op] is the result (or a function of the args); calls records what was asked. */
+const fake = (answers = {}, { tty = false, env = {}, stdin = '' } = {}) => {
+  const io = { calls: [], text: '', errors: '', execs: [], tty, env, columns: 120,
+    run: async (op, args, opts) => { io.calls.push([op, args, opts]); const a = answers[op]; if (a instanceof Error) throw a; return typeof a === 'function' ? a(args) : a; },
+    out: (s) => { io.text += s; }, err: (s) => { io.errors += s; }, stdin: async () => stdin, exec: async (argv, o) => { io.execs.push([argv, o]); return 0; }, tmuxInstall: async () => '/home/me/.config/drover/agents.tmux.conf' };
+  return io;
+};
+
+test('parseArgs: flags with and without values, --flag=value, and -- ends the flags', () => {
+  assert.deepEqual(parseArgs(['a', '--host', 'box-a', '--queue', 'b', '--via=pane', '--', '--not-a-flag'], ['host', 'via']), { flags: { host: 'box-a', queue: true, via: 'pane' }, words: ['a', 'b', '--not-a-flag'] });
+});
+
+test('send: the op is asked once with what was typed; a refusal prints what it asks and exits 3', async () => {
+  let io = fake({ 'agents.send': SENT });
+  assert.equal(await agentCli('agent', ['send', 'reviewer', 'run', 'the', 'suite', '--host', 'box-a', '--key', 'k1'], io), 0);
+  assert.deepEqual(io.calls[0].slice(0, 2), ['agents.send', { id: 'reviewer', text: 'run the suite', host: 'box-a', key: 'k1' }]);
+  assert.match(io.text, /sent to reviewer@box-a through its inbox \(it is mid-turn/);
+  io = fake({ 'agents.send': BLOCKED });
+  assert.equal(await agentCli('agent', ['prompt', 'reviewer', 'yes'], io), 3, 'prompt is send');
+  assert.match(io.text, /not sent: reviewer@box-a is blocked/);
+  assert.match(io.text, /Do you want to proceed\?\n {4}1 {2}Yes\n {4}2 {2}No\n.*keys: 1 2 Enter Escape/s);
+  assert.match(io.text, /drover agent answer reviewer <key>/);
+  // The ways past it, a slash command's receipt, stdin as the text, and --wait.
+  io = fake({ 'agents.send': { ...SENT, via: 'pane', command: '/compact', queued: undefined } });
+  await agentCli('agent', ['send', 'reviewer', '/compact', '--force', '--queue', '--via', 'pane'], io);
+  assert.deepEqual(io.calls[0][1], { id: 'reviewer', text: '/compact', via: 'pane', queue: true, force: true });
+  assert.match(io.text, /ran \/compact in its terminal/);
+  io = fake({ 'agents.send': SENT }, { stdin: 'from a pipe\n' });
+  await agentCli('agent', ['send', 'reviewer', '-'], io);
+  assert.equal(io.calls[0][1].text, 'from a pipe');
+  io = fake({ 'agents.send': { ...SENT, waited: { done: true, state: 'idle', reply: { text: 'All green.' } } } });
+  assert.equal(await agentCli('agent', ['send', 'reviewer', '--wait', 'status?'], io), 0);
+  assert.deepEqual([io.calls[0][1].text, io.calls[0][1].waitFor], ['status?', 60], '--wait with no number waits a minute and takes no word');
+  assert.match(io.text, /All green\./);
+  io = fake({ 'agents.send': { ...SENT, waited: { done: false, state: 'working' } } });
+  assert.equal(await agentCli('agent', ['send', 'reviewer', 'x', '--wait', '5'], io), 4);
+  assert.equal(io.calls[0][1].waitFor, 5);
+  assert.equal(await agentCli('agent', ['send', 'reviewer'], fake({}, { tty: true })), 2, 'no text on a terminal is a usage error');
+  assert.equal(await agentCli('agent', ['send'], fake()), 2);
+  assert.equal(await agentCli('agent', ['frobnicate', 'x'], fake()), 2);
+});
+
+test('answer, keys, interrupt, wait, read, get, seen ask the matching op', async () => {
+  let io = fake({ 'agents.answer': { ok: true, agent: BLOCKED.agent, dialog: BLOCKED.dialog } });
+  assert.equal(await agentCli('agent', ['answer', 'reviewer', '1', '--expect', 'h1'], io), 0);
+  assert.deepEqual(io.calls[0].slice(0, 2), ['agents.answer', { id: 'reviewer', key: '1', expect: 'h1' }]);
+  io = fake({ 'agents.answer': { ok: false, refused: true, reason: 'the screen changed' } });
+  assert.equal(await agentCli('agent', ['answer', 'reviewer', '1'], io), 3);
+  io = fake({ 'agents.keys': { ok: true, agent: SENT.agent } });
+  await agentCli('agent', ['interrupt', 'reviewer'], io);
+  await agentCli('agent', ['keys', 'reviewer', 'C-c', 'Enter'], io);
+  assert.deepEqual(io.calls.map((c) => c[1].keys), [['Escape'], ['C-c', 'Enter']]);
+  io = fake({ 'agents.wait': { done: true, state: 'blocked', agent: BLOCKED.agent, ask: BLOCKED.ask, dialog: BLOCKED.dialog, keys: BLOCKED.keys } });
+  assert.equal(await agentCli('agent', ['wait', 'reviewer', '--until', 'idle,blocked', '--timeout', '90'], io), 0);
+  assert.deepEqual(io.calls[0][1], { id: 'reviewer', timeoutSec: 90, until: 'idle,blocked' });
+  assert.ok(io.calls[0][2].timeoutMs >= 90_000, 'the call outlasts the wait');
+  assert.match(io.text, /needs you {2}reviewer@box-a\n {2}Do you want to proceed/);
+  assert.equal(await agentCli('agent', ['wait', 'reviewer'], fake({ 'agents.wait': { done: false, state: 'working', agent: SENT.agent } })), 4);
+  io = fake({ 'agents.read': { ...SENT.agent, source: 'chat', reply: { text: 'All 12 tests pass.' } } });
+  await agentCli('agent', ['read', 'reviewer', '--screen', '--lines', '80'], io);
+  assert.deepEqual(io.calls[0][1], { id: 'reviewer', source: 'screen', lines: 80 });
+  io = fake({ 'agents.seen': { ok: true, id: 'abc12345' } });
+  assert.equal(await agentCli('agent', ['seen', 'reviewer'], io), 0);
+});
+
+test('agents: the list leads with what needs the owner; idle rows wait behind --all', async () => {
+  const list = { summary: '', counts: { blocked: 1, working: 1, idle: 2 }, hosts: [{ name: 'box-a', up: true }, { name: 'devbox', up: false }], agents: [
+    { id: '1', name: 'reviewer', host: 'box-a', engine: 'claude', state: 'blocked', tmux: 'work:3', ask: { text: 'Allow the deploy to staging?' }, headline: 'x' },
+    { id: '2', name: 'api-refactor', host: 'box-a', engine: 'codex', state: 'working', headline: 'Bash: npm test' },
+    { id: '3', name: 'docs', host: 'box-a', engine: 'claude', state: 'idle' }, { id: '4', name: 'old', host: 'box-a', engine: 'claude', lane: 'idle' }] };
+  const text = formatList(list);
+  assert.match(text, /^1 needs you · 1 working · 2 idle {3}1\/2 hosts\nnot answering: devbox\n\n◉ needs you {2}reviewer .*work:3 .*Allow the deploy to staging\?\n● working {4}api-refactor .*Bash: npm test\n\n2 idle: --all shows them\n$/s);
+  assert.match(formatList(list, { all: true }), /○ idle {7}docs/);
+  assert.doesNotMatch(text, /\x1b\[/, 'no colour unless asked');
+  assert.match(formatList(list, { color: true }), /\x1b\[33;1m◉ needs you/);
+  const io = fake({ 'agents.list': list });
+  assert.equal(await agentCli('agents', ['--state', 'blocked,working', '--host', 'box-a', 'deploy', 'api'], io), 0);
+  assert.deepEqual(io.calls[0][1], { state: 'blocked,working', host: 'box-a', q: 'deploy api' });
+  assert.equal(await agentCli('agents', ['--state', 'sleeping'], fake()), 2);
+  assert.equal(await agentCli('agent', [], fake({ 'agents.list': list })), 0, 'drover agent alone lists');
+});
+
+test('attach: inside tmux the client switches; outside it attaches; another machine goes over ssh', async () => {
+  const where = { window: 'work:@12', pane: '%40' };
+  assert.deepEqual(attachPlan(where, { insideTmux: true }).map((s) => s.argv.join(' ')), ['tmux switch-client -t work:@12', 'tmux select-pane -t work:@12.%40']);
+  assert.deepEqual(attachPlan(where, {}).map((s) => s.argv.join(' ')), ['tmux select-pane -t work:@12.%40', 'tmux attach-session -t work:@12']);
+  assert.deepEqual(attachPlan(where, { remote: 'box-a' }).map((s) => s.argv.join(' ')), ['ssh -t box-a tmux attach-session -t work:@12']);
+  const io = fake({ 'agents.attach': { ok: true, ...where, routedTo: { host: 'box-a' } } }, { env: { TMUX: '/tmp/x,1,0' } });
+  assert.equal(await agentCli('agent', ['jump', 'reviewer'], io), 0);
+  assert.deepEqual(io.execs.map((e) => e[0][0]), ['ssh'], 'the board found it on another machine');
+});
+
+test('tmux status: a few characters from the daemon only, and nothing at all when there is no daemon', async () => {
+  assert.equal(statusSegment({ counts: { blocked: 2, error: 0, done: 1, working: 5, idle: 12 } }), '◉2 ✓1 ●5');
+  assert.equal(statusSegment({ counts: { blocked: 1 } }, { long: true }), '◉ 1 needs you');
+  assert.equal(statusSegment({ counts: { idle: 3 } }), '');
+  let io = fake({ 'agents.list': { counts: { working: 3 } } });
+  assert.equal(await agentCli('tmux', ['status'], io), 0);
+  assert.deepEqual([io.text, io.calls[0][2].daemonOnly], ['●3\n', true]);
+  io = fake({ 'agents.list': new Error('no daemon') });
+  assert.equal(await agentCli('tmux', ['status'], io), 0);
+  assert.equal(io.text, '\n', 'a status line never shows an error');
+  io = fake();
+  await agentCli('tmux', ['install', '--print'], io);
+  assert.match(io.text, /status-right.*drover tmux status.*bind-key a display-popup/s);
+});
+
+test('report and release write the report file themselves: a hook needs no daemon', async () => {
+  process.env.DROVER_STATE = path.join(tmp, 'state');
+  const reports = await import('../core/agent-reports.js');
+  let io = fake({}, { env: { TMUX_PANE: '%9' } });
+  assert.equal(await agentCli('agent', ['report', '--state', 'blocked', '--message', 'Bash', '--agent', 'codex', '{"type":"agent-turn-complete"}'], io), 0, 'a trailing argument (a notify payload) is ignored');
+  assert.equal(io.calls.length, 0);
+  assert.deepEqual(await reports.readReports().then((r) => [r.byPane.get('%9').state, r.byPane.get('%9').agent, r.byPane.get('%9').source]), ['blocked', 'codex', 'cli']);
+  assert.equal(await agentCli('agent', ['report', '--session', 'abc-123', '--state', 'idle'], fake({}, { env: { TMUX_PANE: '%9' } })), 0);
+  assert.equal((await reports.readReports()).bySession.get('abc-123').pane, undefined, 'a session named by hand is not tied to this pane');
+  assert.equal(await agentCli('agent', ['report'], fake()), 2);
+  assert.equal(await agentCli('agent', ['release'], fake({}, { env: { TMUX_PANE: '%9' } })), 0);
+  assert.equal((await reports.readReports()).byPane.has('%9'), false);
+});
+
+test('integration: Drover\'s hooks go into a Claude Code settings file without touching anything else, and come out again', async () => {
+  const mine = { model: 'opus', hooks: { Stop: [{ hooks: [{ type: 'command', command: '~/bin/my-stop-hook.sh' }] }], PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'guard.sh' }] }] } };
+  const merged = mergeClaudeHooks(mine);
+  assert.deepEqual(installedEvents(merged), CLAUDE_EVENTS.map(([e]) => e));
+  assert.equal(merged.model, 'opus');
+  assert.deepEqual(merged.hooks.Stop[0], mine.hooks.Stop[0], 'what was there stays first');
+  assert.equal(merged.hooks.Stop.length, 2);
+  assert.equal(merged.hooks.PreToolUse[1].matcher, 'AskUserQuestion|ExitPlanMode', 'only the tools that ask the owner: never every tool call');
+  assert.deepEqual(mergeClaudeHooks(merged), merged, 'installing twice changes nothing');
+  assert.deepEqual(mergeClaudeHooks(merged, { script: '/somewhere/else/drover-hooks/hooks/report.sh' }).hooks.Stop.length, 2, 'a moved checkout replaces its old entries');
+  assert.deepEqual(mergeClaudeHooks(merged, { remove: true }), mine);
+  assert.deepEqual(mergeClaudeHooks({}, { remove: true }), {});
+  const every = Object.values(claudeHooks().hooks).flat().flatMap((g) => g.hooks);
+  assert.equal(every.every((h) => h.type === 'command' && h.timeout === 5), true);
+  assert.equal(every.filter((h) => h.async !== true).length, 1, 'only the session end waits for its hook');
+  // The command is the script in this checkout, quoted, and it runs.
+  const cmd = claudeHooks().hooks.Stop[0].hooks[0].command;
+  assert.equal(cmd, `'${HOOK_SCRIPT}' stop`);
+  assert.equal(spawnSync('sh', ['-c', cmd], { input: '{}', env: { PATH: process.env.PATH, HOME: tmp, DROVER_STATE: path.join(tmp, 'hook-state'), DROVER_HOOKS_TMUX: '0' } }).status, 0);
+  // On disk: a dated copy of the file as it was, then the merged file; status; uninstall restores the content.
+  const file = path.join(tmp, 'settings.json');
+  await writeFile(file, JSON.stringify(mine, null, 2));
+  const io = fake();
+  assert.equal(await agentCli('integration', ['install', 'claude', '--settings', file], io), 0);
+  assert.match(io.text, /installed Drover's hooks in .*settings\.json\nthe file as it was: .*settings\.json\.bak-drover-\d{8}T\d{6}/);
+  assert.equal((await readdir(tmp)).filter((n) => n.startsWith('settings.json.bak-drover-')).length, 1);
+  assert.deepEqual(await claudeStatus({ file }).then((s) => [s.installed, s.missing]), [true, []]);
+  assert.equal((await installClaude({ file })).changed, false);
+  const st = fake();
+  await agentCli('integration', ['status', '--settings', file], st);
+  assert.match(st.text, /^claude {3}hooks installed in /);
+  await agentCli('integration', ['uninstall', 'claude', '--settings', file], fake());
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), mine);
+  // A file that is not plain JSON is left alone, with the way out.
+  await writeFile(file, '{ // my comment\n }');
+  await assert.rejects(installClaude({ file }), /not plain JSON.*--print/s);
+  assert.equal(await readFile(file, 'utf8'), '{ // my comment\n }');
+  const pr = fake();
+  await agentCli('integration', ['install', 'claude', '--print'], pr);
+  assert.equal(Object.keys(JSON.parse(pr.text).hooks).length, CLAUDE_EVENTS.length);
+});
+
+test('the help text names every verb the command takes', () => {
+  for (const v of ['agents', 'agent send', 'agent answer', 'agent keys', 'agent read', 'agent wait', 'agent get', 'agent attach', 'agent seen', 'agent report', 'agent release', 'integration status', 'tmux status', 'tmux install']) assert.match(USAGE, new RegExp(`drover ${v}`), v);
+  const bin = fileURLToPath(new URL('../bin/drover', import.meta.url));
+  const help = spawnSync(process.execPath, [bin, 'help'], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: tmp } });
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /drover agent send <agent>/);
+});

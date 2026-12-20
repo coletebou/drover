@@ -56,6 +56,8 @@ test('state: a window option with no time is a hint the engine status outranks',
   assert.deepEqual(st({ status: 'busy', report: { state: 'waiting-on-input' }, screen: 'busy' }), ['working', 'engine'], 'read: the permission was granted, the hint is stale');
   assert.deepEqual(st({ status: 'idle', report: { state: 'waiting-on-input' } }), ['idle', 'engine'], 'an idle-prompt notice is not a dialog');
   assert.deepEqual(st({ status: 'unknown', report: { state: 'working' } }), ['working', 'report'], 'nothing else knows: the hint decides');
+  assert.deepEqual(st({ status: 'idle', report: { state: 'error' } }), ['error', 'report'], 'a session at rest whose last turn failed');
+  assert.deepEqual(st({ status: 'unknown', report: { state: 'error' }, screen: 'idle' }), ['idle', 'screen'], 'a window nothing else is known of: the option may be left over, its screen says');
 });
 
 test('state: done is finished and not looked at since; a failed turn stays until looked at', () => {

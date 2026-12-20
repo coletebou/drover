@@ -125,9 +125,13 @@ export function resolveState(ev = {}) {
   if (screen === 'busy') return { state: 'working', source: 'screen', why: 'its screen shows a turn running' };
 
   const finishedAt = toMs(ev.finishedAt), seenAt = toMs(ev.seenAt);
-  // A failed turn stays in view until its owner looked (a timed report), or until the next turn (a hint).
-  if (word === 'error' && (timed ? current && repAt > seenAt : true)) return { state: 'error', source: 'report', why: 'its last turn failed' };
-  const idleBy = engineKnown ? 'engine' : current && (word === 'idle' || word === 'error' || word === 'blocked') ? 'report' : screen === 'idle' ? 'screen' : null;
+  // A failed turn stays in view until its owner looked (a timed report). A hint with no time says so only for an agent
+  // whose engine is known to be at rest: on a window Drover knows nothing else about, the option may be left over
+  // from whatever ran there before.
+  if (word === 'error' && (timed ? current && repAt > seenAt : engineKnown)) return { state: 'error', source: 'report', why: 'its last turn failed' };
+  // Who says it is at rest: its engine; else a timed report; else its screen; else a hint.
+  const rested = current && (word === 'idle' || word === 'error' || word === 'blocked');
+  const idleBy = engineKnown ? 'engine' : rested && timed ? 'report' : screen === 'idle' ? 'screen' : rested ? 'report' : null;
   if (!idleBy) return { state: 'unknown', source: screen === undefined ? 'engine' : 'screen', why: 'nothing says what it is doing' };
   // Done is news: a turn that ended a day ago and was never opened is idle.
   if (finishedAt && finishedAt > seenAt && (!ev.now || ev.now - finishedAt < DONE_MAX_AGE_MS)) return { state: 'done', source: idleBy, why: 'it finished and has not been looked at since' };
