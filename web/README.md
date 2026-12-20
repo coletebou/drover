@@ -256,6 +256,44 @@ Drover was called apx-web (CLI `apxw`) until 2026-10-15. The compatibility shim 
   lines. It keeps an hour-long `files.wait` from looking idle, and when the write fails (the caller's ssh session is
   gone) the waits it left end at once instead of polling for nobody. Everything else in flight still runs to its end.
 
+## One session: activity, requests and one send verb
+
+An agent is one session (`docs/specs/2026-12-20-one-session.md`): one identity, one live state, one conversation, one
+composer. tmux stays where agents live; it is not how Drover learns what they do or talks to them.
+
+- **Activity** (`core/activity.js`). Every `sessions.list` / `sessions.get` row and `native.board` strip carries
+  `activity: { state, since, source, turn?, tool?, background?, request?, error?, hooks? }`, state `working`, `needs-you`,
+  `idle`, `error` or `ended`. Strongest source first: Drover's hook, the Claude registry (watched: Claude Code 2.1.353
+  writes `waiting` while a permission dialog or an AskUserQuestion is on screen, then `busy` or `idle`), the transcript,
+  each engine's own status; the screen only when nothing structured knows (`source: "screen"`). SSE `activity` carries
+  every change; the board is read again only when a state or a request moved, at most every 1.5 s.
+- **The hook** (`bin/drover-hook`, `core/hooks.js`). Claude Code's `PermissionRequest` fires before the dialog is drawn,
+  with the exact tool and input; the dialog stays usable in the pane while the hook runs, and a decision the hook prints
+  later closes it (verified on 2.1.353). So `drover-hook claude wait` posts the request to `/api/hook/claude?wait=1`
+  and waits; any client answers it with `sessions.answer { id, request, decision: "allow" | "deny" }` or `{ id, request,
+  answers: { "<question>": "<label>" } }`, and the daemon's reply is what the hook prints. A local answer in the pane wins
+  (the hook is not killed): the daemon releases the waiting hook when anything says the request was settled (a later hook
+  event, the registry leaving `waiting`, the pane showing no dialog, the session ending, the 3500 s wait). With no hook
+  holding it, an answer is typed as the dialog's keys after a screen check (`via: "keys"`). The other events (prompt,
+  tool, stop, failure, start, end) tell and go in a few milliseconds. The token is read by curl from
+  `$DROVER_STATE/hook-auth` (0600, written at daemon start), never put on a command line; curl is exec'd, so a hook Claude
+  ends takes its request with it. With no daemon, or `DROVER_HOOKS=0`, the hook prints nothing and exits 0. Nothing of a
+  hook event goes to the truth file; an answer is recorded as a `message` event. Install per machine: `drover hooks
+  install` (`--codex` for `~/.codex/hooks.json`, whose PermissionRequest only reports: a late decision closing the Codex
+  dialog is not verified), `status`, `uninstall`, `print` (the entries, for a settings generator).
+  `DROVER_LAUNCH_HOOKS=1` makes a plain `claude` launch pass them with `--settings` when the settings lack them.
+- **Send** (`sessions.message`). The daemon picks the transport and says which in `via`: `inbox` (Claude; a slash
+  command with a pane is `typed` into the prompt instead, so it runs as a command), `queue` / `turn` (Codex), `gateway`
+  (Hermes), `typed` (Antigravity, an agent window with no engine, addressed by its window target), `stdin` (headless),
+  `bot`, `http` (the manager), `mailbox`. A typed send is refused rather than typed into a dialog (`refused: "request" |
+  "dialog" | "input" | "pane"`); `force` types anyway; `via: "typed" | "inbox"` overrides the choice. An inbox message
+  to a session that waits on a request still queues and names it (`waitingOn`).
+- **Stop** (`sessions.interrupt`): a request the hook holds is denied with `interrupt`; headless gets a stream-json
+  control request, Hermes its gateway's interrupt, a daemon-owned Codex thread `turn/interrupt`, a pane Escape (only
+  while it works).
+- **Panes.** Reads and answers go to the session's own pane from its registry (`session:@win.%pane`), 60 lines, so a
+  split window is not read and keyed in its active pane, and the hash a board gives is the one `tmux.answer` checks.
+
 ## Mailbox
 
 Some machines take no inbound ssh (a work laptop whose policy forbids Remote Login). A `sessions.message`

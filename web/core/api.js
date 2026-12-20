@@ -534,8 +534,9 @@ function withElsewhere(message, elsewhere, onHost = hosts.localShortName()) {
 function slashWarning(s, text) {
   if (s?.engine !== 'claude' || s.headless || typeof text !== 'string' || !text.trimStart().startsWith('/')) return null;
   const cmd = text.trimStart().split(/\s/)[0];
-  const where = s.tmux ? ` (its window is ${windowOf(s.tmux)})` : '';
-  return `${cmd} was delivered through the session's inbox as plain user text: Claude Code does not run a slash command that arrives this way. To run it, type it into the session's tmux pane with drover_tmux_send / tmux.send${where}.`;
+  // With a pane a slash command is typed (sessions.message); it reaches the inbox only with via inbox, or with no pane.
+  const how = s.tmux ? ` To run it, send it again without via "inbox": it is then typed into the session's pane (${String(s.tmux)}).` : ' This session has no tmux pane to type it into.';
+  return `${cmd} was delivered through the session's inbox as plain user text: Claude Code does not run a slash command that arrives this way.${how}`;
 }
 
 // A tmux target that names a window or pane itself: "work:3", "work:@12", "%7".
@@ -617,22 +618,25 @@ async function typeInto(target, text, { actor, force = false, session = null } =
       if (typed) return { ok: false, refused: 'input', input: typed, reason: 'its input box holds text that was not sent; send or clear it first, or send with force' };
     }
   }
-  const r = await tmux.send(target, text, { enter: true, force });
+  let r;
+  try { r = await tmux.send(target, text, { enter: true, force }); }
+  catch (e) { return { ok: false, refused: 'pane', target, reason: `its pane ${target} is not there any more (${String(e.stderr ?? e.message).trim().slice(0, 120)}): nothing was typed` }; }
   if (!r.ok) return { ok: false, refused: 'dialog', screen: r.screen, preview: r.preview, reason: 'a dialog is on screen: answer it first, or send with force' };
   const to = { kind: session?.engine ?? 'tmux', host: hosts.localShortName(), id: session?.sessionId ?? session?.id ?? target, name: session?.name ?? null };
   const ev = await events.append({ type: 'message', to, text, delivery: { ok: true, via: 'typed', target } }, { actor });
   return { ok: true, via: 'typed', target, event: ev.id, ...(session ? { session: { id: session.sessionId ?? session.id, name: session.name ?? null, status: session.status ?? null } } : {}) };
 }
 
-/** The transport a delivery used, in the contract's words (inbox, queue, turn, gateway, stdin, typed, bot, http). */
+/**
+ * The transport a delivery used, for the deliveries that did not say: inbox (Claude), stdin (headless), bot. One that
+ * names its own method keeps it (turn/start, codex queue, hermes prompt.submit, tmux paste): clients and agents read it.
+ */
 function viaOf(s, delivery) {
+  if (delivery?.via) return delivery.via;
   if (s.headless) return 'stdin';
   if (s.engine === 'claude') return 'inbox';
   if (s.engine === grok.ENGINE) return 'bot';
-  if (s.engine === hermes.ENGINE) return 'gateway';
-  if (s.engine === antigravity.ENGINE) return 'typed';
-  if (s.engine === 'codex') return delivery?.via === 'turn/start' ? 'turn' : 'queue';
-  return delivery?.via ?? null;
+  return null;
 }
 
 /**
@@ -709,6 +713,8 @@ function botsChanged() {
   if (notifier.daemon) hostSummary('', { fresh: true }).catch(() => {});   // only the daemon keeps a board
 }
 approvals._deps.changed = botsChanged;
+/** Something this host's board shows changed outside an op (a hook reported a request, a turn ended): as botsChanged. */
+export const localBoardChanged = botsChanged;
 /** Receipts were written (marked > 0): the bot's session now says less unread. Returns marked. */
 function afterSeen(marked) {
   if (marked > 0) botsChanged();
@@ -1014,7 +1020,7 @@ export const local = {
     const warning = slashWarning(s, text);
     // A Claude session that waits on a request still queues the message (it runs after the dialog): the result says so.
     const waitingOn = s.engine === 'claude' && s.sessionId ? activity.openRequest(s.sessionId) : null;
-    return { ...delivery, via: viaOf(s, delivery) ?? delivery.via, event: ev.id, session: { id: s.id ?? s.sessionId ?? s.threadId, name: s.name, status: s.status }, ...resolved, ...(warning ? { warning } : {}), ...(waitingOn ? { waitingOn: activity.requestBrief(waitingOn) } : {}) };
+    return { ...delivery, via: viaOf(s, delivery), event: ev.id, session: { id: s.id ?? s.sessionId ?? s.threadId, name: s.name, status: s.status }, ...resolved, ...(warning ? { warning } : {}), ...(waitingOn ? { waitingOn: activity.requestBrief(waitingOn) } : {}) };
   },
 
   // ---- launch

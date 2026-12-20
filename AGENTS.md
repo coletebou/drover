@@ -36,6 +36,7 @@ this file is what an agent needs on top of it. `CLAUDE.md` only imports this fil
 |---|---|---|
 | `web/core/api.js`, `core/ops-meta.js` | the op table every client calls, and its MCP/schema metadata | web UI, TUI, MCP server, every native client (`native/CONTRACT.md`) |
 | `web/core/` adapters (`tmux`, `claude`, `codex`, `cursor`, `antigravity`, `hermes`, `hosts`, `events`, `memory`, `skills`, `launch`, `effort`, `trust`, `remote`, `terminals`, `filewait`, `session-filter`, `lineage`, `owner`, `env`) | per-engine and per-feature logic | the op(s) each adapter backs |
+| `web/core/activity.js`, `core/hooks.js`, `bin/drover-hook` | live activity per session and requests answered by id (the Claude Code / Codex hook bridge, `docs/specs/2026-12-20-one-session.md`) | every board, "needs you" count, alert and answer card; a hook that blocks would block every Claude session on the machine |
 | `web/core/search/` | the sqlite + llama-server embedding search index | `drover search`/`drover grep`, the Search view |
 | `web/core/bots/` | the Grok bot gateway: OAuth, tools, tenant access, policy (what leaves for a bot, redacted) | `web/server/botgate.js`, bot-facing data exposure |
 | `web/core/docker.js`, `docker-format.js` | docker stacks discovery/formatting | `drover stacks`, the Stacks view |
