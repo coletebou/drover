@@ -6,7 +6,7 @@ import { test, describe, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import * as rq from '../core/requests.js';
 import { dialogRegion } from '../core/tmux.js';
-import { bashDialog, writeDialog, questionDialog, conversation } from './dialog-screens.js';
+import { bashDialog, writeDialog, questionDialog, conversation, readDialog, editDialog, notebookDialog, fetchDialog, planDialog, mcpDialog } from './dialog-screens.js';
 
 let now = 1_797_000_000_000;
 let timers = [];
@@ -246,8 +246,20 @@ describe('when no hook holds the request', () => {
     assert.equal(rq.forSession(SID).answer, 'keys');
     const a = rq.answer(SID, r.request.id, { decision: 'allow' });
     assert.equal(a.keys, true);
-    assert.deepEqual(rq.keysFor(a.request, a.decision), ['1']);
+    // Allow is read from the dialog on screen: the first option that says yes and loosens nothing later.
+    assert.deepEqual(rq.keysFor(a.request, a.decision, dialogRegion(bashDialog('npm test'))), ['1']);
+    assert.equal(rq.keysFor(a.request, a.decision), null, 'with no dialog to read, no key');
     assert.deepEqual(rq.keysFor(a.request, { behavior: 'deny' }), ['Escape']);
+  });
+  test('allow presses the yes that loosens nothing: a plan approval\'s first option also turns on auto mode', () => {
+    const plan = rq.openRequest(SID, rq.ingest('claude', perm('ExitPlanMode', { plan: '# Ship it\n\n1. Build' })).request.id);
+    const region = dialogRegion(planDialog(['Ship it', '1. Build']));
+    assert.deepEqual(region.options.map((o) => o.label).slice(0, 2), ['Yes, and use auto mode', 'Yes, manually approve edits']);
+    assert.deepEqual(rq.keysFor(plan, { behavior: 'allow' }, region), ['2']);
+    assert.deepEqual(rq.keysFor(plan, { behavior: 'deny' }, region), ['Escape']);
+    // A dialog whose every yes loosens later prompts: no key allows it once.
+    const loose = dialogRegion(bashDialog('npm test').replace(' ❯ 1. Yes\n', ' ❯ 1. Yes, and don\'t ask again for npm test\n'));
+    assert.equal(rq.keysFor(plan, { behavior: 'allow' }, loose), null);
   });
   test('the hook went away (cancel): the request stays, answered with keys', async () => {
     const r = rq.ingest('claude', perm('Bash', { command: 'npm test' }), { wait: true });
@@ -282,11 +294,52 @@ describe('which dialog a pane shows: the one a key typed there answers', () => {
     assert.equal(is(req('Bash', { command: `${long} --and-more-after-the-first-120-characters` }), bashDialog(`${long} --and-more-after-the-first-120-characters`)), true);
   });
 
-  test('a file: a line of the dialog names it, not a file whose name ends the same', () => {
-    const r = req('Write', { file_path: '/Users/dev/code/app/src/notes.md', content: 'hello' });
+  test('a file: its whole path as the dialog names it (from the session\'s folder, ../ included, or whole), never one with the same name elsewhere', () => {
+    const r = req('Write', { file_path: '/home/dev/app/src/notes.md', content: 'hello' });
     assert.equal(is(r, writeDialog('src/notes.md', ['hello'])), true);
     assert.equal(is(r, writeDialog('src/old-notes.md', ['hello'])), false);
+    assert.equal(is(r, writeDialog('lib/notes.md', ['hello'])), false, 'the same file name in another folder');
+    assert.equal(is(r, editDialog('src/notes.md', ['1 +hello'], { header: 'Overwrite file' })), true, 'a Write over a file that is there');
+    assert.equal(is(r, editDialog('src/notes.md')), false, 'an Edit dialog is not a Write\'s');
     assert.equal(is(r, bashDialog('cat src/notes.md')), false, 'a command that names the file is not its dialog');
+    // Outside the session's folder an edit names it with ../; a notebook by its whole path.
+    assert.equal(is(req('Edit', { file_path: '/home/dev/notes/todo.md', old_string: 'a', new_string: 'b' }), editDialog('../notes/todo.md')), true);
+    assert.equal(is(req('Edit', { file_path: '/home/dev/other/todo.md', old_string: 'a', new_string: 'b' }), editDialog('../notes/todo.md')), false);
+    assert.equal(is(req('NotebookEdit', { notebook_path: '/home/dev/app/probe.ipynb', new_source: 'print(2)' }), notebookDialog('/home/dev/app/probe.ipynb')), true);
+    assert.equal(is(req('NotebookEdit', { notebook_path: '/home/dev/app/x/probe.ipynb', new_source: 'print(2)' }), notebookDialog('/home/dev/app/probe.ipynb')), false);
+  });
+
+  test('the dialog\'s header names the request\'s tool: a read, a fetch or an MCP call is never matched by a word in another dialog', () => {
+    // A Bash dialog whose description and command hold another request's words (review: "Read the deploy log").
+    const bash = bashDialog('git push https://github.com/acme/app main', 'Read the deploy log, then push to github.com');
+    assert.equal(is(req('Read', { file_path: '/home/dev/app/deploy.log' }), bash), false);
+    assert.equal(is(req('WebFetch', { url: 'https://github.com/acme/app', prompt: 'What changed?' }), bash), false);
+    assert.equal(is(req('mcp__probe__probe_write', { note: 'x' }), bash), false);
+    // Where only the header tells them apart: a command spelled as a read's call, a read of what a command says.
+    assert.equal(is(req('Bash', { command: 'Read(/work/logs/deploy.log)' }), readDialog('/work/logs/deploy.log')), false);
+    assert.equal(is(req('Read', { file_path: '/work/logs/deploy.log' }), bashDialog('Read(/work/logs/deploy.log)')), false);
+    // Each on its own dialog, whole.
+    const read = req('Read', { file_path: '/work/logs/deploy.log' });
+    assert.equal(is(read, readDialog('/work/logs/deploy.log')), true);
+    assert.equal(is(read, readDialog('/work/logs/deploy.log.1')), false);
+    const fetch = req('WebFetch', { url: 'https://example.com/a/page', prompt: 'What is the title of this page?' });
+    assert.equal(is(fetch, fetchDialog('https://example.com/a/page')), true);
+    assert.equal(is(fetch, fetchDialog('https://example.com/a/page2')), false, 'another page on the same host');
+    const plan = req('ExitPlanMode', { plan: '# Drover plan probe\n\n## Steps\n1. Make it' });
+    assert.equal(is(plan, planDialog(['Drover plan probe', 'Steps', '1. Make it'])), true);
+    assert.equal(is(plan, planDialog(['Another plan', 'Steps', '1. Make it'])), false);
+    assert.equal(is(plan, bashDialog('echo Drover plan probe')), false);
+  });
+
+  test('an MCP call: its server on the name line and its arguments, each line whole, as the dialog lists them', () => {
+    const args = { note: 'two words', count: 3, flag: true, tags: ['a', 'b'], meta: { k: 'v', n: 1 } };
+    const shown = ['note: "two words"', 'count: 3', 'flag: true', 'tags: ["a", "b"]', 'meta: { k: "v", n: 1 }'];
+    const r = req('mcp__probe__probe_write', args);
+    assert.equal(is(r, mcpDialog('probe', 'Probe Write', shown)), true);
+    assert.equal(is(r, mcpDialog('probe', 'Custom Title', shown)), true, 'a tool\'s own title is drawn instead of its name');
+    assert.equal(is(r, mcpDialog('other', 'Probe Write', shown)), false, 'another server');
+    assert.equal(is(r, mcpDialog('probe', 'Probe Write', ['note: "two words"', 'count: 4', 'flag: true', 'tags: ["a", "b"]', 'meta: { k: "v", n: 1 }'])), false, 'another argument');
+    assert.equal(is(r, mcpDialog('probe', 'Probe Write', shown.slice(0, 4))), false, 'an argument missing');
   });
 
   test('a question: its words and every option label, in order; another question with the same options is not it', () => {
@@ -299,11 +352,35 @@ describe('which dialog a pane shows: the one a key typed there answers', () => {
     assert.equal(is(req('Bash', { command: 'none' }), questionDialog('Which probe file should I make next?', opts)), false, 'nor the other way round');
   });
 
+  test('a command is compared whole: a long shared start, or the same command asked twice, is not one request\'s', () => {
+    const start = `cd /work/project/.claude/worktrees/feat-x && source ./env.sh && ${'node scripts/check.mjs --all '.repeat(5)}&& `;
+    const log = req('Bash', { command: `${start}git log --oneline -5` });
+    const force = req('Bash', { command: `${start}git push --force origin feat-x` });
+    assert.ok(start.length > 120);
+    assert.equal(is(log, bashDialog(`${start}git push --force origin feat-x`)), false);
+    assert.equal(is(force, bashDialog(`${start}git push --force origin feat-x`)), true);
+    // A command shown in two lines is that command; the same words in another order are not.
+    assert.equal(is(req('Bash', { command: 'touch one.txt\ntouch two.txt' }), bashDialog('touch one.txt\ntouch two.txt')), true);
+    // The same command asked twice (two background agents): the dialog could be either, so it is neither's.
+    now += 10_000;
+    const first = req('Bash', { command: 'npm run deploy' });
+    now += 10_000;
+    const second = req('Bash', { command: 'npm run deploy' });
+    assert.notEqual(first.id, second.id);
+    assert.equal(is(first, bashDialog('npm run deploy')), false);
+    assert.equal(is(second, bashDialog('npm run deploy')), false);
+    rq.settle(SID, 'test', { only: first.id });
+    assert.equal(is(second, bashDialog('npm run deploy')), true, 'once the other is settled, it is this one');
+    // The mark keeps no command: a command may hold a secret.
+    assert.equal(JSON.stringify(force.mark).includes('push'), false);
+  });
+
   test('no dialog, or nothing to tell it by: false', () => {
     const r = req('Bash', { command: 'npm test' });
     assert.equal(dialogRegion(conversation('Bash(npm test)')), null);
     assert.equal(rq.dialogIs(r, null), false);
     assert.equal(is(req('Bash', { command: '' }), bashDialog('npm test')), false, 'an empty command matches nothing');
+    assert.equal(is(req('Task', { description: 'npm test', prompt: 'npm test' }), bashDialog('npm test')), false, 'a tool whose dialog Drover has not seen matches nothing');
   });
 });
 

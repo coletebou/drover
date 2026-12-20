@@ -306,7 +306,11 @@ export function dialogRegion(text) {
   if (qi < 0) return null;
   const q = lines.length - tail.length + qi;   // the question, in lines
   let top = q;
-  while (top > 0 && !RULE_LINE(lines[top - 1]) && !TRANSCRIPT_LINE.test(lines[top - 1])) top--;
+  const up = () => { while (top > 0 && !RULE_LINE(lines[top - 1]) && !TRANSCRIPT_LINE.test(lines[top - 1])) top--; };
+  up();
+  // A plan approval (Claude Code 2.1.353) draws a rule of its own between its plan, closed by a dashed rule, and its
+  // question: the dialog goes on above that rule, up to "Ready to code?" under the rule on top.
+  while (top > 1 && RULE_LINE(lines[top - 1]) && DASHED_LINE(lines[top - 2])) { top--; up(); }
   const { question, options } = dialogSummary(text);
   return { question, options, body: lines.slice(top, q), text: lines.slice(top) };
 }
@@ -318,6 +322,8 @@ export function dialogRegion(text) {
 const ANSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
 export const stripAnsi = (s) => String(s ?? '').replace(ANSI_RE, '');
 const RULE_LINE = (l) => { const t = l.trim(); if (t.length < 8 || !t.startsWith('───')) return false; return (t.match(/─/g) ?? []).length >= t.length * 0.6; };
+/** The dashed rule Claude Code 2.1.3xx draws round what a dialog is about (a command, a diff, a plan). */
+export const DASHED_LINE = (l) => /^\s*╌{8,}\s*$/.test(l);
 const BOX_TOP = (l) => /^\s*╭─{3,}.*╮\s*$/.test(l), BOX_BOTTOM = (l) => /^\s*╰─{3,}.*╯\s*$/.test(l);
 const FOOTER_MAX = 6;   // lines under the box: Claude Code's status line (one to four lines) and its mode line
 

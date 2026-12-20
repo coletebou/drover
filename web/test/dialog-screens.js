@@ -1,5 +1,6 @@
-// Dialog screens as Claude Code 2.1.353 draws them (captured from a real session, paths made up): a permission
-// dialog for a Bash command or a new file, and an AskUserQuestion selector, each under a bit of conversation that
+// Dialog screens as Claude Code 2.1.353 draws them (each layout captured from a real session, paths made up): the
+// permission dialogs of a Bash command, a new file, an edit, an overwrite, a notebook edit, a read outside the project,
+// a fetch, a plan approval and an MCP tool, and an AskUserQuestion selector, each under a bit of conversation that
 // echoes calls the way the real one does ("⏺ Bash(...)"), so a check that reads the whole screen instead of the
 // dialog's own lines would be fooled by it.
 const W = 120;
@@ -30,4 +31,48 @@ export function writeDialog(file, lines = ['hello'], { above = conversation(`Wri
 export function questionDialog(question, options, { header = 'Probe', above = conversation() } = {}) {
   const opts = options.flatMap((o, k) => [`  ${k === 0 ? '❯' : ' '} ${k + 1}. ${o.label}`, ...(o.description ? [`       ${o.description}`] : [])]);
   return [above, rule, `  Ask · ${header}`, `  ${question}`, ...opts, `    ${options.length + 1}. Type something else`, '  ↑/↓ to navigate · enter to select · esc to cancel', ''].join('\n');
+}
+
+/** A Read permission dialog (a file outside the project): its call between dashed rules, the full path in it. */
+export function readDialog(file, { above = conversation(`Read(${file})`) } = {}) {
+  const dir = file.split('/').slice(0, -1).join('/');
+  return [above, rule, ' Read file', '', dashes, ` Read(${file})`, dashes, '', ' Do you want to proceed?', ' ❯ 1. Yes',
+    `   2. Yes, allow reading from ${dir} during this session`, '   3. No', '', ' tab to amend · esc to cancel', ''].join('\n');
+}
+
+/** An Edit (or Write over a file: header Overwrite file) dialog: the path as the dialog names it (from the project's folder, ../ included), then the diff. */
+export function editDialog(shown, diff = ['1 -hello', '1 +goodbye'], { header = 'Edit file', question } = {}) {
+  const name = shown.split('/').pop();
+  const ask = question ?? (header === 'Overwrite file' ? `Do you want to overwrite ${name}?` : `Do you want to make this edit to ${name}?`);
+  return [conversation(`Update(${shown})`), rule, ` ${header}`, ` ${shown}`, dashes, ...diff.map((l) => ` ${l}`), dashes, ` ${ask}`, ' ❯ 1. Yes',
+    '   2. Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)', '   3. No', ' tab to amend · esc to cancel', ''].join('\n');
+}
+
+/** A NotebookEdit dialog: the notebook's full path, what changes, then the diff. */
+export function notebookDialog(file, diff = ['1 -print(1)', '1 +print(2)']) {
+  return [conversation(), rule, ' Edit notebook', ` ${file}`, ' Replace cell contents for cell cell-0', dashes, ...diff.map((l) => `  ${l}`), dashes,
+    ` Do you want to make this edit to ${file.split('/').pop()}?`, ' ❯ 1. Yes',
+    '   2. Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)', '   3. No', ' tab to amend · esc to cancel', ''].join('\n');
+}
+
+/** A WebFetch dialog: the host above, the url and the prompt between dashed rules. */
+export function fetchDialog(url, prompt = 'What is the title of this page?') {
+  const host = new URL(url).hostname;
+  return [conversation(`Fetch(${url})`), rule, ' Fetch', ` Claude wants to fetch content from ${host}`, dashes, ` url: ${url}`, ` prompt: ${prompt}`, dashes,
+    ' Do you want to allow Claude to fetch this content?', ' ❯ 1. Yes', `   2. Yes, and don't ask again for ${host}`, '   3. No, and tell Claude what to do differently',
+    ' enter to confirm · esc to cancel', ''].join('\n');
+}
+
+/** A plan approval: the plan between dashed rules under "Ready to code?", a rule of its own, then its question; option 1 also turns on auto mode. */
+export function planDialog(lines) {
+  return [conversation(), '⏺ Updated plan', '  ⎿  /plan to preview', rule, ' Ready to code?', '', ' Here is Claude\'s plan:', dashes, ...lines.map((l) => ` ${l}`), dashes, rule,
+    ' Would you like to proceed?', '', ' ❯ 1. Yes, and use auto mode', '   2. Yes, manually approve edits', '   3. Tell Claude what to change',
+    '      shift+tab to approve with this feedback', '', ' ctrl+g to edit in Vim · ~/.claude/plans/a-plan.md · esc to cancel', ''].join('\n');
+}
+
+/** An MCP tool's dialog: server — title Tool: (MCP), its arguments a line each between dashed rules, then what the tool says it does. */
+export function mcpDialog(server, title, args, description = 'Does a thing') {
+  return [conversation(`${server} - ${title} (MCP)`), rule, ' Tool use', ` ${server} — ${title} Tool: (MCP)`, dashes, ...args.map((l) => ` ${l}`), dashes, '',
+    ` About the ${server} — ${title} Tool:`, ` │ ${description}`, '', ' Do you want to proceed?', ' ❯ 1. Yes',
+    `   2. Yes, and don't ask again for ${server} — ${title} commands in /work/project`, '   3. No', ' tab to amend · esc to cancel', ''].join('\n');
 }

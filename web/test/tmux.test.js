@@ -8,7 +8,7 @@ import { classifyScreen, dialogSummary, heldMessage, assertTarget, assertName, k
 import { hasTmux, startPrivateTmux } from './private-tmux.js';
 import { withoutSidePane, inputBox as boxOf, answer as answerDialog, newWindow, dialogRegion } from '../core/tmux.js';
 import { WIDTH, PANE, PANE_LATER, DIALOG, dialogScreen, dialogAlone, idleScreen } from './docked-screen.js';
-import { bashDialog, writeDialog, questionDialog, conversation } from './dialog-screens.js';
+import { bashDialog, writeDialog, questionDialog, conversation, planDialog } from './dialog-screens.js';
 
 test('assertTarget accepts tmux target forms and rejects shell-ish input', () => {
   for (const ok of ['agents:30', 'agents:@68.%73', 'films:1', '=main:2', '%5', 'fleet-channel-merge:1']) assert.equal(assertTarget(ok), ok);
@@ -153,6 +153,11 @@ test('dialogRegion: the dialog\'s own lines from the rule over it, never the con
   const bare = dialogRegion(`${conversation('Bash(rm -rf build)')}\n Bash command\n\n   npm test\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel\n`);
   assert.deepEqual(bare.body.map((l) => l.trim()), ['Bash command', 'npm test']);
   assert.equal(dialogRegion(idleScreen()), null, 'no dialog, no region');
+  // A plan approval draws a rule of its own between its plan and its question: the dialog goes on above it.
+  const plan = dialogRegion(planDialog(['Tidy the build', '1. Remove the dead step']));
+  assert.equal(plan.question, 'Would you like to proceed?');
+  assert.deepEqual(plan.body.map((l) => l.trim()).filter((l) => !/^[╌─]+$/.test(l)), ['Ready to code?', 'Here is Claude\'s plan:', 'Tidy the build', '1. Remove the dead step']);
+  assert.ok(!plan.text.some((l) => /Updated plan|⏺/.test(l)), 'nothing from the conversation');
 });
 
 test('heldMessage finds the peer dialog and its sender', () => {

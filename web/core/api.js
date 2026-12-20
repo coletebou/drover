@@ -652,24 +652,22 @@ async function answerRequest(sid, { key, expect, request, decision, message, ans
   }
   if (!res.keys) return { ...res, request: r.id };
   // No hook waits on it (its wait ran out, or the daemon restarted): the dialog's own keys, if it is still on screen.
-  const keys = requests.keysFor(res.request, res.decision);
-  if (!keys) return { ok: false, refused: true, request: r.id, reason: 'this answer cannot be typed into the dialog (several questions, or a multi-select): answer it in the pane' };
+  if (r.kind === 'question' && !requests.keysFor(res.request, res.decision)) return { ok: false, refused: true, request: r.id, reason: 'this answer cannot be typed into the dialog (several questions, or a multi-select): answer it in the pane' };
   if (!target) return { ok: false, refused: true, request: r.id, reason: 'no hook holds this request any more, and the session has no pane to type the answer into' };
   // Several dialogs may wait in turn (background agents): the key goes to this request's dialog only, and only to the
   // screen that was checked (expect: its hash), so a dialog drawn in its place meanwhile is not answered either.
   const text = await tmux.capture(target, { lines: tmux.SCREEN_LINES }).catch(() => null);
   if (text == null) return { ok: false, refused: true, request: r.id, reason: 'the session\'s pane cannot be read: answer the dialog there' };
   const region = tmux.dialogRegion(text);
-  if (!region) {
-    // Nothing waits on screen: it was answered in the pane (or the agent moved on).
-    requests.settle(sessionId, 'answered in the pane', { only: r.id });
-    return { ok: false, refused: true, reason: 'no dialog is on screen any more', via: 'keys', request: r.id, target: windowOf(target) };
-  }
+  // No dialog on screen this once (a redraw, copy mode, or it was answered there): the request stays open, and the
+  // pane settles it when it shows the agent moved on (requests.js, the screen as a backstop), not one read.
+  if (!region) return { ok: false, refused: true, reason: 'no dialog is on screen now: if it was answered in the pane, the request closes by itself', via: 'keys', request: r.id, target: windowOf(target) };
   if (!requests.dialogIs(r, region)) return { ok: false, refused: true, request: r.id, dialog: { question: region.question, options: region.options }, reason: 'the dialog on screen is not this request (another waits before it, or it cannot be told apart): answer that one first, or read the pane' };
+  const keys = requests.keysFor(res.request, res.decision, region);
+  if (!keys) return { ok: false, refused: true, request: r.id, dialog: { question: region.question, options: region.options }, reason: 'no option on this dialog allows it once without loosening later prompts: answer it in the pane' };
   const out = await local['tmux.answer']({ target, key: keys[0], expect: tmux.screenHash(text), actor });
   // That request alone: another may wait its turn (background agents).
   if (out.ok) requests.settle(sessionId, 'answered with keys', { only: r.id });
-  else if (/no dialog is on screen/.test(out.reason ?? '')) requests.settle(sessionId, 'answered in the pane', { only: r.id });
   return { ...out, via: 'keys', request: r.id, target: windowOf(target) };
 }
 

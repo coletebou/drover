@@ -18,9 +18,12 @@
 // hide it from the person at the terminal. It is recorded, shown with what it asks, and answered with keys.
 //
 // In memory, in the process that receives the hooks (the daemon); every other process asks it (requests.list).
-import { randomBytes } from 'node:crypto';
+import { randomBytes, createHash } from 'node:crypto';
+import { homedir } from 'node:os';
+import path from 'node:path';
 import { redactSecrets } from './redact.js';
 import { toolSummary } from './toolcalls.js';
+import { LOOSENS } from './loosens.js';
 
 export const DETAIL_MAX = 4000;
 export const WAIT_DEFAULT_S = 3500;     // the hook's own timeout is 3600 s; the daemon lets go first
@@ -263,7 +266,7 @@ export function ingest(engine, payload, { wait = false, waitSec = WAIT_DEFAULT_S
         id: newId(), sessionId, kind: tool === 'AskUserQuestion' ? 'question' : 'approval', tool,
         title: titleOf(tool, payload.tool_input), summary: toolSummary(tool, payload.tool_input) || clip(tool, 80),
         detail: detailOf(tool, payload.tool_input), questions: tool === 'AskUserQuestion' ? questionsOf(payload.tool_input) : null,
-        input: payload.tool_input ?? null, mark: markOf(tool, payload.tool_input), askedAt: now, resolved: null, waiters: [],
+        input: payload.tool_input ?? null, mark: markOf(tool, payload.tool_input, payload.cwd), askedAt: now, resolved: null, waiters: [],
         ...(typeof payload.agent_id === 'string' && payload.agent_id ? { agent: { id: clip(payload.agent_id, 60), type: payload.agent_type ? clip(payload.agent_type, 60) : null } } : {}),
       };
       if (!twin) e.requests.push(r);
@@ -377,8 +380,13 @@ export function answer(sessionId, requestId, { decision, message, answers, inter
   return { ok: true, via: 'hook', request: r.id, decision: d.behavior };
 }
 
-/** The key that answers a request in its pane, when no hook holds it: allow is option 1 (Yes), deny is Escape. */
-export function keysFor(r, d) {
+/**
+ * The key that answers a request in its pane, when no hook holds it (region: the dialog on screen, tmux.dialogRegion):
+ * a question's option by its label; deny is Escape; allow is this prompt once, the first option that says yes and
+ * loosens nothing later (a plan approval's first one also turns on auto mode), read from the dialog itself. Null when
+ * no key answers it so.
+ */
+export function keysFor(r, d, region = null) {
   if (r.kind === 'question') {
     const q = r.questions?.[0];
     const label = d?.updatedInput?.answers?.[q?.question];
@@ -386,7 +394,9 @@ export function keysFor(r, d) {
     const n = q.options.findIndex((o) => o.label === label);
     return n >= 0 && n < 9 ? [String(n + 1)] : null;
   }
-  return d?.behavior === 'allow' ? ['1'] : ['Escape'];
+  if (d?.behavior !== 'allow') return ['Escape'];
+  const o = (region?.options ?? []).find((x) => /^yes\b/i.test(String(x.label ?? '')) && !LOOSENS.test(String(x.label ?? '')));
+  return o && o.n >= 1 && o.n <= 9 ? [String(o.n)] : null;
 }
 
 /** A key pressed on a request's card (its dialog: 1 Allow, 2 Deny; a question's digits), as a decision. */
@@ -403,67 +413,119 @@ export function decisionForKey(r, key) {
 
 // ---------------------------------------------------------------- which dialog a pane shows
 
-const MARK_MAX = 120;
 /** Text as a dialog draws it, compared without line breaks, indentation and gutters, which wrapping moves. */
 const squash = (s) => String(s ?? '').replace(/[\s│┃╎╏]+/g, '');
+const digest = (s) => createHash('sha256').update(s).digest('base64url').slice(0, 22);
+/** What a dialog shows of a request, kept as its squashed length and digest: compared whole, never kept as text. */
+const print = (s) => { const q = squash(s); return { n: q.length, h: digest(q) }; };
+const isPrint = (p, s) => p.n > 0 && s.length === p.n && digest(s) === p.h;
+/** Whether these lines, whole, spell one of the prints. */
+const whole = (lines, prints) => { const s = squash((lines ?? []).join('\n')); return prints.some((p) => isPrint(p, s)); };
+/** Whether the first whole lines of these lines (one or more: a long one wraps) spell one of the prints. */
+function leads(lines, prints) {
+  let acc = '';
+  for (const l of lines ?? []) {
+    acc += squash(l);
+    if (prints.some((p) => isPrint(p, acc))) return true;
+    if (prints.every((p) => acc.length >= p.n)) return false;
+  }
+  return false;
+}
+/** A file as a dialog may name it: its path, the path from the session's folder (../ included), or from ~. */
+function pathForms(file, cwd) {
+  const forms = new Set([file]);
+  if (path.isAbsolute(file) && typeof cwd === 'string' && path.isAbsolute(cwd)) forms.add(path.relative(cwd, file));
+  const home = homedir();
+  if (home && file.startsWith(`${home}/`)) forms.add(`~${file.slice(home.length)}`);
+  return [...forms].filter(Boolean);
+}
+/** An MCP call's arguments as its dialog lists them: one "key: value" a line, strings quoted, objects with bare keys. */
+function mcpArgs(input) {
+  const key = (k) => (/^[A-Za-z_$][\w$]*$/.test(k) ? k : JSON.stringify(k));
+  const val = (v) => (v === null ? 'null' : Array.isArray(v) ? `[${v.map(val).join(', ')}]`
+    : typeof v === 'object' ? `{ ${Object.entries(v).map(([k, x]) => `${key(k)}: ${val(x)}`).join(', ')} }`
+      : typeof v === 'string' ? JSON.stringify(v) : String(v));
+  return Object.entries(input && typeof input === 'object' ? input : {}).map(([k, v]) => `${k}: ${val(v)}`).join('\n');
+}
 
 /**
- * What a request's dialog shows of it, taken from the raw input as it comes in (the summary is cut, redacted and
- * names the home folder ~, which the dialog does not): a question's words and option labels; an approval's command,
- * file name, host, query, or plan heading. Squashed and bounded: never the whole input.
+ * What a request's dialog shows of it, taken from the raw input as it comes in (the summary is cut and redacted), as
+ * Claude Code 2.1.353 draws each dialog (captured from a real session): the header under the dialog's rule, and what
+ * names this request in it, whole. A command between its dashed rules; a read's call; a file's path line (from the
+ * session's folder, or whole); a fetch's url line; a plan's first line; an MCP call's server and arguments; a
+ * question's header, words and option labels. Kept as prints (the squashed length and a digest, never the text: a
+ * command may hold a secret). A tool whose dialog Drover has not seen has no mark, and no key is typed for it.
  */
-function markOf(tool, input) {
+function markOf(tool, input, cwd) {
   const i = input && typeof input === 'object' ? input : {};
-  const cut = (t) => squash(t).slice(0, MARK_MAX);
+  const str = (v) => (typeof v === 'string' ? v : '');
+  const file = str(i.file_path ?? i.notebook_path ?? i.path);
   switch (tool) {
     case 'AskUserQuestion': {
       const q = Array.isArray(i.questions) ? i.questions[0] : i.question ? i : null;
-      return q ? { question: cut(q.question), labels: (Array.isArray(q.options) ? q.options : []).slice(0, 9).map((o) => cut(o?.label ?? o)) } : null;
+      if (!q || !str(q.question)) return null;
+      return { header: str(q.header) ? squash(`Ask·${q.header}`) : null, question: print(q.question), labels: (Array.isArray(q.options) ? q.options : []).slice(0, 9).map((o) => squash(o?.label ?? o)) };
     }
-    case 'Bash': return { command: cut(typeof i.command === 'string' ? i.command : '') };
-    case 'Write': case 'Edit': case 'MultiEdit': case 'NotebookEdit': {
-      // As the dialog names it (a file name may hold spaces): its path line, and its question ("... create notes.md?").
-      const file = String(i.file_path ?? i.notebook_path ?? i.path ?? '').split('/').filter(Boolean).pop() ?? '';
-      return { file: file.trim().slice(0, MARK_MAX) };
+    case 'Bash': return str(i.command).trim() ? { header: ['Bashcommand'], block: [print(i.command)] } : null;
+    case 'Read': return file ? { header: ['Readfile'], block: pathForms(file, cwd).map((f) => print(`Read(${f})`)) } : null;
+    case 'Write': return file ? { header: ['Createfile', 'Overwritefile'], path: pathForms(file, cwd).map(print) } : null;
+    case 'Edit': case 'MultiEdit': return file ? { header: ['Editfile'], path: pathForms(file, cwd).map(print) } : null;
+    case 'NotebookEdit': return file ? { header: ['Editnotebook'], path: pathForms(file, cwd).map(print) } : null;
+    case 'WebFetch': return str(i.url) ? { header: ['Fetch'], lead: [print(`url: ${i.url}`)] } : null;
+    case 'ExitPlanMode': {
+      const first = str(i.plan).split('\n').map((l) => l.replace(/^[#>*\-\s]+|[*_`]/g, '').trim()).find(Boolean);
+      return first ? { header: ['Readytocode?'], lead: [print(first)] } : null;
     }
-    case 'WebFetch': { let host = ''; try { host = new URL(String(i.url)).hostname; } catch { /* not a URL */ } return { text: cut(host) }; }
-    case 'WebSearch': return { text: cut(i.query) };
-    case 'ExitPlanMode': return { text: cut(String(i.plan ?? '').split('\n').map((l) => l.replace(/^[#>*\-\s]+|[*_`]/g, '')).find((l) => l.trim()) ?? '').slice(0, 40) };
-    default: return { text: cut(/^mcp__/.test(String(tool)) ? String(tool).replace(/^mcp__.*?__/, '') : tool) };
+    default: {
+      const m = /^mcp__(.+?)__.+$/.exec(String(tool ?? ''));
+      return m ? { header: ['Tooluse'], server: squash(m[1]), args: print(mcpArgs(i)) } : null;
+    }
   }
+}
+
+const DASHED = /^\s*╌{8,}\s*$/, RULED = /^\s*─{8,}\s*$/;
+/** A dialog's parts: its header (the first line under its rule), the lines under it down to its first dashed rule, and what stands between its first two dashed rules (null: none). */
+function partsOf(region) {
+  const body = (region.body ?? []).filter((l) => !RULED.test(l));
+  const d1 = body.findIndex((l) => DASHED.test(l));
+  const d2 = d1 < 0 ? -1 : body.findIndex((l, k) => k > d1 && DASHED.test(l));
+  return { header: squash(body[0]), head: body.slice(1, d1 < 0 ? undefined : d1), block: d2 > d1 ? body.slice(d1 + 1, d2) : null };
+}
+
+/** Whether the dialog a pane shows is drawn for this request: its header names the request's tool, and it names the request whole. */
+function fits(r, region) {
+  const m = r?.mark;
+  if (!m || !region) return false;
+  const p = partsOf(region);
+  if (r.kind === 'question') {
+    if (m.header && p.header !== m.header) return false;
+    // Its words: the lines under the header down to the question line, whole; its labels, each whole and in order.
+    if (!whole([...p.head, region.question ?? ''], [m.question])) return false;
+    const labels = (region.options ?? []).map((o) => squash(o.label));
+    return m.labels.length > 0 && m.labels.every((l, k) => labels[k] === l);
+  }
+  if (!m.header?.includes(p.header)) return false;
+  if (m.block) return p.block != null && whole(p.block, m.block);
+  if (m.lead) return p.block != null && leads(p.block, m.lead);
+  if (m.path) return leads(p.head, m.path);
+  if (m.server) {
+    const name = squash(p.head[0]);
+    if (!name.startsWith(`${m.server}—`) || !name.endsWith('(MCP)')) return false;
+    return m.args.n ? p.block != null && whole(p.block, [m.args]) : !(p.block ?? []).some((l) => squash(l));
+  }
+  return false;
 }
 
 /**
  * Whether the dialog a pane shows (tmux.dialogRegion) is this request's, so a key typed there answers this one and
- * not another that waits its turn (background agents ask in parallel): a question by its words and every option
- * label in order; an approval by its command (the whole of it, between the rules the dialog draws round it), a line
- * that names its file, or what else it is about, in the dialog's own lines above its question. False when unsure.
+ * not another that waits its turn (background agents ask in parallel): drawn for it (fits), and for no other request
+ * of the session still open (the same command asked twice, a call with the same arguments: a key could answer
+ * either). False when unsure.
  */
 export function dialogIs(r, region) {
-  const m = r?.mark;
-  if (!m || !region) return false;
-  if (r.kind === 'question') {
-    const all = squash(region.text.join('\n'));
-    if (!m.question || !all.includes(m.question)) return false;
-    let at = 0;
-    for (const l of m.labels) { const k = l ? all.indexOf(l, at) : -1; if (k < 0) return false; at = k + l.length; }
-    return true;
-  }
-  const body = squash(region.body.join('\n'));
-  if (m.command) {
-    // Claude Code 2.1.3xx draws a command between two dashed rules: that block is the command, not one it starts.
-    const blocks = body.split(/╌+/).filter(Boolean);
-    const fits = (b) => b === m.command || (m.command.length === MARK_MAX && b.startsWith(m.command))
-      || (b.endsWith('…') && b.length > 40 && m.command.startsWith(b.slice(0, -1)));
-    return blocks.length > 1 ? blocks.some(fits) : body.includes(m.command);
-  }
-  // A line that is its path (and only a path: a command that names the file is another dialog), or a question that
-  // ends with its name.
-  if (m.file) {
-    return region.body.some((l) => { const t = l.trim(); return t === m.file || (!/\s/.test(t) && t.endsWith(`/${m.file}`)); })
-      || String(region.question ?? '').trim().endsWith(` ${m.file}?`);
-  }
-  return Boolean(m.text) && body.includes(m.text);
+  if (!fits(r, region)) return false;
+  const e = entries.get(r.sessionId);
+  return !(e && pending(e).some((q) => q !== r && fits(q, region)));
 }
 
 /** Settle a session's open requests from outside (answered with keys, an interrupt); only: that request alone. */

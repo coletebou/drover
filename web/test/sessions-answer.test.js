@@ -34,7 +34,7 @@ const { capture, screenHash } = await import('../core/tmux.js');
 const remote = await import('../core/remote.js');
 const requests = await import('../core/requests.js');
 const codex = await import('../core/codex.js');
-const { bashDialog, questionDialog, conversation } = await import('./dialog-screens.js');
+const { bashDialog, questionDialog, conversation, planDialog } = await import('./dialog-screens.js');
 
 const PERMISSION = '\n Bash command\n\n   npm test\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and don\'t ask again for npm commands\n   3. No, and tell Claude what to do differently (esc)\n\n Esc to cancel\n';
 // An AskUserQuestion selector, which has "Enter to select" where a permission dialog has its question.
@@ -122,6 +122,31 @@ describe('real tmux: sessions.answer presses one key on the dialog the session s
     const yes = await dispatch('sessions.answer', { id: sid, request: qid, answers: { 'Which probe file should I make next?': 'none' } });
     assert.equal(yes.ok, true, JSON.stringify(yes));
     assert.equal(await q.keys(), '2');
+    requests.settle(sid, 'test over');
+  });
+  test('a pane that shows no dialog this once leaves the request open; allow on a plan approval types the yes that turns nothing on', async () => {
+    requests.markHeld();
+    const sid = '55555555-5555-4555-8555-555555555555';
+    const ask = (tool, tool_input) => requests.ingest('claude', { session_id: sid, hook_event_name: 'PermissionRequest', tool_name: tool, tool_input, cwd: tdir }).request.id;
+    const build = ask('Bash', { command: 'npm run build' });
+    // A redraw, copy mode, or a moment between dialogs: the screen shows the prompt, not the dialog.
+    const rule = '─'.repeat(100);
+    const idle = await dialogSession('nodialog', sid, [conversation('Bash(npm run build)'), rule, '❯ ', rule, '  ? for shortcuts', ''].join('\n'), '? for shortcuts');
+    const none = await dispatch('sessions.answer', { id: sid, request: build, decision: 'allow' });
+    assert.deepEqual([none.ok, none.refused], [false, true], JSON.stringify(none));
+    assert.match(none.reason, /no dialog is on screen now/);
+    assert.equal(await idle.keys(), '');
+    assert.ok(requests.openRequest(sid, build), 'one read with no dialog does not settle it');
+    const s = await dialogSession('dialogback', sid, bashDialog('npm run build'), 'esc to cancel');
+    const back = await dispatch('sessions.answer', { id: sid, request: build, decision: 'allow' });
+    assert.deepEqual([back.ok, back.via], [true, 'keys'], JSON.stringify(back));
+    assert.equal(await s.keys(), '1');
+    // A plan approval: its first option also turns on auto mode, so allow is its second.
+    const plan = ask('ExitPlanMode', { plan: '# Tidy the build\n\n1. Remove the dead step' });
+    const p = await dialogSession('plan', sid, planDialog(['Tidy the build', '1. Remove the dead step']), 'esc to cancel');
+    const yes = await dispatch('sessions.answer', { id: sid, request: plan, decision: 'allow' });
+    assert.equal(yes.ok, true, JSON.stringify(yes));
+    assert.equal(await p.keys(), '2');
     requests.settle(sid, 'test over');
   });
   test('a session without a pane, an unknown id and a bad key are errors', async () => {

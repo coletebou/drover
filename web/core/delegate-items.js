@@ -15,7 +15,8 @@ import path from 'node:path';
 import * as delegates from './delegates.js';
 import * as hosts from './hosts.js';
 import { isReservedActor } from './owner.js';
-import { dialogSummary, withoutSidePane } from './tmux.js';
+import { dialogSummary, dialogRegion, withoutSidePane } from './tmux.js';
+import { LOOSENS } from './loosens.js';
 
 export const _deps = {
   now: () => Date.now(),
@@ -53,8 +54,8 @@ function saveItems() {
 export function _reset(list = []) { items = new Map(list.map((it) => [it.id, it])); }
 
 // ------------------------------------------------------------------ the answer rules
-// An option that grants more than this one answer: it changes how every later prompt is asked.
-export const LOOSENS = /don'?t ask again|\balways\b|allow all|\b(this|the|whole|entire) session\b|bypass|auto-?accept|accept all|auto[- ]?mode|skip (all )?permissions|yolo|dangerously/i;
+// An option that grants more than this one answer (core/loosens.js).
+export { LOOSENS };
 // A command that cannot be taken back, or that ships: a yes to it is the owner's.
 export const DESTRUCTIVE = /\brm\s+-[a-z]*(rf|fr)\b|\brm\s+-[a-z]*r[a-z]*\s+-[a-z]*f|git\s+push\b[^\n]*(--force|\s-f\b|--force-with-lease)|git\s+reset\s+--hard|git\s+clean\s+-[a-z]*f|git\s+branch\s+-D|\bdrop\s+(table|database|schema)\b|\btruncate\s+table\b|\bdelete\s+from\b|terraform\s+(apply|destroy)|kubectl\s+delete|helm\s+uninstall|gh\s+(pr\s+merge|repo\s+delete|release\s+delete)|aws\s+\S+\s+(delete|terminate|remove)-|\bmkfs\b|\bdd\s+if=|docker\s+(system\s+prune|volume\s+rm|rm\s+-f)|systemctl\s+(stop|disable|mask)\b|\b(shutdown|reboot|halt)\b|launchctl\s+(unload|bootout)|\bsecurity\s+delete-|\bbw\s+(delete|edit)|deploy[-_a-z]*\.sh\b|npm\s+publish|cargo\s+publish|chmod\s+-R\s+777/i;
 
