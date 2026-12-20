@@ -190,6 +190,20 @@ describe('stallsFor', () => {
     ], windows: [] }, { now: NOW, declared: new Map([...declared, ['f5', { done: 'STATE: DONE', ts: isoAgo(300) }]]) });
     assert.deepEqual(r, []);
   });
+  test('an item counts for maxDays (3) after it began, then the session is just open: every kind ages out', () => {
+    const DAY = 24 * 60;
+    const declared = new Map([['h3', { done: 'STATE: DONE', ts: isoAgo(2 * DAY) }], ['h4', { done: 'STATE: DONE', ts: isoAgo(5 * DAY) }]]);
+    const ask = (id, min) => sess(id, { statusUpdatedAt: ago(min), reply: { ts: isoAgo(min), end: '', ask: { line: 'Ship?', why: 'question' } } });
+    const r = stallsFor({ sessions: [
+      ask('h1', 3 * DAY - 1), ask('h2', 3 * DAY + 1),
+      sess('h3', { live: false, status: 'dead', statusUpdatedAt: ago(2 * DAY), reply: { ts: isoAgo(2 * DAY), end: 'x' } }),
+      sess('h4', { live: false, status: 'dead', statusUpdatedAt: ago(4 * DAY), reply: { ts: isoAgo(4 * DAY), end: 'x' } }),
+      sess('h55', { statusUpdatedAt: ago(4 * DAY) }),
+    ], windows: [win('h55', { input: { text: 'typed' }, activityTs: ago(4 * DAY) })] }, { now: NOW, declared });
+    // h2 asked just over 3 days ago, h4 died 4 days ago, h55's input sat 4 days: all out. Oldest first.
+    assert.deepEqual(r.map((x) => [x.kind, x.sessionId]), [['owner-ask', 'h1'], ['unfinished', 'h3']]);
+    assert.deepEqual(stallsFor({ sessions: [ask('h2', 3 * DAY + 1)], windows: [] }, { now: NOW, maxDays: 4 }).map((x) => x.sessionId), ['h2']);
+  });
   test('thresholds can be given; items come oldest first', () => {
     const s1 = sess('g1', { statusUpdatedAt: ago(3), reply: { ts: isoAgo(3), end: '', ask: { line: 'Ship?', why: 'question' } } });
     const s2 = sess('g22', { statusUpdatedAt: ago(1) });

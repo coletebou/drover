@@ -9,10 +9,13 @@
 //   unfinished    a session launched through Drover with a completion text (launch.start done) that died, or has
 //                 been idle for unfinishedMinutes, and whose final reply does not contain that text
 //
+// Each kind counts for maxDays (3) after it began. Past that it is not stalled work but a session left open: the meter
+// and the band led with a July ask in December, months after anyone would answer it.
+//
 // Pure: read only, no clock but `now`, so node --test covers it (test/stalls.test.js). It reports; what to do about
 // an item stays with the owner or the agent reading it.
 
-export const STALL_DEFAULTS = Object.freeze({ inputMinutes: 5, askMinutes: 10, unfinishedMinutes: 30, launchDays: 3 });
+export const STALL_DEFAULTS = Object.freeze({ inputMinutes: 5, askMinutes: 10, unfinishedMinutes: 30, launchDays: 3, maxDays: 3 });
 export const STALL_KINDS = ['unsent-input', 'owner-ask', 'unfinished'];
 
 const toMs = (v) => (v == null || v === '' ? 0 : typeof v === 'number' ? (v < 1e11 ? v * 1000 : v) : Date.parse(v) || 0);
@@ -95,5 +98,6 @@ export function stallsFor(hostSummary, { now = Date.now(), declared = new Map(),
     if (String(s.reply?.end ?? '').includes(d.done)) continue;
     item('unfinished', s, w, sinceMs, { text: lastLine(s.reply?.end), done: d.done, ended, launchedAt: d.ts });
   }
-  return out.sort((a, b) => toMs(a.since) - toMs(b.since));
+  const oldest = now - t.maxDays * 86400_000;
+  return out.filter((x) => toMs(x.since) >= oldest).sort((a, b) => toMs(a.since) - toMs(b.since));
 }

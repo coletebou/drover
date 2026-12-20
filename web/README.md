@@ -628,7 +628,8 @@ an item stays with the owner, or with the agent reading the summary.
 
 Each item: `kind, host, id, sessionId, name, engine, tmux, since, minutes, text`, and `why` (owner-ask: question,
 handoff or go), `done`, `ended`, `launchedAt` (unfinished). `fleet.summary({ stalls: { inputMinutes, askMinutes,
-unfinishedMinutes } })` changes the thresholds for that call. `native.summary({ stalled: true })` lists them without
+unfinishedMinutes } })` changes the thresholds for that call. An item counts for 3 days after it began (`since`);
+past that the session is only left open, and nobody is waiting on an answer from it. `native.summary({ stalled: true })` lists them without
 windows or paths, and `survey.run` items carry theirs.
 
 - **The completion text.** `launch.start` takes `done`: the text the session's final reply holds when its work is
