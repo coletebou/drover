@@ -225,9 +225,10 @@ struct ComposerView: View {
                     model.noteReceipt(r.receipt, text: body, for: session)
                 case .refused(let why):
                     notice = Notice(kind: .warning, text: why, offersForce: true)
-                case .sent(let warning):
+                case .sent(let warning, let waitingOn):
                     sent(submittedRevision, submittedIDs)
                     model.noteReceipt(r.receipt, text: body, for: session)
+                    if let waitingOn { notice = Notice(kind: .info, text: ComposerLogic.waitingNote(waitingOn)) }
                     if let reply = r.reply, !reply.isEmpty { notice = Notice(kind: .info, text: reply) }
                     if let w = warning { notice = Notice(kind: .warning, text: w.text, terminalText: w.terminalText) }
                 }

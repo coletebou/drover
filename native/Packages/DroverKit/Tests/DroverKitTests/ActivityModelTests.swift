@@ -232,7 +232,9 @@ private func act(_ state: ActivityState, request: SessionRequest? = nil) -> Sess
     @Test func aBoardWithEachStateDecodesAndReadsAsTheContractSays() throws {
         let b: NativeBoard = try envelope("native.board.activity.json")
         let byName = Dictionary(uniqueKeysWithValues: b.strips.map { ($0.name, $0) })
-        #expect(byName["demo-approve"]?.state == .needsYou && byName["demo-approve"]?.answer == .request)
+        // A request strip keeps the dialog's keys for older clients; new code reads activity.request first.
+        #expect(byName["demo-approve"]?.state == .needsYou && byName["demo-approve"]?.answer == .keys && byName["demo-approve"]?.isReported == true)
+        #expect(byName["demo-approve"]?.keys == ["1", "2", "3"] && byName["demo-approve"]?.requestCard?.id == "rq_demo_0001")
         #expect(byName["demo-ask"]?.state == .needsYou)
         #expect(byName["demo-work"]?.state == .working)
         #expect(byName["demo-shell"]?.state == .idle && byName["demo-shell"]?.activity?.background == 1)
@@ -270,6 +272,12 @@ private func act(_ state: ActivityState, request: SessionRequest? = nil) -> Sess
         #expect(!refused.ok && refused.isRefused && refused.isRefusedForRequest)
         #expect(refused.request?.id == "rq_demo_0001" && refused.request?.isCard == true)
         #expect(ActivityModel.receiptText(refused).text.hasPrefix("demo-approve is waiting on a request"))
+        let waiting: MessageDelivery = try envelope("sessions.message.waiting.json")
+        #expect(waiting.ok && !waiting.isRefused && waiting.waitingOn?.id == "rq_demo_0001" && waiting.waitingOn?.summary == "rm -rf dist")
+        let dialog = try JSONDecoder().decode(MessageDelivery.self, from: Data(#"{"ok":false,"refused":"dialog","reason":"a dialog is on screen"}"#.utf8))
+        #expect(dialog.isRefused && !dialog.isRefusedForRequest && ActivityModel.receiptText(dialog) == Receipt("a dialog is on screen", .refused))
+        let input = try JSONDecoder().decode(MessageDelivery.self, from: Data(#"{"ok":false,"refused":"input"}"#.utf8))
+        #expect(input.refused == "input" && ActivityModel.receiptText(input).text == "refused")
         let old: MessageDelivery = try envelope("sessions.message.json")
         #expect(!old.isRefused && ActivityModel.receiptText(old) == Receipt("sent", .ok), "an older daemon's via says nothing new")
     }
@@ -294,7 +302,7 @@ private func act(_ state: ActivityState, request: SessionRequest? = nil) -> Sess
         #expect(a.kind == .approval && a.summary == "rm -rf dist" && a.detail == nil && a.choices.map(\.id) == ["allow", "deny"])
         let q = try #require(s.waiting.last?.requestCard)
         #expect(q.kind == .question && q.questions.isEmpty, "a question's options are not on the widget payload: open the app")
-        #expect(s.waiting.first?.answer == .request)
+        #expect(s.waiting.first?.answer == .keys && s.waiting.first?.hash == "rq_demo_0001", "an older client answers it with keys")
         // Old summaries have no request: nothing changes.
         #expect(try TestFixtures.summary().waiting.allSatisfy { $0.request == nil })
     }

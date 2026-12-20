@@ -10,7 +10,7 @@
     ],
     "strips": [
       { "key": "local|00000000-demo-4000-8000-000000000101", "id": "00000000-demo-4000-8000-000000000101", "name": "demo-approve", "host": "local", "engine": "claude", "lane": "wait", "status": "waiting", "kind": "decision", "headline": "asks to run Bash: rm -rf dist", "since": "2026-12-20T05:59:00.000Z", "tmux": "demo:@11.%21", "cwd": "~/code/demo",
-        "answer": "request", "hash": "rq_demo_0001", "keys": ["1", "2", "3"],
+        "answer": "keys", "reported": true, "hash": "rq_demo_0001", "keys": ["1", "2", "3"],
         "dialog": { "question": "Do you want to proceed?", "options": [{ "n": 1, "label": "Yes", "selected": true }, { "n": 2, "label": "Yes, and do not ask again" }, { "n": 3, "label": "No" }] },
         "activity": { "state": "needs-you", "since": "2026-12-20T05:59:00.000Z", "source": "hook", "hooks": true,
           "turn": { "startedAt": "2026-12-20T05:58:00.000Z", "prompt": "Clean the demo build output" },
@@ -20,7 +20,7 @@
             "askedAt": "2026-12-20T05:59:00.000Z", "via": "hook", "answer": "hook", "hash": "rq_demo_0001", "keys": ["1", "2", "3"],
             "dialog": { "question": "Do you want to proceed?", "options": [{ "n": 1, "label": "Yes", "selected": true }, { "n": 2, "label": "Yes, and do not ask again" }, { "n": 3, "label": "No" }] } } } },
       { "key": "demo-box|00000000-demo-4000-8000-000000000102", "id": "00000000-demo-4000-8000-000000000102", "name": "demo-ask", "host": "demo-box", "engine": "claude", "lane": "wait", "status": "waiting", "kind": "question", "headline": "asks: Which color should the demo badge be?", "since": "2026-12-20T05:57:30.000Z", "tmux": "demo:@12.%22",
-        "answer": "request", "hash": "rq_demo_0002", "keys": ["1", "2", "3"],
+        "answer": "keys", "reported": true, "hash": "rq_demo_0002", "keys": ["1", "2", "3"],
         "activity": { "state": "needs-you", "since": "2026-12-20T05:57:30.000Z", "source": "hook", "hooks": true,
           "request": { "id": "rq_demo_0002", "kind": "question", "tool": "AskUserQuestion", "title": "Question",
             "summary": "Which color should the demo badge be?",

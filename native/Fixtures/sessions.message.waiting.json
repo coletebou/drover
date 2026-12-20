@@ -1,0 +1,7 @@
+{
+  "ok": true,
+  "ms": 70,
+  "cache": null,
+  "result": { "ok": true, "via": "inbox", "queuedBehindTurn": true, "event": "ev-demo-0122", "session": { "id": "00000000-demo-4000-8000-000000000101", "name": "demo-approve", "status": "waiting" },
+    "waitingOn": { "id": "rq_demo_0001", "kind": "approval", "tool": "Bash", "summary": "rm -rf dist" } }
+}

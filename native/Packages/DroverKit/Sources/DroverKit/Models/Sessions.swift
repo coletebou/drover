@@ -190,7 +190,8 @@ public struct MessageDelivery: Sendable, Hashable, Codable {
     public var resolvedTo: JSONValue?
     public var resolvedWhy: String?
     /// Not sent, and why (CONTRACT "One session"): `"request"` when the session waits on a request (`request`; answer it,
-    /// or send with `force`), `"true"` for any other refusal. nil: not refused.
+    /// or send with `force`), `"dialog"` (a dialog on screen), `"input"` (text already in the input box), `"true"` from an
+    /// older path. nil: not refused.
     public var refused: String?
     public var reason: String?
     /// The request a `refused: "request"` send ran into: show its card, never type into it.
@@ -198,14 +199,18 @@ public struct MessageDelivery: Sendable, Hashable, Codable {
     /// The offline mailbox it waits in (`via: "mailbox"`), and that mailbox's host.
     public var mailbox: String?
     public var host: String?
+    /// Delivered to the inbox of a session that waits on a request: it runs once that request is answered (`{ id, kind,
+    /// tool, summary }`).
+    public var waitingOn: SessionRequest?
 
-    public init(ok: Bool, via: String? = nil, queuedBehindTurn: Bool? = nil, event: String? = nil, error: String? = nil, reply: String? = nil, session: SessionRef? = nil, warning: String? = nil, queued: Bool? = nil, pending: Bool? = nil, turnId: String? = nil, resolvedFrom: String? = nil, resolvedTo: JSONValue? = nil, resolvedWhy: String? = nil, refused: String? = nil, reason: String? = nil, request: SessionRequest? = nil, mailbox: String? = nil, host: String? = nil) {
+    public init(ok: Bool, via: String? = nil, queuedBehindTurn: Bool? = nil, event: String? = nil, error: String? = nil, reply: String? = nil, session: SessionRef? = nil, warning: String? = nil, queued: Bool? = nil, pending: Bool? = nil, turnId: String? = nil, resolvedFrom: String? = nil, resolvedTo: JSONValue? = nil, resolvedWhy: String? = nil, refused: String? = nil, reason: String? = nil, request: SessionRequest? = nil, mailbox: String? = nil, host: String? = nil, waitingOn: SessionRequest? = nil) {
         self.ok = ok; self.via = via; self.queuedBehindTurn = queuedBehindTurn; self.event = event; self.error = error; self.reply = reply; self.session = session
         self.warning = warning; self.queued = queued; self.pending = pending; self.turnId = turnId; self.resolvedFrom = resolvedFrom; self.resolvedTo = resolvedTo; self.resolvedWhy = resolvedWhy
         self.refused = refused; self.reason = reason; self.request = request; self.mailbox = mailbox; self.host = host
+        self.waitingOn = waitingOn
     }
 
-    private enum CodingKeys: String, CodingKey { case ok, via, queuedBehindTurn, event, error, reply, session, warning, queued, pending, turnId, resolvedFrom, resolvedTo, resolvedWhy, refused, reason, request, mailbox, host }
+    private enum CodingKeys: String, CodingKey { case ok, via, queuedBehindTurn, event, error, reply, session, warning, queued, pending, turnId, resolvedFrom, resolvedTo, resolvedWhy, refused, reason, request, mailbox, host, waitingOn }
     /// `ok` may be missing (the manager's `{pending, event, turnId}`): then it is "no error".
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -230,6 +235,7 @@ public struct MessageDelivery: Sendable, Hashable, Codable {
         request = try? c.decodeIfPresent(SessionRequest.self, forKey: .request)
         mailbox = try? c.decodeIfPresent(String.self, forKey: .mailbox)
         host = try? c.decodeIfPresent(String.self, forKey: .host)
+        waitingOn = try? c.decodeIfPresent(SessionRequest.self, forKey: .waitingOn)
     }
 
     /// The daemon did not send it (a request is pending, or another refusal).

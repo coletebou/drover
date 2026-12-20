@@ -39,7 +39,8 @@ enum ComposerLogic {
     enum SendOutcome: Equatable {
         case request(SessionRequest)
         case refused(String)
-        case sent(warning: SendWarning?)
+        /// `waitingOn`: delivered to a session that waits on a request; it runs after that request is answered.
+        case sent(warning: SendWarning?, waitingOn: SessionRequest?)
     }
 
     struct SendWarning: Equatable {
@@ -51,7 +52,13 @@ enum ComposerLogic {
         if r.refusedForRequest, let request = r.delivery?.request, request.isCard { return .request(request) }
         if r.refused { return .refused(r.receipt.text) }
         let w = warningNotice(r.warning, body: body, hasPane: hasPane)
-        return .sent(warning: w.map { SendWarning(text: $0.text, terminalText: $0.paneText) })
+        return .sent(warning: w.map { SendWarning(text: $0.text, terminalText: $0.paneText) }, waitingOn: r.delivery?.waitingOn)
+    }
+
+    /// What the composer adds when the message waits behind a request.
+    static func waitingNote(_ r: SessionRequest) -> String {
+        let what = [r.tool, r.summary.map { "(\($0))" }].compactMap { $0 }.joined(separator: " ")
+        return "Delivered: it runs after \(what.isEmpty ? "its request" : what) is answered."
     }
 
     /// Same wording as the web UI: the text, then a pointer to the uploaded files.

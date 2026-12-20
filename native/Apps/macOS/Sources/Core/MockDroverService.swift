@@ -198,15 +198,15 @@ final class MockDroverService: DroverService, @unchecked Sendable {
     static let requestSession = SessionItem(
         id: "66666666-demo-clean", name: "demo-clean", host: "studio", engine: "claude", status: "waiting", cwd: "~/code/demo",
         tmuxTarget: "work:6", live: true, updatedAt: Date(timeIntervalSinceNow: -45), lane: .waiting, waitKind: .decision,
-        headline: "asks to run Bash: rm -rf dist && npm run build", hash: "rq_demo_0001", keys: ["1", "2", "3"], answerMode: .request,
-        activity: SessionActivity(state: .needsYou, since: DroverTimestamp(Date(timeIntervalSinceNow: -45)), source: .hook,
+        headline: "asks to run Bash: rm -rf dist && npm run build", hash: "rq_demo_0001", keys: ["1", "2", "3"], answerMode: .keys,
+        reported: true, activity: SessionActivity(state: .needsYou, since: DroverTimestamp(Date(timeIntervalSinceNow: -45)), source: .hook,
                                   request: approvalRequest, hooks: true))
     /// A Claude session asking a question (AskUserQuestion) through its hook.
     static let questionSession = SessionItem(
         id: "77777777-demo-badge", name: "demo-badge", host: "devbox", engine: "claude", status: "waiting", cwd: "~/code/badge",
         tmuxTarget: "badge:0", live: true, updatedAt: Date(timeIntervalSinceNow: -30), lane: .waiting, waitKind: .question,
-        headline: "asks: Which color should the demo badge be?", hash: "rq_demo_0002", answerMode: .request,
-        activity: SessionActivity(state: .needsYou, since: DroverTimestamp(Date(timeIntervalSinceNow: -30)), source: .hook,
+        headline: "asks: Which color should the demo badge be?", hash: "rq_demo_0002", keys: ["1", "2", "3"], answerMode: .keys,
+        reported: true, activity: SessionActivity(state: .needsYou, since: DroverTimestamp(Date(timeIntervalSinceNow: -30)), source: .hook,
                                   request: questionRequest, hooks: true))
     /// A Claude session in a turn, with a tool in flight.
     static let workingSession = SessionItem(

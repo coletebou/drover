@@ -16,7 +16,7 @@ enum OneSessionTests {
     {"generatedAt":"2026-12-20T06:00:00.000Z","hosts":[{"name":"local","up":true,"waiting":1,"working":1,"idle":1}],
      "strips":[
       {"id":"s-approve","host":"local","name":"demo-approve","engine":"claude","lane":"wait","status":"waiting","kind":"decision","tmux":"demo:@1.%1",
-       "answer":"request","hash":"rq_1","keys":["1","2","3"],"dialog":{"question":"Do you want to proceed?","options":[{"n":1,"label":"Yes"},{"n":2,"label":"No"}]},
+       "answer":"keys","reported":true,"hash":"rq_1","keys":["1","2","3"],"dialog":{"question":"Do you want to proceed?","options":[{"n":1,"label":"Yes"},{"n":2,"label":"No"}]},
        "activity":{"state":"needs-you","source":"hook","request":{"id":"rq_1","kind":"approval","tool":"Bash","title":"Bash command","summary":"rm -rf dist","detail":"rm -rf dist","via":"hook","answer":"hook"}}},
       {"id":"s-work","host":"local","name":"demo-work","engine":"claude","lane":"work","status":"busy","tmux":"demo:@2.%2",
        "activity":{"state":"working","since":"2026-12-20T05:58:48.000Z","turn":{"startedAt":"2026-12-20T05:58:48.000Z"},"tool":{"name":"Bash","summary":"npm test"}}},
@@ -30,7 +30,7 @@ enum OneSessionTests {
         await T.suite("one session: the board decodes activity and requests; an older strip keeps its key card") {
             let b = BoardDecoder.snapshot(T.json(boardJSON))
             let approve = b.sessions[0], work = b.sessions[1], window = b.sessions[2], old = b.sessions[3]
-            T.eq(approve.state, .needsYou); T.eq(approve.answerMode, .request)
+            T.eq(approve.state, .needsYou); T.eq(approve.answerMode, .keys, "the strip keeps its keys for older clients"); T.check(approve.reported)
             T.eq(approve.requestCard?.id, "rq_1"); T.eq(approve.requestCard?.summary, "rm -rf dist")
             T.check(!approve.answersWithKeys, "a request is answered by id, never with the dialog's keys")
             T.eq(work.state, .working); T.check(work.isWorking)
@@ -123,8 +123,13 @@ enum OneSessionTests {
             let other = MessageResult(queuedBehindTurn: false, reply: nil, delivery: MessageDelivery(ok: false, refused: "true", reason: "the input box is not empty"))
             T.eq(ComposerLogic.outcome(other, body: "x", hasPane: true), .refused("the input box is not empty"))
             let warned = MessageResult(queuedBehindTurn: false, reply: nil, warning: "arrived as text", delivery: MessageDelivery(ok: true, warning: "arrived as text"))
-            T.eq(ComposerLogic.outcome(warned, body: "/compact", hasPane: true), .sent(warning: .init(text: "arrived as text", terminalText: "/compact")))
-            T.eq(ComposerLogic.outcome(warned, body: "/compact", hasPane: false), .sent(warning: .init(text: "arrived as text", terminalText: nil)))
+            T.eq(ComposerLogic.outcome(warned, body: "/compact", hasPane: true), .sent(warning: .init(text: "arrived as text", terminalText: "/compact"), waitingOn: nil))
+            T.eq(ComposerLogic.outcome(warned, body: "/compact", hasPane: false), .sent(warning: .init(text: "arrived as text", terminalText: nil), waitingOn: nil))
+            // A plain message to a session that waits on a request is delivered; it runs after the request.
+            let brief = SessionRequest(id: "rq_1", kind: .approval, tool: "Bash", summary: "rm -rf dist")
+            let behind = MessageResult(queuedBehindTurn: true, reply: nil, delivery: MessageDelivery(ok: true, via: "inbox", queuedBehindTurn: true, waitingOn: brief))
+            T.eq(ComposerLogic.outcome(behind, body: "x", hasPane: true), .sent(warning: nil, waitingOn: brief))
+            T.eq(ComposerLogic.waitingNote(brief), "Delivered: it runs after Bash (rm -rf dist) is answered.")
             m.noteReceipt(typed.receipt, text: "/compact", for: MockDroverService.workingSession)
             T.eq(m.receipts[MockDroverService.workingSession.key]?.receipt.text, "typed into the pane")
             T.eq(ReceiptLine.excerpt("first line\nsecond"), "first line")
