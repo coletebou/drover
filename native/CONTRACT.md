@@ -261,16 +261,21 @@ host?, request, decision: "allow" | "deny", message?, actor }`** (approval) or *
 "<question>": "<label>" | ["<label>", ...] }, actor }`** (question; free text is a label of its own). The result is `{
 ok, via: "hook" | "keys" | "gateway" }`, or a refusal `{ ok: false, refused: true, reason }` (answered already,
 elsewhere or in the pane: drop the card and refresh). `hash` and `keys` are filled for every request so an older
-client's `{ key, expect: hash }` still lands (`1`/`y`/Enter allow, `n`/Escape deny, digits pick an option). Board
-strips for a request carry `answer: "request"`; `kind` stays `decision` or `question` and `lane` `wait`.
+client's `{ key, expect: hash }` still lands (`1`/`y`/Enter allow, `2`/`n`/Escape deny, digits pick an option). Board
+strips for a request keep `answer: "keys"` with `dialog`, `hash` and `keys` (so an older decoder reads them) and
+`reported: true`; `kind` stays `decision` or `question` and `lane` `wait`. New clients read `activity.request` first.
+`native.summary` waiting items carry `request: { id, kind, tool, summary }` (140 characters, no paths).
 
 **Send.** `sessions.message { id, text, via?, force?, actor }` picks the transport; never offer a Session/Pane choice.
 The result's `via` says which: `inbox` (Claude's socket; `queuedBehindTurn` while a turn runs), `typed` (pasted into
 the pane: a Claude slash command, or an agent with no inbox), `queue` / `turn` (Codex), `gateway` (Hermes), `http`
 (the manager), `stdin` (headless), `mailbox` (queued for a host that cannot be reached). `id` may be a window target
-(an agent window with no engine): it is typed. A send to a session that waits on a request is refused, `{ ok: false,
-refused: "request", request, reason }`: show the request, never type into it; `force: true` sends anyway. Show the
-receipt (`receiptText`) on the sent turn: "typed into the pane", "queued: it runs after the current turn".
+(an agent window with no engine): it is typed. A typed send is refused rather than typed into a dialog: `{ ok:
+false, refused: "request" | "dialog" | "input", request?, reason }` (a request the hook holds, a dialog on screen, text
+already in the input box); show the request or the reason, and `force: true` sends anyway. A plain inbox message to a
+session that waits on a request is still delivered (it runs after the dialog) and says so: `waitingOn: { id, kind,
+tool, summary }`. Show the receipt (`receiptText`) on the sent turn: "typed into the pane", "queued: it runs after the
+current turn".
 
 **Stop.** `sessions.interrupt { id, host?, actor }` ends the running turn (Escape into a Claude or Codex pane when it was
 working, the gateway for Hermes, a control request for headless) and answers `{ ok, via }`. Offer it as one Stop
