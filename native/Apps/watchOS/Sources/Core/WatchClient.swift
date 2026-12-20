@@ -150,6 +150,23 @@ struct WatchClient: Sendable {
         return WatchClient.answerResult(try await opData("sessions.answer", args: a, token: token), key: key)
     }
 
+    /// `sessions.answer { id, request, decision }` (an approval) or `{ id, request, key }` (a question: the digit picks that
+    /// option of the request), main token: a request the session's hook holds, answered by its id whatever the screen
+    /// shows. A refusal (answered already, elsewhere or in the pane) is a normal answer.
+    func answerRequest(id: String, host: String?, request: String, choice: String, token: String) async throws -> SessionAnswerResult {
+        var a = WatchClient.answerRequestArgs(id: id, host: host, request: request, choice: choice)
+        a["actor"] = "watch"
+        return WatchClient.answerResult(try await opData("sessions.answer", args: a, token: token), key: choice)
+    }
+
+    /// allow and deny are decisions; anything else is the option's digit.
+    static func answerRequestArgs(id: String, host: String?, request: String, choice: String) -> [String: String] {
+        var a = args(id: id, host: host)
+        a["request"] = request
+        if choice == "allow" || choice == "deny" { a["decision"] = choice } else { a["key"] = choice }
+        return a
+    }
+
     /// `{ok:true, key, ...}` answered; `{ok:false, refused:true, reason}` (or any other `ok:false`) refused.
     static func answerResult(_ result: Data, key: String) -> SessionAnswerResult {
         let r = (try? JSONSerialization.jsonObject(with: result, options: [.fragmentsAllowed])) as? [String: Any]
