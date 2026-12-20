@@ -63,6 +63,7 @@ One send, `agents.send`, for every agent:
 
 ```
 drover agents                                    # who needs you, who failed, who finished, who is working
+drover agent start "fix the login test" --wait    # a new agent in a tmux window here (--host box-a, --host auto, --headless)
 drover agent send api-refactor "run the tests" --wait   # send, then wait for its reply or its question
 drover agent answer api-refactor 1 --expect <hash>      # one key for the dialog it shows, only if it is still that dialog
 drover agent explain api-refactor                # why it is in its state, who decided, how a send would travel
