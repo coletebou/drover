@@ -21,8 +21,8 @@
 # within half a second, no curl, a daemon that goes quiet (it sends a few bytes every 2 s while it holds the dialog),
 # an error or no answer prints nothing, and the dialog is the owner's as it always was. The daemon is asked only
 # through its socket in the state dir, owned by this account (never a port, which anyone can take while the daemon is
-# down), a subagent's dialog is never waited on, and only a decision is printed: never one that grants more than this
-# prompt or rewrites the tool's input, which only a question's answers do.
+# down), a subagent's dialog is never waited on, and what is printed for an approval is written here from the answer's
+# behavior alone (allow, or deny with its message): only a question's answers are passed on as the daemon wrote them.
 
 [ "${DROVER_HOOKS:-1}" = "0" ] && exit 0
 event=${1:-}
@@ -30,21 +30,87 @@ event=${1:-}
 
 input=$(cat 2>/dev/null || true)
 
-# The first "key":"value" in the hook's JSON. The fields read here (session_id, notification_type, tool_name) are
-# top-level and come before any nested object, and a quote inside a JSON string is escaped, so the first exact match
-# is the field itself. Values with an escape in them are not taken (none of these has one).
-field() {
-  printf '%s' "$input" | awk -v k="$1" 'BEGIN { RS = "\001" } {
-    p = "\"" k "\""; i = index($0, p); if (!i) exit
-    rest = substr($0, i + length(p))
-    if (match(rest, /^[ \t\r\n]*:[ \t\r\n]*"/) == 0) exit
-    rest = substr(rest, RLENGTH + 1)
-    j = index(rest, "\""); if (!j) exit
-    v = substr(rest, 1, j - 1)
-    if (v ~ /\\/) exit
-    printf "%s", v
-  }' 2>/dev/null
+# JSON with awk alone. `jkeys <max> <names>` lists the keys of the JSON text on stdin down to depth max (1: the top
+# level), a line each: path TAB kind TAB value. path: the keys from the top, joined with "." ("[]" for an array's
+# items); kind: s a string, x a string over 4 KB, o an object, a an array, l true, false, null or a number; value: for
+# the paths named in names only, a string as written (its escapes kept) or the literal. It fails (status 1) unless the
+# text is one whole JSON object or array, so a key is never taken from inside a string or from deeper down: Claude
+# Code writes objects (effort, context_window) before tool_name, and a tool's input could hold a key of that name.
+# Linear in the text with BWK awk, gawk and mawk alike, for a payload can carry a whole file: the first pass streams
+# the escapes out of the way at each backslash (an escaped quote becomes \002, an escaped backslash \001; a raw \001 to
+# \003, never in JSON, leaves \003, which is refused), so every quote left ends a string; the second streams the
+# strings and splits the text between them at each comma, colon and bracket in turn (no character-by-character loop:
+# BWK's substr measures the whole string each call, and its gsub slows with every match). Newlines, which JSON has only
+# between tokens, become spaces first (BWK's split also breaks at a newline), and a space ends the text, so a stray
+# backslash at its end is never read as the end of the input.
+JSON_ESC='BEGIN { RS = "\\" }
+index($0, "\001") || index($0, "\002") || index($0, "\003") { printf "\003"; next }
+NR == 1 || !s { printf "%s", $0; s = 1; next }
+$0 == "" { printf "\001"; s = 0; next }
+substr($0, 1, 1) == "\"" { printf "\002%s", substr($0, 2); next }
+{ printf "\\%s", $0 }'
+JSON_KEYS='BEGIN {
+  RS = "\""; nx = "value"; for (i = split(want, w, " "); i > 0; i--) wanted[w[i]] = 1
+  SEP[1] = ","; SEP[2] = ":"; SEP[3] = "{"; SEP[4] = "}"; SEP[5] = "["; SEP[6] = "]"
 }
+at == "in" {
+  if (index($0, "\003")) bad = 1
+  else if (nx == "key" || nx == "key|close") { kd = depth; kpath = depth > max ? "" : prefix[depth] (length($0) > 4096 ? "?" : $0); nx = "colon" }
+  else if ((nx == "value" || nx == "value|close") && depth) { if (iskey) put("s", $0); iskey = 0; nx = "sep" }
+  else bad = 1
+  at = "out"; next
+}
+{ if (index($0, "\003")) bad = 1; else part($0, 1); at = "in" }
+END { if (bad || at != "in" || depth || !ended) exit 1 }
+function put(kind, value,    n, p, i, out) {
+  if (kd > max) return
+  if (!(kpath in wanted)) value = ""
+  else if (kind == "s") {
+    if (length(value) > 4096) { kind = "x"; value = "" }
+    else if (index(value, "\t") || index(value, "\n") || index(value, "\r")) { bad = 1; value = "" }
+    else {
+      n = split(value, p, "\001"); out = p[1]; for (i = 2; i <= n; i++) out = out "\\\\" p[i]
+      n = split(out, p, "\002"); out = p[1]; for (i = 2; i <= n; i++) out = out "\\\"" p[i]
+      value = out
+    }
+  }
+  printf "%s\t%s\t%s\n", kpath, kind, value
+}
+function part(s, k,    P, n, j) {
+  if (bad) return
+  if (k > 6) { lit(s); return }
+  if (!index(s, SEP[k])) { part(s, k + 1); return }
+  n = split(s, P, SEP[k])
+  for (j = 1; j <= n; j++) { part(P[j], k + 1); if (j < n) tok(SEP[k]) }
+}
+function tok(t) {
+  if (bad) return
+  if (ended) { bad = 1; return }
+  if (t == ":") { if (nx != "colon") bad = 1; else { nx = "value"; iskey = 1 } return }
+  if (t == ",") { if (nx != "sep" || !depth) bad = 1; else nx = type[depth] == "o" ? "key" : "value"; return }
+  if (t == "{" || t == "[") {
+    if (nx != "value" && nx != "value|close") { bad = 1; return }
+    if (iskey) { put(t == "{" ? "o" : "a", ""); np = kpath "."; iskey = 0 } else np = depth ? prefix[depth] "[]." : ""
+    if (depth >= max) np = ""
+    prefix[++depth] = np; type[depth] = t == "{" ? "o" : "a"; nx = t == "{" ? "key|close" : "value|close"
+    return
+  }
+  if (!depth || type[depth] != (t == "}" ? "o" : "a") || (nx != "sep" && nx != (t == "}" ? "key|close" : "value|close"))) { bad = 1; return }
+  if (!--depth) ended = 1
+  nx = "sep"
+}
+function lit(t) {
+  if (bad || t !~ /[^ \t\r\n]/) return
+  sub(/^[ \t\r\n]+/, "", t); sub(/[ \t\r\n]+$/, "", t)
+  if (ended || (nx != "value" && nx != "value|close") || !depth || t !~ /^(true|false|null|-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?)$/) { bad = 1; return }
+  if (iskey) { put("l", t); iskey = 0 }
+  nx = "sep"
+}'
+jkeys() { { cat; printf ' '; } | tr '\n' ' ' | LC_ALL=C awk "$JSON_ESC" 2>/dev/null | LC_ALL=C awk -v max="$1" -v want="$2" "$JSON_KEYS" 2>/dev/null; }
+
+# A top-level "key":"value" of the hook's JSON. Values with an escape in them are not taken (none of these has one).
+top=$(printf '%s' "$input" | jkeys 1 'session_id notification_type tool_name agent_id') || top=''
+field() { printf '%s\n' "$top" | awk -v k="$1" 'BEGIN { FS = "\t" } $1 == k && $2 == "s" { if ($3 !~ /\\/) printf "%s", $3; exit }' 2>/dev/null; }
 
 session=$(field session_id)
 state=''
@@ -105,26 +171,57 @@ if [ -n "$pane" ] && [ "${DROVER_HOOKS_TMUX:-1}" != "0" ] && command -v tmux >/d
   else tmux set-option -w -t "$pane" @drover_state "$state" >/dev/null 2>&1; fi
 fi
 
-# The daemon's socket, asked only when it and its folder are this account's and no one else can write there (where
-# no one could swap the socket between this check and curl's connect). The daemon makes it only in such a folder.
-sock=$base/hook.sock
-ours() {
-  [ -S "$sock" ] && [ -O "$sock" ] && [ -O "$base" ] || return 1
-  case $(ls -ld "$base" 2>/dev/null) in ?????w*|????????w*) return 1 ;; esac
+# The daemon is asked only through its socket, from inside the state dir, and only when that folder and the socket in
+# it are this account's and no one else can write the folder: then no other account could have put the socket there.
+# curl is given the socket by its name in the folder the shell is in (the one checked), not by a path through the
+# folders above it, so whatever is done to those after the check (the folder moved away, another put in its place)
+# cannot hand it another socket. A link in DROVER_STATE is followed: the folder it leads to is the one checked. Mode
+# bits only: an access list that lets another account write there is not read. The daemon makes its socket only in
+# such a folder.
+ask() {
+  cd -P -- "$base" 2>/dev/null && [ -S hook.sock ] && [ -O hook.sock ] || return 1
+  ls -ldn . 2>/dev/null | awk -v u="$(id -u)" 'NR == 1 && $3 == u && substr($1, 6, 1) != "w" && substr($1, 9, 1) != "w" { ok = 1 } END { exit !ok }' || return 1
+  printf '%s' "$input" | curl -sf --unix-socket hook.sock --connect-timeout 0.5 -m "$max" \
+    --speed-limit 1 --speed-time "${DROVER_HOOKS_STALL_S:-15}" -X POST -H 'content-type: application/json' \
+    --data-binary @- "http://localhost/api/hook/claude$wait" 2>/dev/null
 }
-if [ "$1" = permission ] && [ -f "$base/hook-answers" ] && ours && command -v curl >/dev/null 2>&1; then
+
+# What is printed for the daemon's reply, from its keys down to the decision's own (jkeys 4): an approval's allow or
+# deny is written here from its behavior alone (a deny keeps the daemon's message, or says "Denied from Drover" for one
+# over 4 KB, and its interrupt), and only a question's answer is passed on as the daemon wrote it ("pass"): an allow
+# whose decision holds the question's input with its answers and nothing else. Any other reply, in any spelling (a key
+# written with an escape too), prints nothing: no decision may grant more than this prompt, set a mode, add rules, or
+# rewrite the input of anything but a question.
+REPLY='BEGIN { FS = "\t"; H = "hookSpecificOutput"; D = H ".decision" }
+{ if ($1 in k) dup = 1; k[$1] = $2; v[$1] = $3; n++ }
+END {
+  if (dup || kind(H) != "o" || kind(H ".hookEventName") != "s" || v[H ".hookEventName"] != "PermissionRequest" || kind(D) != "o" || kind(D ".behavior") != "s") exit
+  b = v[D ".behavior"]; head = "{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"" b "\""
+  if (b == "allow" && q) {
+    if (kind(D ".updatedInput") != "o" || kind(D ".updatedInput.answers") != "o") exit
+    for (p in k) if (p != H && p != H ".hookEventName" && p != D && p != D ".behavior" && p != D ".updatedInput" && index(p, D ".updatedInput.") != 1) exit
+    print "pass"; exit
+  }
+  if (b == "allow") { if (n == 4) print head "}}}"; exit }
+  if (b != "deny") exit
+  m = kind(D ".message"); i = kind(D ".interrupt"); t = v[D ".interrupt"]
+  if (n != 4 + (m != "") + (i != "") || (m != "" && m != "s" && m != "x") || (i != "" && (i != "l" || (t != "true" && t != "false")))) exit
+  print head ",\"message\":\"" (m == "s" ? v[D ".message"] : "Denied from Drover") "\"" (t == "true" ? ",\"interrupt\":true" : "") "}}}"
+}
+function kind(p) { return (p in k) ? k[p] : "" }'
+
+if [ "$1" = permission ] && [ -f "$base/hook-answers" ] && command -v curl >/dev/null 2>&1; then
   # A subagent's dialog (its payload names agent_id) is drawn only once this hook returns: it is posted for the record
   # and never waited on, whatever the daemon is doing.
   if [ -n "$(field agent_id)" ]; then wait=''; max=2; else wait='?wait=1'; max=${DROVER_HOOKS_WAIT_S:-3560}; fi
-  out=$(printf '%s' "$input" | curl -sf --unix-socket "$sock" --connect-timeout 0.5 -m "$max" \
-    --speed-limit 1 --speed-time "${DROVER_HOOKS_STALL_S:-15}" -X POST -H 'content-type: application/json' \
-    --data-binary @- "http://localhost/api/hook/claude$wait" 2>/dev/null) || out=''
+  out=$(ask) || out=''
   out=$(printf '%s\n' "$out" | sed -n '/[^[:space:]]/{p;q;}')   # the beats are blank lines; the answer follows them
-  case $out in
-    '{"hookSpecificOutput"'*)
-      case $out in *'"updatedPermissions"'*|*'"setMode"'*|*'"addRules"'*) out='' ;; esac
-      case $out in *'"updatedInput"'*) [ "$(field tool_name)" = AskUserQuestion ] || out='' ;; esac
-      [ -n "$out" ] && printf '%s\n' "$out" ;;
-  esac
+  if [ -n "$out" ]; then
+    q=0; [ "$(field tool_name)" = AskUserQuestion ] && q=1
+    D=hookSpecificOutput.decision
+    shape=$(printf '%s' "$out" | jkeys 4 "hookSpecificOutput.hookEventName $D.behavior $D.message $D.interrupt") || shape=''
+    said=$(printf '%s\n' "$shape" | awk -v q="$q" "$REPLY" 2>/dev/null)
+    case $said in '') ;; pass) printf '%s\n' "$out" ;; *) printf '%s\n' "$said" ;; esac
+  fi
 fi
 exit 0

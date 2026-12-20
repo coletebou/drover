@@ -1,7 +1,7 @@
 // HTTP + SSE front. Thin: parses the request, checks the bearer token, calls
 // dispatch(op, args), serializes the result. The UI is served from ../ui.
 import { createServer } from 'node:http';
-import { readFile, stat, lstat, mkdir, writeFile, unlink, chmod } from 'node:fs/promises';
+import { readFile, stat, lstat, mkdir, writeFile, unlink, chmod, rename } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import path, { dirname } from 'node:path';
@@ -498,7 +498,7 @@ export async function startServer({ port = 7337, bind = '127.0.0.1' } = {}) {
   const hookSocket = await startHookSocket().catch((e) => { process.stderr.write(`[requests] no hook socket: ${e.message}\n`); return null; });
   if (hookSocket) server.on('close', () => hookSocket.close());
   const addr = server.address();
-  return { server, token, url: `http://${bind}:${addr.port}/`, openUrl: `http://${bind}:${addr.port}/#token=${token}` };
+  return { server, hookSocket, token, url: `http://${bind}:${addr.port}/`, openUrl: `http://${bind}:${addr.port}/#token=${token}` };
 }
 
 // ---------------------------------------------------------------- the hooks' socket
@@ -536,17 +536,44 @@ async function hookRoute(req, res, url) {
 }
 
 /**
- * Listen on <state dir>/hook.sock for the hook route alone, or refuse (null, why logged): only in a state dir this
- * account owns that no one else can write (where no one else can put a socket of their own), at mode 0600.
+ * Why another account could put a socket of its own in dir, or swap one there, or null: dir (the folder a link leads
+ * to) is not this account's, or others can write it. The hook asks the socket only from inside such a folder, by its
+ * name there (report.sh ask), so the folders above it do not matter. Mode bits only: an access list is not read.
+ */
+export async function unsafeFolder(dir) {
+  const st = await stat(dir);
+  if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return `${dir} belongs to another account`;
+  if (st.mode & 0o022) return `${dir} can be written by other accounts (mode ${(st.mode & 0o777).toString(8)})`;
+  return null;
+}
+
+/** The longest path a socket can be bound at (sun_path's size), where it is known: Node refuses a longer one. */
+const SOCKET_PATH_MAX = { darwin: 104, freebsd: 104, openbsd: 104, linux: 108 };
+
+/** What startHookSocket calls to set the socket's mode, read it back and put it in place: a test makes them fail. */
+export const _hookSocketDeps = { chmod, lstat, rename };
+
+/**
+ * Listen on <state dir>/hook.sock for the hook route alone, or refuse (null, why logged): only in a state dir where no
+ * other account can put a socket of its own (unsafeFolder), at mode 0600 from the moment it is made. { close, server }.
+ *
+ * It is made under a name of its own and renamed onto hook.sock, which takes the place of a socket left there (a
+ * daemon that ended, or an older one still running: the newest takes it) with no moment where none is there. Bound
+ * there directly, it would be lost: closing a socket server removes the file at the path it was bound to (libuv,
+ * whatever is there by then), so an older daemon that closed after a newer one had taken hook.sock would remove the
+ * newer one's, which would go on listening where no hook can reach it.
  */
 async function startHookSocket() {
-  const sock = path.join(STATE_DIR, HOOK_SOCKET);
-  const dir = await stat(STATE_DIR);
-  if (typeof process.getuid === 'function' && dir.uid !== process.getuid()) throw new Error(`${STATE_DIR} belongs to another account`);
-  if (dir.mode & 0o022) throw new Error(`${STATE_DIR} can be written by other accounts (mode ${(dir.mode & 0o777).toString(8)})`);
+  const why = await unsafeFolder(STATE_DIR);
+  if (why) throw new Error(why);
+  // The name it is made under is no longer than hook.sock: a socket's path has a length limit, and one too long is
+  // refused (EINVAL, nothing made), so a state dir that deep gets no socket and its dialogs are answered in the pane.
+  const sock = path.join(STATE_DIR, HOOK_SOCKET), made = path.join(STATE_DIR, `.h${process.pid}`.slice(0, HOOK_SOCKET.length));
+  const most = SOCKET_PATH_MAX[process.platform], long = Buffer.byteLength(sock);
+  if (most && long > most) throw new Error(`${sock} is too long for a socket's path (${long} bytes, at most ${most} here)`);
   const was = await lstat(sock).catch(() => null);
   if (was && !was.isSocket()) throw new Error(`${sock} is there and is not a socket`);
-  if (was) await unlink(sock);
+  await unlink(made).catch(() => {});   // this pid's, from a daemon that ended before it was renamed
   const s = createServer(async (req, res) => {
     let url;
     try { url = new URL(req.url, 'http://localhost'); } catch { return json(res, 400, { error: 'bad request' }); }
@@ -555,15 +582,33 @@ async function startHookSocket() {
       return await hookRoute(req, res, url);
     } catch (e) { if (!res.headersSent) json(res, 500, { ok: false, error: e.message }); else res.destroy(); }
   });
-  await new Promise((resolve, reject) => { s.once('error', reject); s.listen(sock, resolve); });
-  await chmod(sock, 0o600);
-  const mine = await lstat(sock);
-  // Removes the socket it made, never one a newer daemon has put there since.
+  // Made at mode 0600: Node binds the socket inside listen(), so a umask set around that call is the mode it is made
+  // with, and no other account can connect to it before the chmod below either. Once it listens, an error is logged
+  // (an error with no listener would end the daemon).
+  await new Promise((resolve, reject) => {
+    s.once('error', reject);
+    let umask = null;
+    try { umask = process.umask(0o177); } catch { /* a worker thread: the chmod below still sets it */ }
+    try {
+      s.listen(made, () => {
+        s.off('error', reject);
+        s.on('error', (e) => process.stderr.write(`[requests] hook socket: ${e.message}\n`));
+        resolve();
+      });
+    } finally { if (umask != null) process.umask(umask); }
+  });
+  let mine;
+  try {
+    await _hookSocketDeps.chmod(made, 0o600);
+    mine = await _hookSocketDeps.lstat(made);
+    await _hookSocketDeps.rename(made, sock);
+  } catch (e) { s.close(); throw e; }
+  // Removes the socket it made, never one a newer daemon has put there since (resolves once that is done).
   const close = () => {
     s.close();
-    lstat(sock).then((st) => st.ino === mine.ino && st.dev === mine.dev && unlink(sock)).catch(() => {});
+    return lstat(sock).then((st) => st.ino === mine.ino && st.dev === mine.dev && unlink(sock)).catch(() => {});
   };
-  return { close };
+  return { close, server: s };
 }
 
 // ---------------------------------------------------------------- light board events

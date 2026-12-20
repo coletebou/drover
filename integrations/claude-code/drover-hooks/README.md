@@ -103,10 +103,13 @@ same state word.
 default) makes the `PermissionRequest` hook, which runs in step with a 3600 s timeout, also hand the dialog to this
 machine's Drover daemon and print the answer any client gives it by its id: the dialog closes in the pane. It stays
 usable there meanwhile, and an answer there wins. The hook asks only the daemon's own socket in the state directory
-(`hook.sock`, the user's own, mode 0600) and carries no token. It fails open: no daemon listening within half a second,
-no curl, a daemon that goes quiet, or no answer prints nothing, and only a decision is printed (a reply that would add
-permission rules, change the mode, or rewrite anything but a question's answers is dropped). A subagent's dialog is
-posted without waiting (Claude Code draws it only once the hook returns).
+(`hook.sock`, the user's own, mode 0600) and carries no token: it goes into that folder, checks that the folder is the
+user's and that no one else can write it, and asks the socket by its name there, so no folder above it can swap the
+socket. It fails open: no daemon listening within half a second, no curl, a daemon that goes quiet, or no answer prints
+nothing. Only a decision is printed: for an approval the hook writes the allow or deny itself (a deny keeps its message
+and its interrupt), and only a question's answers are passed on as the daemon wrote them; any other reply, in any
+spelling, prints nothing, so none can add permission rules, change the mode, or rewrite anything but a question's
+answers. A subagent's dialog is posted without waiting (Claude Code draws it only once the hook returns).
 
 ## In a tmux status line
 
