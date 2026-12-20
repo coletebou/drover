@@ -42,7 +42,8 @@ export const _deps = {
 };
 
 const BUSY = (s) => /^(busy|active|running|working)$/i.test(String(s ?? ''));
-const IDLE = (s) => /^(idle|ready|notloaded|completed)$/i.test(String(s ?? ''));
+// shell: Claude Code at its prompt with a background shell running (the turn ended).
+const IDLE = (s) => /^(idle|ready|notloaded|completed|shell)$/i.test(String(s ?? ''));
 const ASKING = (s) => /wait|permission|input|blocked/i.test(String(s ?? ''));
 const clip = (s, n) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n - 1) + '…' : t; };
 
@@ -65,7 +66,7 @@ export function snapshotOf(summary) {
   for (const w of summary?.windows ?? []) {
     if (!w?.target || !w.agent) continue;
     windows.set(w.target, {
-      target: w.target, name: w.name ?? null, state: w.screen?.state ?? null, held: Boolean(w.held), heldFrom: w.heldFrom ?? null,
+      target: w.target, wid: w.session && w.windowId ? `${w.session}:${w.windowId}` : null, name: w.name ?? null, state: w.screen?.state ?? null, held: Boolean(w.held), heldFrom: w.heldFrom ?? null,
       dialog: w.dialog ?? null, hash: w.hash ?? null, sessionId: w.agent?.sessionId ?? null, agentName: w.agent?.name ?? null, engine: w.agent?.engine ?? null,
       tail: Array.isArray(w.tail) ? w.tail.slice(-3) : [],
     });
@@ -89,8 +90,14 @@ export function diffSnapshots(prev, next, { host }) {
   const out = [];
   const dialogSessions = new Set();
   const sessionName = (sid, fallback) => next.sessions.get(sid)?.name ?? prev.sessions.get(sid)?.name ?? fallback;
+  // A session that reports its own prompt (a hook request, a Hermes approval) raises it once, below: the same dialog
+  // read off its screen is not a second alert.
+  const reported = new Set([...next.sessions].filter(([, s]) => s.live && s.hash && s.dialog).map(([sid]) => sid));
+  // A window by its target (session:index) or by the id a registry names (session:@id).
+  const windowAt = (t) => (t ? next.windows.get(t) ?? [...next.windows.values()].find((x) => x.wid === t) ?? null : null);
   // Screens: a dialog or a held peer message appearing.
   for (const [target, w] of next.windows) {
+    if (w.sessionId && reported.has(w.sessionId)) continue;
     const was = prev.windows.get(target);
     const name = w.agentName ?? sessionName(w.sessionId, w.name) ?? target;
     if (w.held && !was?.held) {
@@ -130,7 +137,7 @@ export function diffSnapshots(prev, next, { host }) {
     }
     if (!s.live) continue;
     if (ASKING(s.status) && !ASKING(was.status) && !dialogSessions.has(sid)) {
-      out.push({ ...base, category: 'needs-you', kind: 'status', title: `${name} needs you`, body: `status: ${s.status}`, key: `${host}|${sid}|asking|${s.statusUpdatedAt ?? ''}` });
+      out.push({ ...base, category: 'needs-you', kind: 'status', title: `${name} needs you`, body: s.status === 'waiting' && s.engine === 'claude' ? 'a dialog is open in its pane' : `status: ${s.status}`, key: `${host}|${sid}|asking|${s.statusUpdatedAt ?? ''}` });
       continue;
     }
     // A turn shorter than the poll (idle -> busy -> idle between two looks) still moves
@@ -143,7 +150,7 @@ export function diffSnapshots(prev, next, { host }) {
     const afterAsk = ASKING(was.status) && IDLE(s.status);
     if ((BUSY(was.status) || quick || afterAsk) && IDLE(s.status) && !dialogSessions.has(sid) && s.engine !== 'openclaw') {   // a manager reply raises its own alert
       // A screen still showing a dialog means it is not finished, it is asking.
-      const w = target ? next.windows.get(target) : null;
+      const w = windowAt(target);
       if (w?.state === 'dialog' || w?.held) continue;
       out.push({ ...base, category: 'finished', kind: 'busy-idle', title: `${name} finished`, body: '', key: `${host}|${sid}|finished|${s.statusUpdatedAt ?? ''}`, meta: { transcript: s.transcript, tmux: s.tmux ?? was.tmux, headless: s.headless } });
     }

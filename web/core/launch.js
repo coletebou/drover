@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { uuidv7 } from './ids.js';
 import * as tmux from './tmux.js';
 import * as claude from './claude.js';
+import * as hookSetup from './hooks.js';
 import * as codex from './codex.js';
 import * as hermes from './hermes.js';
 import * as cursor from './cursor.js';
@@ -170,6 +171,23 @@ export function throttleDetail(d, { busy = true } = {}) {
  * Start (or restart, on failover) the claude child for a headless entry. Each
  * attach bumps entry.generation so callbacks from a replaced child are ignored.
  */
+/**
+ * --settings with Drover's hooks for an interactive Claude launch, or []. Opt in with DROVER_LAUNCH_HOOKS=1: the hook is
+ * a machine's install (drover hooks install, or the settings generator), which reaches every session, the ones started
+ * by hand and through wrappers too, and a launch stays exactly the argv it was asked for. With it on, a launch passes
+ * the hooks when the user's settings do not have them (core/hooks.js launchNeedsHooks), and only for Claude itself
+ * with no --settings of its own: a second
+ * --settings would replace the one a profile or a wrapper (a launcher that points Claude at another endpoint) passes,
+ * and that session would lose its settings. Those install the hooks once instead (drover hooks install).
+ */
+async function launchHookArgs(profile) {
+  if (process.env.DROVER_LAUNCH_HOOKS !== '1') return [];
+  const cmd = claude.claudeCommand(profile);
+  const plain = cmd.length === 1 && /(^|\/)claude$/.test(cmd[0]);
+  if (!plain || (profile?.argv ?? []).some((a) => a === '--settings' || String(a).startsWith('--settings='))) return [];
+  return (await hookSetup.launchNeedsHooks()) ? ['--settings', hookSetup.launchSettings()] : [];
+}
+
 function attachHeadlessClaude(entry, { profile, model, effort, resume, env }) {
   const gen = ++entry.generation;
   let resolveExit;
@@ -383,8 +401,11 @@ export async function launch(asked, { actor = 'drover' } = {}) {
     const title = engine === 'hermes' && !req.resume ? hermes.launchTitle(name) : null;
     // A completion text needs the session found again later: its id is fixed here instead of picked by Claude Code.
     const sessionId = done ? randomUUID() : null;
+    // Drover's hook (core/hooks.js), so the session's approvals and questions are answered from any client and its
+    // state is reported, not read off its screen: passed here unless the user's settings already have it.
+    const hookArgs = engine === 'claude' ? await launchHookArgs(profile) : [];
     const argv = engine === 'claude'
-      ? claude.interactiveArgv(profile, { model, effort, resume: req.resume, prompt: req.prompt, ...(req.name ? { name } : {}), ...(sessionId ? { extra: ['--session-id', sessionId] } : {}) })
+      ? claude.interactiveArgv(profile, { model, effort, resume: req.resume, prompt: req.prompt, ...(req.name ? { name } : {}), extra: [...hookArgs, ...(sessionId ? ['--session-id', sessionId] : [])] })
       : engine === 'cursor'
         ? cursor.interactiveArgv(profile, { model, cwd, prompt: req.prompt, resume: req.resume, trust: !(req.trust === false || req.trust === 'false') })
       : engine === 'antigravity'
@@ -494,6 +515,15 @@ export function headlessStop(id) {
   if (e.engine === 'claude' || e.engine === 'hermes') e.handle.stop(); else { e.unsub?.(); codex.interruptTurn(e.threadId).catch(() => {}); }
   e.status = 'stopped';
   if (e.credential) credentials.release(e.credential, e.id);
+  return { ok: true };
+}
+
+/** End a headless session's running turn and keep the session: a control request (Claude), the gateway (Hermes), turn/interrupt (Codex). */
+export function headlessInterrupt(id) {
+  const e = headless.get(id); if (!e) throw new Error('no such headless session');
+  if (e.engine === 'hermes' && e.sessionId) { hermes.findSession(e.sessionId).then((s) => (s?.live ? hermes.interrupt(s) : null)).catch(() => {}); return { ok: true }; }
+  if (e.engine === 'claude') { if (typeof e.handle?.interrupt !== 'function') throw new Error('this headless session cannot be interrupted; stop it with headless.stop'); e.handle.interrupt(); return { ok: true }; }
+  codex.interruptTurn(e.threadId).catch(() => {});
   return { ok: true };
 }
 

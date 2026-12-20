@@ -346,6 +346,8 @@ function textOf(c) {
 
 /** Threads this process started (headless); turns go straight to our server. */
 const owned = new Set();
+/** Whether this process's app-server started the thread (its turns go through turn/start and turn/interrupt). */
+export const ownsThread = (threadId) => owned.has(threadId);
 
 /**
  * Deliver a user message into an existing thread.

@@ -36,6 +36,8 @@ const help = `drover: browser control plane for the agent fleet
   drover ops                                                  list op names
   drover pair [approve|deny <code>]                           list devices asking to pair, or approve/deny one by its 6-digit code
   drover clients                                              apps that reached this daemon in the last day (Mac, menu bar, iPhone, watch, browsers)
+  drover hooks [status|install|uninstall|print] [--codex|--all] Drover's hook in Claude Code (and Codex) settings: sessions report what
+                                                            they do, and their approvals and questions are answered from any client
   drover tui [--manager] [--thread T] [--from TARGET] [--url URL] [--view NAME]
                                                             the terminal client: the manager first, the board, sessions and every web UI table
 
@@ -268,6 +270,31 @@ async function main() {
       // token is not printed. On a machine with no browser, paste the token from its file into the page's prompt.
       console.log(`${head}\n${d.url}\n(no one-time link: ${why}; ${token ? `opened with the token, not printed here. Without a browser on this machine, open the address above and paste the token from ${tokenFile}` : 'open the address above'})`);
       launch(token ? `${d.url}#token=${token}` : d.url);
+      return;
+    }
+    case 'hooks': {
+      // Drover's hook (core/hooks.js, bin/drover-hook): which engines' settings have it, adding it, taking it out.
+      const hooks = await import(path.join(ROOT, 'core', 'hooks.js'));
+      const sub = argv[1] ?? 'status';
+      const engines = has('all') ? ['claude', 'codex'] : has('codex') ? ['codex'] : ['claude'];
+      if (sub === 'print') { console.log(JSON.stringify({ hooks: hooks.hookEntries(engines[0]) }, null, 2)); return; }
+      if (sub === 'install' || sub === 'uninstall') {
+        for (const e of engines) {
+          const r = await hooks[sub](e);
+          console.log(`${e}: ${r.changed ? (sub === 'install' ? 'added to' : 'removed from') : sub === 'install' ? 'already in' : 'not in'} ${r.file}${r.backup ? ` (the old file is ${r.backup})` : ''}`);
+        }
+        if (sub === 'install') console.log('New sessions report through the hook; a session that is running picks it up when it restarts. A settings file a generator writes (dotfiles) needs the same entries at its source: drover hooks print.');
+        return;
+      }
+      if (sub !== 'status') throw new Error(`unknown hooks command ${sub}: status, install, uninstall or print`);
+      const st = await hooks.status();
+      if (has('json')) { console.log(JSON.stringify(st, null, 2)); return; }
+      console.log(`hook: ${st.bin}${st.binExists ? '' : ' (missing!)'}`);
+      for (const e of ['claude', 'codex']) {
+        const x = st[e];
+        console.log(`${e}: ${x.error ? `cannot read ${x.file}: ${x.error}` : x.installed ? `installed in ${x.file}` : x.partial ? `partly installed in ${x.file} (${Object.keys(x.events).join(', ')}): drover hooks install${e === 'codex' ? ' --codex' : ''}` : `not installed (${x.file}): drover hooks install${e === 'codex' ? ' --codex' : ''}`}`);
+      }
+      console.log(`launches: ${st.launches ? 'pass the hook with --settings when the settings lack it' : 'pass nothing (DROVER_LAUNCH_HOOKS=1 to pass it)'}`);
       return;
     }
     case 'widget-token': {
