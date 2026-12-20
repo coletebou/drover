@@ -14,7 +14,7 @@ import { readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import * as delegates from './delegates.js';
 import * as hosts from './hosts.js';
-import { isOwner, isOwnerClient } from './owner.js';
+import { isReservedActor } from './owner.js';
 import { dialogSummary, withoutSidePane } from './tmux.js';
 
 export const _deps = {
@@ -196,7 +196,7 @@ export const get = (id) => loadItems().get(String(id ?? '')) ?? null;
  * it anyway would undo the escalation). The owner and the delegate itself are never stopped here.
  */
 export function answerBlock(target, actor, expect, { since } = {}) {
-  if (!target || isOwner(actor) || isOwnerClient(actor) || delegates.isDelegateActor(actor)) return null;
+  if (!target || isReservedActor(actor)) return null;
   const now = _deps.now();
   for (const it of loadItems().values()) {
     if (it.target !== target || !isLocal(it.host)) continue;
