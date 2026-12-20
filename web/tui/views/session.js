@@ -209,8 +209,10 @@ export class SessionView {
         return r;
       }
       if (r?.refused) { back(); this.refused = { text, reason: receiptText(r)[0] }; this.app.toast(`${this.refused.reason} · C-f sends it anyway`, 'wait', 10_000); return r; }
-      if (r?.ok === false && !r.queued) { echo.error = r.error ?? r.why ?? 'not delivered'; back(); return r; }
-      echo.receipt = receiptText(r); echo.queued = Boolean(r?.queuedBehindTurn);
+      if (r?.ok === false && !r.queued) { echo.error = r.error ?? r.why ?? 'not delivered'; back(); this.app.toast(`not sent: ${echo.error}`, 'err', 10_000); return r; }
+      // A plain message to a session that waits on a request is delivered and runs once the request is answered.
+      echo.receipt = r?.waitingOn && !r.warning ? [`queued: it runs after ${r.waitingOn.kind === 'question' ? 'the question' : `the ${r.waitingOn.tool ?? 'tool'} request`} is answered`, 'queued'] : receiptText(r);
+      echo.queued = Boolean(r?.queuedBehindTurn || r?.waitingOn);
       this.refused = null;
       if (echo.receipt[1] === 'warn') this.app.toast(echo.receipt[0], 'wait', 8000);
       setTimeout(() => this.loadChat({ incremental: true }), 600);
@@ -224,7 +226,7 @@ export class SessionView {
         try { const r = await this.#call('tmux.send', { target: this.win(), text, enter: true }); if (r?.refused) { echo.error = 'a dialog is on its screen'; back(); this.refused = { text, reason: 'a dialog is on its screen' }; } else echo.receipt = ['typed into the pane', 'ok']; this.app.invalidate(); return r; }
         catch (e2) { echo.error = notSentText(e2); back(); this.app.invalidate(); return null; }
       }
-      echo.error = notSentText(e); back(); this.app.invalidate(); return null;
+      echo.error = notSentText(e); back(); this.app.toast(`not sent: ${echo.error}`, 'err', 10_000); this.app.invalidate(); return null;
     }
   }
   /** Stop the running turn: sessions.interrupt; a daemon without it gets Escape in the session's window. */
@@ -238,7 +240,8 @@ export class SessionView {
     } catch (e) {
       if (!e.unknownOp) { this.app.toast(`stop: ${e.message}`, 'err', 8000); return; }
       this.caps.interrupt = false;
-      const win = this.win(); if (!win) { this.app.toast('this daemon cannot stop a turn and the session has no pane', 'err'); return; }
+      // The agent's own pane (a split window holds others), else its window.
+      const win = this.session?.tmux ?? this.t.tmux ?? this.strip()?.tmux ?? this.win(); if (!win) { this.app.toast('this daemon cannot stop a turn and the session has no pane', 'err'); return; }
       try { await this.#call('tmux.keys', { target: win, keys: ['Escape'] }); this.app.toast('sent Esc to the pane (this daemon has no sessions.interrupt)', 'ok', 4000); }
       catch (e2) { this.app.toast(`stop: ${e2.message}`, 'err', 8000); }
     }
@@ -482,13 +485,15 @@ export class SessionView {
     this.layout = { panelY: null, inStart: null };
     const out = [];
     const bar = ascii ? '|' : '┃';
-    if (card && BLOCKING.has(card.mode)) {
+    if (card && BLOCKING.has(card.mode) && !this.answering) {
       const maxH = this.panel.full ? Math.max(6, height - 3) : Math.max(6, Math.floor(height / 2));
       const rows = this.panel.rows(width, maxH, { ascii, session: row });
       this.layout.panelY = 0;   // from the bottom block's first row; render adds where the block starts
       return rows;
     }
     if (card?.mode === 'reply' || card?.mode === 'approval') out.push(...this.panel.set(card).rows(width, 3, { ascii }));
+    // "type an answer": the question stays above the composer, whose text answers it.
+    if (this.answering) out.push([[` ${bar} `, 'waitBold'], ['? ', 'waitBold'], [truncate(oneLine(this.answering.question), Math.max(4, width - 24)), 'bold'], ['  Enter answers · ⌫ on empty: back', 'dim']]);
     const slash = this.#slashMatches();
     if (slash.length) {
       this.slashSel = Math.min(this.slashSel, slash.length - 1);
@@ -522,11 +527,11 @@ export class SessionView {
     if (state === 'working') {
       const f = spin[Math.floor(now / (ascii ? 120 : 80)) % spin.length];
       const right = 'ctrl+c stop';
-      const t = truncate(text || 'working', Math.max(4, width - strWidth(right) - 5));
+      const t = truncate(`${text || 'working'}${row.statusStale ? ` (stale: ${row.status ?? 'busy'} not confirmed)` : ''}`, Math.max(4, width - strWidth(right) - 5));
       return [[` ${f} `, 'work'], [t, null], [' '.repeat(Math.max(1, width - strWidth(t) - strWidth(right) - 4)), null], [right, 'dim']];
     }
     const g = glyphOf(state, { ascii });
-    const words = text || (state === 'needs-you' ? 'needs you' : state === 'done' ? 'done: the turn finished' : state === 'idle' ? 'idle' : state);
+    const words = `${text || (state === 'needs-you' ? 'needs you' : state === 'done' ? 'done: the turn finished' : state === 'idle' ? 'idle' : state)}${row.statusStale ? ` (stale: ${row.status ?? 'status'} not confirmed)` : ''}`;
     const right = this.refused ? 'C-f force' : this.mode === 'prompt' ? 'Enter send' : '';
     const t = truncate(words, Math.max(4, width - strWidth(right) - 5));
     return [[` ${g} `, stateStyle(state)], [t, state === 'error' ? 'err' : 'dim'], [' '.repeat(Math.max(1, width - strWidth(t) - strWidth(right) - 4)), null], [right, 'dim']];
@@ -593,8 +598,10 @@ export const CHAT_ACTIONS = {
   lineUp: (v) => (v.tab === 'term' ? v.termScroll(-1) : (v.scrollBy(-1), true)),
   item: (v, ev) => {
     const n = v.items.length; if (!n) return true;
-    if (ev.id === '[') v.sel = v.sel < 0 ? n - 1 : Math.max(0, v.sel - 1);
-    else { v.sel = v.sel < 0 ? n - 1 : v.sel + 1; if (v.sel >= n) { v.sel = -1; v.follow = true; return true; } }
+    // With no cursor (following the bottom) either key starts on the newest item; ] past the last one follows again.
+    if (v.sel < 0) v.sel = n - 1;
+    else if (ev.id === '[') v.sel = Math.max(0, v.sel - 1);
+    else { v.sel += 1; if (v.sel >= n) { v.sel = -1; v.follow = true; return true; } }
     v.follow = false; return true;
   },
   expand: (v) => {

@@ -70,6 +70,9 @@ export class App {
     // details panel (shown from 120 columns unless hidden; an overlay under), the leader.
     const lay = this.histories.layout && typeof this.histories.layout === 'object' ? this.histories.layout : {};
     this.prefs = { sidebar: Number.isFinite(lay.sidebar) ? lay.sidebar : SIDEBAR.def, collapsed: Boolean(lay.collapsed), group: lay.group === 'project' ? 'project' : 'host', details: lay.details !== false };
+    // The manager popup is for the manager's conversation: the sidebar starts as its glyph strip and there is no details
+    // panel (ctrl+x b, ctrl+x d open them there), and what is toggled there is not kept for the full TUI.
+    if (this.popup) Object.assign(this.prefs, { collapsed: true, details: false });
     this.focus = 'main'; this.sbCursor = null; this.sbTop = 0; this.folded = new Set(Array.isArray(lay.folded) ? lay.folded : []); this.detFolded = new Set();
     this.detailsOverlay = false; this.leader = null; this.ctrlCAt = 0; this.phoneFocus = -1; this.ascii = false;
     // Done (a turn that finished since the owner last looked) is this client's own: kept in memory and in the cache dir.
@@ -453,7 +456,7 @@ export class App {
   history(kind) { return Array.isArray(this.histories[kind]) ? [...this.histories[kind]] : []; }
   saveHistory(kind, list) { this.histories[kind] = list.slice(0, 200); this.#writeHistory(); }
   #saveSubs() { const was = JSON.stringify(this.histories.subs ?? null); this.histories.subs = { ...this.subSel }; if (JSON.stringify(this.histories.subs) !== was) this.#writeHistory(); }
-  saveLayout() { this.histories.layout = { ...this.prefs, folded: [...this.folded].slice(0, 100) }; this.#writeHistory(); }
+  saveLayout() { if (this.popup) return; this.histories.layout = { ...this.prefs, folded: [...this.folded].slice(0, 100) }; this.#writeHistory(); }
   #writeHistory() {
     clearTimeout(this.histTimer);
     this.histTimer = setTimeout(() => this.#flushHistory(), 500);
@@ -469,15 +472,20 @@ export class App {
   /** A toast: top right of the main pane (a banner above the buttons on a phone), one at a time; errors stay 10 s. */
   toast(text, style = 'dim', ms = 4000) { if (ms && style === 'err' && ms < 10_000) ms = 10_000; this.toastMsg = { text: oneLine(text), style, until: ms ? Date.now() + ms : Infinity }; clearTimeout(this.toastTimer); if (ms) this.toastTimer = setTimeout(() => this.invalidate(), ms + 20); this.invalidate(); }
   closeModal() { this.modal = null; this.invalidate(); }
-  help() { this.modal = new Help(this, this.helpSections()); this.invalidate(); }
+  /** The help sheet, opened on the section for what is in front (a session, a workspace), or on `start`. */
+  help(start = null) {
+    const ws = this.workspace(); const i = this.workspaces.indexOf(ws);
+    const here = start ?? (this.focus === 'sidebar' ? 'Sidebar' : this.overlay ? 'Session' : ws.id === 'manager' ? null : `${i + 1} ${ws.title}`);
+    this.modal = new Help(this, this.helpSections(), { start: here }); this.invalidate();
+  }
   palette() { this.modal = new Palette(this, this.#commands()); this.invalidate(); }
   /** The go-to dialog (/ or g): every session (attention first), host and view, fuzzy; full screen on a phone. */
   goto() {
     const items = [];
     const tree = this.tree();
     const seen = new Set();
-    for (const a of tree.attention) { seen.add(a.key); items.push({ section: 'attention', glyph: glyphOf(a.state, { ascii: this.ascii }), glyphStyle: stateStyle(a.state), label: a.title, hint: `${a.folder ? `${a.folder} · ` : ''}${a.host}`, run: () => this.openStrip(a.strip) }); }
-    for (const g of tree.groups) for (const s of g.sessions) if (!seen.has(s.key)) items.push({ section: 'sessions', glyph: glyphOf(s.state, { ascii: this.ascii }), glyphStyle: stateStyle(s.state), label: s.title, hint: `${s.folder ? `${s.folder} · ` : ''}${s.host}`, run: () => this.openStrip(s.strip) });
+    for (const a of tree.attention) { seen.add(a.key); items.push({ section: 'attention', weight: 12, glyph: glyphOf(a.state, { ascii: this.ascii }), glyphStyle: stateStyle(a.state), label: a.title, hint: `${a.folder ? `${a.folder} · ` : ''}${a.host}`, run: () => this.openStrip(a.strip) }); }
+    for (const g of tree.groups) for (const s of g.sessions) if (!seen.has(s.key)) items.push({ section: 'sessions', weight: 10, glyph: glyphOf(s.state, { ascii: this.ascii }), glyphStyle: stateStyle(s.state), label: s.title, hint: `${s.folder ? `${s.folder} · ` : ''}${s.host}`, run: () => this.openStrip(s.strip) });
     for (const g of tree.groups) if (this.prefs.group === 'host') items.push({ section: 'hosts', glyph: glyphOf(g.state, { ascii: this.ascii }), glyphStyle: stateStyle(g.state), label: g.name, hint: g.offline ? 'offline' : `${g.sessions.length} agents`, run: () => { this.focus = 'sidebar'; this.sbCursor = g.key; this.folded.delete(g.key); this.invalidate(); } });
     this.workspaces.forEach((w, i) => { items.push({ section: 'views', label: w.title, hint: `${digitOf(i) ?? ''}  ${w.ask}`, run: () => this.go(w.id) }); if (w.subs.length > 1) for (const x of w.subs) items.push({ section: 'views', label: `${w.title} › ${x.title}`, hint: namesOf(w, x).join(', '), run: () => this.go(`${w.id}/${x.id}`) }); });
     items.push({ section: 'menu', label: 'Settings', run: () => this.go('settings') }, { section: 'menu', label: 'Keys (help)', run: () => this.help() }, { section: 'menu', label: 'Refresh the board', run: () => this.refreshBoardSoon(0, { toast: true }) }, { section: 'menu', label: 'Quit', run: () => this.quit() });
@@ -613,9 +621,10 @@ export class App {
     const v = this.front();
     // An Alt-key is usually ESC and a key that arrived in one read (typed fast, or joined by tmux or ssh): only a
     // text box's word moves (Alt-B, Alt-F) are taken as Alt. In the terminal tab an Alt key goes to the pane as it is.
-    if (ev.alt && ev.ch && !ev.ctrl && !(WORD_MOVES.has(ev.id) && (this.modal || v.inputActive)) && !(v === this.overlay && v.mode === 'term')) {
+    const one = ev.ch ?? (String(ev.name ?? '').length === 1 ? ev.name : null);
+    if (ev.alt && one && !ev.ctrl && !(WORD_MOVES.has(ev.id) && (this.modal || v.inputActive)) && !(v === this.overlay && v.mode === 'term')) {
       this.key({ name: 'escape', id: 'escape', ctrl: false, alt: false, shift: false });
-      this.key({ ...ev, alt: false, id: ev.ch, name: ev.ch });
+      this.key({ ...ev, alt: false, id: one, name: one, ch: one });
       return;
     }
     // Esc then Tab in one read is Alt-Tab, which means nothing here: it is the two keys.
@@ -671,6 +680,8 @@ export class App {
     if (this.dragging) { if (ev.kind === 'drag' || ev.kind === 'down') { this.prefs.sidebar = Math.max(SIDEBAR.min, Math.min(SIDEBAR.max, ev.x)); this.invalidate(); } if (ev.kind === 'up') { this.dragging = false; this.saveLayout(); } return; }
     if (L.phone) { this.#phoneMouse(ev, rows); return; }
     if (ev.y === rows - 1) { const hit = click ? hitAt(this.footHits, ev.x) : null; if (hit) { hit.run(); this.invalidate(); } return; }
+    const th = this.toastMsg && this.toastMsg.until > Date.now() ? this.toastHit : null;
+    if (click && th && ev.y >= th.y0 && ev.y < th.y1 && ev.x >= th.x0 && ev.x < th.x1) { this.toastMsg = null; this.invalidate(); return; }   // a click dismisses a toast
     const region = regionAt(L, ev.x);
     if (region === 'rule:0' && click && !this.prefs.collapsed) { this.dragging = true; return; }
     if (region === 'sidebar') { this.#sidebarMouse(ev, click); return; }
@@ -825,25 +836,29 @@ export class App {
     this.detHits = hits;
     return block(rows, h);
   }
+  /** Under 120 columns, ctrl+x d draws the details panel over the right of the main pane, under its tab bar, to the edge. */
   #detailsOverlay(frame, L, cols) {
-    const w = Math.min(42, L.main.w - 4); const x = cols - w - 1;
+    const w = Math.min(42, L.main.w - 4); const x = cols - w;
     const t = this.#detailsTarget();
     const d = t ? detailsOf({ ...t, frontHost: this.frontHost }) : null;
     const { rows } = detailsRows(d, w - 2, { folded: this.detFolded, ascii: this.ascii, shownState: t?.strip ? this.shownState(t.strip) : null });
-    for (let y = 1; y < L.body; y++) frame[y] = spliceRow(frame[y], x, [['│ ', 'accent'], ...fitRow(rows[y - 1] ?? [], w - 2)], w, cols);
-    frame[0] = spliceRow(frame[0], x, [['╭ details · Esc ', 'accent']], w, cols);
+    const head = ' details ── Esc or C-x d closes ';
+    frame[1] = spliceRow(frame[1], x, [[`╭${truncate(head, w - 1)}${'─'.repeat(Math.max(0, w - 1 - strWidth(head)))}`, 'accent']], w, cols);
+    for (let y = 2; y < L.body; y++) frame[y] = spliceRow(frame[y], x, [['│ ', 'accent'], ...fitRow(rows[y - 2] ?? [], w - 2)], w, cols);
   }
   #drawToast(frame, L, cols) {
     const t = this.toastMsg && this.toastMsg.until > Date.now() ? this.toastMsg : null;
     if (!t) return;
     const bar = this.ascii ? '|' : '┃';
     if (L.phone) { const y = L.rows - 2; frame[y] = fitRow([[`${bar} `, TOAST_STYLE[t.style] ?? 'toastBar'], [t.text, 'toastText']], cols); this.toastHit = { y, x0: 0, x1: cols }; return; }
+    // Top right of the main pane, on the row under its tab bar (what is on the right there: the sub-view's question, the
+    // session's engine and host), two cells in from the edge, blank cells around it so nothing under it shows through.
     const max = Math.max(20, Math.min(60, L.main.w - 6));
     const lines = wrap(t.text, max - 3).slice(0, 2);
     const w = Math.min(max, Math.max(...lines.map((l) => strWidth(l))) + 4);
     const x = L.main.x + L.main.w - w - 2;
-    lines.forEach((l, i) => { const y = 2 + i; if (y < L.body) frame[y] = spliceRow(frame[y], x, [[`${bar} `, TOAST_STYLE[t.style] ?? 'toastBar'], [l, 'toastText'], [' '.repeat(Math.max(0, w - 3 - strWidth(l))), 'toastText'], [' ', 'toastText']], w, cols); });
-    this.toastHit = { y0: 2, y1: 2 + lines.length, x0: x, x1: x + w };
+    lines.forEach((l, i) => { const y = 1 + i; if (y < L.body) frame[y] = spliceRow(frame[y], x - 1, [[' ', null], [`${bar} `, TOAST_STYLE[t.style] ?? 'toastBar'], [l, 'toastText'], [' '.repeat(Math.max(0, w - 3 - strWidth(l))), 'toastText'], [' ', 'toastText'], ['  ', null]], w + 3, cols); });
+    this.toastHit = { y0: 1, y1: 1 + lines.length, x0: x, x1: x + w };
   }
   /** The phone: a two-row header (the current session or view, where it is in the list, switch; the attention summary), one pane, the button bar. */
   #drawPhone(L, v, cols, rows) {
@@ -868,7 +883,7 @@ export class App {
     const frame = [r0, r1, [['-'.repeat(cols), 'rule']], ...block(body, bodyH).map((r) => fitRow(r, cols))];
     // The button bar: the mode bar's hints as buttons; Tab moves the focus along it, Enter presses.
     const buttons = this.#phoneButtons(v);
-    const segs = [[` ${this.#modeName(v).slice(0, 3)} `, BADGE[this.#modeName(v)] ?? 'badge']]; const hits = []; let x = strWidth(segs[0][0]);
+    const segs = [[` ${this.#modeName(v)} `, BADGE[this.#modeName(v)] ?? 'badge'], [' ', null]]; const hits = []; let x = strWidth(segs[0][0]) + 1;
     buttons.forEach((b, i) => { const t = ` ${b.label} `; if (x + strWidth(t) > cols) return; segs.push([t, this.phoneFocus === i + 1 ? 'buttonOn' : 'button'], [' ', null]); hits.push({ x0: x, x1: x + strWidth(t), run: () => (b.run ? b.run() : this.key({ ...b.ev })) }); x += strWidth(t) + 1; });
     this.footHits = hits;
     frame.push(fitRow(segs, cols));
@@ -894,18 +909,20 @@ export class App {
     const room = W - head.reduce((s, [t]) => s + strWidth(t), 0) - right.reduce((s, [t]) => s + strWidth(t), 0) - 2;
     // Narrow: the tabs lose their trailing space (one space still parts them) before any is scrolled out of view.
     if (tabs.reduce((n, t) => n + strWidth(t.text), 0) > room) for (const t of tabs) t.text = t.text.trimEnd();
-    // Show as many tabs as fit, the active one always, widening around it.
-    let lo = active, hi = active, used = strWidth(tabs[active].text);
-    for (let grew = true; grew;) {
+    // Show as many tabs as fit, the active one always, widening around it; the arrows take a column each only when
+    // some tab is out of view.
+    const all = tabs.reduce((n, t) => n + strWidth(t.text), 0) <= room + 2;
+    let lo = all ? 0 : active, hi = all ? tabs.length - 1 : active, used = strWidth(tabs[active].text);
+    for (let grew = !all; grew;) {
       grew = false;
       if (hi + 1 < tabs.length && used + strWidth(tabs[hi + 1].text) <= room) { hi++; used += strWidth(tabs[hi].text); grew = true; }
       if (lo > 0 && used + strWidth(tabs[lo - 1].text) <= room) { lo--; used += strWidth(tabs[lo].text); grew = true; }
     }
     const bar = this.#bar(0, L.main.x);
     for (const h of head) bar.put(h, h[1] === 'tabOn' ? () => this.palette() : () => this.go('agents/lanes'));
-    bar.put([lo > 0 ? '‹' : ' ', 'barDim'], lo > 0 ? () => this.#goTab(tabs[lo - 1].id) : null);
+    if (!all) bar.put([lo > 0 ? '‹' : ' ', 'barDim'], lo > 0 ? () => this.#goTab(tabs[lo - 1].id) : null);
     for (let i = lo; i <= hi; i++) bar.put([tabs[i].text, i === active ? 'tabOn' : 'tab'], () => this.#goTab(tabs[i].id));
-    bar.put([hi < tabs.length - 1 ? '›' : ' ', 'barDim'], hi < tabs.length - 1 ? () => this.#goTab(tabs[hi + 1].id) : null);
+    if (!all) bar.put([hi < tabs.length - 1 ? '›' : ' ', 'barDim'], hi < tabs.length - 1 ? () => this.#goTab(tabs[hi + 1].id) : null);
     const pad = Math.max(0, L.main.x + W - bar.x - right.reduce((s, [t]) => s + strWidth(t), 0));
     bar.put([' '.repeat(pad), 'bar']);
     for (const seg of right) bar.put(seg, null);

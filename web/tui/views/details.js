@@ -32,7 +32,7 @@ export function detailsOf({ strip = null, session = null, window = null, frontHo
     branch: s.gitBranch ?? s.branch ?? st.branch ?? null, engine, model: s.model ?? st.model ?? row.activity?.model ?? null,
     tmux: winOf(s.tmux ?? st.tmux ?? w.target), pane: (String(s.tmux ?? st.tmux ?? '').match(/%\d+$/) ?? [null])[0], pid: s.pid ?? w.panePid ?? null,
     sessionId, state: stateOf(row), activity: row.activity, resume: resumeCommand({ engine, sessionId, threadId: s.threadId, cwd }),
-    statusStale: s.statusStale ?? st.statusStale ?? false, version: s.version ?? null, row,
+    status: s.status ?? st.status ?? w.agent?.status ?? null, statusStale: s.statusStale ?? st.statusStale ?? false, statusReconciled: s.statusReconciled ?? st.statusReconciled ?? null, version: s.version ?? null, row,
   };
 }
 
@@ -44,6 +44,9 @@ export function detailSections(d, { now = Date.now(), shownState = null } = {}) 
   const sec = [];
   sec.push({ id: 'session', title: 'Session', rows: [['host', d.host], ['folder', d.folder], ['branch', d.branch], ['engine', d.engine], ['model', d.model], ['tmux', d.tmux ? `${d.tmux}${d.pane ? ` ${d.pane}` : ''}` : null], ['pid', d.pid], ['id', d.sessionId], ['version', d.version]] });
   const act = [['state', `${STATE_WORDS[state] ?? state}${d.statusStale ? ' (stale)' : ''}`, stateStyle(state)], ['source', a.source ?? (d.activity ? null : 'lanes (older daemon)')], ['since', Number.isFinite(since) ? `${elapsed(now - since)} ago` : null]];
+  // The engine's own status where it is explained: not current (stale), or corrected by the daemon (reconciled).
+  if (d.status) act.push(['status', d.statusStale ? `${d.status} (stale: nothing moved for a long while and the screen could not confirm it)` : d.status, d.statusStale ? 'wait' : null]);
+  if (d.statusReconciled) act.push(['reconciled', `${d.statusReconciled.from ?? 'busy'} → idle: ${d.statusReconciled.why ?? ''}`]);
   if (a.tool) act.push(['tool', `${a.tool.name}${a.tool.summary ? ` ${a.tool.summary}` : ''}`]);
   if (a.turn?.prompt) act.push(['turn', a.turn.prompt]);
   if (a.background) act.push(['background', `${a.background} ${a.background === 1 ? 'job' : 'jobs'}`]);
@@ -67,7 +70,7 @@ export function detailsRows(d, width, { folded = new Set(), now = Date.now(), as
   const rows = []; const hits = [];
   if (!d) {
     rows.push([[' details', 'bold']], []);
-    for (const l of wrap(empty ?? 'Select an agent: j/k in the sidebar, or a click.', W - 2)) rows.push([[` ${l}`, 'dim']]);
+    for (const l of wrap(empty ?? 'Nothing picked: j/k in the sidebar (Tab gets there), or a click on an agent.', W - 2)) rows.push([[` ${l}`, 'dim']]);
     return { rows, hits };
   }
   const state = shownState ?? d.state;

@@ -65,7 +65,7 @@ test('details: the session, its activity (where it was learned), the request, th
   assert.deepEqual(hits.map((h) => h.section), ['session', 'activity', 'request', 'resume']);
   assert.equal(resumeCommand({ engine: 'codex', threadId: 't9' }), 'codex resume t9');
   const empty = detailsRows(null, 30).rows.map(rowText).join(' ');
-  assert.match(empty, /Select an agent/, 'an empty panel says what to do');
+  assert.match(empty, /Nothing picked: j\/k\s+in\s+the\s+sidebar/, 'an empty panel says what to do');
   const old = detailSections(detailsOf({ strip: { id: 'x', lane: 'work', host: 'local' } }))[1].rows;
   assert.deepEqual(old.find(([k]) => k === 'source'), ['source', 'lanes (older daemon)'], 'a row without activity: an older daemon');
 });

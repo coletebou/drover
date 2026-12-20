@@ -10,8 +10,12 @@ import { hasTmux, scratch, testEnv, server, waitFor } from '../tui/test-support/
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'drover');
 const count = (hay, needle) => hay.split(needle).length - 1;
-/** Where needle is on a captured screen (column and row from 0), searching from row `from`; the first match. */
-const at = (screen, needle, from = 0) => { const lines = screen.split('\n'); for (let y = from; y < lines.length; y++) { const x = lines[y].indexOf(needle); if (x >= 0) return { x, y }; } throw new Error(`${needle} is not on the screen:\n${screen}`); };
+/**
+ * Where needle is on a captured screen (column and row from 0), searching from row `from` and column `minX` (the main
+ * pane starts right of the sidebar: MAIN at 160 columns); the first match.
+ */
+const at = (screen, needle, from = 0, minX = 0) => { const lines = screen.split('\n'); for (let y = from; y < lines.length; y++) { const x = lines[y].indexOf(needle, minX); if (x >= 0) return { x, y }; } throw new Error(`${needle} is not on the screen:\n${screen}`); };
+const MAIN = 31;   // the sidebar (30 columns) and its rule
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 // The pane runs the TUI under this wrapper, which writes its exit code (or signal) to a file: tmux only knows a dead
 // pane's status once it has reaped the child, and on some hosts (GitHub-hosted Ubuntu) #{pane_dead_status} stays empty.
@@ -44,7 +48,8 @@ describe('drover tui against a current daemon', { skip: hasTmux ? false : 'tmux 
     assert.match(s, /1 waiting/);
     assert.match(s, /Do you want to proceed\?/);
     assert.match(s, /Enter approve \(1\)/);
-    assert.ok(c.daemon.callsOf('stream').some((x) => x.args.topics === 'board,alerts,turn,manager,mutation,focus'), 'subscribed with the TUI topics');
+    // The intended behaviour changed: the TUI also subscribes to `activity` (one-session live state).
+    assert.ok(c.daemon.callsOf('stream').some((x) => x.args.topics === 'board,alerts,turn,manager,mutation,focus,activity'), 'subscribed with the TUI topics');
   });
 
   test('a message to the manager goes out async on thread main, and the streamed reply lands once', async () => {
@@ -52,7 +57,8 @@ describe('drover tui against a current daemon', { skip: hasTmux ? false : 'tmux 
     c.tmux.keys('t', 'Enter');
     const call = await waitFor(() => c.daemon.callsOf('sessions.message').at(-1), { what: 'sessions.message' });
     assert.deepEqual(call.args, { id: 'manager', text: 'who is waiting on me?', wait: false, thread: 'main' });
-    const s = await c.until((x) => x.includes('demo-review asked about fixtures.') && !x.includes('▍'), 'the whole reply');
+    // The main pane is narrower beside the sidebar: the reply wraps there.
+    const s = await c.until((x) => x.includes('asked about fixtures.') && !x.includes('▍'), 'the whole reply');
     assert.equal(count(s, 'Two sessions are waiting on you'), 1, 'the final reply replaced the streamed one');
     assert.equal(count(s, 'who is waiting on me?'), 1, 'the echo and the turn event are one turn');
     assert.ok(!s.includes(OWNER_ACTOR), `the turn the daemon records as its owner (${OWNER_ACTOR}) reads as you`);
@@ -76,29 +82,36 @@ describe('drover tui against a current daemon', { skip: hasTmux ? false : 'tmux 
     await c.until((x) => x.includes('pressed 1 on demo-build'), 'the confirmation');
   });
 
-  test('workspaces switch with digits and Tab, sub-views with < and >; a session opens with its chat and tool groups', async () => {
+  // The intended behaviour changed with the one-session frame: a session opens in PROMPT with chat and term tabs and
+  // one line per tool call; Esc twice goes to the sidebar (the session stays shown); Tab moves the focus, so the
+  // workspaces are digits here.
+  test('workspaces switch with digits, sub-views with < and >; a session opens with its chat, one line per tool call', async () => {
     c.tmux.keys('t', 'j');   // demo-work: not waiting, so digits switch workspaces again
     await c.until((x) => x.includes('▌◐ demo-work') || x.includes('demo-work  claude on'), 'demo-work selected');
     c.tmux.keys('t', 'Enter');
-    let s = await c.until((x) => x.includes('Chat') && x.includes('Screen') && x.includes('Read 1 file, ran 1 command'), 'the session chat');
-    assert.match(s, /1 error/);
+    let s = await c.until((x) => / chat {3}term /.test(x) && x.includes('→ Read ~/code/demo/src/parser.js') && x.includes('$ npm test'), 'the session chat');
+    assert.match(s, / PROMPT /, 'opening a session lands in the prompt');
     assert.ok(c.daemon.callsOf('follow').some((x) => x.args.id === 's-work' && x.args.on === true), 'the transcript is followed for turn events');
-    c.tmux.keys('t', 'k'); c.tmux.keys('t', 'Enter');
-    s = await c.until((x) => x.includes('1 failing: parser keeps line numbers'), 'the expanded group with results');
+    c.tmux.keys('t', 'Escape'); await pause(120); c.tmux.keys('t', '['); await pause(80); c.tmux.keys('t', 'Enter');
+    s = await c.until((x) => x.includes('┃ 1 failing: parser keeps line numbers'), 'the call expanded into a block with its output');
+    assert.match(s, / NAVIGATE /);
     c.tmux.keys('t', 'Escape');
-    await c.until((x) => x.includes('Waiting on you') && x.includes(' Lanes '), 'back on Agents › Lanes');
+    s = await c.until((x) => /NAVIGATE\s+j k move/.test(x), 'Esc again: the sidebar has the keys');
+    c.tmux.keys('t', '2');
+    await c.until((x) => x.includes('Waiting on you') && x.includes(' Lanes '), 'a digit: Agents › Lanes');
     c.tmux.keys('t', '>');
-    s = await c.until((x) => / Sessions {2}on fakehost/.test(x) && x.includes('demo-work'), 'Agents › List');
-    assert.match(s.split('\n')[s.split('\n').findIndex((l) => / Sessions {2}on fakehost/.test(l)) + 3] ?? '', /demo-work/, 'the agent selected in Lanes is the row selected in List');
+    s = await c.until((x) => / Sessions {2}on fakehost {2}\d+ live/.test(x) && /│.claude +demo-work/.test(x), 'Agents › List, loaded (the sidebar always names demo-work)');
+    assert.match(s.split('\n').find((l) => l.slice(MAIN - 1).startsWith('│▌')) ?? '', /demo-work/, `the agent selected in Lanes is the row selected in List\n${s}`);
     c.tmux.keys('t', '>');
     s = await c.until((x) => / Tmux {2}on fakehost/.test(x), 'Agents › Windows');
-    c.tmux.keys('t', 'Tab');
-    s = await c.until((x) => x.includes('Prompts · Mine') && x.includes('Make the demo parser keep line numbers'), 'Prompts, by Tab');
+    c.tmux.keys('t', '3');
+    s = await c.until((x) => x.includes('Prompts · Mine') && x.includes('Make the demo parser keep line numbers'), 'Prompts, by its digit');
     c.tmux.keys('t', '6'); c.tmux.keys('t', 'Escape');   // Find opens on Search, which types its query: stop typing
     c.tmux.keys('t', '>'); c.tmux.keys('t', '>');
     s = await c.until((x) => x.includes('a synthetic note'), 'Find › Events');
     c.tmux.keys('t', '?');
-    s = await c.until((x) => x.includes('Keys') && x.includes('command palette'), 'help');
+    // The help opens on the section for the view it was asked from (Find, here); the key tables come first in it.
+    s = await c.until((x) => x.includes('Keys') && x.includes('the truth file, newest first'), 'help, on the Find section');
     c.tmux.keys('t', 'Escape'); c.tmux.keys('t', '1');
     await c.until((x) => x.includes('thread main'), 'back to the manager');
   });
@@ -111,16 +124,20 @@ describe('drover tui against a current daemon', { skip: hasTmux ? false : 'tmux 
     s = await c.until((x) => x.includes('Waiting on you') && x.includes('Esc clear'), 'Lanes, by a click on its sub-tab (the agent selected before is carried, not armed)');
     c.tmux.keys('t', 'Escape');
     s = await c.until((x) => x.includes('Select an agent'), 'nothing selected');
-    c.tmux.mouse('t', 20, 6, 65); c.tmux.mouse('t', 20, 6, 64);
+    c.tmux.mouse('t', 60, 6, 65); c.tmux.mouse('t', 60, 6, 64);
     await pause(250);
     assert.ok(c.screen().includes('Select an agent'), 'the wheel selects no strip');
-    const work = at(s, 'demo-work', 2);
+    const work = at(s, 'demo-work', 2, MAIN);
     c.tmux.mouse('t', work.x, work.y);
     s = await c.until((x) => x.includes('demo-work  claude on'), 'demo-work selected by a click');
     c.tmux.mouse('t', work.x, work.y);
-    s = await c.until((x) => x.includes('Chat') && x.includes('Read 1 file, ran 1 command'), 'opened by a second click');
-    c.tmux.mouse('t', at(s, 'Info', 2).x + 1, at(s, 'Info', 2).y);
-    s = await c.until((x) => /session id\s+s-work/.test(x), 'Info, by a click on the session tab');
+    s = await c.until((x) => / chat {3}term /.test(x) && x.includes('→ Read'), 'opened by a second click');
+    // At 160 columns the details panel is drawn (no info tab); a click on a section's heading folds it.
+    assert.match(s, /id\s+s-work/, 'the details panel names the session');
+    c.tmux.mouse('t', at(s, '▼ Session').x + 2, at(s, '▼ Session').y);
+    s = await c.until((x) => x.includes('▶ Session') && !/id\s+s-work/.test(x), 'the section folded by a click');
+    c.tmux.mouse('t', at(s, '▶ Session').x + 2, at(s, '▶ Session').y);
+    s = await c.until((x) => /id\s+s-work/.test(x), 'and open again');
     c.tmux.mouse('t', at(s, '6 Find').x + 1, 0);
     s = await c.until((x) => x.includes('a synthetic note'), 'Find › Events (shown there last), from inside a session');
     c.tmux.mouse('t', at(s, '/ filter', 44).x, 44);
@@ -143,16 +160,17 @@ describe('drover tui against a current daemon', { skip: hasTmux ? false : 'tmux 
     const call = await waitFor(() => c.daemon.callsOf('sessions.answer').slice(before)[0], { what: 'sessions.answer from the second click' });
     assert.deepEqual(call.args, { id: 's-build', key: '3', expect: HASH });
     s = await c.until((x) => x.includes('pressed 3 on demo-build'), 'the confirmation');
-    const lines = s.split('\n'); const box = { x: 0, y: lines.findLastIndex((l) => l.startsWith('›')) };   // the composer
+    const lines = s.split('\n'); const box = { x: MAIN, y: lines.findLastIndex((l) => l.slice(MAIN).startsWith('›')) };   // the composer
     c.tmux.mouse('t', box.x + 4, box.y);   // back to typing: a click on the composer
     await pause(150);
     c.tmux.type('t', 'typed after a click');
-    await c.until((x) => x.includes('› typed after a click'), 'the composer has the focus');
+    await c.until((x) => x.includes('│› typed after a click'), 'the composer has the focus');
     c.tmux.keys('t', 'C-u'); c.tmux.keys('t', 'Escape');   // as the test before left it: not typing
   });
 
   test('seven workspaces and a sub-tab row; hover follows motion reports; Prompts list and detail; the Wall in colour', async () => {
-    let s = await c.until((x) => x.includes('thread main'), 'the manager');
+    // A toast sits top right of the main pane for a few seconds (on the sub-tab row's question): wait it out.
+    let s = await c.until((x) => x.includes('thread main') && /Manager\s+What should I do next\?/.test(x.split('\n')[1]), 'the manager, its sub-tab row clear of toasts');
     const lines = s.split('\n');
     assert.match(lines[0], /1 Manager\s+2 Agents\s+3 Prompts\s+4 Work\s+5 Fleet\s+6 Find\s+7 Settings/);
     assert.match(lines[1], /Manager\s+What should I do next\?/, 'the sub-tab row');
@@ -174,7 +192,9 @@ describe('drover tui against a current daemon', { skip: hasTmux ? false : 'tmux 
     c.tmux.move('t', row.x, row.y);
     await c.until((x) => x.split('\n')[44].trimEnd().endsWith('write the release notes (#2)'), 'the hovered prompt previewed in the bottom bar');
     // The Wall: tiles with the pane in colour (the fake pane's green tick).
-    c.tmux.keys('t', '2'); c.tmux.mouse('t', 1, 1);   // Agents, then its first sub-tab (Lanes) by a click
+    c.tmux.keys('t', '2');
+    s = await c.until((x) => x.includes(' Lanes '), 'Agents');
+    c.tmux.mouse('t', at(s, ' Lanes ', 1).x + 1, 1);   // its first sub-tab (Lanes) by a click
     s = await c.until((x) => x.includes('Waiting on you'), 'Lanes');
     c.tmux.mouse('t', at(s, ' Wall ', 1).x + 1, 1);
     s = await c.until((x) => x.includes(' Wall  1 waiting · 1 working · 1 idle   Active 3') && x.includes('✗ 1 failing'), 'the Wall with captured panes');

@@ -139,11 +139,14 @@ export async function startFakeDaemon({ token = 'test-token', mode = 'new', port
     if (a.id === 'manager') return managerMessage(a);
     const k = keyOfId(a.id, a.host); const act = acts.get(k);
     if (old) return { ok: true, via: 'fake' };
-    if (act?.request && !a.force) return { ok: false, refused: 'request', request: act.request, reason: 'the session is waiting on a request: answer it first' };
     const typed = String(a.text).startsWith('/') || String(a.id).includes(':');
+    // As core/api.js: a typed send is refused while a request is open; a plain inbox message is delivered and waits.
+    if (act?.request && typed && !a.force) return { ok: false, refused: 'request', request: act.request, reason: 'it waits on approval (bash command: npm test): answer it first, or send with force' };
+    if (world.inputHeld && typed && !a.force) return { ok: false, refused: 'input', input: world.inputHeld, reason: 'its input box holds text that was not sent; send or clear it first, or send with force' };
     const queued = act?.state === 'working' && !typed;
     const list = sent.get(a.id) ?? []; list.push({ role: 'user', uuid: `sent-${++seq}`, ts: now(), text: a.text, actor: OWNER_ACTOR, ...(queued ? { queued: true, via: 'drover' } : {}) }); sent.set(a.id, list);
-    return { ok: true, via: typed ? 'typed' : 'inbox', ...(queued ? { queuedBehindTurn: true } : {}) };
+    const waitingOn = act?.request && !typed ? { id: act.request.id, kind: act.request.kind, tool: act.request.tool, summary: act.request.summary } : null;
+    return { ok: true, via: typed ? 'typed' : 'inbox', ...(queued ? { queuedBehindTurn: true } : {}), ...(waitingOn ? { waitingOn } : {}) };
   }
   function interrupt({ id, host }) {
     const k = keyOfId(id, host); const a = acts.get(k);

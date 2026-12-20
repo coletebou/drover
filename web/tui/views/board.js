@@ -167,14 +167,16 @@ export class BoardView {
     const att = attentionOf(b);
     const fr = freshnessOf(b, { stream: this.app.live });
     // The number is the daemon's (attention); what is old is said so, with the last good rows kept below it.
-    const meta = b.loading && !b.strips.length && !b.error ? 'reading the fleet…' : `${attentionText(att)} · ${t.working ?? 0} working · ${t.idle ?? 0} idle on ${b.hosts?.length ?? t.hosts ?? 0} hosts${b.source === 'fleet.summary' ? ' (fleet.summary: this daemon has no native.board)' : ''}`;
+    const meta = b.loading && !b.strips.length && !b.error ? 'reading the fleet…' : `${attentionText(att)} · ${t.working ?? 0} working · ${t.idle ?? 0} idle on ${b.hosts?.length ?? t.hosts ?? 0} hosts`;
+    const note = b.source === 'fleet.summary' ? ' (fleet.summary: this daemon has no native.board)' : '';
     const old = fr.state === 'stale' ? `  ·  ${fr.text}${b.error ? `: ${oneLine(b.error)}` : ''}` : fr.state === 'reconnecting' ? '  ·  reconnecting…' : '';
     const lost = fr.staleHosts.map((x) => hostStateText(x)).join('  ·  ');
     const filt = this.filtering || this.filter ? [['   filter: ', 'dim'], [this.filter, 'accent'], [this.filtering ? '▍' : '', 'accent']] : [];
     // A host that did not answer is named whole: on the header's row when it fits, else on a row of its own under it.
-    const one = [[' Lanes  ', 'bold'], [meta, 'dim'], [old, 'wait'], ...(lost ? [[`  ·  ${lost}`, 'wait']] : []), ...filt];
+    const one = [[' Lanes  ', 'bold'], [meta, 'dim'], [note, 'dim'], [old, 'wait'], ...(lost ? [[`  ·  ${lost}`, 'wait']] : []), ...filt];
     const fits = one.reduce((n, [t]) => n + strWidth(t), 0) <= width;
-    const hdr = fits || !lost ? [one] : [[[' Lanes  ', 'bold'], [meta, 'dim'], [old, 'wait'], ...filt], [[' ', null], [truncate(lost, width - 2), 'wait']]];
+    const second = [...(note ? [[note.trim(), 'dim']] : []), ...(lost ? [[`${note ? '  ·  ' : ''}${lost}`, 'wait']] : [])];
+    const hdr = fits || !second.length ? [one] : [[[' Lanes  ', 'bold'], [meta, 'dim'], [old, 'wait'], ...filt], [[' ', null], ...second]];
     const { rows, index } = this.#listRows(width >= 110 ? Math.floor(width * 0.56) : width);
     const s = this.selected();
     this.drawn = s && this.isArmed() ? { key: s.key, strip: s } : null;
@@ -189,8 +191,10 @@ export class BoardView {
       const right = this.#detailRows(s, width - lw - 3);
       return block([...hdr, rule(width), ...sideBySide(left, right, lw, width, bodyH)], height);
     }
-    const detail = s ? this.#detailRows(s, width) : [];
-    const dh = s ? Math.min(detail.length + 1, Math.floor(bodyH / 2)) : 0;
+    // Narrow (the main pane beside the sidebar): the selected strip's details under the list, or, with none selected,
+    // the one line that says what to do and what the hosts are.
+    const detail = this.#detailRows(s, width);
+    const dh = s ? Math.min(detail.length + 1, Math.floor(bodyH / 2)) : Math.min(detail.length + 1, Math.max(2, Math.floor(bodyH / 4)));
     const lh = bodyH - dh;
     this.top = selRow >= 0 && !this.scrolled ? keepVisible(selRow, this.top, lh, rows.length) : Math.min(this.top, Math.max(0, rows.length - lh));
     this.mm = { y0, h: lh, w: width, index, total: rows.length };

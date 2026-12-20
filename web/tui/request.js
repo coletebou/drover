@@ -116,15 +116,19 @@ export class RequestPanel {
     const m = this.m; const W = Math.max(20, width); const out = []; this.hits = [];
     if (!m) return out;
     const bar = ascii ? '|' : '┃';
-    const line = (segs) => out.push([[`${bar} `, 'waitBold'], ...segs]);
-    const right = (left, rt) => { const lw = left.reduce((n, [t]) => n + strWidth(t), 2); const r = truncate(rt ?? '', Math.max(0, W - lw - 2)); return [...left, [' '.repeat(Math.max(1, W - lw - strWidth(r))), null], [r, 'dim']]; };
-    const wrapped = (text, style, indent = '') => { for (const l of String(text ?? '').split('\n')) for (const w of wrap(sanitize(l), W - 3 - indent.length)) line([[indent, null], [w, style]]); };
+    // One column of gutter, as the transcript and the composer have: the bar lines up with theirs.
+    const line = (segs) => out.push([[` ${bar} `, 'waitBold'], ...segs]);
+    const right = (left, rt) => { const lw = left.reduce((n, [t]) => n + strWidth(t), 3); const r = truncate(rt ?? '', Math.max(0, W - lw - 2)); return [...left, [' '.repeat(Math.max(1, W - lw - strWidth(r) - 1)), null], [r, 'dim']]; };
+    const wrapped = (text, style, indent = '') => { for (const l of String(text ?? '').split('\n')) for (const w of wrap(sanitize(l), W - 4 - indent.length)) line([[indent, null], [w, style]]); };
     const age = ageWords(m.askedAt ?? session?.since, now);
     if (m.mode === 'request' && m.kind === 'approval') {
       line(right([[ascii ? '^ ' : '△ ', 'waitBold'], [oneLine(m.title), 'bold'], [m.tool ? ` · ${m.tool}` : '', 'dim']], age));
       if (m.summary) wrapped(m.summary, 'code');
-      if (m.detail && m.detail !== m.summary) {
-        const all = []; for (const l of String(m.detail).split('\n')) for (const w of wrap(sanitize(l), W - 5)) all.push(w);
+      // The detail often starts with the summary (the whole command after its first line): not said twice.
+      const detail = String(m.detail ?? '').split('\n');
+      if (m.summary && detail[0]?.trim() === String(m.summary).trim()) detail.shift();
+      if (detail.join('').trim()) {
+        const all = []; for (const l of detail) for (const w of wrap(sanitize(l), W - 6)) all.push(w);
         const cap = this.full ? Math.max(3, maxH - 6) : DETAIL_ROWS;
         for (const w of all.slice(0, cap)) line([['  ', null], [w, 'dim']]);
         if (all.length > cap) line([['  ', null], [`… ${all.length - cap} more lines · f ${this.full ? 'fold' : 'full'}`, 'dim']]);
@@ -147,7 +151,7 @@ export class RequestPanel {
         }
         this.hits.push({ y, x0: 0, x1: W, button: i });
       });
-      out.push([[`${bar} `, 'waitBold'], [q?.multiSelect ? '1-9 tick · Enter send' : `1-${Math.max(1, bs.length - 1)} pick · Enter on "type" answers in the prompt`, 'dim'], [' · Esc navigate', 'dim']]);
+      line([[q?.multiSelect ? '1-9 tick · Enter send' : `1-${Math.max(1, bs.length - 1)} pick · Enter on "type" answers in the prompt`, 'dim'], [' · Esc navigate', 'dim']]);
     } else if (m.mode === 'keys') {
       line(right([[ascii ? '^ ' : '△ ', 'waitBold'], [truncate(oneLine(m.question ?? 'A dialog is open'), Math.max(8, W - 22)), 'bold']], age || 'on screen'));
       for (const o of m.options ?? []) {
@@ -157,7 +161,7 @@ export class RequestPanel {
       }
       line([]);
       const ks = this.buttons().filter((b) => !/^[1-9]$/.test(String(b.key)));
-      const segs = []; let x = 2;
+      const segs = []; let x = 3;
       for (const b of ks) { const t = ` ${b.key === 'Escape' ? 'Esc' : b.key} ${b.label === b.key || b.label === 'Esc' ? '' : b.label} `.replace(/\s+ $/, ' '); segs.push([t, 'button'], ['  ', null]); this.hits.push({ y: out.length, x0: x, x1: x + strWidth(t), button: this.buttons().indexOf(b) }); x += strWidth(t) + 2; }
       line([...segs, ['digits pick · from the screen', 'dim']]);
     } else if (m.mode === 'reply') {
@@ -170,14 +174,14 @@ export class RequestPanel {
     return out.slice(0, Math.max(1, maxH));
   }
   #buttonRow(line, W, help, y) {
-    const bs = this.buttons(); const segs = []; let x = 2;
+    const bs = this.buttons(); const segs = []; let x = 3;
     bs.forEach((b, i) => {
       const t = i === this.choice ? `[ ${b.label} ]` : `  ${b.label}  `;
       segs.push([t, i === this.choice ? 'buttonOn' : b.id === 'deny' ? 'err' : null], ['  ', null]);
       this.hits.push({ y, x0: x, x1: x + strWidth(t), button: i });
       x += strWidth(t) + 2;
     });
-    const room = W - x - 2;
+    const room = W - x - 1;
     line([...segs, [' '.repeat(Math.max(1, room - strWidth(help))), null], [room > strWidth(help) ? help : '', 'dim']]);
   }
   /** The mode bar's words for the state of a card. */

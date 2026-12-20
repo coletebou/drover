@@ -168,7 +168,7 @@ test('app: a hovered row\'s preview sits on the right of the bottom bar while no
     f.app.toast('something happened', 'ok');
     fr = f.frame();
     assert.match(rowText(fr.at(-1)), /demo: a synthetic note\s*$/, 'the preview stays in the mode bar');
-    assert.match(rowText(fr[2]), /┃ something happened\s*│/, 'the toast sits top right of the main pane');
+    assert.match(rowText(fr[1]), /┃ something happened \s+│/, 'the toast sits top right of the main pane');
   } finally { f.stop(); }
 });
 

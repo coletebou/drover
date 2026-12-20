@@ -168,7 +168,7 @@ export class ManagerView {
       case '/status': return this.status();
       case '/model': case '/effort': case '/think': case '/thinking': case '/settings': return this.settings(line);
       case '/board': this.app.go('board'); return;
-      case '/help': case '/?': this.app.help(); return;
+      case '/help': case '/?': this.app.help('1 Manager'); return;
       case '/quit': this.app.quit(); return;
       default: this.convo.system(`unknown command ${cmd}; /help lists them`, 'err');
     }

@@ -17,11 +17,11 @@ test('an approval: △ title · tool and the age, the summary, the detail folded
   const p = new RequestPanel().set(m);
   const rows = p.rows(80, 40);
   const text = rows.map(rowText);
-  assert.match(text[0], /^┃ △ Bash command · Bash\s+asked 12s ago$/);
-  assert.match(text[1], /^┃ rm -rf dist$/);
-  assert.equal(text.filter((r) => /^┃ {3}line \d+$/.test(r)).length, DETAIL_ROWS);
+  assert.match(text[0], /^ ┃ △ Bash command · Bash\s+asked 12s ago$/);
+  assert.match(text[1], /^ ┃ rm -rf dist$/);
+  assert.equal(text.filter((r) => /^ ┃ {3}line \d+$/.test(r)).length, DETAIL_ROWS);
   assert.ok(text.some((r) => r.includes('… 15 more lines · f full')));
-  assert.match(text.at(-1), /^┃ \[ allow \] {4}deny {2}\s+y allow · n deny · ←\/→ Enter$/);
+  assert.match(text.at(-1), /^ ┃ \[ allow \] {4}deny {2}\s+y allow · n deny · ←\/→ Enter$/);
   assert.deepEqual(p.key(k('y')), { answer: 'allow' });
   assert.deepEqual(p.key(k('n')), { answer: 'deny' });
   assert.deepEqual(p.key(k('enter')), { answer: 'allow' }, 'Enter presses the button under the cursor: allow first');
@@ -39,7 +39,7 @@ test('a question: digits pick, Enter on "type an answer" goes to the prompt, sev
   const m = cardOf(row(QUESTION));
   const p = new RequestPanel().set(m);
   const text = p.rows(80, 20).map(rowText);
-  assert.match(text[0], /^┃ \? Which color\?/);
+  assert.match(text[0], /^ ┃ \? Which color\?/);
   assert.ok(text.some((r) => /▸ 1 Red {2}warm/.test(r)) && text.some((r) => /2 Blue/.test(r)) && text.some((r) => /or type an answer/.test(r)));
   assert.deepEqual(p.key(k('2')), { answer: { answers: { 'Which color?': 'Blue' } } });
   p.key(k('down')); p.key(k('down'));

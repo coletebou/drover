@@ -9,12 +9,14 @@ import { hints } from '../ui.js';
 import { spliceRow } from '../frame.js';
 
 /** Draw rows in a centered box over the frame (rows 1 .. n-2, the bars stay). */
-function boxOver(frame, cols, rows, { title, body, width, top }) {
-  const w = Math.max(20, Math.min(width, cols - 4));
+function boxOver(frame, cols, rows, { title, body, width, top, edge = false }) {
+  // edge: the whole screen above the bottom bar (the phone's switcher), nothing of what is under it showing.
+  if (edge) for (let y = 0; y < rows - 1; y++) frame[y] = [];
+  const w = edge ? cols : Math.max(20, Math.min(width, cols - 4));
   const inner = w - 4;
-  const h = Math.min(body.length + 2, rows - 4);
-  const left = Math.floor((cols - w) / 2);
-  const y0 = top ?? Math.max(1, Math.floor((rows - h) / 2));
+  const h = edge ? rows - 1 : Math.min(body.length + 2, rows - 4);
+  const left = edge ? 0 : Math.floor((cols - w) / 2);
+  const y0 = edge ? 0 : top ?? Math.max(1, Math.floor((rows - h) / 2));
   // The box is drawn into the rows as they are (the sidebar and the rest of the main pane stay visible around it).
   const frameRow = (segs, y) => spliceRow(frame[y] ?? [], left, segs, w, cols);
   const t = title ? ` ${title} ` : '';
@@ -33,7 +35,8 @@ const inside = (box, ev) => Boolean(box) && ev.x >= box.left && ev.x < box.left 
 const clicked = (ev) => ev.kind === 'down' && ev.button === 0;
 
 export class Help {
-  constructor(app, sections) { this.app = app; this.sections = sections; this.top = 0; }
+  /** start: the section to open on (a prefix of its title): the one for the view the help was asked from. */
+  constructor(app, sections, { start = null } = {}) { this.app = app; this.sections = sections; this.top = 0; this.start = start; }
   key(ev) {
     if (['escape', 'q', '?', 'enter', 'f1'].includes(ev.id)) { this.app.closeModal(); return; }
     if (ev.id === 'j' || ev.id === 'down') this.top++; else if (ev.id === 'k' || ev.id === 'up') this.top = Math.max(0, this.top - 1);
@@ -53,6 +56,7 @@ export class Help {
       for (const [k, what] of list) body.push([[fit(k, 18), 'key'], [what, null]]);
     }
     const h = Math.min(body.length, rows - 6);
+    if (this.start) { const i = body.findIndex((r) => r.length === 1 && r[0][1] === 'bold' && String(r[0][0]).startsWith(this.start)); if (i > 0) this.top = i; this.start = null; }
     this.top = Math.min(this.top, Math.max(0, body.length - h));
     this.box = boxOver(frame, cols, rows, { title: 'Keys', body: body.slice(this.top, this.top + h), width: 96 });
   }
@@ -75,7 +79,8 @@ export class Palette {
   matches() {
     const q = this.input.value.trim();
     if (!q && this.sections) return this.items.slice(0, 400);
-    return this.items.map((it) => ({ it, s: score(q, `${it.label} ${it.hint ?? ''} ${it.section ?? ''}`) })).filter((x) => x.s > 0).sort((a, b) => b.s - a.s).map((x) => x.it).slice(0, 200);
+    // An entry's own weight (the go-to ranks sessions over views of the same name: "work" is demo-work first).
+    return this.items.map((it) => ({ it, s: score(q, `${it.label} ${it.hint ?? ''} ${it.section ?? ''}`) })).filter((x) => x.s > 0).map((x) => ({ ...x, s: x.s + (x.it.weight ?? 0) })).sort((a, b) => b.s - a.s).map((x) => x.it).slice(0, 200);
   }
   key(ev) {
     const m = this.matches();
@@ -108,7 +113,7 @@ export class Palette {
   }
   overlay(frame, cols, rows) {
     const m = this.matches();
-    const h = this.full ? Math.max(3, rows - 5) : Math.max(3, Math.min(16, rows - 8));
+    const h = this.full ? Math.max(3, rows - 5) : Math.max(3, Math.min(16, rows - 8));   // full: the box is rows - 1 high, two rows of input
     const top = Math.max(0, Math.min(this.sel - h + 1, m.length - h)); this.top = top;
     const body = [[['› ', 'accent'], [this.input.value || (this.sections ? 'type to search' : ''), this.input.value ? null : 'dim']], []];
     const q = this.input.value.trim();
@@ -119,7 +124,7 @@ export class Palette {
       body.push(on ? { segs, bg: 'sel' } : top + i === this.hoverIdx ? { segs, bg: 'hover' } : segs);
     });
     if (!m.length) body.push([['  nothing matches', 'dim']]);
-    const r = boxOver(frame, cols, rows, { title: this.title, body, width: this.full ? cols : this.width, top: this.full ? 0 : 2 }); this.box = r;
+    const r = boxOver(frame, cols, rows, { title: this.title, body, width: this.full ? cols : this.width, top: this.full ? 0 : 2, edge: this.full }); this.box = r;
     this.cur = { row: r.y0 + 1, col: r.left + 4 + this.input.layout(1000).cursorCol };
   }
   cursor() { return this.cur ?? null; }

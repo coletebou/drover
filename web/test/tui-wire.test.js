@@ -68,14 +68,16 @@ test('the client keeps an error\'s elsewhere', async () => {
   } finally { client.close?.(); await new Promise((r) => srv.close(r)); }
 });
 
+// The intended behaviour changed with the one-session view: one composer always calls sessions.message (the inbox/pane
+// mode and canInbox are gone); the daemon's warning is said in a toast and under the sent turn; a failed send says why
+// in a toast and on the turn, and the text comes back to edit.
 test('an Antigravity session is messaged through sessions.message, never a raw paste; the toast says what happened', async () => {
-  const app = stubApp({ 'sessions.message': { ok: true, warning: 'careful' } });
+  const app = stubApp({ 'sessions.message': { ok: true, via: 'typed', warning: 'careful' } });
   const v = new SessionView(app, { kind: 'session', id: 'agy-1', host: 'local', engine: 'antigravity', name: 'agy-run', tmux: 'work:@3.%1' });
-  assert.equal(v.canInbox(), true);
-  v.mode = 'inbox';
   await v.send('hello');
-  assert.deepEqual(app.calls.map((c) => c.op), ['sessions.message']);
-  assert.deepEqual(app.toasts.at(-1), ['sent to agy-run. careful', 'wait']);
+  assert.deepEqual(app.calls.map((c) => [c.op, c.args]), [['sessions.message', { id: 'agy-1', text: 'hello' }]]);
+  assert.deepEqual(app.toasts.at(-1), ['careful', 'wait']);
+  assert.deepEqual(v.sent.at(-1).receipt, ['careful', 'warn'], 'and under the sent turn');
   app.client.call = async () => { throw new OpError('session not found', { elsewhere: [{ host: 'box-b', route: 'box-b' }] }); };
   await v.send('again');
   assert.match(app.toasts.at(-1)[0], /^not sent: not on that host: the board last saw it live on box-b; resend with host box-b$/);
@@ -83,14 +85,17 @@ test('an Antigravity session is messaged through sessions.message, never a raw p
   v.hide();
 });
 
-test('a session\'s Info and head say when its status is stale or was corrected', () => {
+test('a session\'s details say when its status is stale or was corrected', () => {
   const app = stubApp();
   const v = new SessionView(app, { kind: 'session', id: 's1', host: 'local', engine: 'claude', name: 'old' });
   v.session = { id: 's1', sessionId: 's1', engine: 'claude', status: 'busy', statusStale: true };
   v.tab = 'info';
   let text = v.render(120, 30).map(rowText).join('\n');
-  assert.match(text, /busy \(stale\)/);
+  assert.match(text, /working \(stale\)/, 'the state, marked not current');
   assert.match(text, /status\s+busy \(stale: nothing moved for a long while/);
+  v.tab = 'chat';
+  assert.match(v.render(120, 30).map(rowText).join('\n'), /working.*\(stale: busy not confirmed\)/, 'the status row under the composer says so too');
+  v.tab = 'info';
   v.session = { id: 's1', sessionId: 's1', engine: 'claude', status: 'idle', statusReconciled: { from: 'busy', why: 'no write for 180 min and the screen is idle' } };
   text = v.render(120, 30).map(rowText).join('\n');
   assert.match(text, /reconciled\s+busy → idle: no write for 180 min/);
