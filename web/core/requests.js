@@ -277,13 +277,14 @@ export function ingest(engine, payload, { wait = false, waitSec = WAIT_DEFAULT_S
       if (!tool) throw new Error('payload.tool_name must be a string');
       // The same dialog reported twice (the hook installed twice): one request. A different one is a second prompt
       // (parallel subagents): the one before it stays open.
-      const twin = pending(e).find((r) => r.tool === tool && sameInput(r.input, payload.tool_input) && now - r.askedAt < TWIN_MS);
+      const agentId = typeof payload.agent_id === 'string' && payload.agent_id ? clip(payload.agent_id, 60) : null;
+      const twin = pending(e).find((r) => r.tool === tool && (r.agent?.id ?? null) === agentId && sameInput(r.input, payload.tool_input) && now - r.askedAt < TWIN_MS);
       const r = twin ?? {
         id: newId(), sessionId, kind: tool === 'AskUserQuestion' ? 'question' : 'approval', tool,
         title: titleOf(tool, payload.tool_input), summary: toolSummary(tool, payload.tool_input) || clip(tool, 80),
         detail: detailOf(tool, payload.tool_input), questions: tool === 'AskUserQuestion' ? questionsOf(payload.tool_input) : null,
         input: payload.tool_input ?? null, mark: markOf(tool, payload.tool_input, payload.cwd), askedAt: now, resolved: null, waiters: [],
-        ...(typeof payload.agent_id === 'string' && payload.agent_id ? { agent: { id: clip(payload.agent_id, 60), type: payload.agent_type ? clip(payload.agent_type, 60) : null } } : {}),
+        ...(agentId ? { agent: { id: agentId, type: typeof payload.agent_type === 'string' && payload.agent_type ? clip(payload.agent_type, 60) : null } } : {}),
       };
       if (!twin) e.requests.push(r);
       // A subagent's dialog is drawn only after its hook returns: never held (see the top of this file).
@@ -508,11 +509,24 @@ function partsOf(region) {
   return { header: squash(body[0]), head: body.slice(1, d1 < 0 ? undefined : d1), block: d2 > d1 ? body.slice(d1 + 1, d2) : null };
 }
 
-/** Whether the dialog a pane shows is drawn for this request: its header names the request's tool, and it names the request whole. */
+/**
+ * A dialog's header as the tool's own, and whose dialog it is: a subagent's adds " · from the <its type> agent" to
+ * the header (Claude Code 2.1.353, captured), the session's own adds nothing. from: that type, squashed; null: none.
+ */
+function headerOf(h) {
+  const m = /^(.+?)·fromthe(.+)agent$/.exec(h);
+  return m ? { header: m[1], from: m[2] } : { header: h, from: null };
+}
+/** Whether a dialog drawn for this one (from: as headerOf reads it) is a request's: the session's own for its own, a subagent's of its type for a subagent's (any subagent's where its type is not known). */
+const sameAsker = (r, from) => (r.agent ? from != null && (!r.agent.type || squash(r.agent.type) === from) : from == null);
+
+/** Whether the dialog a pane shows is drawn for this request: by whoever asked it, its header names the request's tool, and it names the request whole. */
 function fits(r, region) {
   const m = r?.mark;
   if (!m || !region) return false;
-  const p = partsOf(region);
+  const parts = partsOf(region), h = headerOf(parts.header);
+  if (!sameAsker(r, h.from)) return false;
+  const p = { ...parts, header: h.header };
   if (r.kind === 'question') {
     if (m.header && p.header !== m.header) return false;
     // Its words: the lines under the header down to the question line, whole; its labels, each whole and in order.

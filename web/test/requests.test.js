@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import * as rq from '../core/requests.js';
 import { dialogRegion } from '../core/tmux.js';
 import { bashDialog, writeDialog, questionDialog, conversation, readDialog, editDialog, notebookDialog, fetchDialog, planDialog, mcpDialog } from './dialog-screens.js';
+import * as REAL from './hook-payloads.js';
 
 let now = 1_797_000_000_000;
 let timers = [];
@@ -373,6 +374,29 @@ describe('which dialog a pane shows: the one a key typed there answers', () => {
     assert.equal(is(second, bashDialog('npm run deploy')), true, 'once the other is settled, it is this one');
     // The mark keeps no command: a command may hold a secret.
     assert.equal(JSON.stringify(force.mark).includes('push'), false);
+  });
+
+  test('a subagent\'s dialog names its type after the header: it is that subagent\'s request\'s, never the session\'s own, and the other way round', () => {
+    // Claude Code's real payload for a subagent's Bash prompt, and its dialog as drawn (" · from the general-purpose agent").
+    const real = JSON.parse(REAL.SUBAGENT);
+    const sub = rq.openRequest(real.session_id, rq.ingest('claude', real).request.id);
+    assert.deepEqual(sub.agent, { id: 'a1b2c3d4e5f60718a', type: 'general-purpose' });
+    const shown = bashDialog('touch notes-sub.txt', 'Create an empty file', { from: 'general-purpose' });
+    assert.equal(rq.dialogIs(sub, dialogRegion(shown)), true);
+    assert.equal(rq.dialogIs(sub, dialogRegion(bashDialog('touch notes-sub.txt', 'Create an empty file'))), false, 'the session\'s own dialog for the same command');
+    assert.equal(rq.dialogIs(sub, dialogRegion(bashDialog('touch notes-sub.txt', 'Create an empty file', { from: 'Explore' }))), false, 'another type\'s');
+    // The session asking the same command at the same time: a request of its own (not the subagent's twin), told
+    // apart by the header.
+    const own = rq.openRequest(real.session_id, rq.ingest('claude', { ...real, agent_id: undefined, agent_type: undefined }).request.id);
+    assert.notEqual(own.id, sub.id);
+    assert.equal(own.agent, undefined);
+    assert.equal(rq.dialogIs(own, dialogRegion(bashDialog('touch notes-sub.txt', 'Create an empty file'))), true);
+    assert.equal(rq.dialogIs(own, dialogRegion(shown)), false);
+    assert.equal(rq.dialogIs(sub, dialogRegion(shown)), true, 'and the subagent\'s is still its own');
+    // A subagent whose type the payload does not name: any subagent's dialog for that command, never the session's.
+    const anon = rq.openRequest(SID, rq.ingest('claude', { ...perm('Bash', { command: 'touch anon.txt' }), agent_id: 'b2c3d4e5f6071829b' }).request.id);
+    assert.equal(rq.dialogIs(anon, dialogRegion(bashDialog('touch anon.txt', 'Run the command', { from: 'Plan' }))), true);
+    assert.equal(rq.dialogIs(anon, dialogRegion(bashDialog('touch anon.txt'))), false);
   });
 
   test('no dialog, or nothing to tell it by: false', () => {

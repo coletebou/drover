@@ -12,12 +12,16 @@ export function conversation(...calls) {
   return ['', '❯ run the checks the reviewer asked for', '', ...calls.flatMap((c) => [`⏺ ${c}`, '  ⎿  Waiting…', '']), ''].join('\n');
 }
 
-/** A Bash permission dialog: the command in its gutter between dashed rules, wrapped at the width like the real one. */
-export function bashDialog(command, description = 'Run the command', { above = conversation(`Bash(${command.slice(0, 60)})`) } = {}) {
+/**
+ * A Bash permission dialog: the command in its gutter between dashed rules, wrapped at the width like the real one.
+ * from: a subagent's type, for its dialog (the header names it, and the last line says how to stop background agents).
+ */
+export function bashDialog(command, description = 'Run the command', { above = conversation(`Bash(${command.slice(0, 60)})`), from = null } = {}) {
   const wrap = [];
   for (let s = command; s.length; s = s.slice(W - 4)) wrap.push(` │ ${wrap.length ? ' ' : ''}${s.slice(0, W - 4)}`);
-  return [above, rule, ' Bash command', ` ${description}`, dashes, ...wrap, dashes, ' Do you want to proceed?', ' ❯ 1. Yes',
-    '   2. Yes, and always allow access to /work/project from this project', '   3. Yes, and switch to auto mode · auto mode handles these prompts for you', '   4. No', ' tab to amend · esc to cancel', ''].join('\n');
+  return [above, rule, from ? ` Bash command · from the ${from} agent` : ' Bash command', ` ${description}`, dashes, ...wrap, dashes, ' Do you want to proceed?', ' ❯ 1. Yes',
+    '   2. Yes, and always allow access to /work/project from this project', '   3. Yes, and switch to auto mode · auto mode handles these prompts for you', '   4. No',
+    from ? ' tab to amend · ctrl+x ctrl+k twice to stop background agents · esc to cancel' : ' tab to amend · esc to cancel', ''].join('\n');
 }
 
 /** A Write permission dialog: the file's path relative to the project, its new lines numbered. */
