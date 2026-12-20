@@ -581,6 +581,8 @@ function need(args, required, keys) {
 const HUB_ONLY = new Set(['ask.deliver', 'ask.mark']);
 // Ops for a person's client (jump to a terminal, mark a row looked at) or a hook's cleanup: no tool of their own; drover_op still runs them.
 const CLIENT_ONLY = new Set(['agents.attach', 'agents.seen', 'agents.release']);
+// What one daemon asks another before it acts there (delegates.holdFacts, read only): no tool of its own; drover_op still runs it.
+const PEER_ONLY = new Set(['delegates.holdFacts']);
 // Op names may be camelCase after a dot (skills.workshop.applyDraft), so the pattern takes capitals too.
 const COVERED = new Set(TOOLS.flatMap((t) => [...String(t.run).matchAll(/dispatch\('([a-zA-Z.]+)'/g)].map((m) => m[1])));
 // A tool call holds its session until it returns, and the daemon call behind it gives up at 130 s, so over MCP a
@@ -628,7 +630,7 @@ const generatedTool = (op) => ({
   run: (dispatch, args) => dispatch(op, mcpArgs(op, isMutating(op) ? { ...args, actor: writeActor(args.actor) } : args)),
 });
 /** One tool per op no hand-written tool covers, built from the op table as it is now (plugins included once loaded). */
-export const generatedTools = () => OPS_KNOWN.filter((op) => !COVERED.has(op) && !HUB_ONLY.has(op) && !CLIENT_ONLY.has(op)).map(generatedTool);
+export const generatedTools = () => OPS_KNOWN.filter((op) => !COVERED.has(op) && !HUB_ONLY.has(op) && !CLIENT_ONLY.has(op) && !PEER_ONLY.has(op)).map(generatedTool);
 export const GENERATED_TOOLS = generatedTools();
 export const GENERIC_TOOL = {
   name: 'drover_op',

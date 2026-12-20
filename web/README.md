@@ -1163,7 +1163,15 @@ what it is about (its command, file or call), its question and its options, draw
 next Bash prompt on the pane asks the same question with the same options about another command, and is not held. When a session's pane cannot be found, an
 agent's answer by request id is refused only while the delegate holds a dialog on a pane no session was tied to.
 Over MCP a caller cannot name the owner's or the delegate's actor: the server writes those as itself, and every tool
-that types into a pane or presses its keys carries it.
+that types into a pane or presses its keys carries it. The holds live on the hub, filed under the host of the pane each
+is about. Before the hub sends any of these acts to another host it asks that host where the act would land and what
+that pane shows now (`delegates.holdFacts`, read only), and applies its holds for that host; a host that cannot say
+(Drover there predates the op) is refused while a hold is filed there. An agent that calls the daemon on the pane's own
+host directly is not checked against the hub's holds.
+
+The hold guards what agents do through Drover's tools; it is not a sandbox. A process running as the same account can
+read the daemon's token file (mode 0600, the account's own) and act as the owner over HTTP, as it can type into tmux
+itself.
 
 **Limits.** Per delegate, sliding windows. Passing one refuses that call. Twenty refusals in an hour, or two
 different limits passed within an hour, suspends the delegate until the owner resumes it.

@@ -76,7 +76,7 @@ function resolveAll(r, value) {
 /** Tests: forget everything. */
 export function _reset() {
   for (const e of entries.values()) for (const r of e.requests) resolveAll(r, '');
-  entries.clear(); rows.clear(); listeners.clear();
+  entries.clear(); rows.clear(); listeners.clear(); settledIds.clear();
   for (const t of pendingEmit.values()) _deps.clearTimeout(t);
   pendingEmit.clear();
   for (const t of settleTimers.values()) _deps.clearTimeout(t);
@@ -181,10 +181,26 @@ export const requestBrief = (r) => (r ? { id: r.id, kind: r.kind, tool: r.tool, 
 
 function pending(e) { return e.requests.filter((r) => !r.resolved); }
 
+// The ids of requests this process settled, the newest last (a hold on a reported prompt asks whether it still is:
+// core/api.js promptAsked). A session's history keeps only its last few, so an id it dropped is still known settled.
+const SETTLED_MAX = 2000;
+const settledIds = new Set();
+function noteSettled(id) {
+  settledIds.delete(id); settledIds.add(id);
+  if (settledIds.size > SETTLED_MAX) settledIds.delete(settledIds.values().next().value);
+}
+/** What this process knows of a request id: open (still asked), settled, or null (never seen here: another daemon's, or from before a restart). */
+export function requestState(requestId) {
+  const id = String(requestId ?? '');
+  for (const e of entries.values()) for (const r of e.requests) if (r.id === id) return r.resolved ? 'settled' : 'open';
+  return settledIds.has(id) ? 'settled' : null;
+}
+
 /** Move settled requests out of the open list into the short history (what an agent's details show). */
 function archive(e) {
   const done = e.requests.filter((r) => r.resolved);
   if (!done.length) return;
+  for (const r of done) noteSettled(r.id);
   e.history.push(...done.map((r) => ({ id: r.id, kind: r.kind, tool: r.tool, summary: r.summary, askedAt: iso(r.askedAt), how: r.resolved.how, by: r.resolved.by ?? null, ...(r.resolved.decision ? { decision: r.resolved.decision } : {}), at: iso(r.resolved.at) })));
   e.history = e.history.slice(-HISTORY_MAX);
   e.requests = e.requests.filter((r) => !r.resolved);

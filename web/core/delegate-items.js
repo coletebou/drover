@@ -10,7 +10,7 @@
 //
 // The registry lives in <state>/delegate-items.json on the hub. Everything a delegate does is a `delegate` event.
 import { randomBytes } from 'node:crypto';
-import { readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, renameSync, mkdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import * as delegates from './delegates.js';
 import * as hosts from './hosts.js';
@@ -34,9 +34,16 @@ const CAPTURE_LINES = 60;
 const MAX_OPEN = 200;
 
 const file = () => path.join(_deps.stateDir(), 'delegate-items.json');
-let items = null;
+// The hub's daemon (start) owns the items and keeps them in memory. Any other process on the hub reads the file again
+// whenever it changed: a peer's rpc that another host sends a key through (core/api.js runs the op there, holds and
+// all) started before the hold was filed, and lives on after it ends.
+let items = null, owned = false, stamp = null;
 function loadItems() {
-  if (items) return items;
+  if (items && owned) return items;
+  let now = '';
+  try { const st = statSync(file()); now = `${st.ino}:${st.size}:${st.mtimeMs}`; } catch { now = ''; }
+  if (items && now === stamp) return items;
+  stamp = now;
   try { const d = JSON.parse(readFileSync(file(), 'utf8')); items = new Map(Object.entries(d.items ?? {})); }
   catch { items = new Map(); }
   return items;
@@ -50,8 +57,11 @@ function saveItems() {
   writeFileSync(tmp, JSON.stringify({ items: Object.fromEntries(items) }, null, 1), { mode: 0o600 });
   renameSync(tmp, file());
 }
-/** Tests: start over with no items, or with these (as the file holds them). */
-export function _reset(list = []) { items = new Map(list.map((it) => [it.id, it])); }
+/** Tests: start over with no items, or with these (as the file holds them); fromFile: as a process that does not own them (it reads the file). */
+export function _reset(list = [], { fromFile = false } = {}) {
+  items = fromFile ? null : new Map(list.map((it) => [it.id, it]));
+  owned = !fromFile; stamp = null;
+}
 
 // ------------------------------------------------------------------ the answer rules
 // An option that grants more than this one answer (core/loosens.js).
@@ -102,6 +112,8 @@ export function dialogRule(screen, key, policy = {}) {
 const newId = () => `dn_${randomBytes(5).toString('hex')}`;
 const isLocal = (h) => !h || h === hosts.LOCAL || h === hosts.localShortName();
 const onHost = (h, args) => (isLocal(h) ? args : { ...args, host: h });
+/** Whether an item is about a pane on host: this machine's when no host (or this machine) is named, else that host's (by name, in any case). */
+const onThat = (it, host) => (host == null || isLocal(host) ? isLocal(it.host) : !isLocal(it.host) && String(it.host).toLowerCase() === String(host).toLowerCase());
 
 /** The delegate's view of an item: what came in, the screen, and what it may do. */
 export function view(it) {
@@ -220,11 +232,20 @@ const holdsDialog = (it) => it.kind == null || HOLDS.has(it.kind);
 const OWNERS = new Set(['escalated', 'timeout']);
 const escalatedLately = (it, now) => OWNERS.has(it.state) && !it.released && now - Date.parse(it.closedAt ?? it.createdAt) < ESCALATED_HOLD_MS;
 
-/** Whether any dialog on this host is held now: when none is, no key needs a lookup to be let through. */
-export function holding() {
+/**
+ * Whether any dialog on this host is held now, or on host when one is named (the hub, about to send a key there):
+ * when none is, no key needs a lookup to be let through.
+ */
+export function holding(host) {
   const now = _deps.now();
-  for (const it of loadItems().values()) if (isLocal(it.host) && holdsDialog(it) && (it.state === 'open' || escalatedLately(it, now))) return true;
+  for (const it of loadItems().values()) if (onThat(it, host) && holdsDialog(it) && (it.state === 'open' || escalatedLately(it, now))) return true;
   return false;
+}
+
+/** The ids of the prompts sessions reported on host that are held now (no pane: their hash is the prompt's id), so that host can say which are still asked. */
+export function heldPrompts(host) {
+  const now = _deps.now();
+  return [...loadItems().values()].filter((it) => onThat(it, host) && holdsDialog(it) && !it.target && it.hash && (it.state === 'open' || escalatedLately(it, now))).map((it) => it.hash);
 }
 
 /**
@@ -249,15 +270,16 @@ function sameDialog(it, { expect, dialog, asked }) {
  * A hold is found under the pane (target, or any spelling of it in targets) or the session (sessionId, or any in
  * sessionIds: a prompt a session reports itself names no pane). unplaced: the session's pane cannot be found, so a hold
  * filed under a pane no session was tied to may be this one. since leaves out holds filed before a request's dialog
- * came up; expect and dialog are the screen the answer acts on (sameDialog).
+ * came up; expect and dialog are the screen the answer acts on (sameDialog). host: the pane is on that host (the hub
+ * checks a key it sends there, core/api.js remoteHold); else on this one.
  */
-export function answerBlock(target, actor, expect, { since, sessionId, targets = [], sessionIds = [], dialog, unplaced = false, asked } = {}) {
+export function answerBlock(target, actor, expect, { host, since, sessionId, targets = [], sessionIds = [], dialog, unplaced = false, asked } = {}) {
   if (isReservedActor(actor)) return null;
   const panes = new Set([target, ...targets].filter(Boolean)), sessions = new Set([sessionId, ...sessionIds].filter(Boolean));
   if (!panes.size && !sessions.size) return null;
   const now = _deps.now();
   for (const it of loadItems().values()) {
-    if (!isLocal(it.host) || !holdsDialog(it)) continue;
+    if (!onThat(it, host) || !holdsDialog(it)) continue;
     const ours = (it.target && panes.has(it.target)) || (it.sessionId && sessions.has(it.sessionId)) || (unplaced && it.target && !it.sessionId);
     if (!ours) continue;
     if (Number.isFinite(since) && Date.parse(it.createdAt) < since) continue;
@@ -428,6 +450,8 @@ async function releaseMoved(now) {
 let timer = null;
 /** On the hub: take the notifier's alerts and sweep every 30 s. Returns a stop function. */
 export function start({ dispatch, notifier, page }) {
+  loadItems();
+  owned = true;
   _deps.dispatch = dispatch;
   _deps.page = page;
   const off = notifier.on((batch) => {
