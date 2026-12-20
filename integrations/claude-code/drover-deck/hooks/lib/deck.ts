@@ -126,6 +126,8 @@ export function createDeck(options: Options) {
   let cursor: string | undefined
   // `sessions.waitReply` is newer than the first daemons: one that does not know it is read with lastReply instead.
   let hasWaitOp = true
+  // `agents.send` (one send for every agent) is newer still: a daemon without it is sent to with sessions.message.
+  let hasAgentsOp = true
   // The session's own Io: a timer that outlives the hook that asked for it runs on this one, not on the drawing's.
   let adopted: Io | undefined
   let echoed = 0
@@ -678,18 +680,28 @@ export function createDeck(options: Options) {
       }))
     }
     if (isManager) host = (await loadRoster(io))?.managerHost ?? 'local'
-    const answer = await op(
-      io,
-      'sessions.message',
-      {
-        id: target.id,
-        text: message,
-        actor: 'owner',
-        ...hostArg(host),
-        ...(isManager ? { wait: false } : {}),
-      },
-      60_000,
-    )
+    // One send (agents.send): the daemon picks the agent's inbox or its terminal, and types a slash command. The
+    // manager keeps sessions.message (it answers with wait:false), and so does a daemon that has no agents.* yet.
+    let answer: Answer = { ok: false, failure: { kind: 'error', message: 'unknown op agents.send' } }
+
+    if (!isManager && hasAgentsOp) {
+      answer = await op(io, 'agents.send', { id: target.id, text: message, actor: 'owner', ...hostArg(host) }, 60_000)
+      if (!answer.ok && /unknown op agents\./i.test(answer.failure.message)) hasAgentsOp = false
+    }
+    if (isManager || !hasAgentsOp) {
+      answer = await op(
+        io,
+        'sessions.message',
+        {
+          id: target.id,
+          text: message,
+          actor: 'owner',
+          ...hostArg(host),
+          ...(isManager ? { wait: false } : {}),
+        },
+        60_000,
+      )
+    }
 
     const outcome = sendOutcome(target, answer, { withHost })
     const sent: Sent = { ...outcome, answer }
@@ -699,6 +711,17 @@ export function createDeck(options: Options) {
       // in the field either way, to send again.
       await echo({ status: answer.ok ? 'queued' : 'failed', detail: outcome.text })
       await say(io, outcome.text, outcome.tone)
+      // Refused because a dialog is on its screen: show that dialog, with its key buttons, where the pane can. The
+      // fleet read brings its waiting row (keys, options, the screen hash); the row opens if it was not open.
+      if (!answer.ok && answer.failure.refusal?.blocked === true) {
+        await refresh(io)
+        const core = await io.core()
+
+        if ((await syncPane(io)) && core.view.target?.key !== target.key) {
+          await open(io, target, core.fleet?.waiting.find(need => need.key === target.key))
+          await say(io, outcome.text, outcome.tone)
+        }
+      }
 
       return sent
     }

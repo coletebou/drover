@@ -1,3 +1,4 @@
+import DroverKit
 import Foundation
 
 /// What an answer card shows: the dialog, the screen hash a press must match, the keys, a held message or not.
@@ -81,6 +82,17 @@ enum DialogResolver {
         return true
     }
 
+    /// The dialog a refused `agents.send` carried (`dialog`, else its `ask`), with its hash and keys; nil for a question
+    /// answered with a message or a refusal without a hash.
+    static func reading(fromSend r: AgentSendResult) -> ScreenDialog.Reading? {
+        guard r.isBlockedRefusal, r.answer?.rawValue != "reply", let hash = r.hash, !hash.isEmpty else { return nil }
+        let options = r.options.map { DialogOption(n: $0.n, label: $0.label, selected: $0.selected ?? false) }
+        let d = DialogInfo(question: r.question, options: options)
+        guard d.question != nil || !d.options.isEmpty else { return nil }
+        let keys = (r.keys ?? []).isEmpty ? DialogKeys.defaultKeys(d) : r.keys ?? []
+        return ScreenDialog.Reading(dialog: d, hash: hash, keys: keys, held: false)
+    }
+
     /// A refusal that brought the dialog now on screen (`tmux.answer`: "the screen changed since you read it").
     static func reading(fromRefusal r: AnswerResult) -> ScreenDialog.Reading? {
         guard let hash = r.hash, let d = r.dialog, d.question != nil || !d.options.isEmpty else { return nil }
@@ -115,6 +127,15 @@ extension AppModel {
     /// The card's dialog for `s`: the freshest of a direct screen reading and the board.
     func dialogState(_ s: SessionItem) -> DialogState? {
         DialogResolver.state(board: s, live: liveDialogs[s.key])
+    }
+
+    /// A send refused because a dialog is on `s`'s screen (`agents.send`, blocked): the dialog it carried becomes the
+    /// card's at once, so its answer buttons show what the agent asks. Only a dialog answered with keys and read with a
+    /// hash; a question answered with a message has no buttons (the composer shows it).
+    func noteRefusal(_ r: AgentSendResult, for s: SessionItem, now: Date = Date()) {
+        guard let reading = DialogResolver.reading(fromSend: r) else { return }
+        liveDialogs[s.key] = LiveDialog(reading: reading, at: now, boardDecides: false)
+        answerNotice[s.key] = nil
     }
 
     /// A new reading of `s`'s screen (Screen's poll, the Chat watcher, after a press). A pending press stays marked.

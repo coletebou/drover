@@ -8,7 +8,7 @@ export const READ_TIMEOUT_MS = 20_000;
 const DEFAULT_TIMEOUT_MS = READ_TIMEOUT_MS;
 /** Ops that legitimately take longer (they wait on another machine, an agent or a sync). Everything else is a read. */
 const LONG_OPS = Object.freeze({
-  'sessions.message': 60_000, 'sessions.answer': 30_000, 'tmux.answer': 30_000, 'launch.start': 90_000, 'launch.run': 90_000,
+  'sessions.message': 60_000, 'agents.send': 60_000, 'sessions.answer': 30_000, 'tmux.answer': 30_000, 'launch.start': 90_000, 'launch.run': 90_000,
   'prompts.sync': 90_000, 'search.semantic': 45_000, 'search.grepFleet': 45_000, 'search.fleet': 45_000,
 });
 /** The deadline for an op by name (ms): 20 s for a read, longer for the long ops. A call's own `timeoutMs` wins. */

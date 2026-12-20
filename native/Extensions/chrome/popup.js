@@ -9,6 +9,7 @@ import { LOCAL, SESSION, normalizeSettings, connectionChanged } from './lib/sett
 import { plural } from './lib/text.js';
 import { normalizeSummary, normalizeBoard, isOwner, engineLabel, managerState } from './lib/summary.js';
 import { answerPlan, pressKey } from './lib/answer.js';
+import { sendToAgent, stateLabel, stateGlyph } from './lib/agents.js';
 import { managerInit, managerReduce, managerBusy, lastExchange, MANAGER_ID, sweepNote, sweepRequested, managerErrorText } from './lib/manager.js';
 import { connectionState, hostFreshness } from './lib/freshness.js';
 import { identityOf } from './lib/identity.js';
@@ -334,7 +335,7 @@ function waitingRow(s) {
       h('div', { class: 'row-top' },
         h('span', { class: 'dot waiting', 'aria-hidden': 'true' }),
         h('span', { class: 'title' }, who.primary),
-        h('span', { class: 'row-meta' }, `${who.secondary}${s.ago ? ` · ${s.ago}` : ''}`), sessionBadges(s)),
+        h('span', { class: 'row-meta' }, `${who.secondary}${s.ago ? ` · ${s.ago}` : ''}`), stateWord(s, 'blocked'), sessionBadges(s)),
       s.approval ? approvalFor(s) : h('div', { class: 'row-q' }, plan.question || s.headline || s.kindLabel),
       plan.mode === 'keys' && !s.approval ? answerButtons(plan, { disabled: blocked, busy: st?.pressing ?? null, onPress: (k) => press(s, k) }) : null,
       answerStatus(st),
@@ -343,6 +344,12 @@ function waitingRow(s) {
         h('button', { type: 'button', onclick: () => panelFor(s) }, 'Open'),
         hasPanel ? h('button', { type: 'button', class: 'ghost', onclick: () => openWeb(s) }, 'Open in Drover') : null)),
     open ? replyBox(s) : null);
+}
+
+/** The agent's state as a glyph and a word (never colour alone): the daemon's word, else what its section says. */
+function stateWord(s, fallback) {
+  const st = s.state ?? fallback;
+  return h('span', { class: 'row-meta state-word', 'data-state': st, title: s.stateWhy || '' }, `${stateGlyph(st)} ${stateLabel(st)}`);
 }
 
 function sessionBadges(s) {
@@ -372,7 +379,7 @@ function workingRow(s) {
       h('div', { class: 'row-top' },
         h('span', { class: 'dot working', 'aria-hidden': 'true' }),
         h('span', { class: 'title' }, who.primary),
-        h('span', { class: 'row-meta' }, who.secondary), sessionBadges(s)),
+        h('span', { class: 'row-meta' }, who.secondary), stateWord(s, 'working'), sessionBadges(s)),
       s.headline ? h('div', { class: 'row-head' }, s.headline) : null));
 }
 
@@ -405,7 +412,12 @@ function replyBox(s) {
   ta.value = drafts.get(s.key) ?? '';
   const status = h('span', { class: `reply-status ${replyTone(st)}`, 'aria-live': 'polite', role: 'status', 'data-reply-status': '' }, st.message);
   const sendBtn = h('button', { type: 'button', class: 'primary', disabled: st.phase === 'sending', onclick: () => send(s, ta) }, 'Send');
-  return h('div', { class: 'reply' }, ta, h('div', { class: 'reply-actions' }, sendBtn, status));
+  // Refused because a dialog is on its screen: the text stays, and it can still go (through its inbox, or typed).
+  const anyway = st.phase === 'blocked' ? [
+    st.canQueue ? h('button', { type: 'button', title: 'Delivered through its inbox: read once the dialog is answered', onclick: () => send(s, ta, { queue: true }) }, 'Queue it anyway') : null,
+    st.canType ? h('button', { type: 'button', title: 'Typed into its terminal now: Enter may answer the dialog', onclick: () => send(s, ta, { force: true, via: 'pane' }) }, 'Type it anyway') : null,
+  ] : [];
+  return h('div', { class: 'reply' }, ta, h('div', { class: 'reply-actions' }, sendBtn, ...anyway, status));
 }
 
 function updateStatus() {
@@ -414,7 +426,7 @@ function updateStatus() {
   if (el && st) { el.textContent = st.message; el.className = `reply-status ${replyTone(st)}`; }
 }
 
-async function send(s, ta) {
+async function send(s, ta, { queue = false, force = false, via = null } = {}) {
   const text = ta.value.trim();
   const cur = replies.get(s.key);
   if (!text || cur?.phase === 'sending') return;
@@ -425,8 +437,14 @@ async function send(s, ta) {
     const { client, settings } = await getClient();
     if (mine !== generation) return;
     origin = client.origin;
-    const res = await client.op('sessions.message', { host: s.host, id: s.id, text, actor: settings.actor });
+    // One send (agents.send); a daemon without it gets sessions.message, as before.
+    const res = await sendToAgent(client, { host: s.host, id: s.id, text, actor: settings.actor, queue, force, via, pane: s.tmux ?? null });
     if (mine !== generation) return;
+    if (res?.ok === false) {
+      replies.set(s.key, replyState(replies.get(s.key), { type: 'refused', result: res, hasPane: Boolean(s.tmux) }));
+      renderBody();
+      return;
+    }
     drafts.delete(s.key);
     if (ta.isConnected && ta.value.trim() === text) ta.value = '';
     else bodyEl.querySelectorAll('.row.open textarea').forEach((x) => { if (x.value.trim() === text) x.value = ''; });

@@ -132,6 +132,22 @@ public struct NativeBoard: Sendable, Hashable, Codable {
         public var stale: Bool?
         /// Title, folder, host and window: what a person calls this session. Absent on an older daemon.
         public var identity: SessionIdentity?
+        /// The agent's one state word as sent (`blocked`, `error`, `done`, `working`, `idle`, `unknown`, `ended`); nil
+        /// from an older daemon, or a word this client does not know. Read `agentState`, which falls back to `lane`.
+        public var state: AgentState?
+        /// Who decided the state: `report` (its own hooks), `engine`, `transcript` or `screen` (its pane, the fallback).
+        public var stateSource: String?
+        /// Why, in a few words ("it asked a question nobody answered").
+        public var stateWhy: String?
+        /// The screen confirmed a block that something else reported.
+        public var verified: Bool?
+        /// How a message reaches it: a subset of `inbox` and `pane`. An implementation detail: clients send with
+        /// `agents.send` and never ask the owner to pick.
+        public var channels: [String]?
+        /// The agent's own tmux pane id (`%12`), also inside a split window.
+        public var pane: String?
+        /// The folder it works in.
+        public var project: String?
 
         public init(key: String? = nil, id: String, name: String, host: String, engine: Engine, lane: BoardLane, status: String? = nil, headline: String = "", tmux: String? = nil, reported: Bool? = nil, answer: AnswerMode? = nil, dialog: DialogInfo? = nil, hash: String? = nil, keys: [String]? = nil) {
             self.key = key ?? "\(host)|\(id)"; self.id = id; self.name = name; self.host = host; self.engine = engine; self.lane = lane; self.status = status
@@ -141,7 +157,7 @@ public struct NativeBoard: Sendable, Hashable, Codable {
         private enum CodingKeys: String, CodingKey {
             case key, id, sessionId, name, host, engine, lane, status, kind, headline, screen, tmux, windowName, cwd, since, tail, ask, held, heldFrom, finished
             case entrypoint, faded, reported, unread, statusStale, statusReconciled, answer, dialog, hash, keys, approval, moreApprovals
-            case stale, identity
+            case stale, identity, state, stateSource, stateWhy, verified, channels, pane, project
         }
 
         public init(from decoder: any Decoder) throws {
@@ -180,7 +196,18 @@ public struct NativeBoard: Sendable, Hashable, Codable {
             moreApprovals = try? c.decodeIfPresent(Int.self, forKey: .moreApprovals)
             stale = try? c.decodeIfPresent(Bool.self, forKey: .stale)
             identity = try? c.decodeIfPresent(SessionIdentity.self, forKey: .identity)
+            // The agent fields are newer: absent on an older daemon, and never fatal to the strip.
+            state = AgentState(wire: try? c.decodeIfPresent(String.self, forKey: .state))
+            stateSource = try? c.decodeIfPresent(String.self, forKey: .stateSource)
+            stateWhy = try? c.decodeIfPresent(String.self, forKey: .stateWhy)
+            verified = try? c.decodeIfPresent(Bool.self, forKey: .verified)
+            channels = try? c.decodeIfPresent([String].self, forKey: .channels)
+            pane = try? c.decodeIfPresent(String.self, forKey: .pane)
+            project = try? c.decodeIfPresent(String.self, forKey: .project)
         }
+
+        /// The state to draw: the daemon's word, else what the lane says (wait blocked, work working, else idle).
+        public var agentState: AgentState { state ?? AgentState(lane: lane.rawValue) }
 
         public var isReported: Bool { reported ?? false }
         /// The path an answer to this strip's dialog takes (see `AnswerRouting`).

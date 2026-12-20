@@ -1,5 +1,6 @@
-import SwiftUI
 import AppKit
+import DroverKit
+import SwiftUI
 
 /// Facts about one session, with copy actions.
 struct SessionInfoView: View {
@@ -19,7 +20,8 @@ struct SessionInfoView: View {
                 row("Engine") { Text(BoardFormat.engineLabel(session.engine)) }
                 row("Status") { Text(BoardFormat.statusText(session)).help(BoardFormat.statusHelp(session) ?? "") }
                 if let why = BoardFormat.statusHelp(session) { row("Status note") { Text(why) } }
-                row("Lane") { Text(session.lane.title) }
+                row("State") { StateBadge(state: session.state) }
+                if let why = session.stateWhy, !why.isEmpty { row("Why") { Text(why) } }
                 if let k = session.waitKind { row("Waiting reason") { Text(k.label) } }
                 if let h = session.headline, !h.isEmpty { row("Headline") { Text(h) } }
                 if let cwd = session.cwd { row("Working directory") { Text(cwd).font(Theme.mono).textSelection(.enabled) } }

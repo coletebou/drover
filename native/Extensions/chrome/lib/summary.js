@@ -11,6 +11,7 @@ import { dialogFields } from './answer.js';
 import { normalizeApproval } from './approval.js';
 import { normalizeIdentity } from './identity.js';
 import { normalizeAttention } from './attention.js';
+import { agentState } from './agents.js';
 
 // waiting[].kind is decision|question (a finished session is idle); notifications add more kinds.
 export const KINDS = Object.freeze(['decision', 'question']);
@@ -188,6 +189,11 @@ export function normalizeBoard(raw) {
       since: time(x.since),
       headline: str(x.headline, 140),
       kind: x.kind === 'window' ? 'window' : 'session',
+      // The one state word (native/CONTRACT.md "Agents"); an older daemon's strip reads it from its lane.
+      state: agentState(x),
+      ...(str(x.stateWhy, 200) ? { stateWhy: str(x.stateWhy, 200) } : {}),
+      ...(Array.isArray(x.channels) ? { channels: x.channels.filter((c) => c === 'inbox' || c === 'pane') } : {}),
+      ...(str(x.pane, 120) ? { pane: str(x.pane, 120) } : {}),
       ...(x.entrypoint ? { entrypoint: str(x.entrypoint, 40) } : {}),
       finished: x.finished && typeof x.finished === 'object' ? { text: str(x.finished.text, 400), ts: time(x.finished.ts) } : null,
       ...dialogFields(x),

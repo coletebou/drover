@@ -1,27 +1,29 @@
+import DroverKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Composer: send to session vs to pane, key buttons, file drop -> uploads.put. The keys are the dialog's own when one
-/// is up (pressed through `sessions.answer`, so only on the screen they were drawn from), else Enter, Esc, Ctrl-C and
-/// the arrows for the pane (`tmux.keys`).
+/// Composer: one send for the agent (`agents.send`: its inbox, else its terminal; the daemon picks), key buttons, file
+/// drop -> uploads.put. The keys are the dialog's own when one is up (pressed through `sessions.answer`, so only on the
+/// screen they were drawn from), else Enter, Esc, Ctrl-C and the arrows for the pane (`tmux.keys`). A send refused
+/// because the agent waits on a dialog shows what it asks (its buttons come up above) and keeps the text, with
+/// "Queue it anyway" and "Type it anyway".
 struct ComposerView: View {
     let session: SessionItem
     @Environment(AppModel.self) private var model
 
-    enum SendTarget: String, Hashable { case session, pane }
     struct Notice: Equatable {
         enum Kind { case info, warning, error }
         var kind: Kind
         var text: String
-        var offersForce = false
-        /// Offer "Send to pane": type this text into the session's pane (a daemon warning said the inbox cannot run it).
+        /// A send the agent's dialog refused: offer to queue it (inbox) or type it anyway (terminal).
+        var refusal: AgentSendResult? = nil
+        /// Offer "Type it in its terminal": the same text into the pane (a daemon warning said the inbox cannot run it).
         var paneText: String? = nil
     }
 
     @State private var text = ""
     /// Bumped on every edit, so a finished send clears the editor only if nothing was typed meanwhile.
     @State private var editRevision = 0
-    @State private var target: SendTarget = .session
     @FocusState private var focused: Bool
     @State private var attachments: [Attachment] = []
     @State private var notice: Notice?
@@ -65,7 +67,6 @@ struct ComposerView: View {
         .padding(12)
         .background(Theme.bg)
         .onAppear {
-            if session.windowOnly && hasPane { target = .pane }
             // No focus grab here: a focused editor swallows the board's j/k/r keys. Focus comes from
             // `model.focusComposer()` (r, Reply, notification reply) or a click.
             text = model.composerDraft[session.key] ?? ""
@@ -85,7 +86,6 @@ struct ComposerView: View {
         .onChange(of: session.key) { _, _ in
             text = model.composerDraft[session.key] ?? ""
             attachments = []; notice = nil
-            if !hasPane { target = .session }
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.image, .pdf, .plainText, .data],
                       allowsMultipleSelection: true) { result in
@@ -100,17 +100,7 @@ struct ComposerView: View {
 
     private var topRow: some View {
         HStack(spacing: 8) {
-            Picker("Send to", selection: $target) {
-                Text("Session").tag(SendTarget.session)
-                Text("Pane").tag(SendTarget.pane)
-            }
-            .pickerStyle(.segmented).labelsHidden().frame(width: 150)
-            .help(hasPane ? "Send to the session or paste into its tmux pane" : "This session has no tmux pane")
-            .onChange(of: hasPane) { _, has in if !has { target = .session } }
-            .onChange(of: target) { _, new in
-                if new == .pane && !hasPane { target = .session }
-                if new == .session && session.windowOnly && hasPane { target = .pane }
-            }
+            StateBadge(state: session.state).help(session.stateWhy ?? "")
             Spacer(minLength: 8)
             if let state = model.dialogState(session) {
                 ForEach(DialogKeys.buttons(dialog: state.dialog, keys: state.keys, held: state.held)) { b in
@@ -214,12 +204,19 @@ struct ComposerView: View {
             Text(n.text).font(.callout).foregroundStyle(fg)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .textSelection(.enabled)
-            if n.offersForce {
-                Button("Send anyway") { send(force: true) }.controlSize(.small)
+            if let r = n.refusal {
+                if r.canQueue {
+                    Button("Queue it anyway") { send(queue: true) }.controlSize(.small)
+                        .help("Deliver it through its inbox: it is read once the dialog is answered")
+                }
+                if hasPane || r.via == "pane" {
+                    Button("Type it anyway") { send(force: true, via: "pane") }.controlSize(.small)
+                        .help("Type it into its terminal now: Enter would answer the dialog")
+                }
             }
             if let paneText = n.paneText {
-                Button("Send to pane") { sendToPane(paneText) }.controlSize(.small)
-                    .help("Type the same text into the session's tmux pane")
+                Button("Type it in its terminal") { sendToPane(paneText) }.controlSize(.small)
+                    .help("Type the same text into its terminal, where a command runs")
             }
             Button { notice = nil } label: { Image(systemName: "xmark") }
                 .buttonStyle(.plain).foregroundStyle(fg).help("Dismiss")
@@ -239,19 +236,10 @@ struct ComposerView: View {
         Task { await model.answer(s, key: key) }
     }
 
-    private func send(force: Bool = false) {
+    /// One send (`agents.send`, or the old ops on an older daemon). `queue` and `force` are the "anyway" resends of a
+    /// refused one; `via: "pane"` makes "Type it anyway" type even where the agent has an inbox.
+    private func send(queue: Bool = false, force: Bool = false, via: String? = nil) {
         guard canSend else { return }
-        if target == .session && session.windowOnly {
-            notice = Notice(kind: .error, text: "This agent has no session inbox. Send to its pane instead.")
-            if hasPane { target = .pane }
-            return
-        }
-        if target == .pane && session.tmuxTarget == nil {
-            // Never fall through to sessions.message: the user asked for the pane.
-            notice = Notice(kind: .error, text: "This session has no tmux pane")
-            target = .session
-            return
-        }
         let submittedRevision = editRevision
         let submittedIDs = Set(attachments.filter { $0.readyPath != nil }.map(\.id))
         let body = ComposerLogic.compose(
@@ -259,32 +247,38 @@ struct ComposerView: View {
             attachmentPaths: readyPaths, host: session.host)
         let service = model.service
         let session = session
-        let toPane = target == .pane
         sending = true
         notice = nil
         Task {
             defer { sending = false; model.scheduleRefresh() }
             do {
-                if toPane, let pane = session.tmuxTarget {
-                    let r = try await service.sendToPane(target: pane, host: session.host, text: body, enter: true, force: force)
-                    if r.refused {
-                        notice = Notice(kind: .warning, text: "A dialog is on screen. Answer it with its buttons, or send anyway.", offersForce: true)
-                        return
-                    }
-                    sent(submittedRevision, submittedIDs)
+                let r = try await service.sendToAgent(session, text: body, queue: queue, force: force, via: via)
+                guard r.ok else {
+                    // Refused: the text stays. A dialog's buttons come up above; the notice says what it asks.
+                    model.noteRefusal(r, for: session)
+                    notice = Notice(kind: r.isBlockedRefusal ? .warning : .error, text: ComposerLogic.refusalText(r),
+                                    refusal: r.isBlockedRefusal ? r : nil)
+                    return
+                }
+                sent(submittedRevision, submittedIDs)
+                // Delivered, but the daemon says it may not do what was meant (a slash command is plain text in the inbox).
+                if let w = ComposerLogic.warningNotice(r.warning, body: body, hasPane: session.tmuxTarget != nil) {
+                    notice = Notice(kind: .warning, text: w.text, paneText: w.paneText)
                 } else {
-                    let r = try await service.sendMessage(to: session, text: body)
-                    sent(submittedRevision, submittedIDs)
-                    if r.queuedBehindTurn { notice = Notice(kind: .info, text: "Queued behind the current turn") }
-                    if let reply = r.reply, !reply.isEmpty { notice = Notice(kind: .info, text: reply) }
-                    // Delivered, but the daemon says it may not do what was meant (a slash command is plain text in the inbox).
-                    if let w = ComposerLogic.warningNotice(r.warning, body: body, hasPane: session.tmuxTarget != nil) {
-                        notice = Notice(kind: .warning, text: w.text, paneText: w.paneText)
-                    }
+                    flash(Notice(kind: .info, text: ComposerLogic.receiptText(r)))
                 }
             } catch {
                 notice = Notice(kind: .error, text: error.localizedDescription)
             }
+        }
+    }
+
+    /// A receipt ("Sent", "Queued: read at its next step") that clears itself unless something replaced it.
+    private func flash(_ n: Notice) {
+        notice = n
+        Task {
+            try? await Task.sleep(for: .seconds(5))
+            if notice == n { notice = nil }
         }
     }
 
@@ -301,7 +295,7 @@ struct ComposerView: View {
                 if r.refused {
                     notice = Notice(kind: .warning, text: "A dialog is on screen. Answer it with its buttons, then send again.")
                 } else {
-                    notice = Notice(kind: .info, text: "Sent to the pane")
+                    flash(Notice(kind: .info, text: "Typed into its terminal"))
                 }
             } catch {
                 notice = Notice(kind: .error, text: error.localizedDescription)

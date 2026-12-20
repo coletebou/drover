@@ -14,6 +14,13 @@ protocol DroverService: Sendable {
     func capture(target: String, host: String, lines: Int) async throws -> ScreenCapture
     /// Deliver a message into the session (inbox socket / Codex thread), as if typed.
     func sendMessage(to session: SessionItem, text: String) async throws -> MessageResult
+    /// One send for every agent (`agents.send`): its inbox when it has one, else its terminal; a slash command is typed
+    /// into the terminal. A dialog on its screen refuses (`isBlockedRefusal`, with what it asks); `queue` delivers
+    /// through the inbox anyway, `force` types anyway. `via` (`inbox` | `pane`) is only for the "anyway" resends. On a
+    /// daemon without `agents.*` it sends the old way (`legacySend`).
+    func sendToAgent(_ session: SessionItem, text: String, queue: Bool, force: Bool, via: String?) async throws -> AgentSendResult
+    /// `agents.seen`: the owner opened this agent (a finished turn stops showing as done). Best effort, errors ignored.
+    func markSeen(_ session: SessionItem) async
     /// Paste text into the session's pane. `force` overrides the dialog guard.
     func sendToPane(target: String, host: String, text: String, enter: Bool, force: Bool) async throws -> PaneSendResult
     /// Press raw keys in a pane (`tmux.keys`; no dialog guard, so not for answering dialogs).
@@ -89,6 +96,24 @@ extension DroverService {
     func managerThreads(host: String?) async throws -> [ManagerThread] { throw DroverError.unsupported("openclaw.threads") }
     func sweep(host: String?) async throws -> String { throw DroverError.unsupported("openclaw.sweep") }
     func setFocus(id: String, host: String, name: String?) async {}
+    func sendToAgent(_ session: SessionItem, text: String, queue: Bool, force: Bool, via: String?) async throws -> AgentSendResult {
+        try await legacySend(to: session, text: text, force: force, via: via)
+    }
+    func markSeen(_ session: SessionItem) async {}
+
+    /// How a send went before `agents.send` (a daemon that predates it): an agent seen only as a window, or a send asked
+    /// for its terminal, is typed into its pane; anything else goes to the session's inbox (`sessions.message`).
+    func legacySend(to s: SessionItem, text: String, force: Bool, via: String?) async throws -> AgentSendResult {
+        if let pane = s.tmuxTarget, !s.isManager, s.windowOnly || via == "pane" || force {
+            let r = try await sendToPane(target: pane, host: s.host, text: text, enter: true, force: force)
+            return AgentSend.fromPane(refused: r.refused, reason: r.reason)
+        }
+        if s.windowOnly { throw DroverError.server("This agent has no session inbox and no tmux pane.") }
+        let r = try await sendMessage(to: s, text: text)
+        var out = AgentSend.fromMessage(queuedBehindTurn: r.queuedBehindTurn, warning: r.warning)
+        out.note = r.reply
+        return out
+    }
     func prompts(_ query: PromptsQuery) async throws -> PromptsList { throw DroverError.unsupported("prompts.list") }
     func promptsStatus() async throws -> PromptsStatus { throw DroverError.unsupported("prompts.status") }
     func syncPrompts() async throws -> PromptsSyncResult { throw DroverError.unsupported("prompts.sync") }

@@ -712,6 +712,11 @@ function detail(m: PaneModel, target: Target, now: number): RenderElement {
           ago(need?.since ?? session?.since, now),
         ])}
       </Text>
+      {session?.stateWhy !== undefined && session.reconciled === undefined && (
+        <Text dimColor wrap="wrap" maxLines={2}>
+          {`Why ${session.state === undefined ? 'so' : `"${statusLabel(session)}"`}: ${session.stateWhy}`}
+        </Text>
+      )}
       {session?.reconciled !== undefined && (
         <Text dimColor wrap="wrap" maxLines={2}>
           {`Drover reads it as idle: ${session.reconciled}`}

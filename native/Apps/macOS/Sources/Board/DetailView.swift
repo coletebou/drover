@@ -41,7 +41,7 @@ struct DetailView: View {
     }
 
     private func header(_ s: SessionItem) -> some View {
-        let color = Theme.color(for: s.lane)
+        let color = Theme.color(for: s.state)
         return HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(s.label.primary).font(Theme.titleFont(20)).foregroundStyle(Theme.ink).lineLimit(1)
@@ -49,7 +49,8 @@ struct DetailView: View {
                     .font(Theme.mono).foregroundStyle(Theme.ink3).lineLimit(1)
             }
             Spacer()
-            Text(s.answersWithKeys && s.lane == .waiting ? (s.held ? "Held message" : "Dialog on screen") : s.lane.title)
+            Label(s.answersWithKeys && s.state == .blocked ? (s.held ? "Held message" : "Dialog on screen") : s.state.title,
+                  systemImage: s.state.symbol)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(color)
                 .padding(.horizontal, 8).padding(.vertical, 3)

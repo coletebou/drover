@@ -181,6 +181,45 @@ final class LiveDroverService: DroverService, @unchecked Sendable {
         return Self.messageResult(try await call("sessions.message", args))
     }
 
+    /// `agents.send` (CONTRACT "Agents"). The manager keeps its own path (its reply streams). A daemon that answers
+    /// `unknown op agents.send` predates the op: the old way, and not asked again for this instance.
+    func sendToAgent(_ s: SessionItem, text: String, queue: Bool, force: Bool, via: String?) async throws -> AgentSendResult {
+        let known = await caps.agentsOp
+        if s.isManager || known == false { return try await legacySend(to: s, text: text, force: force, via: via) }
+        // The same arguments DroverKit's `AgentSend.args` builds, in this app's JSON type.
+        var args: [String: JSONValue] = ["id": .string(s.id), "text": .string(text), "actor": .string(Owner.alias)]
+        if queue { args["queue"] = .bool(true) }
+        if force { args["force"] = .bool(true) }
+        if let via, via == "inbox" || via == "pane" { args["via"] = .string(via) }
+        hostArg(s.host, into: &args)
+        do {
+            let r = try await call("agents.send", args, timeout: 60)
+            await caps.set(agentsOp: true)
+            return Self.agentSendResult(r)
+        } catch DroverError.server(let m) where AgentSend.isUnknownOp(m) {
+            await caps.set(agentsOp: false)
+            return try await legacySend(to: s, text: text, force: force, via: via)
+        }
+    }
+
+    /// The `agents.send` result, both shapes (delivered, refused with the ask), decoded by DroverKit's lenient model.
+    static func agentSendResult(_ r: JSONValue) -> AgentSendResult {
+        guard let data = try? JSONEncoder().encode(r), let out = try? JSONDecoder().decode(AgentSendResult.self, from: data) else {
+            return AgentSendResult(ok: r["ok"]?.bool ?? false, refused: r["refused"]?.bool ?? false, reason: r["reason"]?.text)
+        }
+        return out
+    }
+
+    func markSeen(_ s: SessionItem) async {
+        let known = await caps.agentsOp
+        guard !s.isManager, known != false else { return }
+        var args: [String: JSONValue] = ["id": .string(s.id)]
+        hostArg(s.host, into: &args)
+        do { _ = try await call("agents.seen", args, timeout: 15) }
+        catch DroverError.server(let m) where AgentSend.isUnknownOp(m) { await caps.set(agentsOp: false) }
+        catch {}
+    }
+
     /// `sessions.message` result: queued behind a turn, an inline reply, and the daemon's `warning` (delivered, but maybe
     /// not as meant).
     static func messageResult(_ r: JSONValue) -> MessageResult {
@@ -496,6 +535,8 @@ private actor Capabilities {
     private var boardOp: Bool?
     private var boardRetryAt = Date.distantPast
     private(set) var answerOp: Bool?
+    /// The daemon has `agents.*` (nil: not asked yet).
+    private(set) var agentsOp: Bool?
 
     func tryBoardOp() -> Bool { boardOp != false || Date() >= boardRetryAt }
     func set(boardOp: Bool) {
@@ -503,4 +544,5 @@ private actor Capabilities {
         if !boardOp { boardRetryAt = Date().addingTimeInterval(600) }
     }
     func set(answerOp: Bool) { self.answerOp = answerOp }
+    func set(agentsOp: Bool) { self.agentsOp = agentsOp }
 }

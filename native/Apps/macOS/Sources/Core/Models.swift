@@ -201,6 +201,10 @@ struct SessionItem: Identifiable, Hashable, Sendable {
     var stale = false
     /// Title, folder, host and window as the daemon names them (`identity`); nil on an older daemon.
     var identity: SessionIdentity? = nil
+    /// The daemon's one state word for this agent (`state` on the strip); nil from an older daemon. Read `state`.
+    var agentState: AgentState? = nil
+    /// Why it is in that state, in the daemon's words (`stateWhy`).
+    var stateWhy: String? = nil
 
     /// Stable key across hosts (ids can collide between machines).
     var key: String { "\(host)|\(id)" }
@@ -219,6 +223,19 @@ struct SessionItem: Identifiable, Hashable, Sendable {
     }
     /// Working right now (the chat's "working" line).
     var isWorking: Bool { lane == .working || status == "busy" }
+    /// The state every surface shows: the daemon's word, else what the lane says.
+    var state: AgentState { agentState ?? lane.agentState }
+}
+
+extension Lane {
+    /// An older daemon's lane as a state word: waiting is blocked, working is working, idle is idle.
+    var agentState: AgentState {
+        switch self {
+        case .waiting: .blocked
+        case .working: .working
+        case .idle: .idle
+        }
+    }
 }
 
 /// `statusReconciled {from, why}`: the registry said `from`, the screen said otherwise.

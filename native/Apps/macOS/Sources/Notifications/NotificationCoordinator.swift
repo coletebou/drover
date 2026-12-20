@@ -193,7 +193,12 @@ final class NotificationCoordinator: NSObject, UNUserNotificationCenterDelegate 
             ?? SessionItem(id: sessionId, name: sessionId, host: host, engine: "unknown", status: "unknown",
                            cwd: nil, tmuxTarget: nil, live: true, updatedAt: nil, lane: .idle, waitKind: nil, headline: nil)
         do {
-            _ = try await model.service.sendMessage(to: session, text: text)
+            // One send, as the composer's (`agents.send`, or the old ops on an older daemon).
+            let r = try await model.service.sendToAgent(session, text: text, queue: false, force: false, via: nil)
+            if !r.ok {
+                model.noteRefusal(r, for: session)
+                postLocal(title: "Reply not sent", body: ComposerLogic.refusalText(r))
+            }
         } catch {
             postLocal(title: "Reply not delivered", body: error.localizedDescription)
         }

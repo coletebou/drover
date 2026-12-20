@@ -4,6 +4,7 @@ import { targetSessions } from '../lib/summary.js';
 import { sessionUrl } from '../lib/links.js';
 import { readSummary } from '../ext/summary-store.js';
 import { getClient } from '../ext/client.js';
+import { sendToAgent, receipt, refusalText } from '../lib/agents.js';
 
 export function registerOmnibox() {
   if (!chrome.omnibox) return;
@@ -39,8 +40,11 @@ async function handleEntered(text, disposition) {
       else await chrome.tabs.create({ url, active: disposition !== 'newBackgroundTab' });
       return;
     }
-    const res = await client.op('sessions.message', { host: session.host, id: session.id, text: message, actor: settings.actor });
-    toast(`Sent to ${session.name}${res?.queuedBehindTurn ? ' (queued, the session is busy)' : ''}`);
+    // One send (agents.send; an older daemon gets sessions.message). A refusal says what the agent waits on.
+    const res = await sendToAgent(client, { host: session.host, id: session.id, text: message, actor: settings.actor });
+    if (res?.ok === false) return toast(`${session.name}: ${refusalText(res).replace(/\.$/, '')}. Open it to answer, or queue it from the panel.`);
+    if (res?.legacy) return toast(`Sent to ${session.name}${res?.queuedBehindTurn ? ' (queued, the session is busy)' : ''}`);
+    toast(`${receipt(res)}: ${session.name}`);
   } catch (e) {
     toast(e?.message ?? 'Something went wrong.');
   }

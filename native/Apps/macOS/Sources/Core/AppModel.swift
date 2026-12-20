@@ -770,7 +770,10 @@ final class AppModel {
         focusTask?.cancel()
         focusTask = Task {
             try? await Task.sleep(for: .milliseconds(600))
-            if !Task.isCancelled { await service.setFocus(id: id, host: host, name: name) }
+            guard !Task.isCancelled else { return }
+            await service.setFocus(id: id, host: host, name: name)
+            // Looked at: a finished turn stops showing as done (`agents.seen`; an older daemon ignores it).
+            await service.markSeen(session)
         }
     }
 

@@ -1,3 +1,4 @@
+import DroverKit
 import Foundation
 
 /// Everything the iOS app asks of Drover. `HTTPDroverAPI` is the live implementation, `MockDroverAPI` serves
@@ -18,6 +19,13 @@ protocol DroverAPI: PromptsAPI {
     /// which is a normal answer. Never answer a dialog with `message`: that types into the inbox.
     func answer(id: String, host: String?, key: String, expect: String?) async throws -> SessionAnswerResult
     func sendToPane(host: String?, target: String, text: String, enter: Bool) async throws -> PaneSendResult
+    /// One send for every agent (`agents.send`, CONTRACT.md "Agents"): its inbox when it has one, else its terminal; a
+    /// slash command is typed into the terminal. A dialog on its screen refuses (`isBlockedRefusal`, with what it asks);
+    /// `queue` delivers through the inbox anyway, `force` types anyway (`via: "pane"` makes it the terminal). `pane` is
+    /// the agent's tmux window, for an older daemon without `agents.*`, which is sent to the old way (`legacySend`).
+    func sendToAgent(_ ref: SessionRef, text: String, queue: Bool, force: Bool, via: String?, pane: String?) async throws -> AgentSendResult
+    /// `agents.seen`: the owner opened this agent, so a finished turn stops showing as done. Best effort.
+    func markSeen(_ ref: SessionRef) async
     /// Writes `data` into the session's upload inbox on its host and returns the absolute path.
     func upload(_ ref: SessionRef, name: String, mime: String, data: Data) async throws -> UploadResult
     func managerStatus(host: String?) async throws -> JSONValue
@@ -31,6 +39,29 @@ protocol DroverAPI: PromptsAPI {
     func approval(id: String) async throws -> ApprovalRequest?
     /// Live server events (SSE). The stream ends on disconnect; callers reconnect with backoff.
     func events() -> AsyncThrowingStream<ServerEvent, Error>
+}
+
+extension DroverAPI {
+    func sendToAgent(_ ref: SessionRef, text: String, queue: Bool, force: Bool, via: String?, pane: String?) async throws -> AgentSendResult {
+        try await legacySend(ref, text: text, force: force, via: via, pane: pane)
+    }
+
+    func markSeen(_ ref: SessionRef) async {}
+
+    /// How a send went before `agents.send`: typed into the pane when the terminal was asked for, else the session's inbox
+    /// (`sessions.message`). A refused paste is a refusal, not an error.
+    func legacySend(_ ref: SessionRef, text: String, force: Bool, via: String?, pane: String?) async throws -> AgentSendResult {
+        if let pane, via == "pane" || force {
+            let r = try await sendToPane(host: ref.hostArg, target: pane, text: text, enter: true)
+            if r.ok == false && r.refused != true { throw DroverError.server(r.error ?? r.reason ?? "The pane did not accept the text.") }
+            return AgentSend.fromPane(refused: r.refused == true, reason: r.reason)
+        }
+        let r = try await message(ref, text: text)
+        if r.ok == false { throw DroverError.server(r.error ?? "The session did not accept the message.") }
+        var out = AgentSend.fromMessage(queuedBehindTurn: r.queuedBehindTurn == true, warning: r.warning)
+        out.note = r.reply
+        return out
+    }
 }
 
 /// A session the daemon could not find on the host asked, but its board last saw elsewhere: `elsewhere` on an op's error
@@ -326,6 +357,33 @@ struct HTTPDroverAPI: DroverAPI {
                      Self.merge(Self.hostArgs(host),
                                 ["target": .string(target), "text": .string(text), "enter": .bool(enter),
                                  "actor": .string(DroverIDs.actor)]))
+    }
+
+    /// `agents.send`; the manager keeps its own path (`sessions.message`, which can answer inline), and a daemon that
+    /// answers `unknown op agents.send` is sent to the old way.
+    func sendToAgent(_ ref: SessionRef, text: String, queue: Bool, force: Bool, via: String?, pane: String?) async throws -> AgentSendResult {
+        if ref.id == SessionRef.manager.id { return try await legacySend(ref, text: text, force: force, via: via, pane: pane) }
+        do {
+            return try await op("agents.send", Self.agentSendArgs(ref, text: text, queue: queue, force: force, via: via),
+                                as: AgentSendResult.self, timeout: 60)
+        } catch DroverError.server(let m) where AgentSend.isUnknownOp(m) {
+            return try await legacySend(ref, text: text, force: force, via: via, pane: pane)
+        }
+    }
+
+    /// What `agents.send` is sent (DroverKit's `AgentSend.args`, in this app's JSON type): `queue`, `force` and `via` only
+    /// when asked, `host` only when it is not local.
+    static func agentSendArgs(_ ref: SessionRef, text: String, queue: Bool, force: Bool, via: String?) -> [String: JSONValue] {
+        var args = merge(hostArgs(ref.hostArg), ["id": .string(ref.id), "text": .string(text), "actor": .string(DroverIDs.actor)])
+        if queue { args["queue"] = .bool(true) }
+        if force { args["force"] = .bool(true) }
+        if let via, via == "inbox" || via == "pane" { args["via"] = .string(via) }
+        return args
+    }
+
+    func markSeen(_ ref: SessionRef) async {
+        guard ref.id != SessionRef.manager.id else { return }
+        _ = try? await op("agents.seen", Self.merge(Self.hostArgs(ref.hostArg), ["id": .string(ref.id)]), as: JSONValue.self, timeout: 15)
     }
 
     func upload(_ ref: SessionRef, name: String, mime: String, data: Data) async throws -> UploadResult {

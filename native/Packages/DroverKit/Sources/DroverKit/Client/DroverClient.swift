@@ -124,6 +124,36 @@ public struct DroverClient: Sendable {
         return try await call("sessions.message", args, as: MessageDelivery.self)
     }
 
+    /// `agents.send`: a message to an agent by the best channel (its inbox, else its terminal; a slash command is typed
+    /// into the terminal). A refusal is a result (`refused`, and `blocked` with the ask when a dialog is up), not an
+    /// error. An older daemon has no `agents.*` ops: then the message goes the old way, typed into `legacyPane` when it
+    /// is given (an agent seen only as a window), else `sessions.message` with `id`.
+    public func sendToAgent(id: String, text: String, host: String? = nil, queue: Bool = false, force: Bool = false,
+                            via: String? = nil, key: String? = nil, legacyPane: String? = nil) async throws -> AgentSendResult {
+        try requireMain("agents.send")
+        var args = AgentSend.args(id: id, text: text, host: nil, queue: queue, force: force, via: via, key: key, actor: actor)
+        Self.put(&args, host: host)
+        do {
+            return try await call("agents.send", args, timeout: 60, as: AgentSendResult.self)
+        } catch let e as DroverError where e.isUnknownAgentsOp {
+            if let legacyPane {
+                let r = try await sendToPane(target: legacyPane, text: text, host: host, enter: true, force: force)
+                return AgentSend.fromPane(refused: r.refused == true, reason: r.reason)
+            }
+            let r = try await sendMessage(id: id, text: text, host: host)
+            if !r.ok { throw DroverError.server(status: 200, message: r.error ?? "not delivered") }
+            return AgentSend.fromMessage(queuedBehindTurn: r.queuedBehindTurn == true || r.queued == true, warning: r.warning)
+        }
+    }
+
+    /// `agents.seen`: the owner opened this agent, so a finished turn stops showing as done. Best effort: an older
+    /// daemon (no such op) and any failure are ignored.
+    public func markSeen(id: String, host: String? = nil) async {
+        var args = AgentSend.seenArgs(id: id, host: nil)
+        Self.put(&args, host: host)
+        _ = try? await call("agents.seen", args, as: JSONValue.self)
+    }
+
     public func capture(target: String, host: String? = nil, lines: Int? = nil) async throws -> PaneCapture {
         var args: [String: JSONValue] = ["target": .string(target)]
         Self.put(&args, host: host)

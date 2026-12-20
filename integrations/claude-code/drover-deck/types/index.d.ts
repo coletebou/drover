@@ -117,6 +117,9 @@ export type Extras = {
 }
 
 /** One session of the whole roster (`native.board`), cut to what a row shows. */
+/** The one state word every Drover surface shows for an agent (native/CONTRACT.md "Agents"). */
+export type AgentState = 'blocked' | 'error' | 'done' | 'working' | 'idle' | 'unknown' | 'ended'
+
 export type Session = {
   key: string
   id: string
@@ -125,6 +128,10 @@ export type Session = {
   engine: string
   lane: 'wait' | 'work' | 'idle'
   status: string
+  /** The daemon's state word, what the row shows; an older daemon sends none and the row shows `status`. */
+  state?: AgentState
+  /** Why the daemon reads it so, when it said. */
+  stateWhy?: string
   since?: string
   tmux?: string
   cwd?: string

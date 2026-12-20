@@ -27,8 +27,8 @@ speak the same HTTP+SSE API that the Drover browser UI uses. Server code lives i
 | `fleet.summary` | per-host counts, waiting/working/idle |
 | `sessions.list` `{host?, status?}` | sessions (id, engine claude/codex/hermes/antigravity/cursor/headless/openclaw/grok, name, status, cwd, tmux, statusStale?, statusReconciled?, unread?) |
 | `sessions.transcript` `{id, since?, limit?}` | chat turns, `offset` for incremental reads |
-| `sessions.message` `{id, text, actor}` | send a message into a session (`actor`: see "The owner" below) |
-| `tmux.capture` `{target, lines?}` / `tmux.send` | peek at / type into a pane |
+| `sessions.message` `{id, text, actor}` | send a message into a session (`actor`: see "The owner" below). Since 2026-12-20 clients send with `agents.send` and use this only on a daemon without it, and for the manager (see "Agents") |
+| `tmux.capture` `{target, lines?}` / `tmux.send` | peek at / type into a pane (`tmux.send` is the old-daemon fallback for typing; see "Agents") |
 | `events.state` / `events.tail` | the WAL (source of truth) |
 | `host.list` | hosts |
 
@@ -89,6 +89,8 @@ Details as built by core (these refine the bullets above; DroverKit models and `
 - Rows are identified by host and id together (a strip's `key` is `<host>|<id>`): two hosts can hold the same id.
 - `native.board {}` (main token): `{generatedAt, hosts[], strips[{key,id,name,host,engine,lane,status,screen?,tmux?,cwd?,
   since?,headline,tail?,ask?,dialog?,hash?,keys?,answer?,held?,finished?,reported?,kind,aiGist?,aiState?}], totals, manager{up,host,status,lastNoteAt}}`.
+  Since 2026-12-20 a strip also carries `state`, `stateSource`, `stateWhy`, `verified`, `channels`, `pane` and
+  `project` (see "Agents"); `lane` and `status` stay as they were.
   `aiGist` (at most 120 characters) and `aiState` (at most 32) are the tmux window options `@ai_gist` and `@ai_state`
   when that window set them. On a work strip with no ask, `headline` is the gist. Absent when the window set neither.
 - `GET /api/stream?topics=a,b`: only those events. `board` and `summary` events carry the two ops' results; `turn` also
@@ -148,7 +150,8 @@ Details as built by core (these refine the bullets above; DroverKit models and `
   seenAgoS}]`, where the board last saw a live session of that id or name; `route` is the `host` to resend with. The
   `error` text names it too, so show the whole error, never cut to a line or 120 characters.
 - `statusStale: true` on a `sessions.list` row (and a board or summary strip once core forwards it): the status could
-  not be checked against the screen (busy, a dialog, or no pane); show it as not current, e.g. "(stale)".
+  not be checked against the screen (busy, a dialog, or no pane); show it as not current, e.g. "(stale)". A strip's
+  `state` (see "Agents") is the word to show; `statusStale` still qualifies it.
   `statusReconciled {from, why}`: the daemon corrected the status (a Claude session busy for an hour with an idle
   screen is listed idle); show `why` where the status is explained.
 - `features.list {fid?, state?, repo?, titlePrefix?, q?, limit?, compact?}` -> `{features[{fid, state, title, repo,
@@ -158,6 +161,73 @@ Details as built by core (these refine the bullets above; DroverKit models and `
   the notes and `addLinks` joins the links already there, so neither needs a read first.
 - `resource` alerts (a machine short of memory, disk or CPU) are their own `kind` and `category`: list them in every
   client's notification settings, on by default, and present them in the foreground like errors.
+
+## Agents: one state word, one send (added 2026-12-20)
+
+Clients show an **agent**, not a session or a pane. Whether Drover reaches it through a session inbox or by typing
+into its tmux pane is an implementation detail the daemon decides: no client shows a Session/Pane choice, and a
+window-only agent and a session are drawn and sent to the same way.
+
+**One state word.** Each `native.board` strip carries:
+
+| field | meaning |
+|---|---|
+| `state` | `blocked`: it needs the owner (a dialog, a question, an approval) · `error`: its last turn failed · `done`: it finished and nobody has looked since · `working` · `idle` · `unknown`: nothing could tell · `ended`: its process is gone |
+| `stateSource` | who decided it: `report` (the agent's own hooks, `agents.report`), `engine`, `transcript`, `screen` (its pane, the fallback) |
+| `stateWhy` | one line saying why, for an info view or a tooltip |
+| `verified` | `true` when its screen shows the same state too (present only then) |
+| `channels` | how a message reaches it, a subset of `["inbox","pane"]` |
+| `pane` | its tmux pane, when it runs in one |
+| `project` | the folder it works in |
+
+Show the state as a glyph and a word, never colour alone. The words every surface uses: blocked "needs you", error
+"failed", done "done", working "working", idle "idle", unknown "unknown", ended "ended". A strip from an older daemon
+has no `state`: read it from `lane` (`wait` blocked, `work` working, anything else idle), or show `status` as before.
+A `state` this client does not know reads as `unknown` (or falls back to `lane`).
+
+**One send.** `agents.send {id, text, host?, via?, queue?, force?, key?, actor}` (main token, a write). `via` is
+`auto` (default; leave it out), `inbox` or `pane`. The daemon picks the channel: the inbox when the agent has one,
+else typed into its terminal. A slash command (`/compact`) is typed into the terminal, the only place a command
+runs; `//` sends words that start with a slash. `key` makes a retry safe (the same key within ten minutes is sent
+once). With no `host`, an agent on another machine is reached on the host whose board shows it (`routedTo`).
+
+Delivered: `{ok:true, via:"inbox"|"pane", agent:{id,name,host,engine,state}, queued?, command?, fallback?:{from,why},
+routedTo?}`. Say what happened in a short receipt: "Sent"; `queued: true` "Queued: read at its next step" (it was
+mid-turn); `command` with `via:"pane"` "Ran /compact in its terminal"; `fallback` "Sent: typed into its terminal, its
+inbox did not take it". `warning` (as on `sessions.message`) is shown in amber.
+
+Refused because a dialog is on its screen (the envelope is still `ok:true`; the result is not):
+
+```
+{ ok:false, refused:true, blocked:true, via, reason,
+  ask:{kind, text, options:[{n,label}]}, answer:"keys"|"reply", keys, hash, dialog, hint }
+```
+
+Nothing was sent: keep the typed text. Show what it asks (`dialog.question`, else `ask.text`) and its options, with
+the answer buttons the client already draws for a waiting dialog (`answer:"keys"`: one button per key, pressed with
+`hash` as `expect`), and offer two ways to send anyway:
+- **Queue it anyway**: the same send with `queue:true`. Delivered through the inbox and read once the dialog is
+  answered. Offer it only when `via` is `inbox` (an agent with no inbox has nothing to queue in).
+- **Type it anyway**: the same send with `force:true` and `via:"pane"`. Typed into the terminal now; Enter may answer
+  the dialog. Offer it when the agent has a pane. (`force` alone types past a dialog too; naming `via:"pane"` says it
+  outright.)
+
+A refusal without `blocked` (`refused:true, reason`) is shown as its reason.
+
+**Answering and looking.** `agents.answer {id, key, expect?, host?}` presses one key on what the agent shows, only
+if the screen is still `expect` (else `refused:true` with the reason, a normal answer). `sessions.answer` stays and
+does the same; clients that already use it need not change. `agents.keys {id, keys[]}` sends raw tmux keys
+(`Escape` interrupts a turn). `agents.read` and `agents.wait` read what it said and wait for it to settle.
+`agents.seen {id, host?}`: call it when the owner opens an agent's detail, so a finished turn stops showing as
+`done`; ignore its errors. `agents.send` and `agents.read` mark the agent seen too.
+
+**An older daemon.** A daemon without these ops answers an error whose text contains `unknown op agents.` (HTTP
+400). Every client then does what it did before: `sessions.message {id, text, actor}` for a session (its result as
+before: `queuedBehindTurn`, `warning`, `queued` mailbox), `tmux.send {target, text, enter:true, force?}` when the
+owner asked for the terminal and the agent has a window, and no `agents.seen`. Remember the answer for the session
+of the client (or until the daemon reconnects) instead of asking on every send. Any other error is shown as it is:
+the fallback is only for the unknown op. The manager keeps `sessions.message {id:"manager", wait:false}` (its reply
+streams) on every daemon.
 
 ## Ops and fields added 2026-12-16 (latency and cohesion)
 
