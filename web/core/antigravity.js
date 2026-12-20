@@ -18,7 +18,7 @@
 // and stored or ended once the process is gone. Subagent conversations (a non-empty parent_conversation_id) are not
 // listed on their own. Everything here fails soft: a missing database, a locked one, an unknown schema or a missing
 // presence dir lists nothing and never breaks the rest of the list.
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { tryRun, runCapped } from './proc.js';
@@ -237,16 +237,23 @@ function procLockTable() {
   return map;
 }
 
-/** path -> every pid with the file open, from one lsof over every path (best effort; empty when lsof is absent). */
+/**
+ * path -> every pid with the file open, from one lsof over every path (best effort; empty when lsof is absent). lsof
+ * exits 1 when any one of the files is open nowhere, the usual case (most conversations have ended), and still prints
+ * the ones that are open, so its output is read on 0 and on 1. It names a file by its real path (/var is /private/var
+ * on macOS), so each one is filed under the path it was asked for.
+ */
 async function lsofOpeners(files) {
   const out = new Map();
   const r = await tryRun('lsof', ['-F', 'pn', '--', ...files], { timeoutMs: 1_000 });
-  if (r.code !== 0) return out;
+  if (r.code !== 0 && r.code !== 1) return out;
+  const asked = new Map();
+  for (const f of files) { asked.set(f, f); try { asked.set(realpathSync(f), f); } catch { /* gone since the readdir */ } }
   let pid = null;
   for (const line of r.stdout.split('\n')) {
     if (line.startsWith('p')) { pid = Number(line.slice(1)); continue; }
     if (!line.startsWith('n') || !Number.isInteger(pid) || pid <= 0) continue;
-    const p = line.slice(1);
+    const p = asked.get(line.slice(1)) ?? line.slice(1);
     out.set(p, [...new Set([...(out.get(p) ?? []), pid])]);   // every opener, never just the last one lsof printed
   }
   return out;

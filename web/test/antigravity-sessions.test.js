@@ -8,7 +8,7 @@
 import { test, describe, beforeEach, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
-import { writeFileSync, mkdirSync, rmSync, realpathSync, utimesSync, openSync, closeSync } from 'node:fs';
+import { writeFileSync, mkdirSync, rmSync, realpathSync, utimesSync, openSync, closeSync, symlinkSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -594,6 +594,26 @@ describe('scan: reads lock state, not openers, in one bounded pass', () => {
       const out = await antigravity.probeLocks([f], probe);
       assert.equal(out.get(f).ambiguous, false);
       assert.equal(out.get(f).pid, child.pid);
+    } finally { child.kill('SIGKILL'); }
+  });
+
+  test('with several presence files a held one keeps its pid, under a symlinked path too', { skip: !lsofAvailable }, async () => {
+    // lsof exits 1 when any file it is asked about is open nowhere, the usual case (most conversations have ended),
+    // and names each file by its real path: neither may cost the held file its owner.
+    const dir = path.join(tmp, 'several');
+    rmSync(dir, { recursive: true, force: true }); mkdirSync(path.join(dir, 'real'), { recursive: true });
+    symlinkSync(path.join(dir, 'real'), path.join(dir, 'link'));
+    const held = path.join(dir, 'link', 'held.lock'), ended = path.join(dir, 'link', 'ended.lock');
+    writeFileSync(held, ''); writeFileSync(ended, '');
+    const bin = path.join(dir, 'lockf');
+    writeFileSync(bin, '#!/bin/sh\ncase "$*" in *held.lock*) exit 75;; esac\nexit 0\n', { mode: 0o755 });
+    const probe = { file: bin, argvFor: (x) => ['-k', '-n', '-t', '0', x, '/usr/bin/true'], heldCode: 75 };
+    const child = spawn('sh', ['-c', `exec sleep 3 <"${held}"`], { stdio: 'ignore' });
+    try {
+      await new Promise((r) => setTimeout(r, 300));
+      const out = await antigravity.probeLocks([held, ended], probe);
+      assert.deepEqual(out.get(held), { pid: child.pid, pids: [child.pid], ambiguous: false });
+      assert.equal(out.has(ended), false);
     } finally { child.kill('SIGKILL'); }
   });
 
