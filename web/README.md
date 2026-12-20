@@ -399,10 +399,11 @@ it changed). A report is trusted only while it is not older than the engine's la
   `drover integration install claude` to write the same hooks into a settings file (`--print` shows them,
   `uninstall claude` removes them, `status` says what is installed and how many agents report).
   `drover integration answers on` (per machine, off by default) makes a permission dialog or a question answerable by
-  its id from any client: its hook hands it to the daemon (`POST /api/hook/claude?wait=1`, the bearer header from
-  `<state dir>/hook-auth`), `agents.answer {id, request, decision | answers}` answers it, and the dialog closes in the
-  pane with no key typed; `requests.list` shows what is held. It fails open (no daemon, no decision) and the delegate
-  hold applies; the rules are in the spec, docs/specs/2026-12-20-one-agent.md "Answers by request id".
+  its id from any client: its hook hands it to the daemon through the daemon's own socket (`<state dir>/hook.sock`,
+  mode 0600, which takes `POST /api/hook/claude` only and needs no token), `agents.answer {id, request, decision |
+  answers}` answers it, and the dialog closes in the pane with no key typed; `requests.list` shows what is held. It
+  fails open (no daemon, a daemon that goes quiet, no decision) and prints only a decision; the delegate hold applies.
+  The rules are in the spec, docs/specs/2026-12-20-one-agent.md "Answers by request id".
 - **Anything else**: `drover agent report --state blocked --message "wants to push"` from its own hook or notify
   program (inside tmux, `$TMUX_PANE` names the agent; outside, pass `--session <id>`), `drover agent release` when it
   exits. It writes the report file directly, so it works with no daemon. `drover integration help` prints the

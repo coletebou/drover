@@ -1,7 +1,7 @@
 // HTTP + SSE front. Thin: parses the request, checks the bearer token, calls
 // dispatch(op, args), serializes the result. The UI is served from ../ui.
 import { createServer } from 'node:http';
-import { readFile, stat, mkdir, writeFile, rename } from 'node:fs/promises';
+import { readFile, stat, lstat, mkdir, writeFile, unlink, chmod } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import path, { dirname } from 'node:path';
@@ -307,10 +307,11 @@ export async function startServer({ port = 7337, bind = '127.0.0.1' } = {}) {
   const stopStallWatchdog = startStallWatchdog();
   const token = await loadOrCreateToken();
   const widgetToken = await loadOrCreateWidgetToken();
-  // Requests answered by id (core/requests.js): the hooks post here, so this process holds them; the hook reads its
-  // bearer header from a file (never its argv), and a request that waits is checked against its pane as a backstop.
+  // Requests answered by id (core/requests.js): the hooks post here, so this process holds them, through a socket in
+  // the state dir (startHookSocket, below), and a request that waits is checked against its pane as a backstop.
   requests.markHeld();
-  await writeHookAuth(token).catch((e) => process.stderr.write(`[requests] hook-auth not written: ${e.message}\n`));
+  // Drover once wrote the main token for the hook to send (hook-auth): the socket needs none, so no copy stays on disk.
+  await unlink(path.join(STATE_DIR, 'hook-auth')).catch(() => {});
   requests._deps.capture = (target) => tmux.capture(target, { lines: tmux.SCREEN_LINES });
   requests._deps.classify = (text) => tmux.classifyScreen(text);
   const server = createServer(async (req, res) => {
@@ -354,24 +355,8 @@ export async function startServer({ port = 7337, bind = '127.0.0.1' } = {}) {
       clients.record({ userAgent: req.headers['user-agent'], origin: req.headers.origin, scope, via: req.headers['tailscale-user-login'] ? 'tailnet' : 'local' });
       if (scope === 'widget' && !WIDGET_PATHS.has(url.pathname)) return json(res, 403, { ok: false, error: 'widget token: read-only scope' });
 
-      // A Claude Code hook (integrations/claude-code/drover-hooks report.sh, where answers by request id are on): its
-      // event, and for a PermissionRequest with ?wait=1 the answer it prints, the decision or nothing (core/requests.js).
-      if (url.pathname === '/api/hook/claude') {
-        if (req.method !== 'POST') return json(res, 405, { ok: false, error: 'use POST' });
-        let payload;
-        try { payload = await readBody(req, { limit: HOOK_BODY_LIMIT }); }
-        catch (e) { return json(res, /too large/i.test(e.message) ? 413 : 400, { ok: false, error: e.message }); }
-        let r;
-        try { r = requests.ingest('claude', payload, { wait: url.searchParams.get('wait') === '1' }); }
-        catch (e) { return json(res, 400, { ok: false, error: e.message }); }
-        if (!r.output) return json(res, 200, { ok: true, event: r.event, ...(r.request ? { request: r.request.id } : {}) });
-        // The hook went away (Claude ended it, the session exited): nobody waits on this request any more.
-        res.on('close', () => { if (!res.writableEnded) r.cancel?.(); });
-        const out = await r.output;
-        if (res.destroyed) return;
-        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-        return res.end(out);
-      }
+      // A Claude Code hook, with the main token (the hook itself posts through the socket, startHookSocket).
+      if (url.pathname === '/api/hook/claude') return await hookRoute(req, res, url);
 
       if (url.pathname === '/api/stream' || url.pathname === '/api/events') {
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no' });
@@ -508,20 +493,77 @@ export async function startServer({ port = 7337, bind = '127.0.0.1' } = {}) {
 
   server.on('close', stopStallWatchdog);
   await new Promise((resolve, reject) => { server.on('error', reject); server.listen(port, bind, resolve); });
+  // A socket file left there is a dead daemon's, or one serving this state dir on another port: the newest takes it,
+  // as it takes daemon.json.
+  const hookSocket = await startHookSocket().catch((e) => { process.stderr.write(`[requests] no hook socket: ${e.message}\n`); return null; });
+  if (hookSocket) server.on('close', () => hookSocket.close());
   const addr = server.address();
   return { server, token, url: `http://${bind}:${addr.port}/`, openUrl: `http://${bind}:${addr.port}/#token=${token}` };
 }
 
+// ---------------------------------------------------------------- the hooks' socket
+// A Claude Code hook (integrations/claude-code/drover-hooks report.sh, where answers by request id are on) posts its
+// event here, and for a PermissionRequest with ?wait=1 prints the answer: the decision Claude Code reads, or nothing.
+// It posts through <state dir>/hook.sock, never the loopback port: a port is anyone's to take while the daemon is down
+// (another account on the machine too), and whatever answered there would have its "allow" printed as the decision. A
+// socket in a folder only this account can write is this account's daemon, and needs no token, so none is written
+// for the hook to send.
+export const HOOK_SOCKET = 'hook.sock';
+/** While a request is held, a few bytes this often: the hook gives up on a daemon that goes quiet (curl --speed-time). */
+export const hookTiming = { heartbeatMs: 2000 };
+const HEARTBEAT = '\n\n\n\n';
+
+async function hookRoute(req, res, url) {
+  if (req.method !== 'POST') return json(res, 405, { ok: false, error: 'use POST' });
+  let payload;
+  try { payload = await readBody(req, { limit: HOOK_BODY_LIMIT }); }
+  catch (e) { return json(res, /too large/i.test(e.message) ? 413 : 400, { ok: false, error: e.message }); }
+  let r;
+  try { r = requests.ingest('claude', payload, { wait: url.searchParams.get('wait') === '1' }); }
+  catch (e) { return json(res, 400, { ok: false, error: e.message }); }
+  if (!r.output) return json(res, 200, { ok: true, event: r.event, ...(r.request ? { request: r.request.id } : {}) });
+  // The hook went away (Claude ended it, the session exited): nobody waits on this request any more.
+  res.on('close', () => { if (!res.writableEnded) r.cancel?.(); });
+  // Held: the head and a first beat now, then a beat while it waits, so a daemon that hangs is one the hook leaves
+  // within its stall time instead of holding the dialog for the whole wait. JSON allows the whitespace before it.
+  res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+  res.write(HEARTBEAT);
+  const beat = setInterval(() => { if (!res.destroyed) res.write(HEARTBEAT); }, hookTiming.heartbeatMs);
+  try {
+    const out = await r.output;
+    if (!res.destroyed) res.end(out);
+  } finally { clearInterval(beat); }
+}
+
 /**
- * The header a hook sends (report.sh reads it with curl -H @file, so the token never reaches a command line):
- * <state dir>/hook-auth, mode 0600, rewritten at every start so it follows the token.
+ * Listen on <state dir>/hook.sock for the hook route alone, or refuse (null, why logged): only in a state dir this
+ * account owns that no one else can write (where no one else can put a socket of their own), at mode 0600.
  */
-async function writeHookAuth(token) {
-  const file = path.join(STATE_DIR, 'hook-auth');
-  await mkdir(STATE_DIR, { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  await writeFile(tmp, `Authorization: Bearer ${token}\n`, { mode: 0o600 });
-  await rename(tmp, file);
+async function startHookSocket() {
+  const sock = path.join(STATE_DIR, HOOK_SOCKET);
+  const dir = await stat(STATE_DIR);
+  if (typeof process.getuid === 'function' && dir.uid !== process.getuid()) throw new Error(`${STATE_DIR} belongs to another account`);
+  if (dir.mode & 0o022) throw new Error(`${STATE_DIR} can be written by other accounts (mode ${(dir.mode & 0o777).toString(8)})`);
+  const was = await lstat(sock).catch(() => null);
+  if (was && !was.isSocket()) throw new Error(`${sock} is there and is not a socket`);
+  if (was) await unlink(sock);
+  const s = createServer(async (req, res) => {
+    let url;
+    try { url = new URL(req.url, 'http://localhost'); } catch { return json(res, 400, { error: 'bad request' }); }
+    try {
+      if (url.pathname !== '/api/hook/claude') return json(res, 404, { ok: false, error: 'this socket takes the hooks\' events only' });
+      return await hookRoute(req, res, url);
+    } catch (e) { if (!res.headersSent) json(res, 500, { ok: false, error: e.message }); else res.destroy(); }
+  });
+  await new Promise((resolve, reject) => { s.once('error', reject); s.listen(sock, resolve); });
+  await chmod(sock, 0o600);
+  const mine = await lstat(sock);
+  // Removes the socket it made, never one a newer daemon has put there since.
+  const close = () => {
+    s.close();
+    lstat(sock).then((st) => st.ino === mine.ino && st.dev === mine.dev && unlink(sock)).catch(() => {});
+  };
+  return { close };
 }
 
 // ---------------------------------------------------------------- light board events

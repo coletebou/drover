@@ -97,13 +97,16 @@ same state word.
 | `DROVER_STATE` | The state directory (default `~/.local/state/drover`). The daemon reads the same one, so set it for both or neither |
 | `DROVER_HOOKS_AGENT` | The `agent` field, for another agent that borrows the script (default `claude`) |
 | `DROVER_HOOKS_WAIT_S` | How long a permission dialog waits for an answer by id, where answers are on (default 3560) |
+| `DROVER_HOOKS_STALL_S` | How long the daemon may send nothing (not even its 2 s beat) before the hook leaves it, where answers are on (default 15; curl measures over 5 s more) |
 
 **Answers by request id.** `drover integration answers on` (a flag file in the state directory, per machine; off by
 default) makes the `PermissionRequest` hook, which runs in step with a 3600 s timeout, also hand the dialog to this
 machine's Drover daemon and print the answer any client gives it by its id: the dialog closes in the pane. It stays
-usable there meanwhile, and an answer there wins. It fails open: no daemon listening within half a second, no curl, no
-auth file, or no answer prints nothing. Only loopback is asked, and only a decision is printed. A subagent's dialog is
-never held (Claude Code draws it only once the hook returns).
+usable there meanwhile, and an answer there wins. The hook asks only the daemon's own socket in the state directory
+(`hook.sock`, the user's own, mode 0600) and carries no token. It fails open: no daemon listening within half a second,
+no curl, a daemon that goes quiet, or no answer prints nothing, and only a decision is printed (a reply that would add
+permission rules, change the mode, or rewrite anything but a question's answers is dropped). A subagent's dialog is
+posted without waiting (Claude Code draws it only once the hook returns).
 
 ## In a tmux status line
 

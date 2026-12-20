@@ -18,8 +18,11 @@
 # a permission dialog (the PermissionRequest hook, `report.sh permission`) is also handed to this machine's Drover
 # daemon, which holds it until any client answers it by its id, and that answer is printed for Claude Code to read: the
 # dialog closes. It stays usable in the pane meanwhile, and an answer there wins. It fails open: no daemon listening
-# within half a second, no curl, no auth file, an error or no answer prints nothing, and the dialog is the owner's as
-# it always was. Only this machine's loopback is ever asked, and only a decision is printed.
+# within half a second, no curl, a daemon that goes quiet (it sends a few bytes every 2 s while it holds the dialog),
+# an error or no answer prints nothing, and the dialog is the owner's as it always was. The daemon is asked only
+# through its socket in the state dir, owned by this account (never a port, which anyone can take while the daemon is
+# down), a subagent's dialog is never waited on, and only a decision is printed: never one that grants more than this
+# prompt or rewrites the tool's input, which only a question's answers do.
 
 [ "${DROVER_HOOKS:-1}" = "0" ] && exit 0
 event=${1:-}
@@ -93,18 +96,35 @@ else
   } > "$tmp" 2>/dev/null && mv -f "$tmp" "$dir/$name.json" 2>/dev/null
 fi
 
-# tmux can show it too: the window option follows the agent's state (cleared when the session ends).
+# tmux can show it too: the window option follows the agent's state (cleared when the session ends). A permission
+# dialog waits on this hook (it runs in step, answers on or off): there the call goes on in the background, so a tmux
+# that is slow to answer never holds the dialog.
 if [ -n "$pane" ] && [ "${DROVER_HOOKS_TMUX:-1}" != "0" ] && command -v tmux >/dev/null 2>&1; then
   if [ "$state" = "end" ]; then tmux set-option -w -u -t "$pane" @drover_state >/dev/null 2>&1
+  elif [ "$1" = permission ]; then tmux set-option -w -t "$pane" @drover_state "$state" </dev/null >/dev/null 2>&1 &
   else tmux set-option -w -t "$pane" @drover_state "$state" >/dev/null 2>&1; fi
 fi
 
-if [ "$1" = permission ] && [ -f "$base/hook-answers" ] && [ -r "$base/hook-auth" ] && [ -r "$base/daemon.json" ] && command -v curl >/dev/null 2>&1; then
-  port=$(sed -n 's/.*"url"[[:space:]]*:[[:space:]]*"https\{0,1\}:\/\/[^"]*:\([0-9][0-9]*\)\/.*/\1/p' "$base/daemon.json" 2>/dev/null | head -n 1)
-  if [ -n "$port" ]; then
-    out=$(printf '%s' "$input" | curl -sf --connect-timeout 0.5 -m "${DROVER_HOOKS_WAIT_S:-3560}" -X POST -H @"$base/hook-auth" \
-      -H 'content-type: application/json' --data-binary @- "http://127.0.0.1:${port}/api/hook/claude?wait=1" 2>/dev/null) || out=''
-    case $out in '{"hookSpecificOutput"'*) printf '%s\n' "$out" ;; esac
-  fi
+# The daemon's socket, asked only when it and its folder are this account's and no one else can write there (where
+# no one could swap the socket between this check and curl's connect). The daemon makes it only in such a folder.
+sock=$base/hook.sock
+ours() {
+  [ -S "$sock" ] && [ -O "$sock" ] && [ -O "$base" ] || return 1
+  case $(ls -ld "$base" 2>/dev/null) in ?????w*|????????w*) return 1 ;; esac
+}
+if [ "$1" = permission ] && [ -f "$base/hook-answers" ] && ours && command -v curl >/dev/null 2>&1; then
+  # A subagent's dialog (its payload names agent_id) is drawn only once this hook returns: it is posted for the record
+  # and never waited on, whatever the daemon is doing.
+  if [ -n "$(field agent_id)" ]; then wait=''; max=2; else wait='?wait=1'; max=${DROVER_HOOKS_WAIT_S:-3560}; fi
+  out=$(printf '%s' "$input" | curl -sf --unix-socket "$sock" --connect-timeout 0.5 -m "$max" \
+    --speed-limit 1 --speed-time "${DROVER_HOOKS_STALL_S:-15}" -X POST -H 'content-type: application/json' \
+    --data-binary @- "http://localhost/api/hook/claude$wait" 2>/dev/null) || out=''
+  out=$(printf '%s\n' "$out" | sed -n '/[^[:space:]]/{p;q;}')   # the beats are blank lines; the answer follows them
+  case $out in
+    '{"hookSpecificOutput"'*)
+      case $out in *'"updatedPermissions"'*|*'"setMode"'*|*'"addRules"'*) out='' ;; esac
+      case $out in *'"updatedInput"'*) [ "$(field tool_name)" = AskUserQuestion ] || out='' ;; esac
+      [ -n "$out" ] && printf '%s\n' "$out" ;;
+  esac
 fi
 exit 0
