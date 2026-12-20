@@ -15,7 +15,7 @@ import path from 'node:path';
 import * as delegates from './delegates.js';
 import * as hosts from './hosts.js';
 import { isReservedActor } from './owner.js';
-import { dialogSummary, dialogRegion, withoutSidePane } from './tmux.js';
+import { dialogSummary, regionOf, withoutSidePane } from './tmux.js';
 import { LOOSENS } from './loosens.js';
 
 export const _deps = {
@@ -111,6 +111,7 @@ export function view(it) {
     untrusted: it.untrusted === true, source: it.source ?? null, createdAt: it.createdAt, holdUntil: it.holdUntil,
     answer: it.answer, ...(it.options?.length ? { options: it.options } : {}), screen: it.screen ?? null, hash: it.hash ?? null,
     ...(it.closedAt ? { closedAt: it.closedAt, outcome: it.outcome } : {}),
+    ...(it.released ? { released: it.released } : {}),
   };
 }
 
@@ -142,7 +143,7 @@ export async function fromAlert(alert) {
   };
   if (it.target && _deps.dispatch) {
     const c = await _deps.dispatch('tmux.capture', onHost(it.host, { target: it.target, lines: CAPTURE_LINES })).catch(() => null);
-    if (c) { it.screen = String(c.text ?? '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').slice(-8000); it.hash = c.hash ?? null; }
+    if (c) takeScreen(it, c);
   } else if (alert.meta?.hash) it.hash = alert.meta.hash;
   all.set(it.id, it);
   saveItems();
@@ -155,11 +156,25 @@ const clean = (t) => String(t ?? '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').slice
 const isDialog = (c) => (c?.screen?.state ?? c?.screen) === 'dialog';
 /** Text compared without its spacing: a dialog drawn at another width (a resize) wraps and pads it otherwise. */
 const squash = (t) => (t == null ? null : String(t).replace(/\s+/g, ''));
-/** What makes two screens the same dialog: its question and options, not the lines around them or the width. */
+/**
+ * What makes two screens the same dialog: what it is about (its own lines above its question: the tool, the command,
+ * the file, the call), its question and its options; never the lines around it, its rules or the width. Every Bash
+ * prompt in a project asks the same question with the same options: only its command tells two apart.
+ */
 export function sig(screen) {
   const d = dialogSummary(screen);
-  return JSON.stringify([squash(d?.question ?? null), (d?.options ?? []).map((o) => squash(typeof o === 'string' ? o : o?.label ?? o?.text ?? JSON.stringify(o)))]);
+  const region = regionOf(screen);
+  const about = region ? squash(region.body.filter((l) => !/^\s*[╌─]+\s*$/.test(l)).join('\n')) : null;
+  return JSON.stringify([about, squash(d?.question ?? null), (d?.options ?? []).map((o) => squash(typeof o === 'string' ? o : o?.label ?? o?.text ?? JSON.stringify(o)))]);
 }
+/** The screen an item is about, as read now: kept cut, with its hash and the sig of the whole of it (sig reads the dialog from its rule down, which a cut screen may have lost). */
+function takeScreen(it, c) {
+  const text = String(c.text ?? '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+  it.screen = text.slice(-8000);
+  it.hash = c.hash ?? null;
+  it.sig = sig(text);
+}
+const sigOf = (it) => it.sig ?? (it.screen ? sig(it.screen) : null);
 
 /**
  * The delegate heard of a dialog some other way (a manager's note, a bot, the owner): Drover reads that pane and,
@@ -175,7 +190,8 @@ export async function fromPane(delegate, { host, target }) {
   if (!isDialog(c)) return fail(409, `${target} on ${h} shows no dialog now (${c?.screen?.state ?? c?.screen ?? 'unknown'})`);
   const p = delegates.holdFor('normal');
   const now = _deps.now();
-  const it = { id: newId(), key: `pane|${h}|${target}|${c.hash}`, kind: 'dialog', category: 'needs-you', host: h, target, sessionId: null, name: target, engine: null, title: `${target} on ${h} shows a dialog`, body: '', untrusted: false, source: delegates.actorOf(delegate), reported: false, options: [], answer: 'keys', createdAt: new Date(now).toISOString(), holdUntil: new Date(now + (p?.ms ?? 600_000)).toISOString(), delegate, state: 'open', screen: clean(c.text), hash: c.hash };
+  const it = { id: newId(), key: `pane|${h}|${target}|${c.hash}`, kind: 'dialog', category: 'needs-you', host: h, target, sessionId: null, name: target, engine: null, title: `${target} on ${h} shows a dialog`, body: '', untrusted: false, source: delegates.actorOf(delegate), reported: false, options: [], answer: 'keys', createdAt: new Date(now).toISOString(), holdUntil: new Date(now + (p?.ms ?? 600_000)).toISOString(), delegate, state: 'open' };
+  takeScreen(it, c);
   loadItems().set(it.id, it);
   saveItems();
   await delegates.audit(delegate, 'notice', { item: it.id, kind: 'dialog', host: h, target, title: it.title, opened: true });
@@ -187,8 +203,7 @@ async function refresh(it) {
   if (!it.target || !_deps.dispatch) return false;
   const c = await _deps.dispatch('tmux.capture', onHost(it.host, { target: it.target, lines: CAPTURE_LINES })).catch(() => null);
   if (!c || !c.hash || c.hash === it.hash) return false;
-  it.screen = String(c.text ?? '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').slice(-8000);
-  it.hash = c.hash;
+  takeScreen(it, c);
   return true;
 }
 
@@ -200,7 +215,10 @@ export const get = (id) => loadItems().get(String(id ?? '')) ?? null;
 const HOLDS = new Set(['dialog', 'question', 'status', 'held-message']);
 const ESCALATED_HOLD_MS = 6 * 3_600_000;
 const holdsDialog = (it) => it.kind == null || HOLDS.has(it.kind);
-const escalatedLately = (it, now) => it.state === 'escalated' && now - Date.parse(it.closedAt ?? it.createdAt) < ESCALATED_HOLD_MS;
+// Sent to the owner: by the delegate (escalated), or because it did not act in time (timeout, the owner told). Only the
+// owner answers that dialog then, until its pane shows it no more (released, sweep) or 6 hours pass.
+const OWNERS = new Set(['escalated', 'timeout']);
+const escalatedLately = (it, now) => OWNERS.has(it.state) && !it.released && now - Date.parse(it.closedAt ?? it.createdAt) < ESCALATED_HOLD_MS;
 
 /** Whether any dialog on this host is held now: when none is, no key needs a lookup to be let through. */
 export function holding() {
@@ -220,7 +238,7 @@ function sameDialog(it, { expect, dialog, asked }) {
   if (!expect && !dialog) return true;
   if (!it.target) return asked ? asked(it.hash) !== false : true;
   if (expect && expect === it.hash) return true;
-  return Boolean(dialog && it.screen) && sig(it.screen) === dialog;
+  return Boolean(dialog) && sigOf(it) === dialog;
 }
 
 /**
@@ -295,8 +313,8 @@ export async function pressKey(id, { delegate, key, reason }) {
       const c = await _deps.dispatch('tmux.capture', onHost(it.host, { target: it.target, lines: CAPTURE_LINES })).catch(() => null);
       const text = c ? clean(c.text) : '';
       if (!c || !c.hash || !isDialog(c)) { r = { refused: true, reason: 'no dialog on the pane now' }; break; }
-      if (sig(text) !== sig(it.screen)) {
-        it.screen = text; it.hash = c.hash; saveItems();
+      if (sig(String(c.text ?? '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')) !== sigOf(it)) {
+        takeScreen(it, c); saveItems();
         await delegates.audit(delegate, 'refused', { item: it.id, tried: 'key', key: String(key), why: 'a different dialog is on the pane now' });
         return fail(409, 'a different dialog is on the pane now: the item holds it. Read it (drover-lux items) and decide again.', { item: view(it) });
       }
@@ -383,6 +401,28 @@ export async function sweep() {
     close(it, { state: 'timeout', page: r?.pageId ?? null }, 'drover');
     await delegates.audit(it.delegate, 'timeout', { item: it.id, kind: it.kind, paged: Boolean(r?.pageId) });
   }
+  await releaseMoved(now);
+}
+
+/**
+ * A dialog sent to the owner is held until its pane shows it no more (the owner answered it, or the session went on):
+ * read at two sweeps in a row, so one redraw (copy mode, a resize) does not end the hold. A pane that cannot be read
+ * keeps it; a pane that is gone ends it. A prompt a session reported (no pane) is held while it is asked (answerBlock).
+ */
+async function releaseMoved(now) {
+  if (!_deps.dispatch) return;
+  let changed = false;
+  for (const it of [...loadItems().values()].filter((x) => x.target && holdsDialog(x) && escalatedLately(x, now))) {
+    const c = await _deps.dispatch('tmux.capture', onHost(it.host, { target: it.target, lines: CAPTURE_LINES })).catch((e) => (/can't find|no such|not found|no server/i.test(String(e?.message)) ? { gone: true } : null));
+    if (!c) continue;
+    const still = !c.gone && isDialog(c) && (c.hash === it.hash || sig(String(c.text ?? '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')) === sigOf(it));
+    if (still) { if (it.movedAt) { delete it.movedAt; changed = true; } continue; }
+    if (!c.gone && !it.movedAt) { it.movedAt = new Date(now).toISOString(); changed = true; continue; }
+    it.released = { at: new Date(now).toISOString(), reason: c.gone ? 'the pane is gone' : 'the screen moved on' };
+    delete it.movedAt;
+    changed = true;   // kept on the item (its audit says escalated or timed out; the truth file's actions stay as they are)
+  }
+  if (changed) saveItems();
 }
 
 let timer = null;

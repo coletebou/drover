@@ -301,7 +301,10 @@ const TRANSCRIPT_LINE = /^\s*(?:[⏺●⎿✻✳✶✢✽·]|❯ \S)/u;
  * above the question up to the conversation.
  */
 export function dialogRegion(text) {
-  if (classifyScreen(text).state !== 'dialog') return null;
+  return classifyScreen(text).state === 'dialog' ? regionOf(text) : null;
+}
+/** dialogRegion on a screen already known to show a dialog (core/delegate-items.js sig): the region, whatever its words. */
+export function regionOf(text) {
   const { lines, tail, qi } = dialogLines(text);
   if (qi < 0) return null;
   const q = lines.length - tail.length + qi;   // the question, in lines

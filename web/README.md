@@ -1150,15 +1150,17 @@ destroy, a deploy script, a publish, and the rest of `DESTRUCTIVE`) is refused u
 No, cancel, reject and Escape are allowed. A refused answer goes to the owner at once. Text an agent or a bot wrote
 is wrapped in an untrusted fence; strings shaped like Drover's own verified headers are defused inside it.
 
-**What no one else may press.** While the delegate holds a notice for a dialog, and for six hours after it sent that
-dialog to the owner, every caller but the owner's own clients and the delegate is refused on it (`answerBlock`):
+**What no one else may press.** While the delegate holds a notice for a dialog, and once that dialog went to the owner
+(the delegate sent it on, or did not act in time) until its pane has shown it no more at two sweeps in a row (30 s
+apart) or six hours pass, every caller but the owner's own clients and the delegate is refused on it (`answerBlock`):
 a key (`agents.answer`, `sessions.answer`, `tmux.answer`), an answer by request id, raw keys (`agents.keys`,
 `tmux.keys`, a forced `agents.interrupt`) and a forced paste (`tmux.send` with `force`) while a dialog shows. Only a
 notice about a dialog holds (a dialog, a question, a held peer message, a session waiting on an answer), never one
 about anything else. The hold is found under every spelling of the pane (by window index or id, with or without the
 pane, the pane alone) and under the session: the one answered, or the one the registry places in the pane a key goes
-to. A pane that cannot be read is held as if it showed the dialog. Sent on to the owner, it covers that dialog only,
-drawn again at another width too; a new dialog on the pane is not held. When a session's pane cannot be found, an
+to. A pane that cannot be read is held as if it showed the dialog. Sent on to the owner, it covers that dialog only:
+what it is about (its command, file or call), its question and its options, drawn again at another width too; the
+next Bash prompt on the pane asks the same question with the same options about another command, and is not held. When a session's pane cannot be found, an
 agent's answer by request id is refused only while the delegate holds a dialog on a pane no session was tied to.
 Over MCP a caller cannot name the owner's or the delegate's actor: the server writes those as itself, and every tool
 that types into a pane or presses its keys carries it.

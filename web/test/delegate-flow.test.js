@@ -500,6 +500,38 @@ describe('dialogs in a session\'s pane (permission prompts, questions, plan appr
       assert.equal(keyOn(() => false), null, 'answered since: the pane\'s next dialog is fair game');
     } finally { items._reset(); }
   });
+  test('a hold is one dialog: another command\'s prompt (the same question and options) is not held; timed out holds as sent on; held until its pane shows it no more, twice', async () => {
+    const at = new Date().toISOString();
+    const bash = (cmd) => `Bash command\n\n  ${cmd}\n  Run it\n\nDo you want to proceed?\n❯ 1. Yes\n  2. Yes, and always allow access to /work/project from this project\n  3. No`;
+    const item = (over) => ({ id: 'dn_s1', host: null, state: 'escalated', createdAt: at, closedAt: at, target: 'work:@34', sessionId: null, kind: 'dialog', hash: 'h-a', screen: bash('npm run deploy'), ...over });
+    const saved = { ...items._deps };
+    try {
+      items._reset([item({})]);
+      assert.match(items.answerBlock('work:@34', 'mcp', 'h-a2', { dialog: items.sig(bash('npm run deploy')) }) ?? '', /only the owner answers it/, 'the dialog it was sent on, drawn again');
+      assert.equal(items.answerBlock('work:@34', 'mcp', 'h-b', { dialog: items.sig(bash('npm test')) }), null, 'the next Bash prompt asks the same, about another command: not held');
+      // The delegate did not act in time: the owner was told, so only the owner answers it, as if it was sent on.
+      items._reset([item({ state: 'timeout' })]);
+      assert.match(items.answerBlock('work:@34', 'mcp', 'h-a') ?? '', /only the owner answers it/);
+      // The pane moves on: one sweep that sees another screen keeps the hold (a redraw), the second ends it.
+      let screen = { text: bash('npm run deploy'), hash: 'h-a', screen: { state: 'dialog' } };
+      items._deps.dispatch = async (op) => (op === 'tmux.capture' ? screen : { ok: true });
+      items._deps.page = null;
+      await items.sweep();
+      assert.ok(items.holding(), 'still on screen: held');
+      screen = { text: 'idle\n❯ \n? for shortcuts', hash: 'h-idle', screen: { state: 'idle' } };
+      await items.sweep();
+      assert.ok(items.holding(), 'one read without it: still held');
+      screen = { text: bash('npm run deploy'), hash: 'h-a3', screen: { state: 'dialog' } };
+      await items.sweep();
+      assert.equal(items.get('dn_s1').movedAt, undefined, 'back on screen: the count starts again');
+      screen = { text: 'idle\n❯ \n? for shortcuts', hash: 'h-idle', screen: { state: 'idle' } };
+      await items.sweep(); await items.sweep();
+      assert.equal(items.holding(), false, 'two reads without it: released');
+      assert.equal(items.get('dn_s1').released.reason, 'the screen moved on');
+      assert.equal(items.answerBlock('work:@34', 'mcp', 'h-a'), null);
+      assert.equal(items.get('dn_s1').state, 'timeout', 'the item keeps what happened to it');
+    } finally { Object.assign(items._deps, saved); items._reset(); }
+  });
   test('a prompt a session reports itself (no pane) is held to the same rules', async () => {
     const calls = [], pages = [];
     items._deps.dispatch = async (op, args) => { calls.push({ op, args }); return { ok: true }; };
