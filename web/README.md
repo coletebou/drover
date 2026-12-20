@@ -879,6 +879,9 @@ Pages: a Grok bot's `needs-owner` or `blocked` status and its urgent alert are a
 `DROVER_ASK_PAGE_CHANNELS` says otherwise) under the same quiet hours, pause and hourly limit, once per same status per
 `DROVER_ASK_PAGE_COOLDOWN_MINUTES` (60), at most one text per bot per `DROVER_ASK_PAGE_GAP_MINUTES` (10); a later status
 that needs nobody withdraws what has not gone out. `DROVER_ASK_PAGES=off` turns them off. See docs/ask.md, "Pages".
+`ask.page` (on the hub) texts the owner a message of its own with up to four pictures or PDFs, by Telegram or
+iMessage (SMS names the files instead); work-looking words go only with `DROVER_ASK_WORK_PAGES=on`. See docs/ask.md,
+"Direct pages".
 
 Only a reply its channel authenticated (the webhook's secret or signature, or the Messages database) and that comes
 from the owner's own id counts as an answer; anything else is recorded as an untrusted `inbound` and never delivered

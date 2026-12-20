@@ -17,7 +17,7 @@ import { stateDir } from '../../paths.js';
 import { letter, clip } from '../model.js';
 
 export const NAME = 'telegram';
-export const _deps = { fetch: (...a) => fetch(...a), env: process.env, stateDir: () => stateDir() };
+export const _deps = { fetch: (...a) => fetch(...a), env: process.env, stateDir: () => stateDir(), readFile: (p) => readFile(p) };
 
 // Message and update ids are the bot account's: a replaced bot numbers from 1 again, in a chat whose id is the owner's
 // for every bot. So every id Drover keeps carries the bot's own id (the token's number before the colon, not secret).
@@ -82,13 +82,52 @@ export function buttonsFor(asks) {
   return rows.length && rows.length <= 12 ? { inline_keyboard: rows } : null;
 }
 
-/** Send one text to the owner's chat. Returns { providerId, messageIds }. */
-export async function send({ text, asks = [] }, { env = _deps.env } = {}) {
+/**
+ * One file upload (multipart: the Bot API takes a file only that way). field is the method's file field (photo,
+ * document). The token never reaches an error message, as in call().
+ */
+export async function upload(method, field, file, fields = {}, { timeoutMs = 120_000, env = _deps.env } = {}) {
+  const c = cfg(env);
+  if (!c.token) throw new TelegramError(method, 'DROVER_ASK_TELEGRAM_TOKEN is not set');
+  const form = new FormData();
+  for (const [k, v] of Object.entries(fields)) form.append(k, String(v));
+  form.append(field, new Blob([await _deps.readFile(file.path)], { type: file.type }), file.name);
+  let res;
+  try {
+    res = await _deps.fetch(`${c.api}/bot${c.token}/${method}`, { method: 'POST', body: form, signal: AbortSignal.timeout(timeoutMs) });
+  } catch (e) {
+    throw new TelegramError(method, e?.name === 'TimeoutError' ? `no answer in ${timeoutMs / 1000} s` : `unreachable (${e?.cause?.code ?? e?.name ?? 'error'})`);
+  }
+  let j = null;
+  try { j = await res.json(); } catch { /* not JSON */ }
+  if (!j?.ok) throw new TelegramError(method, clip(j?.description ?? `HTTP ${res.status}`, 200), j?.error_code ?? res.status);
+  return j.result;
+}
+
+// Telegram shows these as photos (sendPhoto: JPEG, PNG and WebP, at most 10 MB); anything else goes as a document,
+// which keeps the file as it was (a GIF, a HEIC, a PDF).
+const PHOTO_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+export const carriesFiles = true;
+
+/**
+ * Send one text to the owner's chat, then each of a direct page's files. Returns { providerId, messageIds,
+ * fileErrors }: once the text is out, a file that fails is reported, never thrown, so the text is not sent twice.
+ */
+export async function send({ text, asks = [], files = [] }, { env = _deps.env } = {}) {
   const c = cfg(env);
   const markup = buttonsFor(asks);
   const r = await call('sendMessage', { chat_id: c.chat, text, link_preview_options: { is_disabled: true }, ...(markup ? { reply_markup: markup } : {}) }, { env });
   const id = `tg:${cfg(env).bot}:${r.message_id}`;
-  return { providerId: id, messageIds: [id] };
+  const messageIds = [id];
+  const fileErrors = [];
+  for (const f of files) {
+    const photo = PHOTO_TYPES.has(f.type);
+    try {
+      const m = await upload(photo ? 'sendPhoto' : 'sendDocument', photo ? 'photo' : 'document', f, { chat_id: c.chat }, { env });
+      messageIds.push(`tg:${cfg(env).bot}:${m.message_id}`);
+    } catch (e) { fileErrors.push({ name: f.name, error: clip(e.message, 200) }); }
+  }
+  return { providerId: id, messageIds, ...(files.length ? { fileErrors } : {}) };
 }
 
 /** Rewrite a sent message (answered, expired, cancelled): the buttons go. */

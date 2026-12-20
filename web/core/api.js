@@ -1977,7 +1977,7 @@ const INVALIDATES = {
   'uploads.put': ['uploads.', 'events.'], 'uploads.remove': ['uploads.', 'events.'], 'files.write': ['files.', 'events.'],
   'docker.restart': ['docker.'], 'docker.start': ['docker.'], 'docker.exec': ['docker.'], 'docker.run': ['docker.'],
   'prompts.sync': ['prompts.'], 'prompts.mark': ['prompts.', 'events.'],
-  'ask.create': ['events.', 'notify.'], 'ask.cancel': ['events.'], 'ask.deliver': ['events.'], 'ask.mark': ['events.'],
+  'ask.create': ['events.', 'notify.'], 'ask.cancel': ['events.'], 'ask.deliver': ['events.'], 'ask.mark': ['events.'], 'ask.page': ['events.'],
 };
 
 // Keys whose value is a secret, the redactor's list ("credentials" plural only, so a launch's credential pool id stays).

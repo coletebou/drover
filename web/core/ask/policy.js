@@ -9,6 +9,11 @@
 //   in the same hourly limit; one per key per cooldown (DROVER_ASK_PAGE_COOLDOWN_MINUTES, default 60), at most one
 //   text per source per DROVER_ASK_PAGE_GAP_MINUTES (default 10), on DROVER_ASK_PAGE_CHANNELS (default sms), dropped
 //   when older than DROVER_ASK_PAGE_STALE_HOURS (default 12) unsent; DROVER_ASK_PAGES=off turns them off
+// - a direct page (ask.page: a message someone sends the owner on purpose, with files) keeps the quiet hours, pause,
+//   stop and hourly limit, but has no per-source gap, is never merged with other pages and is not held for a
+//   delegate; it goes on the page channels, then the ask channels, and one with files first on those that carry
+//   files. Work-looking words (DROVER_WORK_CONTEXT) are refused in it unless DROVER_ASK_WORK_PAGES=on, the owner's
+//   yes to work messages on their phone
 import { envvar } from '../envvars.js';
 import { CHANNELS } from './model.js';
 
@@ -31,6 +36,7 @@ export function readConfig(env = process.env) {
     ttlMs: num(envvar('ASK_TTL_HOURS', env), DEFAULTS.ttlHours, { min: 0.05, max: 24 * 14 }) * HOUR,
     escalateMs: num(envvar('ASK_ESCALATE_MINUTES', env), DEFAULTS.escalateMinutes, { min: 1, max: 24 * 60 }) * 60_000,
     pages: !/^(off|none|0|false|no)$/i.test(String(envvar('ASK_PAGES', env) ?? '').trim()),
+    workPages: /^(on|1|true|yes)$/i.test(String(envvar('ASK_WORK_PAGES', env) ?? '').trim()),
     pageChannels: pageChannels(envvar('ASK_PAGE_CHANNELS', env)),
     pageCooldownMs: num(envvar('ASK_PAGE_COOLDOWN_MINUTES', env), DEFAULTS.pageCooldownMinutes, { min: 1, max: 7 * 24 * 60 }) * 60_000,
     pageGapMs: num(envvar('ASK_PAGE_GAP_MINUTES', env), DEFAULTS.pageGapMinutes, { min: 0, max: 24 * 60 }) * 60_000,

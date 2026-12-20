@@ -5,7 +5,8 @@ import './isolate-cache.js';
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer as createNet } from 'node:net';
-import { mkdtemp, mkdir, writeFile, readFile, chmod, appendFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, chmod, appendFile, rm, symlink, readdir } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,7 +22,7 @@ Object.assign(process.env, {
   HOME: tmp, DROVER_STATE: path.join(tmp, 'state'), DROVER_DOTFILES: path.join(tmp, 'dotfiles'), DROVER_EVENTS: path.join(tmp, 'events.jsonl'),
   DROVER_PLUGINS: '', CLAUDE_CONFIG_DIR: path.join(tmp, 'claude'), CODEX_HOME: path.join(tmp, 'codex'),
   DROVER_HOST: 'mini', DROVER_ASK_HUB: 'mini', DROVER_ASK_QUIET: 'off', DROVER_ASK_CHANNELS: 'imessage', DROVER_ASK_RATE: '120', DROVER_WORK_CONTEXT: 'none', DROVER_OWNER: 'owner', DROVER_OWNER_NAME: 'Owner',
-  DROVER_ASK_IMSG: FAKE, DROVER_ASK_IMESSAGE_TO: '+1 (500) 555-0123', FAKE_IMSG_LOG: path.join(tmp, 'imsg.log'), FAKE_IMSG_INBOX: path.join(tmp, 'imsg.inbox'), FAKE_IMSG_POLL_FAIL: path.join(tmp, 'poll-fails'),
+  DROVER_ASK_IMSG: FAKE, DROVER_ASK_IMESSAGE_TO: '+1 (500) 555-0123', FAKE_IMSG_LOG: path.join(tmp, 'imsg.log'), FAKE_IMSG_INBOX: path.join(tmp, 'imsg.inbox'), FAKE_IMSG_POLL_FAIL: path.join(tmp, 'poll-fails'), FAKE_IMSG_FILE_FAIL: path.join(tmp, 'file-fails'),
   DROVER_FLEET_CATALOG: path.join(tmp, 'no-catalog.json'),
 });
 for (const k of ['DROVER_ASK_TELEGRAM_TOKEN', 'DROVER_ASK_TWILIO_AUTH_TOKEN', 'DF_IDENTITY']) delete process.env[k];
@@ -47,6 +48,7 @@ const { dispatch } = await import('../core/api.js');
 const { router } = await import('../core/ask/router.js');
 
 const lines = async (f) => { try { return (await readFile(f, 'utf8')).split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+const readdirOr = async (d) => { try { return await readdir(d); } catch { return []; } };
 const until = async (pred, ms = 3000) => { const end = Date.now() + ms; while (Date.now() < end) { if (await pred()) return true; await new Promise((r) => setTimeout(r, 30)); } return false; };
 const incoming = (m) => appendFile(process.env.FAKE_IMSG_INBOX, JSON.stringify(m) + '\n');
 let stop, row = 50;
@@ -311,5 +313,62 @@ describe('iMessage', () => {
       assert.equal((await sentFor(r.askId)).messageIds.length, 1);
       await dispatch('ask.cancel', { askId: r.askId, actor: 'test' });
     } finally { delete process.env.DROVER_ASK_IMESSAGE_POLLS; delete process.env.FAKE_IMSG_POLLS; await rm(pollFlag, { force: true }); }
+  });
+});
+
+// Direct pages (ask.page): a message with pictures, sent by the hub through the same fake imsg, from dispatch on.
+describe('direct pages on iMessage', () => {
+  const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(200, 7)]);
+  const sends = async () => (await lines(process.env.FAKE_IMSG_LOG)).filter((l) => l.method === 'send');
+  const pic = async (name, bytes = PNG) => { const p = path.join(tmp, name); await writeFile(p, bytes); return p; };
+
+  test('the text, then the picture as an attachment from the hub\'s own copy, which goes once it is sent', async () => {
+    await writeFile(process.env.FAKE_IMSG_LOG, '');
+    const src = await pic('compare.png');
+    const r = await dispatch('ask.page', { title: 'Plexer vs today', body: 'Line one\nLine two', files: [src], source: 'board:laptop', actor: 'test' });
+    assert.equal(r.sent, true);
+    assert.equal(r.channel, 'imessage');
+    assert.deepEqual(r.files.map((f) => [f.name, f.bytes, f.type]), [['compare.png', PNG.length, 'image/png']]);
+    const [text, file] = await sends();
+    assert.match(text.params.text, /^Drover: Plexer vs today\nLine one\nLine two\n/);
+    assert.equal(file.params.text, undefined);
+    assert.equal(file.params.service, 'imessage');
+    assert.equal(file.params.transport, 'applescript');
+    assert.ok(file.params.file.startsWith(path.join(process.env.DROVER_STATE, 'ask', 'files') + path.sep), 'the hub\'s copy, not the caller\'s path');
+    assert.equal(existsSync(file.params.file), false, 'the copy is removed once the page went out');
+    assert.equal(existsSync(src), true, 'the caller\'s file is never touched');
+  });
+
+  test('a picture Messages gives no receipt for is reported, and the text is not sent again', async () => {
+    await writeFile(process.env.FAKE_IMSG_FILE_FAIL, '1');
+    try {
+      await writeFile(process.env.FAKE_IMSG_LOG, '');
+      const r = await dispatch('ask.page', { title: 'Receipt test', body: 'one picture', files: [await pic('noreceipt.png')], actor: 'test' });
+      assert.equal(r.sent, true);
+      assert.match(r.fileErrors[0].error, /no receipt/);
+      await router.tick();
+      assert.equal((await sends()).filter((s) => s.params.text).length, 1, 'one text, however the attachment went');
+    } finally { await rm(process.env.FAKE_IMSG_FILE_FAIL, { force: true }); }
+  });
+
+  test('refused before anything is recorded: bytes that are not the type, a link, a relative path, a script', async () => {
+    const fake = await pic('fake.png', Buffer.from('#!/bin/sh\necho hi\n'));
+    await assert.rejects(dispatch('ask.page', { title: 'x', files: [fake], actor: 'test' }), /contents are not a png file/);
+    const link = path.join(tmp, 'link.png');
+    await symlink(await pic('real.png'), link);
+    await assert.rejects(dispatch('ask.page', { title: 'x', files: [link], actor: 'test' }), /not a file/);
+    await assert.rejects(dispatch('ask.page', { title: 'x', files: ['relative.png'], actor: 'test' }), /absolute paths/);
+    await assert.rejects(dispatch('ask.page', { title: 'x', files: [await pic('run.sh', Buffer.from('echo'))], actor: 'test' }), /only png, jpg/);
+    assert.deepEqual(await readdirOr(path.join(process.env.DROVER_STATE, 'ask', 'files')), [], 'no copy is left behind');
+  });
+
+  test('work words need the hub owner\'s yes (DROVER_ASK_WORK_PAGES=on)', async () => {
+    process.env.DROVER_WORK_CONTEXT = 'acmecorp';
+    try {
+      await assert.rejects(dispatch('ask.page', { title: 'AcmeCorp build is red', actor: 'test' }), /looks like work/);
+      process.env.DROVER_ASK_WORK_PAGES = 'on';
+      const r = await dispatch('ask.page', { title: 'AcmeCorp build is red', body: 'pipeline 42', actor: 'test' });
+      assert.equal(r.sent, true);
+    } finally { process.env.DROVER_WORK_CONTEXT = 'none'; delete process.env.DROVER_ASK_WORK_PAGES; }
   });
 });

@@ -154,7 +154,8 @@ class Rpc {
     let m; try { m = JSON.parse(line); } catch { return; }
     if (m.id !== undefined && m.id !== null && this.waiting.has(m.id)) {
       const w = this.waiting.get(m.id); this.waiting.delete(m.id);
-      if (m.error) w.reject(new Error(`imsg ${w.method}: ${String(m.error.message ?? 'error').slice(0, 200)}`)); else w.resolve(m.result);
+      // The JSON-RPC error code rides along: -32001 on a send means no receipt, and such a send is never retried.
+      if (m.error) w.reject(Object.assign(new Error(`imsg ${w.method}: ${String(m.error.message ?? 'error').slice(0, 200)}`), { code: m.error.code ?? null })); else w.resolve(m.result);
       return;
     }
     if (m.method === 'message' && m.params?.message) { try { this.onMessage(m.params.message); } catch (e) { this.log('imsg message', e.message); } }
@@ -258,7 +259,14 @@ async function sendPoll(r, c, asks, kind) {
 }
 
 /** Send one iMessage to the owner (and, for one ask with options, a native poll after it). Returns { providerId }. */
-export async function send({ text, asks = [], kind }, { env = _deps.env } = {}) {
+export const carriesFiles = true;
+
+/**
+ * The text, then each of a direct page's files as an attachment of its own (imsg's send takes one file). Once the
+ * text is out, a file that fails is reported in fileErrors, never thrown: the page is not sent again. A send with no
+ * receipt (imsg's -32001, retry_safe false) may still have gone, so it is reported as that and never retried.
+ */
+export async function send({ text, asks = [], kind, files = [] }, { env = _deps.env } = {}) {
   const c = cfg(env);
   if (!rpc) throw new Error('imsg is not running on this host (only the hub sends iMessages)');
   await rpc.ready;
@@ -268,7 +276,17 @@ export async function send({ text, asks = [], kind }, { env = _deps.env } = {}) 
   const ids = id ? [`imsg:${id}`] : [];
   const pollGuid = await sendPoll(rpc, c, asks, kind);
   if (pollGuid) ids.push(`imsg:${pollGuid}`);
-  return { providerId: `imsg:${id}`, messageIds: ids, ...(pollGuid ? { poll: `imsg:${pollGuid}` } : {}) };
+  const fileErrors = [];
+  for (const f of files) {
+    try {
+      const m = await rpc.request('send', { to: c.to, file: f.path, service: 'imessage', transport: 'applescript' }, { timeoutMs: 90_000 });
+      const fid = m?.guid ?? m?.rowid ?? m?.id ?? '';
+      if (fid) ids.push(`imsg:${fid}`);
+    } catch (e) {
+      fileErrors.push({ name: f.name, error: Number(e?.code) === -32001 ? 'sent with no receipt from Messages (it may have arrived; not sent again)' : String(e?.message ?? e).slice(0, 200) });
+    }
+  }
+  return { providerId: `imsg:${id}`, messageIds: ids, ...(pollGuid ? { poll: `imsg:${pollGuid}` } : {}), ...(files.length ? { fileErrors } : {}) };
 }
 
 const run = (bin, args, timeoutMs) => new Promise((resolve, reject) => {

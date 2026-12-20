@@ -72,6 +72,9 @@ async function api(method, pathname, form = null, { env = _deps.env, timeoutMs =
 }
 
 /** Send one SMS to the owner. Returns { providerId }. */
+// An MMS needs the picture at a public URL for Twilio to fetch: a direct page's files are named in the text instead.
+export const carriesFiles = false;
+
 export async function send({ text }, { env = _deps.env } = {}) {
   const c = cfg(env);
   const r = await api('POST', `/2010-04-01/Accounts/${c.sid}/Messages.json`, { To: c.to, From: c.from, Body: text }, { env });
