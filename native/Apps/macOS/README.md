@@ -2,7 +2,7 @@
 
 SwiftUI, macOS 14+. Three columns like the web board: the sidebar, grouped by the shared workspaces (Manager; Agents:
 All agents, then the lanes Waiting on you, Working, Idle; Prompts; Fleet: each host), the board (Waiting on you /
-Working / Idle) or the prompt list, and the detail (Chat, Screen, Info, the manager, or a prompt). Settings is the
+Working / Idle) or the prompt list, and the detail (Chat, Terminal, Info, the manager, or a prompt). Settings is the
 Settings window. Talks to the Drover daemon over HTTP + SSE
 (`CONTRACT.md`, `docs/specs/2026-10-20-ux-overhaul.md`).
 
@@ -38,11 +38,11 @@ new rows only while you are at the bottom. The last six chats stay in memory, at
 
 Dialogs. A session waiting on a dialog shows its question and one button per key it takes (options by number and
 label, the highlighted one marked, Enter, Esc; y and n only when the prompt takes them): a card at the bottom of
-Chat, a bar on Screen, buttons on its board row, the composer's key row, the Session menu and the palette. One click
+Chat, a bar on Terminal, buttons on its board row, the Session menu and the palette. One click
 presses that key: `sessions.answer {id, host, key, expect: hash}` (`tmux.answer` on daemons without it). The card
 follows the screen, not the board (`Core/LiveDialogs.swift`): after a press the pane is read again at once until it
 moved on (the next question, AskUserQuestion's review screen, nothing), it is read every 2 s while the session waits,
-and Screen's captures feed the same reading; those readings win over the board until it agrees. A refusal shows the
+and Terminal's captures feed the same reading; those readings win over the board until it agrees. A refusal shows the
 dialog it carries. "Type something" opens a field for the text once its press took (`FreeTextField`); a reading that
 shows another question, a held message or no dialog closes it. The text is pasted past the daemon's dialog guard
 and ends with Enter, so it goes only after a fresh read shows that question with its field highlighted: never into
@@ -50,7 +50,19 @@ another dialog, a fresh drawing of the same question, a prompt or a shell. Readi
 classification and its rules (same hash, the screen is what is lowest, a dialog drawn twice lists its latest
 drawing), in time linear in the capture's length (a capture joins wrapped lines, so one line can be 100K blanks).
 
-Screen: an NSTextView (monospaced, no wrapping unless Wrap is on, horizontal scroll), captured every 1.5 s while the
+One session (CONTRACT "One session"). Each strip's `activity` (and SSE `activity` events, applied between boards) says
+what the session is doing: the board, the header and the composer's status row show it as a glyph and a colour (DroverKit
+`ActivityModel`, the web's rules), with done kept per client in the App Group defaults (`drover.done.mac`). A request the
+daemon holds (an approval or a question) replaces the composer with its card (`Chat/RequestCardView.swift`): Allow / Deny
+with an optional note, or the question's options and "Type something else", answered by id with `sessions.answer
+{request, decision | answers}`; board rows, the Session menu and the palette answer it too. The composer has no
+Session/Pane choice and no key row: Send is always `sessions.message` (a window-only agent goes by its window target, and
+only an older daemon that cannot find it gets `tmux.send`), the receipt under the sent turn says how it went, a send that
+runs into a request shows the card, other refusals offer Send anyway, and Stop (Command-period) is `sessions.interrupt`
+(Escape in the pane on an older daemon). Screen dialogs from an older daemon keep the key card, in the composer's place.
+
+Terminal (was Screen; Command 2): the only place for raw keys (Enter, Esc, Ctrl-C, the arrows) and pasting (its paste
+field, `tmux.send`). An NSTextView (monospaced, no wrapping unless Wrap is on, horizontal scroll), captured every 1.5 s while the
 window is on screen, keeping your scroll position unless you are at the bottom.
 
 Manager: first in the sidebar, a full chat in the detail column, and a floating panel over every app and Space
@@ -99,7 +111,8 @@ so in a split window the keys go to the active pane.
 Without Xcode's license (this Mac):
 - `tools/test.sh` runs the logic harness (`Tests/Harness`, no XCTest).
 - `tools/snapshot.sh` renders views offscreen to PNGs in light and dark (`chat-tools`, `manager`, `manager-panel`,
-  `prompts`, `pairing-*`...; `SNAPSHOT_ONLY=prompts,sidebar` renders only those). The sidebar's material renders white inside the full window offscreen; `sidebar-*` shows it alone.
+  `prompts`, `request-approval`, `request-question`, `chat-working`, `terminal`, `pairing-*`...; `SNAPSHOT_ONLY=prompts,sidebar`
+  renders only those). The sidebar's material renders white inside the full window offscreen; `sidebar-*` shows it alone.
 - `tools/build-app.sh` builds an unsandboxed, ad-hoc signed dev `.app` with swiftc and `-D DROVER_DEV`: bundle
   `dev.drover.macos.dev`, URL scheme `droverdev://` only (the build fails if the plist declares `drover`), the token
   from `~/.local/state/drover/token`, the server from `DROVER_URL` (default `http://127.0.0.1:7337`), no App Group,

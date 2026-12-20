@@ -17,9 +17,12 @@ shares (docs/specs/2026-11-21-cohesion-overhaul.md):
 - **Manager**: chat with the OpenClaw fleet manager (`sessions.message id:"manager"`), its status, feed and "Sweep now".
 - **Settings**: server address with Pair with Mac, main and widget tokens (Keychain), notification kinds, haptics.
 
-Session detail (from Board or Sessions): chat transcript with incremental reads, a screen peek of the tmux pane,
-a key buttons row (Enter, Esc, y, n, 1, 2, 3, arrows, Tab), a composer that sends to the session or types into the
-pane, on-device voice dictation and image attach (photo library, paste, Files) through `uploads.put`.
+Session detail (from Board or Sessions): chat transcript with incremental reads,
+Chat or Terminal (the live pane with its key row: Enter, Esc, y, n, 1, 2, 3, arrows, Tab, the only place raw keys are
+offered), one composer whose Send is always `sessions.message` (the daemon picks the transport; the receipt shows under the
+sent message; no Session/Pane choice), a request card in the composer's place while the session waits on an approval or a
+question its hook holds (answered by id), Stop while it works (CONTRACT "One session"), and
+on-device voice dictation and image attach (photo library, paste, Files) through `uploads.put`.
 
 ## Layout
 

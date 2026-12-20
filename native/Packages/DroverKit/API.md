@@ -66,6 +66,27 @@ Keychain items: generic password, `kSecAttrAccessibleAfterFirstUnlockThisDeviceO
 can read after first unlock; never synced, never in backups that leave the device), `kSecUseDataProtectionKeychain`
 on macOS. Token values never reach a log, an error message, or `description`.
 
+## One session (`Models/Activity.swift`, `Shared/ActivityModel.swift`; CONTRACT "One session")
+`SessionActivity` (on `SessionInfo`, `NativeBoard.Strip`) and `SessionRequest` (`activity.request`; widget-sized
+`request` on summary waiting items and notification items) decode leniently: an unknown state, source or kind keeps its
+raw value, a malformed field drops alone. `ActivityModel` is the Swift mirror of `web/ui/activity-model.js`, same names,
+same rules, tested with the same cases (`Tests/DroverKitTests/ActivityModelTests.swift`):
+```swift
+ActivityModel.stateOf(ActivityRow(strip)) -> SessionState    // needsYou, error, done, working, idle, ended, unknown
+ActivityModel.rollup([SessionState]) -> SessionState         // needs-you > error > done > working > idle > ended
+SessionState.glyph(ascii:) / .words / .token (StateToken)     // ◉ ✗ ✓ ● ○ ▪ ·, never colour alone
+var done = DoneTracker.load(key: "drover.done.<client>")     // App Group defaults; observe(key, state, focused:), seen(key), shown(key, state)
+ActivityModel.activityText(row, now:, width:) -> String       // "working · 1m 12s · Bash npm test"
+ActivityModel.requestModel(row) -> RequestCard?                // nil: the app's screen-dialog card answers it
+try ActivityModel.requestAnswer(card, .allow | .deny | .option(n) | .text(s) | .answers([...]), message:) -> RequestAnswer
+ActivityModel.requestKey(card, "y") -> RequestChoice?          // y/Enter allow, n/Escape deny, digits pick an option
+ActivityModel.receiptText(MessageDelivery?) -> Receipt         // "typed into the pane", "queued: it runs after the current turn"
+```
+`DroverClient`: `answer(_ RequestAnswer)` (`sessions.answer` by request id), `interrupt(id:host:)` (`sessions.interrupt`;
+on `isUnknownOp` fall back to `sendKeys(... ["Escape"])`), `session(id:host:)` (`sessions.get`), and
+`sendMessage(id:text:host:force:via:)` whose `MessageDelivery` carries `via`, `refused` (`"request"`, `"dialog"`,
+`"input"`, or `"true"`), `request`, `waitingOn`, `mailbox`. `ServerEvent.activityEvent` decodes SSE `activity`.
+
 ## Client (`Sources/DroverKit/Client`)
 ```swift
 public enum DroverError: Error, Sendable, Equatable, LocalizedError {
