@@ -150,7 +150,8 @@ test('tables: a click selects a row, a second click is Enter; the wheel scrolls 
 // its own line (not a group "Ran 1 command") that a second click expands into a block.
 test('session view: a click on a tab switches to it; a click on a chat item selects it, again expands it', () => {
   const app = stubApp([]);
-  const v = new SessionView(app, { kind: 'session', id: 's1', host: 'local', name: 'demo', tmux: 'work:@1.%1' });
+  // Opened on its chat (an agent with a pane opens on its terminal now, herdr style; this test is about the chat).
+  const v = new SessionView(app, { kind: 'session', id: 's1', host: 'local', name: 'demo', tmux: 'work:@1.%1', tab: 'chat' });
   v.chatLoaded = true;
   v.turns = [
     { id: 'u1', role: 'user', text: 'run the tests', ts: '2026-10-20T12:00:00Z' },
@@ -158,7 +159,7 @@ test('session view: a click on a tab switches to it; a click on a chat item sele
     { id: 'r1', role: 'tool_result', ts: '2026-10-20T12:00:02Z', results: [{ toolUseId: 'c1', isError: false, text: 'ok 1 passes' }] },
   ];
   let rows = v.render(120, 30);
-  assert.match(rowText(rows[0]), /^\s+chat\s+term\s+info\s/, 'the tab row');
+  assert.match(rowText(rows[0]), /^\s+term\s+chat\s+info\s/, 'the tab row: the terminal first');
   const tool = find(rows, '$ npm test');
   v.mouse(click(tool.x, tool.y));
   assert.equal(v.items[v.sel]?.kind, 'tool');

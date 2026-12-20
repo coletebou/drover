@@ -15,7 +15,7 @@ import { fromNativeBoard, fromFleet, pressKey, replyPlan, stripKey, messageToast
 import { attentionOf, attentionText, freshnessOf, foreignFocus, focusHint, identityOf } from './cohesion.js';
 import { ManagerView, COMMANDS } from './views/manager.js';
 import { BoardView } from './views/board.js';
-import { SessionView } from './views/session.js';
+import { SessionView, CHAT_ACTIONS } from './views/session.js';
 import { TableView } from './views/table.js';
 import { TABLES } from './views/tables.js';
 import { WallView } from './views/wall.js';
@@ -44,8 +44,9 @@ const digitOf = (i) => (i < 9 ? String(i + 1) : null);
 const SUB_KEYS = { '<': -1, '>': 1, 'S-left': -1, 'S-right': 1 };
 const TOAST_STYLE = { ok: 'toastOk', err: 'toastErr', wait: 'toastWarn' };
 /** Every way the mode bar names a mode, for its badge. */
-const BADGE = { PROMPT: 'badgePrompt', NAVIGATE: 'badgeNavigate', REQUEST: 'badgeRequest', LEADER: 'badgeLeader', TERM: 'badgeTerm', DIALOG: 'badge' };
+const BADGE = { PROMPT: 'badgePrompt', NAVIGATE: 'badgeNavigate', REQUEST: 'badgeRequest', PREFIX: 'badgeLeader', TERM: 'badgeTerm', DIALOG: 'badge' };
 const hostKey = (h, front) => (!h || h === 'local' || h === front ? 'local' : h);
+const winTarget = (t) => { const m = String(t ?? '').match(/^(.+?):(@\d+)/); return m ? `${m[1]}:${m[2]}` : (t || null); };
 
 export class App {
   constructor({ client, term, opts = {}, env = process.env, stateDir }) {
@@ -281,8 +282,9 @@ export class App {
     const title = identityOf(s, { frontHost: this.frontHost }).title || oneLine(s.name ?? s.id);
     const host = this.hostLabel(s.host);
     const said = (k, text, style, ms) => { const was = this.toasted.get(key); if (was?.k === k && Date.now() - was.at < 15_000) return; this.toasted.set(key, { k, at: Date.now() }); this.toast(text, style, ms); };
-    if (shown === 'needs-you' && this.caps.activity) said('needs-you', `${glyphOf('needs-you', { ascii: this.ascii })} ${title} · ${host}: ${activityText(s, Date.now(), { width: 60 }) || 'needs you'}`, 'wait', 5000);
-    else if (shown === 'done' && before === 'working') said('done', `${glyphOf('done', { ascii: this.ascii })} ${title} finished · ${host}`, 'ok', 5000);
+    const bell = () => { if (this.env.DROVER_TUI_BELL !== '0') this.term.write('\x07'); };
+    if (shown === 'needs-you' && this.caps.activity) bell(), said('needs-you', `${glyphOf('needs-you', { ascii: this.ascii })} ${title} · ${host}: ${activityText(s, Date.now(), { width: 60 }) || 'needs you'}`, 'wait', 5000);
+    else if (shown === 'done' && before === 'working') bell(), said('done', `${glyphOf('done', { ascii: this.ascii })} ${title} finished · ${host}`, 'ok', 5000);
     else if (shown === 'error' && before !== 'error') said('error', `${glyphOf('error', { ascii: this.ascii })} ${title} · ${host}: ${activityText(s, Date.now(), { width: 60 })}`, 'err', 10_000);
   }
   /** The state to show for a strip: done is this client's (a turn finished since the owner opened it). */
@@ -554,6 +556,8 @@ export class App {
     items.push({ label: `Sidebar: group by ${this.prefs.group === 'host' ? 'project' : 'host'}`, hint: 'v', run: () => this.toggleGroup() });
     items.push({ label: this.prefs.collapsed ? 'Sidebar: open' : 'Sidebar: collapse to glyphs', hint: 'C-x b', run: () => this.toggleSidebar() });
     items.push({ label: 'Details panel', hint: 'C-x d', run: () => this.toggleDetails() });
+    items.push({ label: this.zoomed ? 'Zoom out: the sidebar again' : 'Zoom: the main area alone', hint: 'C-x z', run: () => this.toggleZoom() });
+    if (this.env.TMUX) items.push({ label: 'tmux: bind prefix + D to come back to this TUI', hint: 'for this tmux run (not written to ~/.tmux.conf)', run: () => this.bindBack('D') });
     items.push({ label: 'Refresh the board', run: () => this.refreshBoardSoon(0, { toast: true }) });
     items.push({ label: 'Redraw the screen', run: () => { this.screen.invalidate(); this.invalidate(); } });
     items.push({ label: this.term.mouse === false ? 'Mouse: on (click, hover and scroll in the TUI)' : 'Mouse: off (leave it to the terminal: select text, its own scrolling)', run: () => { this.term.setMouse?.(this.term.mouse === false); this.toast(`mouse ${this.term.mouse === false ? 'off' : 'on'}`, 'dim', 1500); } });
@@ -596,12 +600,53 @@ export class App {
   toggleSidebar() { if (this.L?.phone) { this.toast('no sidebar on a screen this narrow: / switches', 'dim', 2000); return; } this.prefs.collapsed = !this.prefs.collapsed; if (this.focus === 'sidebar' && this.prefs.collapsed) this.focus = 'main'; this.saveLayout(); this.invalidate(); }
   toggleDetails() { if (this.L && this.L.cols >= 120) { this.prefs.details = !this.prefs.details; this.saveLayout(); } else this.detailsOverlay = !this.detailsOverlay; this.invalidate(); }
 
+  /** The agents in sidebar order (the tree, folded groups included): what prefix j/k and 1-9 walk. */
+  agentOrder() { return this.tree().groups.flatMap((g) => g.sessions); }
+  /** Open the agent n places from the open one (or the sidebar cursor) in sidebar order. */
+  stepAgent(n) {
+    const list = this.agentOrder(); if (!list.length) { this.toast('no agents on the board yet', 'dim', 2000); return; }
+    const here = this.openKey() ?? this.sbCursor?.replace(/^a:/, '') ?? null;
+    const i = list.findIndex((s) => s.key === here);
+    const next = list[i < 0 ? (n > 0 ? 0 : list.length - 1) : (i + n + list.length) % list.length];
+    this.openStrip(next.strip);
+  }
+  /**
+   * Jump to an agent's real tmux window (the owner's favourite: full fidelity), when this TUI runs inside tmux on the
+   * agent's own machine and the window is on this tmux server. Otherwise its terminal opens here (orOpen) or a toast
+   * says why. tmux's own prefix + L (switch-client -l) comes back; the palette can bind a key for it.
+   */
+  jumpTo(strip, { orOpen = false } = {}) {
+    const open = (why) => { if (orOpen && strip) { this.openStrip(strip); if (why) this.toast(`${why}: its terminal here`, 'dim', 3000); } else if (why) this.toast(why, 'wait', 5000); };
+    const target = strip?.tmux ?? null;
+    if (!target) return open('no tmux window (a headless session)');
+    if (hostKey(strip.host, this.frontHost) !== 'local') return open(`on ${strip.host}: only the mirror reaches it`);
+    if (!this.env.TMUX) return open('this TUI is not inside tmux');
+    // A popup's own tmux client is attached to the popup's session, so switch-client would move the popup, not you.
+    if (this.popupSession) return open('a popup cannot jump (close it, then C-x o)');
+    const win = winTarget(target); const pane = String(target).match(/%\d+$/)?.[0] ?? null;
+    this.#tmux(['display-message', '-p', '-t', win, '#{session_name}']).then(
+      () => this.#tmux(['switch-client', '-t', win])
+        .then(() => { if (pane) this.#tmux(['select-pane', '-t', pane]).catch(() => {}); this.#tmux(['display-message', '-d', '4000', 'drover: tmux prefix + L comes back to the TUI']).catch(() => {}); this.toast(`jumped to ${win}`, 'ok', 3000); })
+        .catch((e) => open(`could not switch to ${win}: ${oneLine(e.message)}`)),
+      () => open(`${win} is not on this tmux server`));
+  }
+  /** Opt-in: bind tmux prefix + key to come back to this TUI's window (for this tmux server's run, not ~/.tmux.conf). */
+  bindBack(key = 'D') {
+    if (!this.env.TMUX || !this.env.TMUX_PANE) { this.toast('this TUI is not inside tmux', 'wait'); return; }
+    this.#tmux(['display-message', '-p', '-t', this.env.TMUX_PANE, '#{session_name}:#{window_id}'])
+      .then((t) => this.#tmux(['bind-key', key, 'switch-client', '-t', t.trim()]).then(() => this.toast(`tmux prefix + ${key} now comes back here`, 'ok', 5000)))
+      .catch((e) => this.toast(`could not bind: ${oneLine(e.message)}`, 'err'));
+  }
+  toggleZoom() { this.zoomed = !this.zoomed; if (this.zoomed && this.focus !== 'main') this.focus = 'main'; this.invalidate(); }
+
   // ------------------------------------------------------------ keys
   #startLeader() { this.leader = { at: Date.now() }; clearTimeout(this.leaderTimer); this.leaderTimer = setTimeout(() => { this.leader = null; this.invalidate(); }, LEADER_MS); this.leaderTimer.unref?.(); this.invalidate(); }
   /** ctrl+x <key>: what <key> does in NAVIGATE (the frame's keys first, then the view's, then the sidebar's). */
   #leaderKey(ev) {
     clearTimeout(this.leaderTimer); this.leader = null;
-    if (ev.id === 'escape' || ev.id === LEADER_KEY) { this.invalidate(); return; }
+    if (ev.id === 'escape') { this.invalidate(); return; }
+    const p = lookup('prefix', ev, { leader: true });
+    if (p) { PREFIX_ACTIONS[p.action]?.(this, ev); this.invalidate(); return; }
     const g = lookup('global', ev, { leader: true });
     if (g) { this.#global(g.action, ev); this.invalidate(); return; }
     const v = this.front();
@@ -636,7 +681,8 @@ export class App {
     if (this.modal) { this.modal.key(ev); this.invalidate(); return; }
     if (this.leader) { this.#leaderKey(ev); return; }
     const inTerm = v === this.overlay && v.mode === 'term';
-    if (ev.id === LEADER_KEY && !inTerm) { this.#startLeader(); return; }
+    // The prefix works in every mode: it is the way out of the terminal (ctrl+x twice sends one to the pane).
+    if (ev.id === LEADER_KEY) { this.#startLeader(); return; }
     if (this.detailsOverlay && ev.id === 'escape') { this.detailsOverlay = false; this.invalidate(); return; }
     if (this.L?.phone && this.#phoneKey(ev, v)) return;
     if (ev.id === 'C-c') { if (v.ctrlC?.() ?? v.clearInput?.()) { this.invalidate(); return; } this.#ctrlCQuit(); return; }
@@ -783,7 +829,7 @@ export class App {
     this.lastDraw = Date.now();
     const { cols, rows } = this.term.size();
     if (cols < 40 || rows < 10) { this.screen.draw([[[' make the window bigger (40x10 at least)', 'bold']]], { rows, cols }); return; }
-    const L = layout(cols, rows, { sidebar: this.prefs.sidebar, collapsed: this.prefs.collapsed, details: this.prefs.details });
+    const L = layout(cols, rows, { sidebar: this.prefs.sidebar, collapsed: this.prefs.collapsed, details: this.prefs.details, zoom: this.zoomed });
     this.L = L; this.ascii = L.phone || /^ascii$/i.test(this.env.DROVER_TUI_GLYPHS ?? '');
     if (this.focus === 'sidebar' && !L.sidebar) this.focus = 'main';
     if (this.focus === 'details' && !L.details) this.focus = 'main';
@@ -816,7 +862,7 @@ export class App {
     const att = attentionOf(this.board);
     const hoverY = this.hover && this.L && regionAt(this.L, this.hover.x) === 'sidebar' ? this.hover.y : null;
     const cursorKey = this.sbCursor?.startsWith('a:') ? null : this.sbCursor;
-    const r = sidebarRows(tree, { width: L.sidebar.w, height: L.body, folded: this.folded, cursor: cursorKey, open, focused: this.focus === 'sidebar', ascii: this.ascii, group: this.prefs.group, attentionWord: attentionText(att, { split: false }), attentionStyle: att.count ? 'waitBold' : 'dim', hover: hoverY, top: this.sbTop });
+    const r = sidebarRows(tree, { width: L.sidebar.w, height: L.body, folded: this.folded, cursor: cursorKey, open, focused: this.focus === 'sidebar', ascii: this.ascii, group: this.prefs.group, attentionWord: attentionText(att, { split: false }), attentionStyle: att.count ? 'waitBold' : 'dim', hover: hoverY, top: this.sbTop, status: true });
     this.sbTop = r.top; this.sbHits = r.hits;
     // The cursor on an attention row: drawn on that row.
     if (this.focus === 'sidebar' && this.sbCursor?.startsWith('a:')) { const h = r.hits.find((x) => x.kind === 'attention' && `a:${x.key}` === this.sbCursor); if (h) { const row = r.rows[h.y]; r.rows[h.y] = { segs: Array.isArray(row) ? row : row.segs, bg: 'sel' }; } }
@@ -958,7 +1004,7 @@ export class App {
   #goTab(id) { if (id !== 'session') this.go(id); }
   /** The mode the keys are in now: PROMPT, NAVIGATE, REQUEST, TERM, LEADER (or DIALOG while a box is open). */
   #modeName(v) {
-    if (this.leader) return 'LEADER';
+    if (this.leader) return 'PREFIX';
     if (this.modal) return 'DIALOG';
     if (this.focus !== 'main') return 'NAVIGATE';
     return v.modeName?.() ?? (v.inputActive ? 'PROMPT' : 'NAVIGATE');
@@ -971,7 +1017,7 @@ export class App {
     const mode = this.#modeName(v);
     const badge = [` ${mode} `, BADGE[mode] ?? 'badge'];
     let left;
-    if (this.leader) left = [['b', 'barKey'], [' sidebar  ', 'bar'], ['d', 'barKey'], [' details  ', 'bar'], ['g', 'barKey'], [' go to  ', 'bar'], ['any key', 'barKey'], [' its NAVIGATE meaning  ', 'bar'], ['Esc', 'barKey'], [' cancel', 'bar']];
+    if (this.leader) left = hintsOf([...barHints('prefix'), ['g', 'go to'], ['b', 'sidebar'], ['?', 'help'], ['Esc', 'cancel']]);
     else if (this.modal) left = this.modal.hints();
     else if (this.focus === 'sidebar') left = hintsOf([...barHints('sidebar'), ['/', 'go to'], ['v', this.prefs.group === 'host' ? 'by project' : 'by host'], ['tab', 'focus']]);
     else if (this.focus === 'details') left = hintsOf([['tab', 'focus'], ['Esc', 'main'], ['C-x d', 'hide']]);
@@ -1043,8 +1089,30 @@ export const GLOBAL_ACTIONS = {
   quit: (app) => (app.popup ? app.hide() : app.quit()),
 };
 
+/** The prefix's actions (ctrl+x then a key: keymap.js prefix table), herdr's way, from any mode. */
+export const PREFIX_ACTIONS = {
+  nextAgent: (app) => app.stepAgent(1),
+  prevAgent: (app) => app.stepAgent(-1),
+  agentN: (app, ev) => { const s = app.agentOrder()[Number(ev.id) - 1]; if (s) app.openStrip(s.strip); else app.toast(`no agent ${ev.id} in the sidebar`, 'dim', 2000); },
+  jumpWindow: (app) => { const s = app.overlay?.strip?.() ?? app.board.strips.find((x) => stripKey(x) === app.sbCursor?.replace(/^a:/, '')) ?? null; if (!s) app.toast('open or pick an agent first', 'dim', 2000); else app.jumpTo(s); },
+  navigate: (app) => { if (app.sidebarShown()) { app.focus = 'sidebar'; app.sbCursor = app.openKey() ?? app.sbCursor ?? app.navRows(app.tree())[0]?.nav ?? null; } else app.goto(); },
+  chat: (app) => { const v = app.overlay; if (!v) { app.toast('open an agent first: its chat is a tab of it', 'dim', 2000); return; } v.setTab(v.tab === 'chat' ? (v.win() ? 'term' : 'chat') : 'chat'); v.mode = v.tab === 'term' ? 'term' : 'prompt'; app.focus = 'main'; },
+  terminal: (app) => { const v = app.overlay; if (!v?.win()) { app.toast('no terminal: a headless session has none', 'dim', 2000); return; } v.setTab('term'); v.mode = 'term'; app.focus = 'main'; },
+  zoom: (app) => app.toggleZoom(),
+  stopTurn: (app) => { const v = app.overlay; if (!v) { app.toast('open an agent first', 'dim', 2000); return; } v.stop(); },
+  request: (app) => { const v = app.overlay; if (v) CHAT_ACTIONS.request(v); },
+  sendPrefix: (app) => { const v = app.overlay; if (v?.mode === 'term') v.key({ name: 'x', id: 'C-x', ctrl: true, alt: false, shift: false }); },
+};
+
 /** The sidebar's actions (keymap.js sidebar table) while it has the keys. false: the key was not for it after all. */
 export const SIDEBAR_ACTIONS = {
+  enter: (app) => {
+    const { cur, put } = app.sidebarCursor();
+    if (!cur) { put(0); return; }
+    if (cur.kind === 'group') { app.fold(cur.key); return; }
+    const s = cur.item?.strip ?? app.board.strips.find((x) => stripKey(x) === cur.key);
+    if (s) app.jumpTo(s, { orOpen: true });
+  },
   down: (app) => { const c = app.sidebarCursor(); c.put(c.i < 0 ? 0 : c.i + 1); },
   up: (app) => { const c = app.sidebarCursor(); c.put(c.i < 0 ? c.rows.length - 1 : c.i - 1); },
   first: (app) => app.sidebarCursor().put(0),

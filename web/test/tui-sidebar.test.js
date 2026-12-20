@@ -85,3 +85,29 @@ test('the collapsed strip, the phone summary, short ages', () => {
   assert.equal(stateSummary(t, { ascii: true }).text, '1 need you - 1 error - 2 working');
   assert.equal(shortAge(ago(45)), '45s'); assert.equal(shortAge(ago(3 * 3600)), '3h');
 });
+
+test('herdr status lines: under an agent that works, needs you or failed, what it does now (dim), keyed to the agent', () => {
+  const strips = [
+    strip('build', 'needs-you', { activity: { state: 'needs-you', since: ago(30), request: { id: 'rq', kind: 'approval', tool: 'Bash', summary: 'npm test' } } }),
+    strip('work', 'working', { activity: { state: 'working', since: ago(90), tool: { name: 'Bash', summary: 'npm run lint' } } }),
+    strip('idle', 'idle'),
+  ];
+  const t = agentTree(strips, { hosts: [{ name: 'local', up: true }] });
+  const off = sidebarRows(t, { width: 30, height: 20 });
+  const on = sidebarRows(t, { width: 30, height: 20, status: true });
+  assert.equal(on.rows.length, off.rows.length, 'the same height: the tree takes the lines from its blank space');
+  const text = on.rows.map(rowText);
+  const at = (id) => text.findIndex((r) => r.includes(` ${id}`));
+  assert.match(text[at('build') + 1], /Bash/, 'the request under the agent that waits');
+  assert.match(text[at('work') + 1], /^\s+Bash npm run lint/, 'the tool under the agent that works (its age is on its row)');
+  assert.notEqual(on.hits.find((h) => h.y === at('idle') + 1)?.key, 'local|idle', 'nothing under an idle agent');
+  const hit = on.hits.find((h) => h.y === at('build') + 1);
+  assert.deepEqual([hit.kind, hit.key], ['session', 'local|build'], 'a click on the status line is a click on its agent');
+  // The cursor's status line stays in view when the tree scrolls.
+  const many = Array.from({ length: 30 }, (_, i) => strip(`w${String(i).padStart(2, '0')}`, 'working', { activity: { state: 'working', since: ago(10), tool: { name: 'Read', summary: `f${i}.js` } } }));
+  const tt = agentTree(many, {});
+  const last = tt.groups[0].sessions.at(-1).key;
+  const r = sidebarRows(tt, { width: 30, height: 20, status: true, cursor: last, focused: true });
+  const y = r.hits.filter((h) => h.key === last).map((h) => h.y);
+  assert.equal(y.length, 2, 'its row and its status line are both on screen');
+});

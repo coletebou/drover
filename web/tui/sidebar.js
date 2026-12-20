@@ -2,9 +2,10 @@
 // project: the folder of its working directory), each group carrying the rolled-up state of its sessions and how many
 // need the owner, then an "attention" list: every session that needs you, has an error, finished since you looked
 // (done) or is working, flat, by priority then by how long it has been so. A state is a glyph plus a colour, never
-// colour alone; the sidebar never animates. Rows are held by key (a group's or a strip's), never by position: the
+// colour alone; the sidebar never animates. As in herdr, an agent that is doing something (or waits on you) carries a
+// second, dim line: what it does now (activity-model activityText: "Bash npm test", "approve Edit: app.js"). Rows are held by key (a group's or a strip's), never by position: the
 // board re-sorts on every event. Pure; tests in test/tui-sidebar.test.js.
-import { stateOf, rollup, glyphOf, STATES, STATE_WORDS } from '../ui/activity-model.js';
+import { stateOf, rollup, glyphOf, activityText, STATES, STATE_WORDS } from '../ui/activity-model.js';
 import { isHelper } from '../ui/wall-model.js';
 import { identityOf } from './cohesion.js';
 import { stateStyle } from './style.js';
@@ -81,7 +82,16 @@ export function treeRows(tree, folded = new Set()) {
  * cursor: the key the cursor is on (drawn on the selection when focused); open: the open session's key (bold, a bar);
  * attentionText: what the header says on its right. -> { rows, hits: [{ y, kind, key }] } with y from the sidebar's top.
  */
-export function sidebarRows(tree, { width, height, folded = new Set(), cursor = null, open = null, focused = false, ascii = false, group = 'host', attentionWord = '', attentionStyle = 'dim', hover = null, top = 0 } = {}) {
+/** The dim line under an agent: what it does now, for the states where that says something (not idle, not unknown). */
+export function statusLine(item, now = Date.now(), width = 40) {
+  if (!item?.strip || !['needs-you', 'working', 'error'].includes(item.state)) return '';
+  // Working: the tool first (the age is on the agent's row already), as herdr's one-line status.
+  const tool = item.state === 'working' ? item.strip.activity?.tool : null;
+  const t = oneLine(tool?.name ? `${tool.name}${tool.summary ? ` ${tool.summary}` : ''}` : activityText(item.strip, now, { width: Math.max(8, width) }) || '');
+  return t && t !== item.title ? t : '';
+}
+
+export function sidebarRows(tree, { width, height, folded = new Set(), cursor = null, open = null, focused = false, ascii = false, group = 'host', attentionWord = '', attentionStyle = 'dim', hover = null, top = 0, status = false } = {}) {
   const g = (st) => glyphOf(st, { ascii });
   const rows = []; const hits = [];
   const W = Math.max(8, width);
@@ -95,21 +105,29 @@ export function sidebarRows(tree, { width, height, folded = new Set(), cursor = 
   const cut = (t, n) => truncate(oneLine(t), Math.max(1, n));
   rows.push(right([[' drover', 'accentBold']], attentionWord, attentionStyle));
   hits.push({ y: 0, kind: 'header', key: 'header' });
-  const list = treeRows(tree, folded);
+  const rowsOf = treeRows(tree, folded);
+  // Display lines: a row, and under a busy agent its status line (status: true), both keyed to the agent.
+  const list = [];
+  for (const r of rowsOf) {
+    list.push(r);
+    const st = status && r.kind === 'session' ? statusLine(r.item, tree.now, W - 7) : '';
+    if (st) list.push({ kind: 'status', key: r.key, item: r.item, text: st });
+  }
   const att = tree.attention;
   // The attention list takes up to a third of the height (at least three rows when it has items); the tree the rest.
   const bodyH = Math.max(1, height - 1);
   const attH = att.length ? Math.min(att.length + 1, Math.max(4, Math.floor(bodyH / 3))) : 2;
   const treeH = Math.max(1, bodyH - attH);
-  // Keep the cursor in view.
-  const ci = cursor ? list.findIndex((r) => r.key === cursor) : -1;
+  // Keep the cursor in view (its row and its status line).
+  const ci = cursor ? list.findIndex((r) => r.key === cursor && r.kind !== 'status') : -1;
+  const ce = ci >= 0 && list[ci + 1]?.kind === 'status' && list[ci + 1].key === cursor ? ci + 1 : ci;
   const maxTop = Math.max(0, list.length - treeH);
   let t = Math.max(0, Math.min(top, maxTop));
   // The first and last rows of a scrolled tree say how many more there are: the cursor stays inside them.
   if (ci >= 0) {
     if (ci < t || (t > 0 && ci === t)) t = Math.max(0, ci - 1);
     const hasBelow = (x) => list.length - x - treeH > 0;
-    if (ci >= t + treeH - (hasBelow(t) ? 1 : 0)) t = Math.min(maxTop, ci - treeH + 2);
+    if (ce >= t + treeH - (hasBelow(t) ? 1 : 0)) t = Math.min(maxTop, ce - treeH + 2);
     if (t > 0 && ci === t) t = Math.max(0, t - 1);
   }
   if (!list.length) {
@@ -125,13 +143,16 @@ export function sidebarRows(tree, { width, height, folded = new Set(), cursor = 
       const meta = G.offline ? (G.stale ? 'last known' : 'offline') : G.needs ? String(G.needs) : '';
       const segs = right([[` ${fold} `, 'dim'], [g(G.state), stateStyle(G.state)], [' ', null], [cut(G.name, W - 10), 'bold']], meta, G.offline ? 'err' : 'stateAttention');
       rows.push(isCur ? { segs, bg: 'sel' } : isHover ? { segs, bg: 'hover' } : segs);
+    } else if (r.kind === 'status') {
+      const segs = [[isOpen ? (ascii ? '>' : '▌') : ' ', 'openBar'], ['    ', null], [cut(r.text, W - 6), r.item.state === 'needs-you' ? 'stateAttention' : r.item.state === 'error' ? 'err' : 'dim']];
+      rows.push(isCur ? { segs, bg: 'sel' } : isHover ? { segs, bg: 'hover' } : segs);
     } else {
       const s = r.item;
       const meta = [W >= 26 ? engineMark(s.engine) : '', shortAge(s.since, tree.now)].filter(Boolean).join(' ');
       const segs = right([[isOpen ? (ascii ? '>' : '▌') : ' ', 'openBar'], ['  ', null], [g(s.state), stateStyle(s.state)], [' ', null], [cut(s.title, W - 12), isOpen ? 'open' : null]], meta);
       rows.push(isCur ? { segs, bg: 'sel' } : isHover ? { segs, bg: 'hover' } : segs);
     }
-    hits.push({ y, kind: r.kind, key: r.key });
+    hits.push({ y, kind: r.kind === 'status' ? 'session' : r.kind, key: r.key });
   }
   // Scrolled: the first and last rows of the tree say how many more there are (a click scrolls), in place of a row.
   const mark = (y, segs, kind) => { rows[y] = segs; const h = hits.find((x) => x.y === y); if (h) { h.kind = kind; h.key = kind; } else hits.push({ y, kind, key: kind }); };

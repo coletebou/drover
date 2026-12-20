@@ -1,19 +1,34 @@
-// The keys of the frame and the session view, as tables (herder's tui-design.md §4): the dispatcher looks a key up here
-// and runs the action by name, the mode bar shows the entries marked `bar` for the mode in front, and the help sheet
-// is generated from the same tables, so what the help says is what the keys do (test/tui-keymap.test.js holds the
-// two together). The workspace views (Lanes, the Wall, tables, Prompts) keep their own keys; the help lists them too.
+// The keys of the frame and the session view, as tables (herdr's model, herdrdev/herdr: terminal mode, a prefix, a
+// navigate mode): the dispatcher looks a key up here and runs the action by name, the mode bar shows the entries
+// marked `bar` for the mode in front, and the help sheet is generated from the same tables, so what the help says is
+// what the keys do (test/tui-keymap.test.js holds them together). The workspace views (Lanes, the Wall, tables,
+// Prompts) keep their own keys; the help lists them too.
 //
-// Modes: PROMPT (keys go to the composer), NAVIGATE (bare letters are commands), REQUEST (the request panel takes y,
-// n, digits, arrows and Enter), TERM (every key goes to the agent's pane), LEADER (ctrl+x, then one key: what that key
-// does in NAVIGATE, from any mode; 2 s).
+// Modes: TERM (the main area is the agent's live terminal: every key goes to its pane), PREFIX (ctrl+x, then one key:
+// a Drover action; herdr's ctrl+b is tmux's own prefix, so Drover takes ctrl+x; ctrl+x twice sends one to the pane),
+// NAVIGATE (the sidebar or a view has the keys: bare letters are commands), PROMPT (the chat composer, the manager),
+// REQUEST (the request bar takes y, n, digits, arrows and Enter).
 //
 // An entry: { keys: [id...], match?: RegExp (a range, e.g. digits), show: the words for its keys, action, label,
-// bar?: shown in the mode bar, leaderOnly?: only after ctrl+x }.
+// bar?: shown in the mode bar, leaderOnly?: only after the prefix }.
 
 export const LEADER_KEY = 'C-x';
 export const LEADER_MS = 2000;
 
 export const KEYMAP = Object.freeze({
+  prefix: [
+    { keys: ['j', 'down', 'n'], show: 'j k', action: 'nextAgent', label: 'the next / previous agent in the sidebar: its terminal', bar: true },
+    { keys: ['k', 'up', 'p'], show: '', action: 'prevAgent', label: '' },
+    { keys: [], match: /^[1-9]$/, show: '1-9', action: 'agentN', label: 'the Nth agent of the sidebar', bar: true },
+    { keys: ['o'], show: 'o', action: 'jumpWindow', label: 'jump to the agent\'s real tmux window (this TUI inside tmux, same host); tmux\'s prefix L comes back', bar: true },
+    { keys: ['w', 'tab'], show: 'w', action: 'navigate', label: 'navigate: the sidebar takes the keys (Esc gives them back)', bar: true },
+    { keys: ['c'], show: 'c', action: 'chat', label: 'the chat (the transcript and one composer), and back to the terminal', bar: true },
+    { keys: ['t'], show: 't', action: 'terminal', label: 'the terminal (TERM: keys go to the pane)' },
+    { keys: ['z'], show: 'z', action: 'zoom', label: 'zoom: the main area alone (no sidebar, no details), and back' },
+    { keys: ['x'], show: 'x', action: 'stopTurn', label: 'stop the running turn (sessions.interrupt)' },
+    { keys: ['a'], show: 'a', action: 'request', label: 'the request the agent waits on (REQUEST)' },
+    { keys: ['C-x'], show: 'C-x', action: 'sendPrefix', label: 'send ctrl+x itself to the pane' },
+  ],
   global: [
     { keys: [], match: /^[1-7]$/, show: '1-7', action: 'workspace', label: 'a view: Manager, Agents, Prompts, Work, Fleet, Find, Settings', bar: true },
     { keys: ['/', 'g'], show: '/ g', action: 'goto', label: 'go to a session, a host or a view (fuzzy)', bar: true },
@@ -32,10 +47,11 @@ export const KEYMAP = Object.freeze({
   sidebar: [
     { keys: ['j', 'down'], show: 'j k', action: 'down', label: 'move the cursor (it selects the agent everywhere, opens nothing)', bar: true },
     { keys: ['k', 'up'], show: '', action: 'up', label: '' },
-    { keys: ['enter', 'l', 'right'], show: 'Enter l', action: 'open', label: 'open the session (or fold a group)', bar: true },
+    { keys: ['enter'], show: 'Enter', action: 'enter', label: 'jump to the agent\'s tmux window (local, inside tmux), else its terminal here', bar: true },
+    { keys: ['l', 'right'], show: 'l', action: 'open', label: 'its terminal here (the mirror), or fold a group', bar: true },
     { keys: ['h', 'left'], show: 'h', action: 'back', label: 'up to its group, then fold it' },
     { keys: ['space'], show: 'Space', action: 'fold', label: 'fold or unfold the group' },
-    { keys: ['escape'], show: 'Esc', action: 'toMain', label: 'back to the main pane', bar: true },
+    { keys: ['escape'], show: 'Esc', action: 'toMain', label: 'back to the main area (its terminal takes the keys)', bar: true },
     { keys: ['home'], show: 'Home End', action: 'first', label: 'first / last row' },
     { keys: ['end', 'G'], show: '', action: 'last', label: '' },
   ],
@@ -78,9 +94,8 @@ export const KEYMAP = Object.freeze({
     { keys: ['escape'], show: 'Esc', action: 'navigate', label: 'NAVIGATE: it stays pending (a brings it back)', bar: true },
   ],
   term: [
-    { keys: ['C-]'], show: 'C-]', action: 'leave', label: 'leave the terminal (NAVIGATE)', bar: true },
-    { keys: ['J'], show: 'J', action: 'jump', label: 'only as C-x J here: jump to the real tmux window (local tmux)', leaderOnly: true },
-    { keys: [], match: /./, show: 'any key', action: 'pass', label: 'goes to the agent\'s pane (named keys with tmux.keys, a paste with tmux.send)', bar: true },
+    { keys: ['C-]'], show: 'C-]', action: 'leave', label: 'leave the terminal (NAVIGATE on it: j/k scroll its scrollback)', bar: true },
+    { keys: [], match: /./, show: 'any key', action: 'pass', label: 'goes to the agent\'s pane, Esc and C-c too (named keys with tmux.keys, a paste with tmux.send)', bar: true },
   ],
 });
 
@@ -95,17 +110,17 @@ export function lookup(table, ev, { leader = false } = {}) {
 }
 
 /** The help sheet's sections for the tables: [[title, [[keys, words]]]]. */
-export const TABLE_TITLES = { global: 'Anywhere (NAVIGATE, or ctrl+x then the key from any mode)', sidebar: 'Sidebar', chat: 'Session: chat (NAVIGATE)', prompt: 'Session: the prompt (PROMPT)', request: 'Session: a request (REQUEST)', term: 'Session: the terminal (TERM)' };
+export const TABLE_TITLES = { prefix: 'The prefix: ctrl+x, then', global: 'Anywhere in NAVIGATE (and after ctrl+x)', sidebar: 'Sidebar (NAVIGATE)', chat: 'Session: chat or a scrolled terminal (NAVIGATE)', prompt: 'Session: the prompt (PROMPT)', request: 'Session: a request (REQUEST)', term: 'Session: the terminal (TERM)' };
 export function helpSections() {
   const out = [];
   for (const [t, list] of Object.entries(KEYMAP)) out.push([TABLE_TITLES[t], list.filter((e) => e.label).map((e) => [e.show || e.keys.join(' '), e.label])]);
-  out.push(['Leader', [['C-x <key>', 'what <key> does in NAVIGATE, from any mode (2 s), so there is one keymap'], ['C-x b, C-x d', 'only under the leader: the sidebar, the details panel']]]);
+  out.push(['The prefix, otherwise', [['C-x <key>', 'any other key: what it does in NAVIGATE, from any mode (2 s)'], ['C-x b, C-x d', 'only under the prefix: the sidebar, the details panel']]]);
   return out;
 }
 
 /** The mode bar's [key, words] pairs for a table: its `bar` entries. */
 export const barHints = (table) => (KEYMAP[table] ?? []).filter((e) => e.bar && e.label).map((e) => [e.show || e.keys[0], shortWords(e)]);
-const SHORT = { workspace: 'views', goto: 'go to', help: 'help', quit: 'quit', down: 'move', open: 'open', toMain: 'main', prompt: 'write', lineDown: 'scroll', item: 'items', expand: 'expand', term: 'terminal', back: 'sidebar', send: 'send', newline: 'newline', navigate: 'navigate', interrupt: 'stop/clear', allow: 'allow', deny: 'deny', choose: 'choose', confirm: 'confirm', pick: 'pick', pass: 'to the pane', leave: 'leave' };
+const SHORT = { nextAgent: 'agent', agentN: 'agent N', jumpWindow: 'jump', navigate: 'sidebar', chat: 'chat', enter: 'jump/open', workspace: 'views', goto: 'go to', help: 'help', quit: 'quit', down: 'move', open: 'open', toMain: 'main', prompt: 'write', lineDown: 'scroll', item: 'items', expand: 'expand', term: 'terminal', back: 'sidebar', send: 'send', newline: 'newline', navigate: 'navigate', interrupt: 'stop/clear', allow: 'allow', deny: 'deny', choose: 'choose', confirm: 'confirm', pick: 'pick', pass: 'to the pane', leave: 'leave' };
 function shortWords(e) { return SHORT[e.action] ?? e.label.split(/[:(,]/)[0].trim(); }
 
 /** Every action a table names (the test checks each has a handler). */

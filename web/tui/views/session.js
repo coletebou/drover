@@ -1,15 +1,15 @@
-// One session in the main pane (docs/specs/2026-12-20-one-session.md; herder's tui-design.md §5): an agent is one
-// session, and this is its one view. Tabs: chat (the transcript, OpenCode style: transcript.js), term (the live pane,
-// keys go straight to it), and info where no details panel is drawn. At the bottom one composer: Enter always calls
-// sessions.message {id, text} and the daemon picks the transport and says which (`via`, shown as the receipt under the
-// sent turn); there is no inbox/pane toggle and no raw-key row beside it. Under the composer a status row: a spinner (the
-// only animation in the TUI), what the agent is doing and `ctrl+c stop`. What the session waits on (an approval, a
-// question, a dialog read from its screen) replaces the composer as a panel (request.js) answered with one key.
+// One agent in the main pane, herdr style (docs/specs/2026-12-20-one-session.md): its live terminal first. Tabs: term
+// (a colour mirror of its tmux pane, local or on another host: tmux.captureMany with escapes about 4 times a second while
+// it has the keys, once a second otherwise; what you type goes to the pane), chat (the transcript, OpenCode style:
+// transcript.js, with one composer: Enter calls sessions.message {id, text}, the daemon picks the transport and says which
+// in `via`, shown as the receipt under the sent turn) and info where no details panel is drawn. A session with no pane
+// (headless) opens on the chat. What the agent waits on through its hook (an approval, a question: activity.request) sits
+// as a bar over the bottom of the terminal, answered by request id with one key; a dialog read only from its screen is
+// answered in the terminal itself (on the chat tab it is a panel, request.js).
 //
-// Modes: PROMPT (keys go to the composer; opening a session lands here), NAVIGATE (bare letters are commands: Esc or ⌫
-// on an empty prompt; i or Enter goes back), REQUEST (the panel; Esc leaves it pending), TERM (the term tab focused:
-// every key goes to the pane, ctrl+] leaves). The keys are keymap.js's tables.
-import { execFile } from 'node:child_process';
+// Modes: TERM (the term tab focused: every key goes to the pane, Esc included; the prefix ctrl+x and ctrl+] leave),
+// PROMPT (the chat's composer), NAVIGATE (bare letters are commands: ctrl+] from the terminal, Esc on an empty prompt;
+// i or Enter goes back), REQUEST (the bar or panel; Esc leaves it pending). The keys are keymap.js's tables.
 import { Composer } from '../composer.js';
 import { transcriptItems, transcriptRows, itemText } from '../transcript.js';
 import { RequestPanel, cardOf, cardId } from '../request.js';
@@ -43,6 +43,9 @@ const keyOf = (t) => {
 };
 const norm = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
 const BLOCKING = new Set(['request', 'keys']);
+// Capture rates of the terminal: while it has the keys (herdr redraws as you type), and otherwise.
+export const TERM_MS = { focused: 250, idle: 1000 };
+const blank = (runs) => !(runs ?? []).some((r) => (r.bg && r.bg !== 'default') || /\S/.test(r.text ?? ''));
 
 export class SessionView {
   constructor(app, target) {
@@ -54,9 +57,10 @@ export class SessionView {
     this.composer = new Composer({ history: app.history?.('session') ?? [], collapse: true });
     this.panel = new RequestPanel(); this.lastCardId = null; this.armedUntil = 0; this.typedAt = 0;
     this.pendingRequest = null; this.refused = null; this.answering = null; this.slashSel = 0; this.slashClosed = null;
-    this.term = { lines: null, error: null, at: 0, top: 0, follow: true, plain: false }; this.termBuf = ''; this.folded = new Set();
-    this.tab = target.tab ?? (this.windowOnly ? 'term' : 'chat');
-    this.mode = this.windowOnly ? 'navigate' : 'prompt';
+    this.term = { lines: null, error: null, at: 0, top: 0, follow: true, plain: false, want: 0 }; this.termBuf = ''; this.folded = new Set();
+    // herdr: an agent opens on its live terminal, typing into it; one with no pane (headless) on its chat.
+    this.tab = target.tab ?? (this.win() ? 'term' : 'chat');
+    this.mode = this.tab === 'term' ? 'term' : 'prompt';
     this.timers = []; this.followed = null; this.caps = app.caps ?? {};
   }
   get title() { return oneLine(this.t.name ?? this.session?.name ?? this.strip()?.name ?? this.t.id); }
@@ -98,19 +102,25 @@ export class SessionView {
 
   // ------------------------------------------------------------ lifecycle and data
   show() { this.loadMeta(); this.#arm(); }
-  hide() { for (const t of this.timers) clearInterval(t); this.timers = []; if (this.followed) { this.app.client.follow?.(this.followed, false); this.followed = null; } this.app.animate?.(this, 0); clearTimeout(this.termTimer); }
+  hide() { this.hidden = true; for (const t of this.timers) clearInterval(t); this.timers = []; clearTimeout(this.termLoop); if (this.followed) { this.app.client.follow?.(this.followed, false); this.followed = null; } this.app.animate?.(this, 0); clearTimeout(this.termTimer); }
   #arm() {
-    for (const t of this.timers) clearInterval(t); this.timers = [];
+    for (const t of this.timers) clearInterval(t); this.timers = []; clearTimeout(this.termLoop); this.hidden = false;
     if (this.tab === 'chat' || this.tab === 'info') { this.loadChat(); this.timers.push(setInterval(() => this.loadChat({ incremental: true }), 3000)); }
-    if (this.tab === 'term') { this.loadTerm(); this.timers.push(setInterval(() => this.loadTerm(), 1000)); }
+    if (this.tab === 'term') { this.loadTerm(); this.#termTick(); }
   }
-  setTab(tab) { if (tab === this.tab) return; this.tab = tab; if (tab !== 'term' && this.mode === 'term') this.mode = 'navigate'; this.#arm(); this.app.invalidate(); }
+  /** How often the terminal is read now: often while it has the keys, once a second while they are elsewhere. */
+  termMs() { return this.mode === 'term' && (this.app.focus ?? 'main') === 'main' ? TERM_MS.focused : TERM_MS.idle; }
+  // Scrolled up, the mirror holds still (as tmux's copy mode does) and End follows again.
+  #termTick() { clearTimeout(this.termLoop); this.termLoop = setTimeout(() => { if (this.hidden || this.tab !== 'term') return; if (this.term.follow) this.loadTerm(); this.#termTick(); }, this.termMs()); }
+  setTab(tab) { this.tabTouched = true; if (tab === this.tab) return; this.tab = tab; if (tab !== 'term' && this.mode === 'term') this.mode = 'navigate'; this.#arm(); this.app.invalidate(); }
 
   async loadMeta() {
     try {
       if (this.t.kind === 'session') { const s = await this.app.client.call('sessions.get', { id: this.t.id, ...this.hostArg }); if (s) this.session = s; }
       else { const wins = await this.app.client.call('tmux.windows', { classify: false, ...this.hostArg }); this.window = (wins ?? []).find((w) => w.target === this.t.id || `${w.session}:${w.windowId}` === this.t.id) ?? null; }
     } catch (e) { this.metaError = e.message; }
+    // The pane became known only now (sessions.get names it): open on it, as if it had been known at once.
+    if (!this.t.tab && !this.tabTouched && this.tab === 'chat' && this.win() && this.composer.empty && this.mode === 'prompt') { this.tab = 'term'; this.mode = 'term'; this.#arm(); }
     if (this.tab === 'chat' && !this.chatLoaded) this.loadChat();
     this.app.invalidate();
   }
@@ -139,7 +149,7 @@ export class SessionView {
   async loadTerm() {
     const win = this.t.kind === 'window' ? this.t.id : this.session?.tmux ?? this.t.tmux ?? this.strip()?.tmux ?? null;
     if (!win || this.busyTerm) return; this.busyTerm = true;
-    const lines = Math.min(400, Math.max(80, (this.bodyH ?? 40) + 60));
+    const lines = Math.min(3000, Math.max(80, (this.bodyH ?? 40) + 60, this.term.want));
     try {
       let text = null;
       if (this.caps.captureMany !== false) {
@@ -147,7 +157,12 @@ export class SessionView {
         catch (e) { if (!e.unknownOp) throw e; this.caps.captureMany = false; }
       }
       if (text === null) { const r = await this.app.client.call('tmux.capture', { target: win, lines, ...this.hostArg }); text = r?.text ?? ''; this.term.plain = true; }
-      this.term.lines = parseAnsi(text, { maxLines: 400, maxCols: 600 });
+      const parsed = parseAnsi(text, { maxLines: 3000, maxCols: 600 });
+      // A pane taller than the screen shows its bottom; its empty rows under the cursor are not what anyone looks for.
+      while (parsed.length > 1 && blank(parsed.at(-1))) parsed.pop();
+      const before = this.term.lines?.length ?? 0;
+      if (!this.term.follow && before) this.term.top += Math.max(0, parsed.length - before);
+      this.term.lines = parsed;
       this.term.error = null; this.term.at = Date.now();
     } catch (e) { this.term.error = e.message; }
     finally { this.busyTerm = false; }
@@ -274,21 +289,10 @@ export class SessionView {
       return r;
     } catch (e) { this.app.toast(`answer: ${e.message}`, 'err', 8000); return null; }
   }
-  /** J: the real tmux window, when this TUI runs inside tmux on the agent's own machine (never for another host). */
+  /** J / prefix o: the real tmux window, when this TUI runs inside tmux on the agent's own machine (app.jumpTo). */
   jump() {
     const target = this.session?.tmux ?? this.t.tmux ?? this.strip()?.tmux ?? (this.t.kind === 'window' ? this.t.id : null);
-    if (!target) { this.app.toast('no tmux window: a headless session has none', 'wait'); return; }
-    if (!this.isLocal()) { this.app.toast(`${this.title} runs on ${this.t.host}: J jumps only to windows on this machine (use the term tab)`, 'wait', 6000); return; }
-    if (!this.app.env?.TMUX) { this.app.toast('this TUI is not inside tmux: run it in tmux to jump to the window', 'wait', 6000); return; }
-    const win = winTarget(target); const pane = String(target).match(/%\d+$/)?.[0] ?? null;
-    const tm = (args, cb) => execFile('tmux', args, { timeout: 4000, env: this.app.env }, cb);
-    tm(['display-message', '-p', '-t', win, '#{session_name}'], (err) => {
-      if (err) { this.app.toast(`${win} is not on this tmux server`, 'wait', 6000); return; }
-      tm(['switch-client', '-t', win], (e2) => {
-        if (e2) { this.app.toast(`could not switch: ${oneLine(e2.message)}`, 'err', 6000); return; }
-        if (pane) tm(['select-pane', '-t', pane], () => {});
-      });
-    });
+    this.app.jumpTo({ ...(this.strip() ?? {}), tmux: target, host: this.t.host });
   }
 
   /** C-c: clear the prompt; empty while working, stop the turn; in the terminal it is the pane's. False: nothing here took it. */
@@ -302,13 +306,15 @@ export class SessionView {
   clearInput() { return this.ctrlC(); }
 
   // ------------------------------------------------------------ keys
+  /** Does this card take the keys here? A screen dialog with no request is answered in the terminal on the term tab. */
+  blocking(card) { return Boolean(card && BLOCKING.has(card.mode) && (card.mode === 'request' || this.tab !== 'term')); }
   key(ev) {
-    if (this.mode === 'term') return this.#termKey(ev);
     const card = this.drawnCard;
     if (this.mode === 'request') {
-      if (card && BLOCKING.has(card.mode)) return this.#requestKey(ev, card);
-      this.mode = 'prompt';
+      if (this.blocking(card)) return this.#requestKey(ev, card);
+      this.mode = this.tab === 'term' && this.win() ? 'term' : 'prompt';
     }
+    if (this.mode === 'term') return this.#termKey(ev);
     if (this.mode === 'prompt') return this.#promptKey(ev);
     return this.navKey(ev);
   }
@@ -340,7 +346,8 @@ export class SessionView {
     if (this.armedUntil > Date.now() && (ev.ch || ev.id === 'enter')) { this.app.toast('a request just arrived: read it, then answer', 'wait', 2000); return true; }
     const r = this.panel.key(ev);
     if (!r) return Boolean(ev.ch && /^[\w ]$/.test(ev.ch) && !/^[/:?g]$/.test(ev.ch));   // a stray letter answers nothing and quits nothing
-    if (r.navigate) { this.mode = 'navigate'; return true; }
+    // Esc: the request stays pending (its bar stays) and the keys go back to the terminal, or to NAVIGATE in the chat.
+    if (r.navigate) { this.mode = this.tab === 'term' && this.win() ? 'term' : 'navigate'; return true; }
     if (r.answer) { this.answer(card, r.answer); return true; }
     if (r.keys) { this.pressDialog(card, r.keys); return true; }
     if (r.type) { this.answering = { question: r.question }; this.mode = 'prompt'; return true; }
@@ -356,12 +363,22 @@ export class SessionView {
   scrollBy(d) { this.sel = -1; const max = Math.max(0, (this.chatRows ?? 0) - (this.bodyH ?? 20)); const cur = this.follow ? max : this.top; this.top = Math.max(0, Math.min(max, cur + d)); this.follow = this.top >= max; if (this.top === 0 && d < 0) this.older(); }
   page(dir) { this.scrollBy(dir * Math.max(3, (this.bodyH ?? 20) - 3)); }
   older() { if (this.limit < 3000 && this.turns.length >= this.limit * 0.9) { this.limit *= 3; this.loadChat(); } }
-  termScroll(d) { const max = Math.max(0, (this.term.lines?.length ?? 0) - (this.bodyH ?? 20)); const cur = this.term.follow ? max : this.term.top; this.term.top = Math.max(0, Math.min(max, cur + d)); this.term.follow = this.term.top >= max; return true; }
+  /** Scroll the mirror (the wheel, j/k in NAVIGATE). At the top it reads more of the pane's scrollback. */
+  termScroll(d) {
+    const max = Math.max(0, (this.term.lines?.length ?? 0) - (this.bodyH ?? 20)); const cur = this.term.follow ? max : this.term.top;
+    this.term.top = Math.max(0, Math.min(max, cur + d)); this.term.follow = this.term.top >= max;
+    if (this.term.follow) this.loadTerm();
+    else if (this.term.top === 0 && d < 0 && (this.term.lines?.length ?? 0) >= Math.max(80, this.term.want) - 2 && this.term.want < 3000) { this.term.want = Math.min(3000, Math.max(400, (this.term.lines?.length ?? 0) * 2)); this.loadTerm(); }
+    return true;
+  }
 
   /** TERM: every key goes to the pane (typed characters batched into one tmux.keys call), ctrl+] leaves. */
   #termKey(ev) {
+    this.typedAt = Date.now();
     const e = lookup('term', ev);
     if (e?.action === 'leave') { this.#flushTerm(); this.mode = 'navigate'; return true; }
+    // Typing while scrolled up: back to the bottom, where the typing shows (as a terminal does).
+    if (!this.term.follow) { this.term.follow = true; this.loadTerm(); }
     if (ev.id === 'paste') { this.#flushTerm(); this.#termSend({ text: ev.text }); return true; }
     const name = TERM_KEY[ev.id] ?? (ev.ctrl && /^[a-z\\\]^_]$/.test(ev.name) ? `C-${ev.name}` : ev.alt && ev.ch ? `M-${ev.ch}` : null);
     if (name) { this.#flushTerm(); this.#termSend({ keys: [name] }); return true; }
@@ -425,13 +442,13 @@ export class SessionView {
   hints() {
     if (this.mode === 'prompt') return hints([...(this.answering ? [['Enter', 'answer']] : []), ...barHints('prompt').filter(([k]) => !this.answering || k !== 'Enter'), ...(this.refused ? [['C-f', 'force']] : [])]);
     if (this.mode === 'request') return hints(this.drawnCard?.mode === 'keys' ? [['1-9', 'pick'], ['←/→', 'choose'], ['Enter', 'press'], ['f', 'the screen'], ['Esc', 'navigate']] : this.drawnCard?.kind === 'question' ? [['1-9', 'pick'], ['↑/↓', 'choose'], ['Enter', 'confirm'], ['Esc', 'navigate']] : barHints('request').filter(([k]) => k !== '1-9'));
-    if (this.mode === 'term') return hints([...barHints('term'), ...(this.isLocal() && this.app.env?.TMUX ? [['C-x J', 'jump to the window']] : [])]);
-    if (this.tab === 'term') return hints([['i', 'type in the pane'], ['t', 'chat'], ['j/k', 'scroll'], ...(this.isLocal() && this.app.env?.TMUX ? [['J', 'jump']] : []), ['Esc', 'sidebar']]);
+    if (this.mode === 'term') return hints([['C-x', 'prefix'], ['C-x j/k', 'agents'], ['C-x c', 'chat'], ['C-x w', 'sidebar'], ...(this.isLocal() && this.app.env?.TMUX ? [['C-x o', 'its tmux window']] : []), ['C-]', 'navigate']]);
+    if (this.tab === 'term') return hints([['i', 'type in the pane'], ['t', 'chat'], ['j/k', 'scroll'], ['End', 'follow'], ...(this.isLocal() && this.app.env?.TMUX ? [['J', 'jump']] : []), ['Esc', 'sidebar']]);
     return hints(barHints('chat'));
   }
 
   // ------------------------------------------------------------ render
-  tabs() { return ['chat', ...(this.win() ? ['term'] : []), ...(this.app.detailsShown ? [] : ['info'])]; }
+  tabs() { return [...(this.win() ? ['term'] : []), 'chat', ...(this.app.detailsShown ? [] : ['info'])]; }
   render(width, height) {
     const row = this.row();
     const state = this.app.shownState?.(this.strip()) ?? stateOf(row);
@@ -439,20 +456,23 @@ export class SessionView {
     // A new card replaces the composer and takes the keys (REQUEST); one that went gives them back to the prompt. A
     // request that lands while the owner is typing is held for a moment, so the next keystroke cannot answer it.
     const cid = cardId(card);
+    if (!this.tabs().includes(this.tab)) this.tab = 'chat';
     if (cid !== this.lastCardId) {
-      const blocking = card && BLOCKING.has(card.mode);
-      if (blocking && (this.mode === 'prompt' || this.mode === 'navigate') && !this.answering) { if (this.mode === 'prompt' && Date.now() - this.typedAt < 1200) this.armedUntil = Date.now() + 800; this.mode = 'request'; }
-      if (!blocking && this.mode === 'request') this.mode = 'prompt';
+      const blocking = this.blocking(card);
+      if (blocking && (this.mode === 'prompt' || this.mode === 'navigate' || this.mode === 'term') && !this.answering) { if ((this.mode === 'prompt' || this.mode === 'term') && Date.now() - this.typedAt < 1200) this.armedUntil = Date.now() + 800; this.#flushTerm(); this.mode = 'request'; }
+      if (!blocking && this.mode === 'request') this.mode = this.tab === 'term' && this.win() ? 'term' : 'prompt';
       this.lastCardId = cid;
     }
-    if (!this.tabs().includes(this.tab)) this.tab = 'chat';
     if (card) this.panel.set(card);
     this.drawnCard = card;
     const ascii = Boolean(this.app.ascii);
     const working = state === 'working';
     this.app.animate?.(this, working && this.tab !== 'term' ? 10 : 0);
+    if (this.tab === 'term' && this.term.lines && !this.hidden && this.termLoop && this.termRate !== this.termMs()) { this.termRate = this.termMs(); this.#termTick(); }
     const out = [this.#tabRow(width, row)];
-    const bottom = this.tab === 'term' ? [] : this.#bottom(width, height - 1, card, row, state, ascii);
+    // The terminal keeps the whole height but for the request bar (or a typed answer's composer) over its bottom.
+    const bottom = this.tab !== 'term' ? this.#bottom(width, height - 1, card, row, state, ascii)
+      : (card?.mode === 'request' || this.answering) ? this.#bottom(width, height - 1, card, row, state, ascii) : (this.layout = { panelY: null, inStart: null }, []);
     const bodyH = Math.max(1, height - 1 - bottom.length); this.bodyH = bodyH;
     const base = 1 + bodyH;
     if (this.layout) { if (this.layout.panelY != null) this.layout.panelY += base; if (this.layout.inStart != null) this.layout.inStart += base; }
@@ -485,7 +505,7 @@ export class SessionView {
     this.layout = { panelY: null, inStart: null };
     const out = [];
     const bar = ascii ? '|' : '┃';
-    if (card && BLOCKING.has(card.mode) && !this.answering) {
+    if (this.blocking(card) && !this.answering) {
       const maxH = this.panel.full ? Math.max(6, height - 3) : Math.max(6, Math.floor(height / 2));
       const rows = this.panel.rows(width, maxH, { ascii, session: row });
       this.layout.panelY = 0;   // from the bottom block's first row; render adds where the block starts
@@ -569,6 +589,7 @@ export class SessionView {
     if (this.term.follow) this.term.top = max; else this.term.top = Math.min(this.term.top, max);
     const view = lines.slice(this.term.top, this.term.top + h).map((runs) => lineSegs(runs, width));
     if (this.term.error && view.length) view[0] = [[` last read ${Math.round((Date.now() - this.term.at) / 1000)}s ago: ${this.term.error}`, 'err']];
+    if (!this.term.follow && view.length === h) view[h - 1] = { segs: [[` ↓ ${max - this.term.top} more rows · held while scrolled up · End follows (typing too)`, 'dim']], bg: 'hover' };
     return block(view, h);
   }
 
@@ -590,7 +611,7 @@ export const CHAT_ACTIONS = {
   prompt: (v, ev) => {
     if (ev.id === 'enter' && v.tab === 'chat' && v.sel >= 0) return CHAT_ACTIONS.expand(v, ev);
     if (v.tab === 'term') { v.mode = 'term'; return true; }
-    if (v.drawnCard && BLOCKING.has(v.drawnCard.mode)) { v.mode = 'request'; return true; }
+    if (v.blocking(v.drawnCard)) { v.mode = 'request'; return true; }
     if (v.tab === 'info') v.setTab('chat');
     v.mode = 'prompt'; return true;
   },
@@ -623,7 +644,10 @@ export const CHAT_ACTIONS = {
   jump: (v) => { v.jump(); return true; },
   stop: (v) => { if (v.state() !== 'working') { v.app.toast('nothing is running', 'dim', 2000); return true; } v.stop(); return true; },
   request: (v) => {
-    if (v.drawnCard && BLOCKING.has(v.drawnCard.mode)) { if (v.tab === 'term') v.setTab('chat'); v.mode = 'request'; }
+    const c = v.drawnCard;
+    if (v.blocking(c)) v.mode = 'request';
+    // A dialog read from the screen, on the terminal: it is answered right there, by typing.
+    else if (c && BLOCKING.has(c.mode) && v.tab === 'term') { v.mode = 'term'; v.app.toast('a dialog on its screen: answer it in the terminal (or C-x c: the chat shows it as a panel)', 'dim', 4000); }
     else v.app.toast('the session waits on nothing', 'dim', 2000);
     return true;
   },

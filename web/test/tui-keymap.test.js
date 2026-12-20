@@ -3,14 +3,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { KEYMAP, lookup, helpSections, barHints, actionsOf, TABLE_TITLES } from '../tui/keymap.js';
-import { GLOBAL_ACTIONS, SIDEBAR_ACTIONS, App } from '../tui/app.js';
+import { GLOBAL_ACTIONS, SIDEBAR_ACTIONS, PREFIX_ACTIONS, App } from '../tui/app.js';
 import { CHAT_ACTIONS } from '../tui/views/session.js';
 import { RequestPanel, cardOf } from '../tui/request.js';
 
 const same = (a, b) => assert.deepEqual([...new Set(a)].sort(), [...new Set(b)].sort());
 
-test('every action of the global, sidebar and chat tables has a handler, and every handler is bound to a key', () => {
+test('every action of the global, prefix, sidebar and chat tables has a handler, and every handler is bound to a key', () => {
   same(actionsOf('global'), Object.keys(GLOBAL_ACTIONS));
+  same(actionsOf('prefix'), Object.keys(PREFIX_ACTIONS));
   same(actionsOf('sidebar'), Object.keys(SIDEBAR_ACTIONS));
   same(actionsOf('chat'), Object.keys(CHAT_ACTIONS));
 });
@@ -36,6 +37,12 @@ test('lookup: ranges, the leader-only keys, the terminal passes every key but ct
   assert.equal(lookup('term', { id: 'q' }).action, 'pass');
   assert.equal(lookup('term', { id: 'C-c' }).action, 'pass', 'C-c belongs to the pane in the terminal');
   assert.equal(lookup('chat', { id: '[' }).action, 'item');
+  assert.equal(lookup('term', { id: 'escape' }).action, 'pass', 'Esc belongs to the pane in the terminal (herdr: only the prefix leaves)');
+  assert.equal(lookup('prefix', { id: 'j' }).action, 'nextAgent');
+  assert.equal(lookup('prefix', { id: '4' }).action, 'agentN');
+  assert.equal(lookup('prefix', { id: 'C-x' }).action, 'sendPrefix');
+  assert.equal(lookup('sidebar', { id: 'enter' }).action, 'enter', 'Enter jumps (or opens); l opens the mirror');
+  assert.equal(lookup('sidebar', { id: 'l' }).action, 'open');
 });
 
 test('the help is the tables: every entry with words is listed under its table, and the App\'s help starts with them', () => {

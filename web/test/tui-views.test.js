@@ -129,7 +129,8 @@ test('session view: the request panel presses what was drawn', () => {
   const R = wait('devbox|R', 'remote-one', 'hash-r', { id: 'R', sessionId: 'R', host: 'devbox', tmux: 'work:1' });
   const app = stubApp([R]);
   const calls = []; app.client = { call: async (op, args) => { calls.push([op, args]); return { ok: true }; }, follow: async () => true };
-  const v = new SessionView(app, { kind: 'session', id: 'R', host: 'devbox' });
+  // A dialog read from the screen is a panel on the chat tab; on the terminal it is answered by typing (tui-router).
+  const v = new SessionView(app, { kind: 'session', id: 'R', host: 'devbox', tab: 'chat' });
   v.render(120, 30);
   assert.equal(v.mode, 'request', 'a waiting session takes the keys on its request');
   app.board.strips = [{ ...R, hash: 'hash-r2' }];   // the screen moved on after the frame

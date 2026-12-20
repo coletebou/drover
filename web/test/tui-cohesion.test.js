@@ -332,7 +332,8 @@ describe('the real TUI: the daemon\'s attention number, stale hosts, a focus fro
     const set = await waitFor(() => daemon.callsOf('focus.set').at(-1), { what: 'focus.set' });
     assert.deepEqual([set.args.id, set.args.source], ['s-work', 'tui']);
     assert.ok(!tmux.capture('t').includes('Opened in mac'), 'the hint is gone once taken');
-    tmux.keys('t', 'Escape');
+    // It opened on its terminal, where Esc is the pane's (herdr style): ctrl+] gives the keys back to the TUI.
+    tmux.keys('t', 'C-]');
   });
 
   test('/sweep: "requested", then "accepted by the manager" from the events; never "is sweeping"', async () => {

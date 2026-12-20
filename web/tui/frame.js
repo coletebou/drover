@@ -18,9 +18,11 @@ const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
  * (false: the owner hid the panel). Returns { phone, rows, body, sidebar: {x, w} | null, main: {x, w},
  * details: {x, w} | null, rules: [x...] } with body = the rows above the mode bar.
  */
-export function layout(cols, rows, { sidebar = SIDEBAR.def, collapsed = false, details = true } = {}) {
+export function layout(cols, rows, { sidebar = SIDEBAR.def, collapsed = false, details = true, zoom = false } = {}) {
   const body = Math.max(1, rows - 1);
   if (cols <= PHONE_MAX) return { phone: true, cols, rows, body, sidebar: null, main: { x: 0, w: cols }, details: null, rules: [] };
+  // Zoomed (prefix z): the main area alone, as herdr zooms a pane.
+  if (zoom) return { phone: false, zoom: true, cols, rows, body, sidebar: null, main: { x: 0, w: cols }, details: null, rules: [] };
   const detW = details && cols >= DETAILS_MIN ? clamp(Math.round(cols / 4), 36, 42) : 0;
   let sbW = collapsed ? SIDEBAR.strip : clamp(Math.round(sidebar), SIDEBAR.min, SIDEBAR.max);
   // The main pane keeps room for a readable line: the sidebar gives way first, then the details panel goes.
