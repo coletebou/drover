@@ -24,6 +24,7 @@ import path from 'node:path';
 import { redactSecrets } from './redact.js';
 import { toolSummary } from './toolcalls.js';
 import { LOOSENS } from './loosens.js';
+import { isOwnerClient } from './owner.js';
 
 export const DETAIL_MAX = 4000;
 export const WAIT_DEFAULT_S = 3500;     // the hook's own timeout is 3600 s; the daemon lets go first
@@ -34,6 +35,10 @@ const HISTORY_MAX = 5;
 const ENTRY_IDLE_MS = 24 * 3600_000;
 const EMIT_MS = 250;
 const TWIN_MS = 5000;
+/** Open requests kept a session: a flood (a loop that asks, settles that were missed) lets go of the oldest. */
+export const OPEN_MAX = 16;
+/** A deny message from anyone but the owner's own clients: this long at most, and it says who sent it. */
+export const AGENT_MESSAGE_MAX = 300;
 /** How long a turn that ended or a status that went idle waits for a dialog to say it is still up (background agents). */
 export const SETTLE_MS = 5000;   // a background agent's dialog was drawn 1.5 s after its parent stopped (2.1.353)
 
@@ -61,7 +66,8 @@ const clip = (t, n) => { const s = String(t ?? ''); return s.length > n ? `${s.s
 const clean = (t, n) => clip(redactSecrets(String(t ?? '')), n);
 const newId = () => `rq_${randomBytes(4).toString('hex')}`;
 export const REQUEST_ID = /^rq_[0-9a-f]{8}$/;
-const sameInput = (a, b) => { try { return JSON.stringify(a ?? null) === JSON.stringify(b ?? null); } catch { return false; } };
+/** A tool input as a digest: an approval keeps only this of it (the same dialog reported twice, its PostToolUse). */
+const inputKey = (v) => { try { return createHash('sha256').update(JSON.stringify(v ?? null)).digest('hex').slice(0, 32); } catch { return null; } };
 
 /** This process receives the hooks (the HTTP server marks it): requests are held here, not asked of a daemon. */
 export function markHeld() { here = true; }
@@ -278,15 +284,25 @@ export function ingest(engine, payload, { wait = false, waitSec = WAIT_DEFAULT_S
       // The same dialog reported twice (the hook installed twice): one request. A different one is a second prompt
       // (parallel subagents): the one before it stays open.
       const agentId = typeof payload.agent_id === 'string' && payload.agent_id ? clip(payload.agent_id, 60) : null;
-      const twin = pending(e).find((r) => r.tool === tool && (r.agent?.id ?? null) === agentId && sameInput(r.input, payload.tool_input) && now - r.askedAt < TWIN_MS);
+      const key = inputKey(payload.tool_input);
+      const twin = pending(e).find((r) => r.tool === tool && (r.agent?.id ?? null) === agentId && r.inputKey === key && now - r.askedAt < TWIN_MS);
       const r = twin ?? {
         id: newId(), sessionId, kind: tool === 'AskUserQuestion' ? 'question' : 'approval', tool,
         title: titleOf(tool, payload.tool_input), summary: toolSummary(tool, payload.tool_input) || clip(tool, 80),
         detail: detailOf(tool, payload.tool_input), questions: tool === 'AskUserQuestion' ? questionsOf(payload.tool_input) : null,
-        input: payload.tool_input ?? null, mark: markOf(tool, payload.tool_input, payload.cwd), askedAt: now, resolved: null, waiters: [],
+        // The raw input only for a question, whose answers go back in it; an approval's is its digest and its prints.
+        input: tool === 'AskUserQuestion' ? payload.tool_input ?? null : null, inputKey: key,
+        mark: markOf(tool, payload.tool_input, payload.cwd), askedAt: now, resolved: null, waiters: [],
         ...(agentId ? { agent: { id: agentId, type: typeof payload.agent_type === 'string' && payload.agent_type ? clip(payload.agent_type, 60) : null } } : {}),
       };
-      if (!twin) e.requests.push(r);
+      if (!twin) {
+        const open = pending(e);
+        if (open.length >= OPEN_MAX) {
+          const old = new Set(open.slice(0, open.length - OPEN_MAX + 1));
+          release(e, 'too many open requests: the oldest was let go (its dialog is answered in the pane)', (x) => old.has(x));
+        }
+        e.requests.push(r);
+      }
       // A subagent's dialog is drawn only after its hook returns: never held (see the top of this file).
       if (wait && r.agent) out.output = Promise.resolve('');
       else if (wait) {
@@ -307,7 +323,8 @@ export function ingest(engine, payload, { wait = false, waitSec = WAIT_DEFAULT_S
     }
     case 'PostToolUse': case 'PostToolUseFailure': {
       if (!tool) break;
-      const exact = (r) => r.tool === tool && sameInput(r.input, payload.tool_input);
+      const key = inputKey(payload.tool_input);
+      const exact = (r) => r.tool === tool && r.inputKey === key;
       if (!release(e, 'answered in the pane', exact)) releaseOldest(e, 'answered in the pane', (r) => r.tool === tool);
       break;
     }
@@ -360,7 +377,10 @@ const DECISIONS = new Set(['allow', 'deny']);
  * too: it cancels the question), { answers: { [question]: label | label[] } } for a question. by: who answered.
  * { ok: true, via: 'hook' } when the waiting hook took it; { ok: false, keys: true, request } when no hook holds the
  * request any more (the caller types the answer into the pane); { ok: false, refused: true, reason } otherwise.
- * Only a question's answers change what the tool gets: an approval never carries input.
+ * Only a question's answers change what the tool gets: an approval never carries input. Only the owner's own clients
+ * (by: one of them, or none given) answer in their own words: anyone else (an agent, the manager, the delegate) picks
+ * a question's options, and their deny message is short and says who sent it, so a prompt injected into an agent
+ * cannot speak to the session as the owner.
  */
 export function answer(sessionId, requestId, { decision, message, answers, interrupt = false, by = null } = {}) {
   const e = entries.get(sessionId);
@@ -371,6 +391,7 @@ export function answer(sessionId, requestId, { decision, message, answers, inter
     return { ok: false, refused: true, reason: done ? `that request was already settled (${done.how}${done.by ? ` by ${done.by}` : ''})` : requestId ? 'no such request: it was answered, or the session moved on' : open.length ? 'say which request (it has several open)' : 'the session waits on no request' };
   }
   let d;
+  const own = by == null || isOwnerClient(by);
   if (answers !== undefined && answers !== null) {
     if (r.kind !== 'question') return { ok: false, refused: true, reason: 'answers are for a question; an approval takes decision allow or deny' };
     if (typeof answers !== 'object' || Array.isArray(answers)) throw new Error('answers must be an object of question -> label');
@@ -380,6 +401,8 @@ export function answer(sessionId, requestId, { decision, message, answers, inter
       if (!known.has(q)) return { ok: false, refused: true, reason: `not a question of that request: ${clip(q, 80)}` };
       const labels = Array.isArray(v) ? v : [v];
       if (!labels.length || labels.some((l) => typeof l !== 'string' || !l.trim() || l.length > 2000)) throw new Error('each answer must be a non-empty string, or a list of them');
+      const options = (r.questions.find((x) => x.question === q)?.options ?? []).map((o) => o.label);
+      if (!own && labels.some((l) => !options.includes(l))) return { ok: false, refused: true, reason: `only the owner answers in their own words: answer with one of its options (${options.map((o) => JSON.stringify(o)).join(', ')})` };
       norm[q] = labels.join(', ');
     }
     // The question's own words are what Claude matches; the raw input goes back whole with the answers in it.
@@ -387,7 +410,9 @@ export function answer(sessionId, requestId, { decision, message, answers, inter
   } else {
     if (!DECISIONS.has(decision)) throw new Error('decision must be allow or deny (or give answers for a question)');
     if (decision === 'allow' && r.kind === 'question') return { ok: false, refused: true, reason: 'a question is answered with answers, not allow' };
-    d = decision === 'allow' ? { behavior: 'allow' } : { behavior: 'deny', message: clip(message ? String(message) : 'Denied from Drover', 2000), ...(interrupt ? { interrupt: true } : {}) };
+    const said = message ? String(message) : '';
+    const why = own ? clip(said || 'Denied from Drover', 2000) : `Denied from Drover by ${clip(String(by), 60)}${said ? `: ${clip(said, AGENT_MESSAGE_MAX)}` : ''}`;
+    d = decision === 'allow' ? { behavior: 'allow' } : { behavior: 'deny', message: why, ...(interrupt ? { interrupt: true } : {}) };
   }
   if (!r.waiters.length) return { ok: false, keys: true, request: r, decision: d };
   resolveAll(r, JSON.stringify({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: d } }));
