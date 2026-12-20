@@ -197,13 +197,17 @@ export const TOOLS = [
   {
     name: 'drover_answer',
     title: 'Answer an agent\'s dialog',
-    description: 'Answer the dialog or question an agent shows with one key: Enter (the highlighted option), Escape (deny or cancel), 1..9 (that option), y or n where the prompt takes them, Space, Tab, Up, Down. Pass expect, the hash drover_agents, drover_agent or a refused drover_send gave: the key is pressed only if that is still the screen, and refused: true with the reason and the dialog now on screen otherwise. A prompt the agent\'s engine holds (a Hermes approval) is answered through the engine. The key goes to the agent\'s own pane, also in a split window. Read what it asks before answering: approving a dialog is a real action.',
+    description: 'Answer the dialog or question an agent shows. When drover_agent shows a request (its hook holds the dialog), answer it by its id: request plus decision allow or deny, or answers for a question; the dialog closes in its pane with no key typed, and an approval never changes the tool\'s input. Otherwise one key: Enter (the highlighted option), Escape (deny or cancel), 1..9 (that option), y or n where the prompt takes them, Space, Tab, Up, Down. Pass expect, the hash drover_agents, drover_agent or a refused drover_send gave: the key is pressed only if that is still the screen, and refused: true with the reason and the dialog now on screen otherwise. A prompt the agent\'s engine holds (a Hermes approval) is answered through the engine; a dialog the owner\'s delegate holds is refused. Read what it asks before answering: approving a dialog is a real action.',
     inputSchema: schema({
       id: { type: 'string', description: 'The agent: its id, an id prefix (4 or more characters), its name, or the tmux window or pane it runs in (work:3, work:@12, %40). From drover_agents.' },
-      key: { type: 'string', description: 'Enter, Escape, 1..9, y, n, Space, Tab, Up or Down.' },
+      key: { type: 'string', description: 'Enter, Escape, 1..9, y, n, Space, Tab, Up or Down. Not needed with decision or answers.' },
       expect: { type: 'string', description: 'The hash of the ask as it was read: press only if the screen is still that one.' },
-    }, ['id', 'key']),
-    run: (dispatch, args) => dispatch('agents.answer', { ...pick(args, ['id', 'key', 'expect', 'host']), actor: ACTOR }),
+      request: { type: 'string', description: 'The request id (rq_...) from drover_agent\'s request: answer it by its id.' },
+      decision: { type: 'string', enum: ['allow', 'deny'], description: 'For a request: allow or deny an approval (deny also cancels a question).' },
+      answers: { type: 'object', description: 'For a question request: { "<question text>": "<option label>" }.' },
+      message: { type: 'string', description: 'With deny: what the agent is told.' },
+    }, ['id']),
+    run: (dispatch, args) => dispatch('agents.answer', { ...pick(args, ['id', 'key', 'expect', 'request', 'decision', 'answers', 'message', 'host']), actor: ACTOR }),
   },
   {
     name: 'drover_read',

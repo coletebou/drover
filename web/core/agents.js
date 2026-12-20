@@ -126,7 +126,7 @@ export function agentOps(deps) {
     const live = s ? s.live !== false && s.alive !== false && s.status !== 'dead' : true;
     const working = WORKING.test(String(status ?? ''));
     const ev = {
-      live, status, statusAt: s?.statusUpdatedAt ?? s?.updatedAt, own: Boolean(own), approval: Boolean(approval), pendingAsk: Boolean(turn?.pendingAsk),
+      live, status, statusAt: s?.statusUpdatedAt ?? s?.updatedAt, own: Boolean(own), approval: Boolean(approval), pendingAsk: Boolean(turn?.pendingAsk), request: s?.request ?? null,
       waitsFor: s?.status === 'waiting' && s.waitingFor ? s.waitingFor : null,
       report: hint, finishedAt: !working && turn?.ts ? toMs(turn.ts) : 0, now: t,
       seenAt: Math.max(seen.get(h.id) ?? 0, seen.get(h.sessionId) ?? 0, seen.get('*') ?? 0),
@@ -162,6 +162,8 @@ export function agentOps(deps) {
       ...(turn?.line && verdict.state === 'working' ? { activity: turn.line } : {}),
       ...(scr?.input ? { input: scr.input } : {}),
       ...(h.handedOff ? { handedOff: h.handedOff } : {}),
+      // A request its hook holds (core/requests.js): what it asks, whole, answered by its id.
+      ...(s?.request && verdict.state === 'blocked' ? { request: s.request } : {}),
     };
     return { row, ev, scr, screenError, needed, turn, report, own, verdict };
   }
@@ -250,12 +252,17 @@ export function agentOps(deps) {
     },
 
     /** One key for the dialog an agent shows: Enter, Escape, 1..9, y or n. expect is the ask's hash (agents.get). */
-    async 'agents.answer'({ id, key, expect, actor = OWNER } = {}) {
+    async 'agents.answer'({ id, key, expect, request, decision, answers, message, interrupt, actor = OWNER } = {}) {
       const h = await find(id);
-      const k = str(key, 'key', { max: 20 });
-      const r = h.kind === 'session' && !h.target
-        ? await local['sessions.answer']({ id: h.id, key: k, expect, actor })
-        : h.session?.dialog && h.session?.hash ? await local['sessions.answer']({ id: h.id, key: k, expect, actor })
+      // By request id (a request its hook holds, core/requests.js): a decision or answers, or a key its card maps.
+      const structured = Boolean(request || decision || answers != null);
+      if (!structured || key != null) str(key, 'key', { max: 20 });
+      if (structured && !h.sessionId) throw new Error('only a session answers by request id: this agent is a terminal, answer it with a key');
+      const k = key == null ? undefined : String(key);
+      // A key with a request id as expect was pressed on that request's card: the request path, wherever it is drawn.
+      const onCard = typeof expect === 'string' && /^rq_[0-9a-f]{8}$/.test(expect) && Boolean(h.sessionId);
+      const r = structured || onCard || (h.kind === 'session' && !h.target) || (h.session?.dialog && h.session?.hash)
+        ? await local['sessions.answer']({ id: h.sessionId ?? h.id, key: k, expect, request, decision, answers, message, interrupt, actor })
         : await local['tmux.answer']({ target: h.target, key: k, expect, actor });
       if (h.target) tmux.forgetScreen(h.target);
       if (r?.ok) await agentReports.markSeen([h.id, h.sessionId].filter(Boolean)).catch(() => {});
@@ -456,7 +463,11 @@ export async function legacy(op, args, call, host) {
     if (TMUX_TARGET.test(id)) return old(await call('tmux.send', { target: id, text: args.text, ...(args.force ? { force: true } : {}), actor: args.actor }), 'pane');
     return old(await call('sessions.message', { id, text: args.text, actor: args.actor, ...(args.wait === undefined ? {} : { wait: args.wait }) }), 'inbox');
   }
-  if (op === 'agents.answer') return TMUX_TARGET.test(id) ? call('tmux.answer', { target: id, key: args.key, expect: args.expect, actor: args.actor }) : call('sessions.answer', { id, key: args.key, expect: args.expect, actor: args.actor });
+  if (op === 'agents.answer') {
+    // An answer by request id has no older form: that host's hooks cannot hold a request.
+    if (args.request || args.decision || args.answers != null) throw new Error(`${host} runs Drover code from before answers by request id: answer its dialog with a key (update Drover there: ${UPDATE_HINT})`);
+    return TMUX_TARGET.test(id) ? call('tmux.answer', { target: id, key: args.key, expect: args.expect, actor: args.actor }) : call('sessions.answer', { id, key: args.key, expect: args.expect, actor: args.actor });
+  }
   if (op === 'agents.keys' && TMUX_TARGET.test(id)) return call('tmux.keys', { target: id, keys: args.keys });
   // The older host cannot say whether a turn is running: only a named terminal is interrupted there, as before.
   if (op === 'agents.interrupt' && TMUX_TARGET.test(id)) return { ...(await call('tmux.keys', { target: id, keys: ['Escape'] })), interrupted: true, legacy: `${host} runs Drover code from before agents.interrupt: Escape was sent without checking that a turn is running` };

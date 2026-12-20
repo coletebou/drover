@@ -11,8 +11,15 @@
 # turn started, ended, failed, or stopped on a question. Nothing else is written: no prompt, no command, no path.
 # With tmux, the window also gets the option @drover_state, for a status line: #{@drover_state}.
 #
-# It never blocks a turn and never fails one: every path ends in exit 0, and it writes nothing to stdout.
+# It never blocks a turn and never fails one: every path ends in exit 0, and it writes nothing to stdout but an answer.
 # POSIX sh and awk only. DROVER_HOOKS=0 turns it off; DROVER_HOOKS_TMUX=0 leaves the window option alone.
+#
+# Answers by request id, on a machine that opted in (`drover integration answers on` makes <state dir>/hook-answers):
+# a permission dialog (the PermissionRequest hook, `report.sh permission`) is also handed to this machine's Drover
+# daemon, which holds it until any client answers it by its id, and that answer is printed for Claude Code to read: the
+# dialog closes. It stays usable in the pane meanwhile, and an answer there wins. It fails open: no daemon listening
+# within half a second, no curl, no auth file, an error or no answer prints nothing, and the dialog is the owner's as
+# it always was. Only this machine's loopback is ever asked, and only a decision is printed.
 
 [ "${DROVER_HOOKS:-1}" = "0" ] && exit 0
 event=${1:-}
@@ -70,7 +77,8 @@ case "$session" in
 esac
 case "$message" in *[!A-Za-z0-9_.:-]*) message='' ;; esac          # a tool name only; anything else is dropped
 
-dir=${DROVER_STATE:-${APXW_STATE:-$HOME/.local/state/drover}}/reports
+base=${DROVER_STATE:-${APXW_STATE:-$HOME/.local/state/drover}}
+dir=$base/reports
 if [ "$state" = "end" ]; then
   rm -f "$dir/$name.json" 2>/dev/null
 else
@@ -89,5 +97,14 @@ fi
 if [ -n "$pane" ] && [ "${DROVER_HOOKS_TMUX:-1}" != "0" ] && command -v tmux >/dev/null 2>&1; then
   if [ "$state" = "end" ]; then tmux set-option -w -u -t "$pane" @drover_state >/dev/null 2>&1
   else tmux set-option -w -t "$pane" @drover_state "$state" >/dev/null 2>&1; fi
+fi
+
+if [ "$1" = permission ] && [ -f "$base/hook-answers" ] && [ -r "$base/hook-auth" ] && [ -r "$base/daemon.json" ] && command -v curl >/dev/null 2>&1; then
+  port=$(sed -n 's/.*"url"[[:space:]]*:[[:space:]]*"https\{0,1\}:\/\/[^"]*:\([0-9][0-9]*\)\/.*/\1/p' "$base/daemon.json" 2>/dev/null | head -n 1)
+  if [ -n "$port" ]; then
+    out=$(printf '%s' "$input" | curl -sf --connect-timeout 0.5 -m "${DROVER_HOOKS_WAIT_S:-3560}" -X POST -H @"$base/hook-auth" \
+      -H 'content-type: application/json' --data-binary @- "http://127.0.0.1:${port}/api/hook/claude?wait=1" 2>/dev/null) || out=''
+    case $out in '{"hookSpecificOutput"'*) printf '%s\n' "$out" ;; esac
+  fi
 fi
 exit 0

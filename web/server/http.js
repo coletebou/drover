@@ -1,7 +1,7 @@
 // HTTP + SSE front. Thin: parses the request, checks the bearer token, calls
 // dispatch(op, args), serializes the result. The UI is served from ../ui.
 import { createServer } from 'node:http';
-import { readFile, stat, mkdir, writeFile } from 'node:fs/promises';
+import { readFile, stat, mkdir, writeFile, rename } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import path, { dirname } from 'node:path';
@@ -42,6 +42,8 @@ import * as vitals from '../core/vitals.js';
 import * as placement from '../core/placement.js';
 import * as mailbox from '../core/mailbox.js';
 import * as agentWatch from '../core/agent-watch.js';
+import * as requests from '../core/requests.js';
+import * as tmux from '../core/tmux.js';
 
 const UI_DIR = path.join(dirname(fileURLToPath(import.meta.url)), '..', 'ui');
 const STATE_DIR = stateDir();
@@ -51,6 +53,8 @@ const WIDGET_TOKEN_FILE = path.join(STATE_DIR, 'widget-token');
 const WIDGET_PATHS = new Set(['/api/op/native.summary', '/api/op/native.notifications']);
 // Bodies are small JSON except uploads (base64 of up to 20 MB, plus slack).
 const BODY_LIMITS = { 'uploads.put': 28 * 1024 * 1024, 'files.write': 3 * 1024 * 1024 };
+/** A hook's payload is a tool's input (a Write's whole file): room for a large one. */
+const HOOK_BODY_LIMIT = 8 * 1024 * 1024;
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.webmanifest': 'application/manifest+json' };
 
 export async function loadOrCreateToken() {
@@ -303,6 +307,12 @@ export async function startServer({ port = 7337, bind = '127.0.0.1' } = {}) {
   const stopStallWatchdog = startStallWatchdog();
   const token = await loadOrCreateToken();
   const widgetToken = await loadOrCreateWidgetToken();
+  // Requests answered by id (core/requests.js): the hooks post here, so this process holds them; the hook reads its
+  // bearer header from a file (never its argv), and a request that waits is checked against its pane as a backstop.
+  requests.markHeld();
+  await writeHookAuth(token).catch((e) => process.stderr.write(`[requests] hook-auth not written: ${e.message}\n`));
+  requests._deps.capture = (target) => tmux.capture(target, { lines: tmux.SCREEN_LINES });
+  requests._deps.classify = (text) => tmux.classifyScreen(text);
   const server = createServer(async (req, res) => {
     // A target or Host URL() rejects (`//[`) is a 400: thrown out here it would be an unhandled rejection that ends the daemon.
     let url;
@@ -343,6 +353,25 @@ export async function startServer({ port = 7337, bind = '127.0.0.1' } = {}) {
       // tailscale-user-login is set by tailscale serve (a local process could send it too; this view is informational).
       clients.record({ userAgent: req.headers['user-agent'], origin: req.headers.origin, scope, via: req.headers['tailscale-user-login'] ? 'tailnet' : 'local' });
       if (scope === 'widget' && !WIDGET_PATHS.has(url.pathname)) return json(res, 403, { ok: false, error: 'widget token: read-only scope' });
+
+      // A Claude Code hook (integrations/claude-code/drover-hooks report.sh, where answers by request id are on): its
+      // event, and for a PermissionRequest with ?wait=1 the answer it prints, the decision or nothing (core/requests.js).
+      if (url.pathname === '/api/hook/claude') {
+        if (req.method !== 'POST') return json(res, 405, { ok: false, error: 'use POST' });
+        let payload;
+        try { payload = await readBody(req, { limit: HOOK_BODY_LIMIT }); }
+        catch (e) { return json(res, /too large/i.test(e.message) ? 413 : 400, { ok: false, error: e.message }); }
+        let r;
+        try { r = requests.ingest('claude', payload, { wait: url.searchParams.get('wait') === '1' }); }
+        catch (e) { return json(res, 400, { ok: false, error: e.message }); }
+        if (!r.output) return json(res, 200, { ok: true, event: r.event, ...(r.request ? { request: r.request.id } : {}) });
+        // The hook went away (Claude ended it, the session exited): nobody waits on this request any more.
+        res.on('close', () => { if (!res.writableEnded) r.cancel?.(); });
+        const out = await r.output;
+        if (res.destroyed) return;
+        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+        return res.end(out);
+      }
 
       if (url.pathname === '/api/stream' || url.pathname === '/api/events') {
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no' });
@@ -451,9 +480,9 @@ export async function startServer({ port = 7337, bind = '127.0.0.1' } = {}) {
       if (req.method === 'GET' && (isMutating(op) || /\.(send|message|new|kill|rename|start|append|upsert|write|add|mark|open|close|stop|keys|importLegacy|comment|create|save|promote|discard|review|run|import|throttle|invalidate|exec|set|reset|mute|unmute|test|put|remove|answer)$/.test(op))) return json(res, 405, { error: 'use POST for mutating ops' });
       const t0 = Date.now();
       const { result, cache: meta } = await dispatchCached(op, args);
-      if (/^(launch\.start|sessions\.(message|answer)|agents\.(send|answer|keys|report|release)|tmux\.(send|answer|keys)|events\.append|features\.upsert|mrs\.(comment|create|draft\.\w+|review)|channel\.audit\.import|memory\.handoff\.write|reflections\.(add|mark|edit|apply)|files\.write|uploads\.(put|remove))$/.test(op)) broadcast('mutation', { op, args: { ...args, text: undefined, body: undefined, data: undefined, content: undefined }, ms: Date.now() - t0 });
+      if (/^(launch\.start|sessions\.(message|answer)|agents\.(send|answer|keys|interrupt|report|release)|tmux\.(send|answer|keys)|events\.append|features\.upsert|mrs\.(comment|create|draft\.\w+|review)|channel\.audit\.import|memory\.handoff\.write|reflections\.(add|mark|edit|apply)|files\.write|uploads\.(put|remove))$/.test(op)) broadcast('mutation', { op, args: { ...args, text: undefined, body: undefined, data: undefined, content: undefined }, ms: Date.now() - t0 });
       // After something that changes what a board shows, the light events follow within a second, not the next warm.
-      if (/^(sessions\.(message|answer)|agents\.(send|answer|keys|report|release|seen)|tmux\.(send|answer|keys|new|kill)|launch\.start|headless\.stop)$/.test(op)) lightSoon(800);
+      if (/^(sessions\.(message|answer)|agents\.(send|answer|keys|interrupt|report|release|seen)|tmux\.(send|answer|keys|new|kill)|launch\.start|headless\.stop)$/.test(op)) lightSoon(800);
       return json(res, 200, { ok: true, result, ms: Date.now() - t0, cache: meta });
     } catch (e) {
       const code = e.conflict ? 409 : /not found|no such/i.test(e.message) ? 404 : /^refused|outside the editable/i.test(e.message) ? 403 : /must|bad |required|unknown op|unknown setting|unknown category|unknown sound|too long|too large|invalid|expected|empty/i.test(e.message) ? 400 : 500;
@@ -481,6 +510,18 @@ export async function startServer({ port = 7337, bind = '127.0.0.1' } = {}) {
   await new Promise((resolve, reject) => { server.on('error', reject); server.listen(port, bind, resolve); });
   const addr = server.address();
   return { server, token, url: `http://${bind}:${addr.port}/`, openUrl: `http://${bind}:${addr.port}/#token=${token}` };
+}
+
+/**
+ * The header a hook sends (report.sh reads it with curl -H @file, so the token never reaches a command line):
+ * <state dir>/hook-auth, mode 0600, rewritten at every start so it follows the token.
+ */
+async function writeHookAuth(token) {
+  const file = path.join(STATE_DIR, 'hook-auth');
+  await mkdir(STATE_DIR, { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  await writeFile(tmp, `Authorization: Bearer ${token}\n`, { mode: 0o600 });
+  await rename(tmp, file);
 }
 
 // ---------------------------------------------------------------- light board events
@@ -550,15 +591,25 @@ export function startSnapshots({ everyMs = 15_000 } = {}) {
   // read it again now, not on the next pass: the light events, the snapshot and the alerts it raises follow in about a
   // second. Invalidated before the kicks, so the kicked loads are the ones stored and heard. DROVER_AGENT_WATCH=off
   // leaves only the pass (a file system that delivers no watch events, or to measure the difference).
-  if (envvar('AGENT_WATCH') !== 'off') stops.push(agentWatch.start({
-    onChange: () => {
-      localBoardChanged();
-      cache.invalidate('agents.', 'tmux.');
-      cache.kick(winKey);
-      cache.kick(sessKey);
-      lightSoon(150);
-    },
-  }));
+  // A held request (core/requests.js) settles on the same rows and reports, and its coming and going is a change too.
+  const boardChanged = () => {
+    localBoardChanged();
+    cache.invalidate('agents.', 'tmux.');
+    cache.kick(winKey);
+    cache.kick(sessKey);
+    lightSoon(150);
+  };
+  if (envvar('AGENT_WATCH') !== 'off') {
+    const watch = agentWatch.start({
+      onChange: boardChanged,
+      onRow: (row) => requests.noteRow(row),
+      onReport: ({ name, report }) => requests.noteReport(name, report),
+    });
+    stops.push(watch);
+    stops.push(requests.onChange(({ id }) => watch.changed(`request ${id}`)));
+  } else {
+    stops.push(requests.onChange(() => boardChanged()));
+  }
   stops.push(cache.warm(cache.keyFor('fleet.summary', {}), () => dispatch('fleet.summary', { maxAgeMs: 1 }), { every: 20_000, onValue: (v) => { broadcast('fleet', v); alertsFromFleet(v); lightSoon(0); } }));
   stops.push(cache.warm(cache.keyFor('host.probe', {}), async () => { const r = await dispatch('host.probe', {}); broadcast('probe', r); return r; }, { every: 120_000, persist: false }));
   stops.push(cache.warm(cache.keyFor('events.state', {}), () => dispatch('events.state', {}), { every: 30_000 }));

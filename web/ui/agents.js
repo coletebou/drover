@@ -97,6 +97,14 @@ export const DONE_MAX_AGE_MS = 24 * 3600_000;
  *     was answered: no hook fires for that, the screen is how it is known. Working or idle come from the screen only
  *     when nothing structured says.
  */
+/** Why a held request blocks an agent, in a line: what it asks. Pure. */
+export function requestWhy(r) {
+  const cut = (t, n) => { const s = String(t ?? '').replace(/\s+/g, ' ').trim(); return s.length > n ? `${s.slice(0, n - 1)}…` : s; };
+  if (r === true || !r || typeof r !== 'object') return 'its hook holds a request for its owner';
+  if (r.kind === 'question') return `it asks: ${cut(r.questions?.[0]?.question ?? r.summary, 120)}`;
+  return `it asks to ${String(r.title ?? 'go on').replace(/^./, (c) => c.toLowerCase())}: ${cut(r.summary, 120)}`;
+}
+
 export function resolveState(ev = {}) {
   if (ev.live === false) return { state: 'ended', source: 'engine', why: 'it is no longer running' };
   const screen = ev.screen;
@@ -111,6 +119,8 @@ export function resolveState(ev = {}) {
   const reportedBlock = word === 'blocked' && (timed ? current : !engineKnown || engineWorking);
   const onScreen = screen === 'dialog' || ev.held === true;
 
+  // A request its hook holds (core/requests.js): exactly what it asks, answered by its id.
+  if (ev.request) return { state: 'blocked', source: 'report', why: requestWhy(ev.request), ...(onScreen ? { verified: true } : {}) };
   if (ev.own) return { state: 'blocked', source: 'engine', why: 'it holds a prompt of its own' };
   if (ev.approval) return { state: 'blocked', source: 'engine', why: 'it asks for an approval' };
   if (ev.waitsFor) return { state: 'blocked', source: 'engine', why: `it says it waits for: ${ev.waitsFor}`, ...(onScreen ? { verified: true } : {}) };
@@ -159,6 +169,7 @@ export function resolveState(ev = {}) {
 export function screenNeeded(ev = {}, { quietAfterMs = 8_000 } = {}) {
   if (!ev.pane || ev.live === false) return null;
   if (ev.own || ev.approval) return null;   // the engine holds the prompt: nothing on screen answers it
+  if (ev.request) return null;              // its hook holds the request and says what it asks (the request watches its pane)
   const engineWorking = WORKING_STATUS.test(String(ev.status ?? ''));
   const engineKnown = typeof ev.status === 'string' && ev.status !== '' && ev.status !== 'unknown';
   const word = ev.report ? reportedState(ev.report.state) : null;

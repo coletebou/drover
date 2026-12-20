@@ -2,7 +2,7 @@
 // what they ask the ops for, what they print, and their exit codes. A fake io stands in for the daemon and the terminal.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, writeFile, readdir } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, readdir, stat } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -216,8 +216,13 @@ test('integration: Drover\'s hooks go into a Claude Code settings file without t
   assert.deepEqual(mergeClaudeHooks(merged, { remove: true }), mine);
   assert.deepEqual(mergeClaudeHooks({}, { remove: true }), {});
   const every = Object.values(claudeHooks().hooks).flat().flatMap((g) => g.hooks);
-  assert.equal(every.every((h) => h.type === 'command' && h.timeout === 5), true);
-  assert.equal(every.filter((h) => h.async !== true).length, 1, 'only the session end waits for its hook');
+  assert.equal(every.every((h) => h.type === 'command'), true);
+  // The session end waits for its hook (the report goes before the process does), and so does a permission dialog: only
+  // a hook Claude Code waits for can answer one (answers by request id). Every other hook holds no turn, 5 s at most.
+  const waits = Object.entries(claudeHooks().hooks).filter(([, g]) => g[0].hooks[0].async !== true).map(([e]) => e).sort();
+  assert.deepEqual(waits, ['PermissionRequest', 'SessionEnd']);
+  assert.equal(claudeHooks().hooks.PermissionRequest[0].hooks[0].timeout, 3600, 'long enough to wait for an answer from any client');
+  assert.equal(every.filter((h) => h.timeout !== 5).length, 1, 'every other hook ends within 5 s');
   // The command is the script in this checkout, quoted, and it runs.
   const cmd = claudeHooks().hooks.Stop[0].hooks[0].command;
   assert.equal(cmd, `'${HOOK_SCRIPT}' stop`);
@@ -251,4 +256,29 @@ test('the help text names every verb the command takes', () => {
   const help = spawnSync(process.execPath, [bin, 'help'], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: tmp } });
   assert.equal(help.status, 0);
   assert.match(help.stdout, /drover agent send <agent>/);
+});
+
+test('integration answers: answers by request id are off until turned on, per machine, and status says which', async () => {
+  const state = path.join(tmp, 'answers-state');
+  const env = { DROVER_STATE: state };
+  let io = fake({}, { env });
+  assert.equal(await agentCli('integration', ['answers'], io), 0);
+  assert.match(io.text, /answers by request id: off/);
+  io = fake({}, { env });
+  assert.equal(await agentCli('integration', ['answers', 'on'], io), 0);
+  assert.match(io.text, /answers by request id on on this machine\n/);
+  assert.match(io.text, /the dialog stays usable in the pane/);
+  const { answersFile, answersOn } = await import('../core/integration.js');
+  assert.equal(answersOn(env), true);
+  assert.equal((await stat(answersFile(env))).mode & 0o777, 0o600);
+  io = fake({}, { env });
+  await agentCli('integration', ['answers', 'on'], io);
+  assert.match(io.text, /\(it already was\)/);
+  io = fake({}, { env });
+  await agentCli('integration', ['status'], io);
+  assert.match(io.text, /answers  on: a permission dialog is answered by its id/);
+  io = fake({}, { env });
+  assert.equal(await agentCli('integration', ['answers', 'off'], io), 0);
+  assert.equal(answersOn(env), false);
+  assert.equal(await agentCli('integration', ['answers', 'maybe'], fake({}, { env })), 2);
 });

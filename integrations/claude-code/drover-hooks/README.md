@@ -96,6 +96,14 @@ same state word.
 | `DROVER_HOOKS_TMUX=0` | Leaves the tmux window option alone; the report file is still written |
 | `DROVER_STATE` | The state directory (default `~/.local/state/drover`). The daemon reads the same one, so set it for both or neither |
 | `DROVER_HOOKS_AGENT` | The `agent` field, for another agent that borrows the script (default `claude`) |
+| `DROVER_HOOKS_WAIT_S` | How long a permission dialog waits for an answer by id, where answers are on (default 3560) |
+
+**Answers by request id.** `drover integration answers on` (a flag file in the state directory, per machine; off by
+default) makes the `PermissionRequest` hook, which runs in step with a 3600 s timeout, also hand the dialog to this
+machine's Drover daemon and print the answer any client gives it by its id: the dialog closes in the pane. It stays
+usable there meanwhile, and an answer there wins. It fails open: no daemon listening within half a second, no curl, no
+auth file, or no answer prints nothing. Only loopback is asked, and only a decision is printed. A subagent's dialog is
+never held (Claude Code draws it only once the hook returns).
 
 ## In a tmux status line
 

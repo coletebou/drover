@@ -227,3 +227,33 @@ test('strips are agents: state, source and channels ride on every board row', ()
   assert.deepEqual(stripsFor(host([sess('idle', { engine: 'antigravity' })]), {}, now)[0].channels, ['pane']);
   assert.deepEqual(stripsFor(host([sess('idle', { socket: null })]), {}, now)[0].channels, ['pane']);
 });
+
+// ---------------------------------------------------------------- a request its hook holds (core/requests.js)
+const REQ = { id: 'rq_0123abcd', kind: 'approval', tool: 'Bash', title: 'Run a command', summary: 'npm test', dialog: { question: 'Run a command: npm test', options: [{ n: 1, label: 'Allow' }, { n: 2, label: 'Deny' }] }, keys: ['1', '2', 'Enter', 'Escape'], hash: 'rq_0123abcd', via: 'hook', answer: 'hook' };
+
+test('a request its hook holds: blocked, from its own report, saying exactly what it asks; verified when the screen shows it', () => {
+  assert.deepEqual(resolveState({ live: true, status: 'waiting', waitsFor: 'permission prompt', request: REQ }), { state: 'blocked', source: 'report', why: 'it asks to run a command: npm test' });
+  assert.equal(resolveState({ live: true, status: 'waiting', request: REQ, screen: 'dialog' }).verified, true);
+  const q = { ...REQ, kind: 'question', title: 'Fruit', questions: [{ question: 'Which fruit?', options: [{ label: 'Apple' }] }] };
+  assert.equal(resolveState({ live: true, status: 'waiting', request: q }).why, 'it asks: Which fruit?');
+  // It outranks the engine's own word for it and the screen: it is the most exact evidence there is.
+  assert.equal(resolveState({ live: true, status: 'idle', request: REQ, screen: 'idle' }).state, 'blocked');
+  assert.equal(resolveState({ live: false, request: REQ }).state, 'ended', 'an agent that ended waits on nothing');
+});
+
+test('a held request needs no pane read: its hook says what it asks', () => {
+  assert.equal(screenNeeded({ pane: true, live: true, status: 'waiting', waitsFor: 'permission prompt', request: true }), null);
+  assert.equal(screenNeeded({ pane: true, live: true, status: 'waiting', waitsFor: 'permission prompt' }), 'verify', 'without one, the block is verified on screen');
+});
+
+test('a board strip carries the request, with the request id as its hash and the request\'s own options', () => {
+  const s = { id: 'a', sessionId: 'a', live: true, status: 'waiting', waitingFor: 'permission prompt', tmux: 'w:@1.%1', request: REQ, dialog: REQ.dialog, hash: REQ.id, keys: REQ.keys, prompt: { kind: 'approval', id: REQ.id, via: 'hook' } };
+  const [strip] = stripsFor({ host: 'h', sessions: [s], windows: [] }, {}, T);
+  assert.deepEqual([strip.state, strip.stateSource, strip.lane], ['blocked', 'report', 'wait']);
+  assert.equal(strip.stateWhy, 'it asks to run a command: npm test');
+  assert.equal(strip.request.id, REQ.id);
+  assert.equal(strip.hash, REQ.id, 'a key pressed with this hash is answered for this request and no other');
+  assert.deepEqual(strip.dialog.options.map((o) => o.label), ['Allow', 'Deny']);
+  assert.deepEqual(strip.keys, REQ.keys);
+  assert.match(strip.ask.text, /Run a command: npm test/);
+});

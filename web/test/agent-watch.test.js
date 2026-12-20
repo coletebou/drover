@@ -22,6 +22,19 @@ async function until(check, ms = 3000) {
   return check();
 }
 
+/**
+ * Write a file until the watch has seen it (check), at most `tries` times: a watch just started on macOS can miss the
+ * first write under load (the daemon's 15 s pass is the backstop for that); the next change is what it must deliver.
+ */
+async function writeUntil(file, content, check, { tries = 6, ms = 1500 } = {}) {
+  for (let i = 0; i < tries; i++) {
+    await writeFile(file, content);
+    const v = await until(check, ms);
+    if (v) return v;
+  }
+  return check();
+}
+
 /** A fake clock and timers, and fake watchers whose callbacks the test calls. */
 function harness({ throttleMs = 1000 } = {}) {
   let t = 10_000;
@@ -132,10 +145,8 @@ describe('the watchers on a real directory', () => {
     try {
       const file = path.join(dir, `${process.pid}.json`);
       const base = { pid: process.pid, sessionId: 'sess-watch-1', cwd: tmp, name: 'w1', tmux: 'e2e:@1.%1' };
-      await writeFile(file, JSON.stringify({ ...base, status: 'busy', statusUpdatedAt: 1 }));
-      assert.ok(await until(() => rows.find((r) => r.status === 'busy')), 'busy seen');
-      await writeFile(file, JSON.stringify({ ...base, status: 'waiting', waitingFor: 'permission prompt', statusUpdatedAt: 2 }));
-      const w = await until(() => rows.find((r) => r.status === 'waiting'));
+      assert.ok(await writeUntil(file, JSON.stringify({ ...base, status: 'busy', statusUpdatedAt: 1 }), () => rows.find((r) => r.status === 'busy')), 'busy seen');
+      const w = await writeUntil(file, JSON.stringify({ ...base, status: 'waiting', waitingFor: 'permission prompt', statusUpdatedAt: 2 }), () => rows.find((r) => r.status === 'waiting'));
       assert.ok(w, 'waiting seen');
       assert.equal(w.waitingFor, 'permission prompt');
       assert.equal(w.alive, true);

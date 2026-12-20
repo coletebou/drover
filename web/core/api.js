@@ -59,6 +59,7 @@ import { UPDATE_HINT } from './util.js';
 import { classifyAsk, ASK_LABELS, ownerAsk } from '../ui/notify-policy.js';
 import { stallsFor, launchDeclarations } from '../ui/stalls.js';
 import * as agentReports from './agent-reports.js';
+import * as requests from './requests.js';
 import { agentOps, ROUTED as AGENT_OPS, legacy as agentLegacy } from './agents.js';
 import { screenNeeded, TMUX_TARGET as TMUX_TARGET_RE } from '../ui/agents.js';
 
@@ -112,6 +113,27 @@ async function preferDaemon(op, args, local) {
     if (e.unreachable || (e.fromDaemon && /unknown op/i.test(e.message))) return local();
     throw e;
   }
+}
+// Requests a hook handed to this machine's daemon (core/requests.js), by session: in the process that holds them, its
+// memory; anywhere else (the CLI, an MCP server, a peer's rpc) asked of the daemon, at most once a second; none
+// without one.
+let heldMemo = { at: 0, value: null };
+async function heldRequests() {
+  if (requests.heldHere()) return requests.list();
+  if (heldMemo.value && Date.now() - heldMemo.at < 1000) return heldMemo.value;
+  let value = {};
+  try { const ep = await daemonEndpoint(); if (ep) value = (await callDaemon(ep, 'requests.list', {}, { timeoutMs: 3000 }))?.requests ?? {}; } catch { value = {}; }
+  heldMemo = { at: Date.now(), value };
+  return value;
+}
+/**
+ * A Claude session row with the request its hook holds, as a prompt it holds itself (ui/lanes.js, agents.js describe):
+ * the dialog, its keys and the request id as its hash, so a client answers it by id; request is the whole of it.
+ */
+function withRequest(s, held) {
+  const pr = held?.[s?.sessionId]?.request;
+  if (!pr || (s.engine ?? s.kind ?? 'claude') !== 'claude' || s.live === false) return s;
+  return { ...s, request: pr, dialog: pr.dialog, hash: pr.id, keys: pr.keys, prompt: { kind: pr.kind === 'question' ? 'clarify' : 'approval', id: pr.id, via: 'hook' } };
 }
 const readCodexThreads = (opts) => preferDaemon('codex.threads', opts, () => codex.listThreads(opts));
 const readCodexThread = (threadId) => preferDaemon('codex.thread', { threadId }, () => codex.readThread(threadId));
@@ -225,7 +247,7 @@ async function sessionById(id) {
   // Grok bots (grok:<name>, grok:*) on the host that keeps them; checked first, the name cannot be anything else's.
   if (grok.isGrokTarget(id) && grok.configured()) return grok.findSession(id);
   const s = await claude.findSession(id);
-  if (s) return { engine: 'claude', ...s };
+  if (s) return withRequest({ engine: 'claude', ...s }, await heldRequests().catch(() => ({})));
   // Backends that read local state, cheap whatever the host is doing, before the one that can hang (below).
   // The OpenClaw manager ("manager", "openclaw"), on a host that has its state dir.
   const manager = await openclaw.findSession(id);
@@ -536,6 +558,62 @@ const NO_PANE = 'this session has no tmux pane; reply with a message instead';
  * Claude sessions name their pane; any other session (Codex, headless, the manager, a bot) is answered with a message,
  * except a Hermes prompt, which its gateway answers (sessions.answer).
  */
+/**
+ * Answer a request a hook holds for session sid (core/requests.js), or null when the call is not one (a key on a screen
+ * dialog: the key path answers it). By id: request, or expect when it is a request id (a client that pressed a key on
+ * the request's card), with decision or answers, or a key the request's card maps. The delegate hold is checked first,
+ * as it is for a key: a dialog the owner's delegate holds, or sent on to the owner, is not another agent's to answer by
+ * any route. When no hook holds the request any more, the answer is typed into the dialog if it is still on screen.
+ */
+async function answerRequest(sid, { key, expect, request, decision, message, answers, interrupt, actor = OWNER }) {
+  const byId = typeof request === 'string' && request ? request : typeof expect === 'string' && requests.REQUEST_ID.test(expect) ? expect : null;
+  if (!byId && !decision && answers == null) return null;
+  // The hook posts to the daemon: another process (the CLI, an MCP server, a peer's rpc) sends the answer there.
+  if (!requests.heldHere()) return preferDaemon('sessions.answer', { id: sid, key, expect, request, decision, message, answers, interrupt, actor }, () => ({ ok: false, refused: true, reason: 'no Drover daemon on this machine holds requests: answer the dialog with a key' }));
+  let sessionId = sid;
+  if (!requests.openRequest(sid)) {
+    if (WINDOW_TARGET.test(sid)) {
+      const w = windowOf(sid);
+      const r = (await claude.listRegistry().catch(() => [])).find((x) => x.alive !== false && x.tmux && (windowOf(x.tmux) === w || x.tmux.endsWith(`.${sid}`)));
+      if (r?.sessionId) sessionId = r.sessionId;
+    } else { const s = await claude.findSession(sid).catch(() => null); if (s?.sessionId) sessionId = s.sessionId; }
+  }
+  const r = requests.openRequest(sessionId, byId ?? undefined);
+  if (!r) return requests.answer(sessionId, byId, {});   // the refusal that says why (settled, unknown, several open)
+  // Its pane: the one its registry row named (the registry watch), else looked up.
+  const target = requests.paneOf(sessionId) ?? await answerTarget(sessionId).catch(() => null);
+  // The hold is filed under the window as its alert named it; checked under every spelling of the session's pane, for
+  // holds filed since this dialog came up (one from before was about another dialog).
+  if (target) for (const t of await targetSpellings(target)) {
+    const blocked = delegateItems.answerBlock(t, actor, undefined, { since: r.askedAt - 5000 });
+    if (blocked) return { ok: false, refused: true, reason: blocked, request: r.id };
+  }
+  const d = decision || answers != null ? { decision, message, answers, interrupt } : requests.decisionForKey(r, String(key ?? ''));
+  if (!d) return { ok: false, refused: true, request: r.id, reason: `${key} does not answer this request: ${r.kind === 'question' ? 'a digit picks an option, Escape dismisses it' : '1, y or Enter allows; 2, n or Escape denies'}` };
+  const res = requests.answer(sessionId, r.id, { ...d, by: actor });
+  const to = { kind: 'claude', host: hosts.localShortName(), id: sessionId };
+  if (res.ok) {
+    await events.append({ type: 'message', to, text: `[${res.decision === 'allow' && d.answers ? 'answered' : res.decision}] ${r.tool}: ${r.summary}`, delivery: { ok: true, via: 'hook', request: r.id } }, { actor });
+    return { ...res, ...(target ? { target: windowOf(target) } : {}) };
+  }
+  if (!res.keys) return { ...res, request: r.id };
+  // No hook waits on it (its wait ran out, or the daemon restarted): the dialog's own keys, if it is still on screen.
+  const keys = requests.keysFor(res.request, res.decision);
+  if (!keys) return { ok: false, refused: true, request: r.id, reason: 'this answer cannot be typed into the dialog (several questions, or a multi-select): answer it in the pane' };
+  if (!target) return { ok: false, refused: true, request: r.id, reason: 'no hook holds this request any more, and the session has no pane to type the answer into' };
+  // Several dialogs may wait in turn (background agents): the one on screen must be this request's.
+  if (r.kind !== 'question') {
+    const text = await tmux.capture(target, { lines: tmux.SCREEN_LINES }).catch(() => '');
+    const shown = String(r.summary ?? '').replace(/…$/, '').slice(0, 24).trim();
+    if (text && shown && tmux.classifyScreen(text)?.state === 'dialog' && !tmux.withoutSidePane(text).includes(shown)) return { ok: false, refused: true, request: r.id, reason: 'the dialog on screen is not this request (another waits before it): answer that one first, or read the pane' };
+  }
+  const out = await local['tmux.answer']({ target, key: keys[0], actor });
+  // That request alone: another may wait its turn (background agents).
+  if (out.ok) requests.settle(sessionId, 'answered with keys', { only: r.id });
+  else if (/no dialog is on screen/.test(out.reason ?? '')) requests.settle(sessionId, 'answered in the pane', { only: r.id });
+  return { ...out, via: 'keys', request: r.id, target: windowOf(target) };
+}
+
 async function answerTarget(id) {
   if (WINDOW_TARGET.test(id)) return id;
   const s = await claude.findSession(id);
@@ -619,11 +697,11 @@ const reportBrief = (r) => ({ state: r.state, at: r.at, event: r.event ?? null, 
  *   seenAt       when its owner last looked at it (ms): what makes a finished turn "done" or not
  */
 async function withReplies(list) {
-  const [reports, seen] = await Promise.all([agentReports.readReports().catch(() => null), agentReports.readSeen().catch(() => new Map())]);
+  const [reports, seen, held] = await Promise.all([agentReports.readReports().catch(() => null), agentReports.readSeen().catch(() => new Map()), heldRequests().catch(() => ({}))]);
   const baseline = seen.get('*') ?? 0;
   return Promise.all(list.map(async (s0) => {
     if (s0.live === false) return s0;
-    let s = s0;
+    let s = withRequest(s0, held);
     const sid = s.sessionId ?? s.id;
     const filed = agentReports.reportFor(reports, { sessionId: sid, pane: String(s.tmux ?? '').match(/\.(%\d+)$/)?.[1] });
     // A report filed under a pane belongs to whoever ran there then: not to a session that started later.
@@ -700,7 +778,7 @@ export const local = {
     const mode = classify === false || classify === 'false' ? 'none' : classify === 'all' ? 'all' : 'smart';
     if (mode !== 'none') {
       const agents = out.filter((w) => w.agent);
-      const reports = agents.length ? await agentReports.readReports().catch(() => null) : null;
+      const [reports, held] = agents.length ? await Promise.all([agentReports.readReports().catch(() => null), heldRequests().catch(() => ({}))]) : [null, {}];
       const bySession = new Map(reg.map((r) => [r.sessionId, r]));
       const now = Date.now();
       const looked = [];
@@ -717,8 +795,9 @@ export const local = {
         if (mode === 'smart') {
           const working = /^(?:busy|active|running|working)$/i.test(String(w.agent.status ?? ''));
           const turn = working && r?.transcript ? await claude.turnBrief(r.transcript).catch(() => null) : null;
-          why = screenNeeded({ pane: true, live: true, status: w.agent.status, waitsFor: r?.status === 'waiting' ? r.waitingFor : null, report: report ?? (w.aiState ? { state: w.aiState } : null), pendingAsk: Boolean(turn?.pendingAsk), reporting: Boolean(report || w.aiState), quietMs: turn ? now - turn.at : undefined });
+          why = screenNeeded({ pane: true, live: true, status: w.agent.status, waitsFor: r?.status === 'waiting' ? r.waitingFor : null, report: report ?? (w.aiState ? { state: w.aiState } : null), pendingAsk: Boolean(turn?.pendingAsk), reporting: Boolean(report || w.aiState), quietMs: turn ? now - turn.at : undefined, request: Boolean(held[w.agent.sessionId]?.request) });
         }
+        if (!why && held[w.agent.sessionId]?.request) { w.scrape = 'skip'; w.screen = { state: 'dialog', reason: 'its hook holds the request it asks: the pane was not read', inferred: true }; w.tail = []; tmux.scrapeTotals.skip++; return; }
         if (!why) { w.scrape = 'skip'; w.screen = { state: 'busy', reason: 'its turn reports and writes its transcript: the pane was not read', inferred: true }; w.tail = []; tmux.scrapeTotals.skip++; return; }
         try {
           const { from, ...read } = mode === 'smart' ? await tmux.readScreenOnce(target, { activityTs: w.activityTs }) : { ...(await tmux.readScreen(target)), from: 'read' };
@@ -766,8 +845,11 @@ export const local = {
    * window is looked up) or a window target. tmux.answer does the rest: it refuses a screen with no dialog, a screen
    * that changed since `expect` was read, and a key the dialog does not take.
    */
-  async 'sessions.answer'({ id, key, expect, actor = OWNER }) {
+  async 'sessions.answer'({ id, key, expect, request, decision, message, answers, interrupt, actor = OWNER }) {
     const sid = str(id, 'id', { max: 200 });
+    // A request its hook holds (core/requests.js): answered by its id, through the hook, which closes the dialog.
+    const byRequest = await answerRequest(sid, { key, expect, request, decision, message, answers, interrupt, actor });
+    if (byRequest) return byRequest;
     // A Hermes session's approval or question is held by its gateway, not drawn in a pane: answered there (core/hermes.js
     // answer). A headless Hermes entry answers for the conversation it made.
     const h = WINDOW_TARGET.test(sid) || !hermes.configured() || (await claude.findSession(sid)) ? null
@@ -776,6 +858,11 @@ export const local = {
     // The key goes to the session's own pane; the answer names its window, as it always has.
     const target = await answerTarget(sid);
     return { ...(await local['tmux.answer']({ target, key, expect, actor })), target: windowOf(target) };
+  },
+  /** The requests this machine's hooks handed to the daemon (core/requests.js): { requests: { <session>: { request, open, history } } }. */
+  async 'requests.list'() {
+    if (!requests.heldHere()) return preferDaemon('requests.list', {}, () => ({ requests: {}, heldHere: false }));
+    return { requests: requests.list(), heldHere: true };
   },
   async 'tmux.new'({ session, name, cwd, argv }) {
     if (argv !== undefined && (!Array.isArray(argv) || argv.some((a) => typeof a !== 'string'))) throw new Error('argv must be string[]');
@@ -2063,7 +2150,7 @@ export const CACHE_POLICY = {
   'docker.stacks': 30_000, 'hermes.status': 10_000,
 };
 const INVALIDATES = {
-  'agents.send': ['events.', 'tmux.', 'openclaw.threads', 'native.'], 'agents.answer': ['tmux.', 'fleet.', 'events.', 'native.'], 'agents.keys': ['tmux.'], 'agents.interrupt': ['tmux.', 'fleet.', 'native.'],
+  'agents.send': ['events.', 'tmux.', 'openclaw.threads', 'native.'], 'agents.answer': ['tmux.', 'fleet.', 'events.', 'native.', 'sessions.', 'agents.'], 'agents.keys': ['tmux.'], 'agents.interrupt': ['tmux.', 'fleet.', 'native.'],
   'agents.seen': ['sessions.', 'fleet.', 'native.', 'agents.'], 'agents.report': ['sessions.', 'tmux.', 'fleet.', 'native.', 'agents.'], 'agents.release': ['sessions.', 'tmux.', 'fleet.', 'native.', 'agents.'],
   'tmux.send': ['tmux.'], 'tmux.keys': ['tmux.'], 'tmux.new': ['tmux.', 'fleet.', 'native.'], 'tmux.kill': ['tmux.', 'fleet.', 'native.'], 'tmux.rename': ['tmux.', 'fleet.'],
   'sessions.message': ['events.', 'openclaw.threads'], 'launch.start': ['sessions.', 'tmux.', 'fleet.', 'events.', 'headless.', 'credentials.', 'native.'],
@@ -2075,7 +2162,7 @@ const INVALIDATES = {
   'skills.workshop.applyDraft': ['skills.'], 'skills.workshop.discardDraft': ['skills.'], 'skills.workshop.setMode': ['skills.'],
   'terminals.open': ['terminals.'], 'terminals.close': ['terminals.'],
   'credentials.throttle': ['credentials.'], 'survey.run': ['survey.', 'events.'],
-  'tmux.answer': ['tmux.', 'fleet.', 'events.', 'native.'], 'sessions.answer': ['tmux.', 'fleet.', 'events.', 'native.'],
+  'tmux.answer': ['tmux.', 'fleet.', 'events.', 'native.'], 'sessions.answer': ['tmux.', 'fleet.', 'events.', 'native.', 'sessions.', 'agents.'],
   'settings.set': ['settings.', 'events.'], 'settings.reset': ['settings.', 'events.'], 'notify.mute': ['settings.', 'events.'], 'notify.unmute': ['settings.', 'events.'],
   'notify.test': ['notify.', 'events.'], 'notify.send': ['notify.', 'events.'],
   'sessions.seen': ['events.', 'sessions.'],

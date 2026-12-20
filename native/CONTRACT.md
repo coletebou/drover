@@ -218,7 +218,12 @@ the answer buttons the client already draws for a waiting dialog (`answer:"keys"
 A refusal without `blocked` (`refused:true, reason`) is shown as its reason.
 
 **Answering and looking.** `agents.answer {id, key, expect?, host?}` presses one key on what the agent shows, only
-if the screen is still `expect` (else `refused:true` with the reason, a normal answer). `sessions.answer` stays and
+if the screen is still `expect` (else `refused:true` with the reason, a normal answer). A strip or an agent that
+carries `request` (a dialog its hook holds, where answers by request id are on: `{id, kind: approval | question, tool,
+title, summary, detail?, questions? | choices?, answer: hook | keys, from?}`) is answered by its id:
+`agents.answer {id, request, decision: "allow" | "deny", message?}`, or `answers: {"<question>": "<label>"}` for a
+question; its `hash` is the request id, so a key pressed with that `expect` is the request's card (1 allows, 2 denies,
+a digit picks an option). A client that does not know `request` keeps working: it shows the dialog and presses keys. `sessions.answer` stays and
 does the same; clients that already use it need not change. `agents.keys {id, keys[]}` sends raw tmux keys
 (`Escape` interrupts a turn). `agents.read` and `agents.wait` read what it said and wait for it to settle.
 `agents.seen {id, host?}`: call it when the owner opens an agent's detail, so a finished turn stops showing as

@@ -195,11 +195,13 @@ export const get = (id) => loadItems().get(String(id ?? '')) ?? null;
  * first; once it sent the dialog to the owner, only the owner answers that screen (a manager or an agent that answers
  * it anyway would undo the escalation). The owner and the delegate itself are never stopped here.
  */
-export function answerBlock(target, actor, expect) {
+export function answerBlock(target, actor, expect, { since } = {}) {
   if (!target || isOwner(actor) || isOwnerClient(actor) || delegates.isDelegateActor(actor)) return null;
   const now = _deps.now();
   for (const it of loadItems().values()) {
     if (it.target !== target || !isLocal(it.host)) continue;
+    // since: an answer by request id names no screen hash; a hold filed before its dialog came up was about another one.
+    if (Number.isFinite(since) && Date.parse(it.createdAt) < since) continue;
     if (it.state === 'open') return `refused: this dialog is with the owner's delegate (${it.id}), which answers it first`;
     const recent = now - Date.parse(it.closedAt ?? it.createdAt) < 6 * 3_600_000;
     if (it.state === 'escalated' && recent && (!expect || expect === it.hash)) return `refused: the owner's delegate sent this dialog to the owner (${it.id}); only the owner answers it`;

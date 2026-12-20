@@ -31,7 +31,7 @@ export const USAGE = `  drover agents [--state S,..] [--host H] [--engine E] [--
   drover agent report --state blocked|working|idle|error [--session ID | --pane %N] [--event E] [--message M] [--agent NAME]
                                                             an agent says what it is doing (for its hooks; inside tmux its pane names it)
   drover agent release [--session ID | --pane %N]             stop reporting for it
-  drover integration status | install claude [--print] [--settings FILE] | uninstall claude [--settings FILE] | help
+  drover integration status | install claude [--print] [--settings FILE] | uninstall claude [--settings FILE] | answers [on|off] | help
                                                             wire an agent's hooks to Drover, so it reports its state and its terminal is
                                                             read only as a fallback
   drover tmux status [--long]                                 the fleet in a tmux status line: #(drover tmux status)
@@ -226,11 +226,24 @@ export async function agentCli(cmd, args, io) {
     if (sub === 'status') {
       const st = await integ.claudeStatus({ file });
       const n = (await reports.readReports().catch(() => ({ count: 0 }))).count;
-      if (flags.json) { json({ claude: st, reporting: n }); return 0; }
+      const answersEnv = { ...process.env, ...io.env };   // where this machine's state is: the caller's env over the process's
+      const answers = integ.answersOn(answersEnv);
+      if (flags.json) { json({ claude: st, reporting: n, answers: { on: answers, file: integ.answersFile(answersEnv) } }); return 0; }
       io.out(`claude   ${st.installed ? 'hooks installed' : st.events.length ? `partly installed (missing ${st.missing.join(', ')})` : 'no hooks'} in ${st.file}${st.error ? ` (${st.error})` : ''}\n`);
       io.out(`         the drover-hooks plugin does the same: /plugin install drover-hooks\n`);
+      io.out(`answers  ${answers ? 'on: a permission dialog is answered by its id from any client (drover integration answers off)' : 'off: dialogs are answered with keys (drover integration answers on)'}\n`);
       io.out(`${n} agent${n === 1 ? '' : 's'} reporting now (${reports.reportsDir()})\n`);
       io.out(`others   drover integration help\n`);
+      return 0;
+    }
+    if (sub === 'answers') {
+      const want = words[1];
+      if (want && want !== 'on' && want !== 'off') return usage('drover integration answers [on|off]');
+      const answersEnv = { ...process.env, ...io.env };
+      const r = want ? await integ.setAnswers(want === 'on', { env: answersEnv }) : { on: integ.answersOn(answersEnv), file: integ.answersFile(answersEnv), changed: false };
+      if (flags.json) { json(r); return 0; }
+      io.out(want ? `answers by request id ${r.on ? 'on' : 'off'}${r.changed ? '' : ' (it already was)'} on this machine\n` : `answers by request id: ${r.on ? 'on' : 'off'} (${r.file})\n`);
+      if (want === 'on' && r.changed) io.out('a permission dialog from now on waits in its hook for an answer by id from any Drover client; the dialog stays usable in the pane\n');
       return 0;
     }
     if ((sub === 'install' || sub === 'uninstall') && words[1] === 'claude') {
@@ -240,7 +253,7 @@ export async function agentCli(cmd, args, io) {
       else io.out(r.changed ? `${sub === 'install' ? 'installed' : 'removed'} Drover's hooks in ${r.file}${r.backup ? `\nthe file as it was: ${r.backup}` : ''}\n${sub === 'install' ? 'sessions started from now on report their state; running ones do after /hooks reloads or a restart\n' : ''}` : `nothing to change in ${r.file}\n`);
       return 0;
     }
-    return usage('drover integration status | install claude [--print] [--settings FILE] | uninstall claude | help');
+    return usage('drover integration status | install claude [--print] [--settings FILE] | uninstall claude | answers [on|off] | help');
   }
 
   // ---- drover agent <verb> <agent> ...

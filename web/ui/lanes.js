@@ -82,7 +82,7 @@ export function stripsFor(hostSummary, notifyMap = {}, now = Date.now(), finishe
     // When it last finished a turn: a finished alert, its hooks' stop, or its last reply while it is not working.
     const finishedAt = Math.max(toMs(fin0?.ts), report?.event === 'stop' ? toMs(report.at) : 0, toMs(s.reply?.ts));
     const verdict = resolveState({
-      live: true, status: s.status, statusAt: s.statusUpdatedAt ?? s.updatedAt, own: Boolean(own), approval: Boolean(approval), pendingAsk: Boolean(pending), waitsFor,
+      live: true, status: s.status, statusAt: s.statusUpdatedAt ?? s.updatedAt, own: Boolean(own), approval: Boolean(approval), pendingAsk: Boolean(pending), waitsFor, request: s.request ?? null,
       // A screen that was not read (its turn reports and writes: tmux.windows) says nothing.
       screen: own || w?.screen?.inferred ? undefined : w?.screen?.state, held: Boolean(!own && w?.held), report,
       asked: Boolean(asked) && askOfNotify(n).kind !== 'finished', waiting: Boolean(reportedAsk(s)), finishedAt,
@@ -106,6 +106,8 @@ export function stripsFor(hostSummary, notifyMap = {}, now = Date.now(), finishe
       tmux: tmuxTarget, ...(paneOf(s.tmux) ?? w?.agentPane ? { pane: paneOf(s.tmux) ?? w.agentPane } : {}), windowName: w?.name, project: projectOf(s.cwd ?? w?.cwd), held: Boolean(!own && w?.held), heldFrom: own ? null : w?.heldFrom ?? null, dialog: own?.dialog ?? w?.dialog ?? null, hash: own?.hash ?? w?.hash ?? null,
       ...(w?.aiGist ? { aiGist: w.aiGist } : {}), ...(w?.aiState ? { aiState: w.aiState } : {}),
       ...(own ? { reported: true, ...(Array.isArray(own.keys) ? { keys: own.keys } : {}), ...(own.answer === 'reply' ? { answer: 'reply' } : {}) } : {}),
+      // A request its hook holds (core/requests.js): what it asks, whole, answered by its id (agents.answer request).
+      ...(s.request ? { request: s.request } : {}),
       ask: waits ? ask : null, finished,
       // What it is on, from its transcript (the open tool call, else its last line): the working row's text when its screen was not read.
       ...(s.activity ? { activity: s.activity } : {}),

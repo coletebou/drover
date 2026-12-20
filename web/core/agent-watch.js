@@ -28,7 +28,8 @@ function remember(map, key, sig) {
 
 /**
  * Start watching. onRow(row) and onReport({ name, report }) see every event as it comes (a request held for the
- * session settles on them); onChange(why) runs, throttled, when the board would show something new. Returns a stop().
+ * session settles on them); onChange(why) runs, throttled, when the board would show something new. Returns a stop(),
+ * whose stop.changed(why) is the same throttled refresh for a change that comes from elsewhere (core/requests.js).
  */
 export function start({
   onChange, onRow = () => {}, onReport = () => {}, throttleMs = THROTTLE_MS,
@@ -61,8 +62,11 @@ export function start({
       if (remember(reports, name, sig)) changed(`report ${name} ${sig}`);
     }),
   ];
-  return () => {
+  const stop = () => {
     if (timer) { clearTimer(timer); timer = null; }
     for (const s of stops) { try { s?.(); } catch { /* stopped */ } }
   };
+  /** Something else the board shows changed (a held request came or went): the same throttled refresh. */
+  stop.changed = (reason = 'changed') => changed(String(reason));
+  return stop;
 }

@@ -6,10 +6,11 @@
 // one command and no plugin: every entry runs the plugin's report.sh from this checkout. It only ever adds or removes
 // entries whose command names that script; everything else in the file is left as it is, and the file is saved
 // beside a dated copy of what it was.
-import { readFile, writeFile, rename, copyFile, mkdir } from 'node:fs/promises';
+import { readFile, writeFile, rename, copyFile, mkdir, unlink } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { stateDir } from './paths.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const HOOK_SCRIPT = path.join(HERE, '..', '..', 'integrations', 'claude-code', 'drover-hooks', 'hooks', 'report.sh');
@@ -24,14 +25,39 @@ export const CLAUDE_EVENTS = [
 
 const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 
+/**
+ * How long Claude Code lets a PermissionRequest hook run: on a machine that answers by request id (answersOn) the hook
+ * waits there for any client's answer while the dialog stays usable in the pane; the daemon lets go first (3500 s).
+ */
+export const PERMISSION_TIMEOUT_S = 3600;
+
 /** The hooks block for Claude Code's settings: { hooks: { <Event>: [{ matcher?, hooks: [{ type, command, async, timeout }] }] } }. */
 export function claudeHooks(script = HOOK_SCRIPT) {
   const hooks = {};
   for (const [event, word, matcher] of CLAUDE_EVENTS) {
-    // SessionEnd waits for its hook (the report is removed before the process goes); the rest never hold a turn.
-    hooks[event] = [{ ...(matcher ? { matcher } : {}), hooks: [{ type: 'command', command: `${shq(script)} ${word}`, ...(event === 'SessionEnd' ? {} : { async: true }), timeout: 5 }] }];
+    // SessionEnd waits for its hook (the report is removed before the process goes). PermissionRequest runs in step,
+    // because only a hook Claude Code waits for can answer: it is drawn while the hook runs, so it holds nothing, and
+    // where answers are off it ends in milliseconds. The rest never hold a turn.
+    const sync = event === 'SessionEnd' || event === 'PermissionRequest';
+    hooks[event] = [{ ...(matcher ? { matcher } : {}), hooks: [{ type: 'command', command: `${shq(script)} ${word}`, ...(sync ? {} : { async: true }), timeout: event === 'PermissionRequest' ? PERMISSION_TIMEOUT_S : 5 }] }];
   }
   return { hooks };
+}
+
+/**
+ * Answers by request id, per machine (docs/specs/2026-12-20-one-agent.md): while <state dir>/hook-answers exists, the
+ * hook hands each permission dialog to this machine's daemon and prints the answer any client gives it by its id.
+ * Off by default; `drover integration answers on` turns it on.
+ */
+export const answersFile = (env = process.env) => path.join(stateDir(env), 'hook-answers');
+export const answersOn = (env = process.env) => existsSync(answersFile(env));
+/** Turn answers by request id on or off on this machine. Returns { on, file, changed }. */
+export async function setAnswers(on, { env = process.env, now = () => new Date() } = {}) {
+  const file = answersFile(env);
+  const was = existsSync(file);
+  if (on && !was) { await mkdir(path.dirname(file), { recursive: true, mode: 0o700 }); await writeFile(file, `on since ${now().toISOString()}\n`, { mode: 0o600 }); }
+  if (!on && was) await unlink(file).catch(() => {});
+  return { on: Boolean(on), file, changed: Boolean(on) !== was };
 }
 
 export const claudeSettingsFile = (env = process.env) => path.join(env.CLAUDE_CONFIG_DIR || path.join(env.HOME ?? '', '.claude'), 'settings.json');
