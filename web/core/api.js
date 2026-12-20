@@ -735,7 +735,9 @@ export const local = {
     const text = await tmux.capture(target, { lines });
     const screen = tmux.classifyScreen(text), held = tmux.heldMessage(text);
     // A dialog on screen comes with what answering it needs, read from this same capture (native.answerFields).
-    const answer = screen.state === 'dialog' || held ? native.answerFields({ screen: screen.state, held: Boolean(held), dialog: tmux.dialogSummary(text), hash: tmux.screenHash(text) }) : {};
+    // The hash an answer must match is taken at the depth the answer itself reads (tmux.SCREEN_LINES), whatever was asked for here.
+    const basis = (screen.state === 'dialog' || held) && Number(lines) !== tmux.SCREEN_LINES ? await tmux.capture(target, { lines: tmux.SCREEN_LINES }).catch(() => text) : text;
+    const answer = screen.state === 'dialog' || held ? native.answerFields({ screen: screen.state, held: Boolean(held), dialog: tmux.dialogSummary(text), hash: tmux.screenHash(basis) }) : {};
     return { target, text, screen, ...answer };
   },
   /** Several panes in one call (the Wall): per-target rows, one bad target never fails the call (tmux.captureMany). */
@@ -2061,7 +2063,7 @@ export const CACHE_POLICY = {
   'docker.stacks': 30_000, 'hermes.status': 10_000,
 };
 const INVALIDATES = {
-  'agents.send': ['events.', 'tmux.', 'openclaw.threads', 'native.'], 'agents.answer': ['tmux.', 'fleet.', 'events.', 'native.'], 'agents.keys': ['tmux.'],
+  'agents.send': ['events.', 'tmux.', 'openclaw.threads', 'native.'], 'agents.answer': ['tmux.', 'fleet.', 'events.', 'native.'], 'agents.keys': ['tmux.'], 'agents.interrupt': ['tmux.', 'fleet.', 'native.'],
   'agents.seen': ['sessions.', 'fleet.', 'native.', 'agents.'], 'agents.report': ['sessions.', 'tmux.', 'fleet.', 'native.', 'agents.'], 'agents.release': ['sessions.', 'tmux.', 'fleet.', 'native.', 'agents.'],
   'tmux.send': ['tmux.'], 'tmux.keys': ['tmux.'], 'tmux.new': ['tmux.', 'fleet.', 'native.'], 'tmux.kill': ['tmux.', 'fleet.', 'native.'], 'tmux.rename': ['tmux.', 'fleet.'],
   'sessions.message': ['events.', 'openclaw.threads'], 'launch.start': ['sessions.', 'tmux.', 'fleet.', 'events.', 'headless.', 'credentials.', 'native.'],

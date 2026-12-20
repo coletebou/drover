@@ -138,7 +138,7 @@ describe('real tmux: agents.* reach an agent by one rule set, whatever names it 
     const a = await agent({ sid: uuid(4), screen: PERMISSION, status: 'busy' });
     const row = await dispatch('agents.get', { id: a.sid });
     assert.deepEqual([row.state, row.stateSource, row.ask.options.length, row.channels], ['blocked', 'screen', 3, ['inbox', 'pane']]);
-    assert.equal(row.hash, screenHash(await capture(a.window, { lines: 40 })));
+    assert.equal(row.hash, screenHash(await capture(a.window, { lines: tmuxMod.SCREEN_LINES })), 'read at the depth the answer reads');
     const stale = await dispatch('agents.answer', { id: a.sid, key: '1', expect: '0000000000000000' });
     assert.equal(stale.refused, true);
     const ok = await dispatch('agents.answer', { id: a.name, key: '2', expect: row.hash });
@@ -181,6 +181,49 @@ describe('real tmux: agents.* reach an agent by one rule set, whatever names it 
     const row = await dispatch('agents.get', { id: b.sid });
     assert.deepEqual(row.channels, ['pane']);
     assert.equal((await dispatch('agents.send', { id: b.sid, text: 'typed' })).via, 'pane');
+  });
+
+  test('a sparse screen with history behind it: the hash a row gives is the one the answer checks', async () => {
+    // Fifty short lines of history, then blank rows, then the dialog: the last 20 lines that say something differ
+    // between a 40-line and a 60-line read, which is how a correct answer used to be refused as "the screen changed".
+    const history = Array.from({ length: 50 }, (_, i) => `old line ${i}`).join('\n');
+    const a = await agent({ sid: uuid('9').replace(/9/g, '7').replace(/^7/, '6'), screen: `${history}\n${'\n'.repeat(30)}${PERMISSION}`, status: 'busy', marker: 'Esc to cancel' });
+    const row = await dispatch('agents.get', { id: a.sid });
+    assert.equal(row.state, 'blocked');
+    const viaCapture = await dispatch('tmux.capture', { target: a.window, lines: 200 });
+    assert.equal(viaCapture.hash, row.hash, 'tmux.capture gives the same hash whatever depth it was asked for');
+    const ok = await dispatch('agents.answer', { id: a.sid, key: '1', expect: row.hash });
+    assert.equal(ok.ok, true, ok.reason);
+    assert.equal(await a.typed(), '1');
+  });
+
+  test('text typed in its terminal and not sent: a command is not typed on top of it; the inbox is untouched', async () => {
+    const a = await agent({ sid: uuid('8').replace(/8/g, '5').replace(/^5/, '4'), screen: IDLE.replace('❯ ', '❯ half a thought I have not sent') });
+    const row = await dispatch('agents.get', { id: a.sid });
+    assert.equal(row.input?.text, 'half a thought I have not sent', JSON.stringify(row.input));
+    const cmd = await dispatch('agents.send', { id: a.sid, text: '/compact' });
+    assert.deepEqual([cmd.ok, cmd.refused, cmd.blocked, cmd.typed], [false, true, undefined, 'half a thought I have not sent'], JSON.stringify(cmd));
+    assert.equal(await a.typed(), '');
+    assert.equal((await dispatch('agents.send', { id: a.sid, text: 'a message' })).via, 'inbox');
+    assert.equal((await dispatch('agents.send', { id: a.sid, text: '/compact', force: true })).via, 'pane');
+    assert.match(await a.typed(), /\/compact\r$/);
+  });
+
+  test('interrupt stops a running turn only: not an agent at its prompt, not one on a dialog', async () => {
+    const tool = { type: 'assistant', timestamp: new Date().toISOString(), message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_i', name: 'Bash', input: { command: 'npm test' } }] } };
+    const busy = await agent({ sid: uuid('3').replace(/3/g, '2').replace(/^2/, '1'), status: 'busy', screen: BUSY, lines: [tool] });
+    const r = await dispatch('agents.interrupt', { id: busy.sid });
+    assert.deepEqual([r.ok, r.interrupted, r.agent.state], [true, true, 'working']);
+    assert.match(await busy.typed(), /\x1b$/);
+    const rest = await agent({ sid: uuid('2').replace(/2/g, '3').replace(/^3/, '2') });
+    const no = await dispatch('agents.interrupt', { id: rest.sid });
+    assert.deepEqual([no.ok, no.refused], [false, true]); assert.match(no.reason, /not working/);
+    assert.equal(await rest.typed(), '', 'nothing pressed at its prompt');
+    const dlg = await agent({ sid: uuid('1').replace(/1/g, '9').replace(/^9/, '8'), status: 'busy', screen: PERMISSION });
+    const held = await dispatch('agents.interrupt', { id: dlg.sid });
+    assert.deepEqual([held.refused, held.ask.text], [true, 'Do you want to proceed?']);
+    assert.equal(await dlg.typed(), '');
+    assert.equal((await dispatch('agents.interrupt', { id: rest.sid, force: true })).ok, true);
   });
 
   test('the same key is one message', async () => {

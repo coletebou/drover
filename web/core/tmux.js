@@ -395,13 +395,21 @@ const KEY_SHORTCUT = { y: /\(y\)/i, n: /\(n\)/i };   // "1. Yes, proceed (y)"
  * silent no-op; refuse it and name the keys that work.
  */
 /**
+ * How many lines back a screen is read wherever its fingerprint (screenHash) is taken: the board's read, an agent's
+ * row and the answer's own check. The fingerprint is of the last 20 lines that say something, so two reads of
+ * different depth can differ on a sparse screen, and an answer to the dialog that was read would be refused as
+ * "the screen changed" (the board read 40 lines where the answer read 60).
+ */
+export const SCREEN_LINES = 60;
+
+/**
  * What an agent's pane shows, as the board needs it: { screen { state, reason }, held?, heldFrom?, dialog?, hash?,
  * input?, tail }. screen is classifyScreen's; a dialog or a held peer message comes with its question, options and
  * the fingerprint that answering it must match (answer's expect); text typed and not sent is input; tail is the
  * last three lines that say something. One capture, and a second with escapes only when the input box holds text
  * (to tell typed text from a faint suggestion).
  */
-export async function readScreen(target, { lines = 40 } = {}) {
+export async function readScreen(target, { lines = SCREEN_LINES } = {}) {
   const text = await capture(target, { lines });
   const out = { screen: classifyScreen(text) };
   const held = heldMessage(text);
@@ -430,7 +438,7 @@ export const scrapeTotals = { read: 0, memo: 0, skip: 0, since: Date.now() };
  * readScreen, remembered: { ...readScreen's, from: 'read' | 'memo' }. key names the pane across calls (its target);
  * activityTs is its window's last activity (listWindows), in ms. Without an activity time nothing is remembered.
  */
-export async function readScreenOnce(target, { key = target, activityTs = null, lines = 40, now = Date.now } = {}) {
+export async function readScreenOnce(target, { key = target, activityTs = null, lines = SCREEN_LINES, now = Date.now } = {}) {
   const hit = activityTs ? screenMemo.get(key) : null;
   if (hit && hit.activityTs === activityTs && hit.at >= activityTs + SCREEN_SETTLE_MS) { scrapeTotals.memo++; return { ...hit.value, from: 'memo' }; }
   const value = await readScreen(target, { lines });
@@ -461,7 +469,7 @@ export function keyFitsDialog(text, key) {
 export async function answer(target, key, { expect } = {}) {
   assertTarget(target);
   if (!ANSWER_KEYS.has(key)) throw new Error(`key must be one of ${[...ANSWER_KEYS].join(', ')}`);
-  const text = await capture(target, { lines: 60 });
+  const text = await capture(target, { lines: SCREEN_LINES });
   const cls = classifyScreen(text);
   const held = heldMessage(text);
   const hash = screenHash(text);

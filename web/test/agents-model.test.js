@@ -157,6 +157,12 @@ test('sendPlan: one rule for every channel', () => {
   // An ask answered with words (a question in its last reply, a Hermes clarify) is not a dialog.
   assert.equal(sendPlan({ ...both, answer: 'reply', reported: true, hash: 'h' }, 'the second one').refused, undefined);
   assert.equal(sendPlan({ engine: 'hermes', channels: ['inbox'], reported: true, hash: 'h' }, 'x').refused, true, 'an approval its gateway holds takes its keys');
+  // Text typed in its terminal and not sent: a paste would be sent together with it. The inbox touches nothing there.
+  const typing = { ...both, typed: true };
+  assert.equal(sendPlan(typing, 'status?').refused, undefined, 'a message goes through the inbox');
+  assert.deepEqual([sendPlan(typing, '/compact').refused, sendPlan(typing, '/compact').typed], [true, true]);
+  assert.deepEqual([sendPlan({ ...paneOnly, typed: true }, 'hi').refused, sendPlan({ ...paneOnly, typed: true }, 'hi').ask], [true, undefined], 'refused, and not as a dialog');
+  assert.equal(sendPlan(typing, '/compact', { force: true }).refused, undefined);
   // Nothing to send to, and bad arguments, say so.
   assert.equal(sendPlan({ engine: 'shell', channels: [] }, 'x').refused, true);
   assert.equal(sendPlan(both, 'x', { via: 'carrier-pigeon' }).refused, true);
