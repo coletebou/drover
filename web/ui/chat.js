@@ -78,13 +78,19 @@ export class ChatView {
   #user(it) {
     const long = !this.full.has(it.key) && it.text.split('\n').length > USER_LINES;
     const shown = long ? it.text.split('\n').slice(0, USER_LINES).join('\n') : it.text;
-    const extra = it.failed ? h('span', { class: 'state-brick' }, 'not sent') : it.local ? h('span', null, 'sending') : it.via === 'peer' ? h('span', null, 'another session') : it.queued ? h('span', null, 'while it worked') : null;
+    const extra = it.failed ? h('span', { class: 'state-brick' }, 'not sent') : it.local && !it.delivery ? h('span', null, 'sending') : it.via === 'peer' ? h('span', null, 'another session') : it.queued ? h('span', null, 'while it worked') : null;
     return h('div', { class: `turn user${it.local ? ' local' : ''}${it.failed ? ' failed' : ''}${!isOwner(it.actor) ? ' other' : ''}${it.meta ? ' meta' : ''}` },
       this.#who(it.label, it, extra),
       h('div', { class: 'text' }, shown),
       long ? h('button', { class: 'btn sm quiet more', type: 'button', onclick: () => { this.full.add(it.key); this.#rerender(it); } }, `show all ${it.text.split('\n').length} lines`) : null,
       it.failed ? h('div', { class: 'turn-err' }, `Not sent: ${it.failed}`, this.onRetry ? h('button', { class: 'btn sm', type: 'button', onclick: () => this.onRetry(it.turn) }, 'Send again') : null) : null,
+      this.#delivery(it),
       this.#receipt(it));
+  }
+  /** How a turn sent from here was delivered (activity-model.js receiptText): "typed into the pane", "queued: ...". */
+  #delivery(it) {
+    const d = it.delivery; if (!d?.text || it.failed) return null;
+    return h('div', { class: `delivery ${d.kind ?? 'ok'}`, role: 'status' }, h('span', { class: 'delivery-mark', 'aria-hidden': 'true' }, d.kind === 'warn' ? '!' : d.kind === 'queued' ? '…' : '✓'), d.text);
   }
   /** A Grok bot thread's read receipt under a turn (chat-model.js receiptLine), or nothing. */
   #receipt(it) {

@@ -8,6 +8,8 @@
 //  - chatItems turns a list into what a chat shows: consecutive tool-only assistant turns become one group with
 //    a verb line ("Ran 3 commands, read 2 files"), each result under its call (by id, else in order); thinking,
 //    titles, whitespace-only text and (unless asked) meta turns are hidden; user turns name who sent them.
+//  - A turn sent from here carries `delivery` ({ text, kind }: activity-model.js receiptText, how the daemon delivered
+//    it); the server's copy of the turn keeps it.
 //  - withReceipts brings a Grok bot thread's read receipts (sessions.transcript receipts) onto turns already shown:
 //    a client that reads only new turns still sees an older message get read or answered.
 import { owner, isOwner } from './owner.js';
@@ -108,7 +110,9 @@ export function mergeTurns(list, incoming) {
         // In place while only its own reply follows; after server turns that came since (a busy Claude session kept
         // working before it read the message), it moves to where the server put it: the end.
         const own = out.slice(i + 1).every((p) => p.local || p.streamed || p.pending || p.localReply || (s.id != null && p.inReplyTo === s.id));
-        if (own) { at.delete(turnKey(out[i])); out[i] = s; at.set(k, i); } else { out.splice(i, 1); out.push(s); reindex(); }
+        // How the send went (its receipt: "typed into the pane", "queued") stays on the turn once the server's copy is in.
+        const kept = out[i].delivery && !s.delivery ? { ...s, delivery: out[i].delivery } : s;
+        if (own) { at.delete(turnKey(out[i])); out[i] = kept; at.set(k, i); } else { out.splice(i, 1); out.push(kept); reindex(); }
         continue;
       }
     }
@@ -283,7 +287,7 @@ export function chatItems(turns, { showMeta = false } = {}) {
       const text = peer ? peer.body : String(t.text ?? '');
       if (!text.trim() && !t.local) continue;
       group = null;
-      items.push({ kind: 'user', key: turnKey(t), turn: t, label: sp.label, actor: sp.actor, via: sp.via, text, local: Boolean(t.local && !t.command), failed: t.failed ?? null, meta: Boolean(t.meta), receipt: t.receipt ?? null, ...(t.queued === true ? { queued: true } : {}) });
+      items.push({ kind: 'user', key: turnKey(t), turn: t, label: sp.label, actor: sp.actor, via: sp.via, text, local: Boolean(t.local && !t.command), failed: t.failed ?? null, meta: Boolean(t.meta), receipt: t.receipt ?? null, delivery: t.delivery ?? null, ...(t.queued === true ? { queued: true } : {}) });
       continue;
     }
     if (role === 'tool') { group = null; items.push({ kind: 'system', key: turnKey(t), turn: t, sub: 'tool', text: String(t.text ?? '') }); continue; }
@@ -369,7 +373,7 @@ export function itemSig(it) {
   switch (it.kind) {
     case 'tools': return `t|${it.calls.length}|${it.calls.map((c) => `${c.key}:${c.result ? (c.result.isError ? 'e' : 'r') + c.result.text.length : '-'}`).join(',')}`;
     case 'assistant': return `a|${it.pending ? 1 : 0}|${it.error ?? ''}|${it.text.length}|${it.text.slice(-64)}|${receiptSig(it.receipt)}`;
-    case 'user': return `u|${it.local ? 1 : 0}|${it.failed ?? ''}|${it.label}|${it.text.length}|${it.text.slice(0, 64)}|${receiptSig(it.receipt)}`;
+    case 'user': return `u|${it.local ? 1 : 0}|${it.failed ?? ''}|${it.label}|${it.text.length}|${it.text.slice(0, 64)}|${receiptSig(it.receipt)}|${it.delivery ? `${it.delivery.kind}:${it.delivery.text}` : ''}`;
     default: return `${it.kind}|${it.text.length}|${String(it.text).slice(0, 64)}`;
   }
 }

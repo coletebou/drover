@@ -171,12 +171,16 @@ for (const tmuxTarget of [undefined, 'work:1']) {
     t.after(() => drawer.close());
     await drawer.open({ kind: 'session', id: 'agy-1', engine: 'antigravity', host: 'box-a' });
     assert.ok(drawer.ta);
-    assert.equal(drawer.mode, 'inbox');
+    // One composer: no session/pane toggle, and no "press Enter" box beside it.
+    assert.equal(panel.querySelector('.composer .seg'), null);
+    assert.equal(panel.querySelector('.composer .keys'), null);
     await drawer.send('Check the build');
     assert.deepEqual(r.calls.filter((c) => ['sessions.message', 'tmux.send'].includes(c.op)), [
       { op: 'sessions.message', args: { id: 'agy-1', text: 'Check the build' }, host: 'box-a' },
     ]);
-    assert.match(r.toasts[0][0], /Delivered to agy-1/);
+    // How it went is the sent turn's receipt, not a toast.
+    assert.deepEqual(drawer.turns.at(-1).delivery, { text: 'sent', kind: 'ok' });
+    assert.deepEqual(r.toasts, []);
   });
 }
 
@@ -199,7 +203,9 @@ test('drawer keeps the draft on an inbox refusal and reports an offline mailbox 
   offline = true;
   await drawer.send('Try again');
   assert.equal(drawer.ta.value, '');
-  assert.match(r.toasts[1][0], /^Queued for agy-1\. host is offline$/);
+  // Waiting in a mailbox is not a delivery: the turn says so (amber-free "queued"), with no toast claiming more.
+  assert.deepEqual(drawer.turns.at(-1).delivery, { text: 'waiting in the mailbox until it is collected', kind: 'queued' });
+  assert.equal(r.toasts.length, 1);
 });
 
 test('drawer Info uses the compact live status when the registry still says busy', async (t) => {
@@ -490,4 +496,197 @@ test('Palette, waiting window and notification replies report the shared inbox o
     ['Queued for successor after the current turn', 'info'],
     ['Slash commands arrive as plain text.', 'warning'],
   ]).flat());
+});
+
+// ---------------------------------------------------------------- one session (docs/specs/2026-12-20-one-session.md)
+function drawerRig(t, responses, extra) {
+  const r = rig(t, { 'sessions.transcript': { turns: [] }, 'uploads.list': { items: [] }, ...responses }, extra);
+  const panel = new Element('aside');
+  r.root.append(panel);
+  const drawer = new Drawer(panel, r.root, r.ctx);
+  t.after(() => drawer.close());
+  return { ...r, panel, drawer };
+}
+const tabLabels = (panel) => panel.querySelectorAll('.drawer-tabs button').map((b) => b.textContent);
+const approval = (detail) => ({ id: 'rq_1', kind: 'approval', tool: 'Bash', title: 'Bash command', summary: 'npm test', detail, choices: [{ id: 'allow', label: 'Allow' }, { id: 'deny', label: 'Deny' }], askedAt: new Date().toISOString(), via: 'hook', answer: 'hook', hash: 'rq_1' });
+
+test('drawer tabs are Chat, Terminal and Info; a window with no engine opens on Terminal with its keys and paste box there only', async (t) => {
+  const r = drawerRig(t, {
+    'tmux.windows': [{ target: 'work:3', name: 'demo-cli', cmd: 'demo-cli' }],
+    'tmux.captureMany': { captures: [{ target: 'work:3', ok: true, text: '\x1b[32mready\x1b[0m >', screen: { state: 'idle' }, hash: 'h1' }] },
+  });
+  await r.drawer.open({ kind: 'window', id: 'work:3', host: 'local', name: 'demo-cli' });
+  await settle();
+  assert.deepEqual(tabLabels(r.panel), ['Chat', 'Terminal', 'Info']);
+  assert.equal(r.drawer.tab, 'term');
+  // The colour capture: SGR kept as a styled span, never raw escapes.
+  const pre = r.panel.querySelector('.screen');
+  assert.equal(pre.textContent, 'ready >');
+  assert.equal(pre.querySelector('span').style.color, '#0dbc79');
+  assert.deepEqual(r.panel.querySelectorAll('.drawer-foot .keys button').map((b) => b.textContent), ['Enter', 'Esc', '^C', '↑', '↓']);
+  assert.ok(field(r.panel, 'textarea', 'Text to paste into the pane'));
+  await button(r.panel, 'Chat').click();
+  await settle();
+  // In Chat: the one composer, and no key row beside it.
+  assert.ok(field(r.panel, 'textarea', 'Message'));
+  assert.equal(r.panel.querySelector('.drawer-foot .keys'), null);
+});
+
+test('drawer sends a window agent its message by window target, and pastes it only when an older daemon cannot find that id', async (t) => {
+  let older = false;
+  const r = drawerRig(t, {
+    'tmux.windows': [{ target: 'work:3', name: 'demo-cli' }],
+    'tmux.captureMany': { captures: [{ target: 'work:3', ok: true, text: '>', screen: { state: 'idle' } }] },
+    'sessions.message': () => { if (older) throw Object.assign(new Error('session not found: work:3'), { status: 404 }); return { ok: true, via: 'typed' }; },
+    'tmux.send': { ok: true },
+  });
+  await r.drawer.open({ kind: 'window', id: 'work:3', host: 'local', name: 'demo-cli', tab: 'chat' });
+  await r.drawer.send('/help');
+  assert.deepEqual(r.calls.filter((c) => c.op === 'sessions.message').map((c) => c.args), [{ id: 'work:3', text: '/help' }]);
+  assert.deepEqual(r.drawer.turns.at(-1).delivery, { text: 'typed into the pane', kind: 'ok' });
+  older = true;
+  await r.drawer.send('status');
+  assert.deepEqual(r.calls.filter((c) => c.op === 'tmux.send').map((c) => c.args), [{ target: 'work:3', text: 'status', enter: true }]);
+  assert.deepEqual(r.drawer.turns.at(-1).delivery, { text: 'typed into the pane', kind: 'ok' });
+  assert.deepEqual(r.toasts, []);   // the fallback is not an error
+});
+
+test('drawer shows the request when a send is refused for one, and the reason with Send anyway for any other refusal', async (t) => {
+  let refuse = 'request';
+  const r = drawerRig(t, {
+    'sessions.get': { engine: 'claude', sessionId: 's1', status: 'idle', tmux: 'work:1.0', activity: { state: 'idle', since: new Date(Date.now() - 5000).toISOString() } },
+    'sessions.message': (args) => (args.force ? { ok: true, via: 'inbox' } : refuse === 'request' ? { ok: false, refused: 'request', reason: 'it waits on an approval', request: approval('npm test') } : { ok: false, refused: true, reason: 'the input box holds text' }),
+  });
+  await r.drawer.open({ kind: 'session', id: 's1', host: 'local' });
+  r.drawer.ta.value = 'run the tests';
+  await r.drawer.send('run the tests');
+  // The card replaces the composer; the draft is kept for when the request is done.
+  assert.equal(r.drawer.card.model.mode, 'request');
+  assert.equal(r.panel.querySelector('.drawer-foot textarea'), null);
+  assert.ok(r.panel.querySelector('.drawer-foot .answer-card'));
+  assert.equal(r.drawer.draft, 'run the tests');
+  assert.equal(r.drawer.turns.length, 0);   // nothing was sent: no echo stays
+  refuse = 'other';
+  r.drawer.activity = { state: 'idle', since: new Date().toISOString() }; r.drawer.footSig = null;
+  r.drawer.sse('activity', { host: 'studio', id: 's1', activity: { state: 'idle', since: new Date().toISOString() } });
+  assert.equal(r.drawer.ta.value, 'run the tests');
+  await r.drawer.send('run the tests');
+  assert.match(r.panel.querySelector('.refusal').textContent, /Not sent: the input box holds text/);
+  await button(r.panel, 'Send anyway').click();
+  await settle();
+  assert.deepEqual(r.calls.filter((c) => c.op === 'sessions.message').at(-1).args, { id: 's1', text: 'run the tests', force: true });
+  assert.deepEqual(r.drawer.turns.at(-1).delivery, { text: 'sent', kind: 'ok' });
+});
+
+test('drawer Stop shows while the session works and interrupts it, with Escape on a daemon without sessions.interrupt', async (t) => {
+  let older = false;
+  const working = { state: 'working', since: new Date(Date.now() - 72_000).toISOString(), turn: { startedAt: new Date(Date.now() - 72_000).toISOString() }, tool: { name: 'Bash', summary: 'npm test', startedAt: new Date().toISOString() } };
+  const r = drawerRig(t, {
+    'sessions.get': { engine: 'claude', sessionId: 's1', status: 'busy', tmux: 'work:1.0', activity: working },
+    'sessions.interrupt': () => { if (older) throw new Error('unknown op: sessions.interrupt'); return { ok: true, via: 'keys' }; },
+    'tmux.keys': { ok: true },
+  });
+  await r.drawer.open({ kind: 'session', id: 's1', host: 'local' });
+  // The status line: glyph and what it is doing now.
+  assert.match(r.panel.querySelector('.status-line').textContent, /working · 1m 1\ds · Bash npm test/);
+  assert.equal(r.panel.querySelector('.status-line .glyph').textContent, '●');
+  const stop = button(r.panel, 'Stop');
+  assert.equal(stop.hidden, false);
+  await stop.click();
+  assert.deepEqual(r.calls.filter((c) => c.op === 'sessions.interrupt').map((c) => c.args), [{ id: 's1' }]);
+  assert.deepEqual(r.toasts.at(-1), ['Stopped (Escape into the pane)', 'ok']);
+  older = true;
+  await r.drawer.stop();
+  assert.deepEqual(r.calls.filter((c) => c.op === 'tmux.keys').map((c) => c.args), [{ target: 'work:1.0', keys: ['Escape'] }]);
+  // An idle session has no Stop.
+  r.drawer.sse('activity', { host: 'studio', id: 's1', activity: { state: 'idle', since: new Date().toISOString() } });
+  assert.equal(button(r.panel, 'Stop').hidden, true);
+  assert.match(r.panel.querySelector('.status-line').textContent, /idle/);
+});
+
+test('drawer request card: an approval folds its detail past 15 lines, Allow answers by request id, Deny carries a note', async (t) => {
+  const detail = Array.from({ length: 20 }, (_, i) => `step ${i + 1}`).join('\n');
+  const r = drawerRig(t, {
+    'sessions.get': { engine: 'claude', sessionId: 's1', status: 'idle', tmux: 'work:1.0', activity: { state: 'needs-you', since: new Date().toISOString(), request: approval(detail) } },
+    'sessions.answer': { ok: true, via: 'hook' },
+  });
+  await r.drawer.open({ kind: 'session', id: 's1', host: 'box-a' });
+  const card = r.panel.querySelector('.drawer-foot .answer-card');
+  assert.ok(card, 'the card is in the foot');
+  assert.equal(r.panel.querySelector('.drawer-foot textarea'), null, 'it replaces the composer');
+  assert.equal(r.panel.querySelectorAll('.drawer-foot .composer').length, 0, 'no nudges either');
+  assert.equal(card.querySelector('.ac-detail').textContent.split('\n').length, 15);
+  await button(card, 'Show all 20 lines').click();
+  assert.equal(r.panel.querySelector('.ac-detail').textContent.split('\n').length, 20);
+  await button(r.panel.querySelector('.answer-card'), 'Deny with a note…').click();
+  const note = field(r.panel, 'input', 'Note sent with Deny');
+  note.value = 'use npm run test:unit';
+  await note.fire('input', { target: { value: 'use npm run test:unit' } });
+  await button(r.panel.querySelector('.answer-card'), 'Deny').click();
+  await settle();
+  assert.deepEqual(r.calls.filter((c) => c.op === 'sessions.answer').map((c) => [c.args, c.host]), [[{ id: 's1', request: 'rq_1', decision: 'deny', message: 'use npm run test:unit' }, 'box-a']]);
+  assert.deepEqual(r.toasts.at(-1).slice(0, 2), ['Denied Bash (through the hook)', 'ok']);
+  // Answered here: the card goes and the composer is back, even while a lagging copy of the request still arrives.
+  r.drawer.sse('activity', { host: 'box-a', id: 's1', activity: { state: 'needs-you', since: new Date().toISOString(), request: approval(detail) } });
+  assert.equal(r.panel.querySelector('.drawer-foot .answer-card'), null);
+  assert.ok(field(r.panel, 'textarea', 'Message'));
+});
+
+test('drawer request card: a question answers with an option, or in words through the composer', async (t) => {
+  const question = { id: 'rq_2', kind: 'question', title: 'Question', summary: 'Which fixtures?', questions: [{ question: 'Which fixtures?', header: 'Fixtures', multiSelect: false, options: [{ label: 'All', description: 'every fixture' }, { label: 'New only' }, { label: 'None' }] }], via: 'hook', answer: 'hook', askedAt: new Date().toISOString() };
+  const r = drawerRig(t, {
+    'sessions.get': { engine: 'claude', sessionId: 's1', status: 'idle', activity: { state: 'needs-you', since: new Date().toISOString(), request: question } },
+    'sessions.answer': { ok: true, via: 'hook' },
+  });
+  await r.drawer.open({ kind: 'session', id: 's1', host: 'local' });
+  const card = r.panel.querySelector('.answer-card');
+  assert.match(card.textContent, /Which fixtures\?/);
+  assert.match(card.textContent, /every fixture/);
+  await button(card, 'Type something else').click();
+  assert.equal(field(r.panel, 'textarea', 'Your answer').getAttribute('aria-label'), 'Your answer');
+  assert.match(r.panel.querySelector('.answering-head').textContent, /Answering: Which fixtures\?/);
+  await r.drawer.send('Only the parser ones');
+  await settle();
+  assert.deepEqual(r.calls.filter((c) => c.op === 'sessions.answer').map((c) => c.args), [{ id: 's1', request: 'rq_2', answers: { 'Which fixtures?': 'Only the parser ones' } }]);
+  assert.equal(r.calls.filter((c) => c.op === 'sessions.message').length, 0, 'an answer is never a message');
+  // A new question: one click on an option answers it.
+  r.drawer.sse('activity', { host: 'studio', id: 's1', activity: { state: 'needs-you', since: new Date().toISOString(), request: { ...question, id: 'rq_3' } } });
+  const opt = r.panel.querySelector('.answer-card').querySelectorAll('button').find((b) => b.textContent.includes('New only'));
+  await opt.click();
+  await settle();
+  assert.deepEqual(r.calls.filter((c) => c.op === 'sessions.answer').at(-1).args, { id: 's1', request: 'rq_3', answers: { 'Which fixtures?': 'New only' } });
+});
+
+test('drawer drops a request card that was answered elsewhere and reads the session again', async (t) => {
+  let gets = 0;
+  const r = drawerRig(t, {
+    'sessions.get': () => { gets++; return { engine: 'claude', sessionId: 's1', status: 'idle', activity: gets === 1 ? { state: 'needs-you', since: new Date().toISOString(), request: approval('npm test') } : { state: 'working', since: new Date().toISOString() } }; },
+    'sessions.answer': { ok: false, refused: true, reason: 'answered in the pane' },
+  });
+  await r.drawer.open({ kind: 'session', id: 's1', host: 'local' });
+  await button(r.panel.querySelector('.answer-card'), 'Allow').click();
+  await settle();
+  assert.deepEqual(r.toasts.at(-1), ['Not answered: answered in the pane', 'error', 7000]);
+  assert.equal(r.panel.querySelector('.drawer-foot .answer-card'), null);
+  await new Promise((res) => setTimeout(res, 20));
+  assert.equal(gets, 2, 'read again at once');
+});
+
+test('drawer follows activity events for its own session only, and a daemon without activity keeps the screen dialog card', async (t) => {
+  const strip = { key: 'local|s1', id: 's1', sessionId: 's1', host: 'local', kind: 'session', engine: 'claude', lane: 'wait', screen: 'dialog', dialog: { question: 'Do you want to proceed?', options: [{ n: 1, label: 'Yes' }, { n: 2, label: 'No' }] }, hash: 'abc', keys: ['1', '2', 'Enter', 'Escape'], tmux: 'work:1' };
+  const r = drawerRig(t, {
+    'sessions.get': { engine: 'claude', sessionId: 's1', status: 'idle', tmux: 'work:1.0' },
+    'tmux.capture': { text: 'Do you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel', screen: { state: 'dialog' } },
+  }, { stripFor: () => strip });
+  await r.drawer.open({ kind: 'session', id: 's1', host: 'local' });
+  await new Promise((res) => setTimeout(res, 20));
+  assert.equal(r.drawer.card.model.mode, 'keys');
+  assert.ok(r.panel.querySelector('.drawer-foot .answer-card'), 'the screen dialog card takes the composer\'s place too');
+  // Another session's event, or this id on another host: nothing changes.
+  r.drawer.sse('activity', { host: 'box-b', id: 's1', activity: { state: 'working', since: new Date().toISOString() } });
+  r.drawer.sse('activity', { host: 'studio', id: 's2', activity: { state: 'working', since: new Date().toISOString() } });
+  assert.equal(r.drawer.activity, null);
+  r.drawer.sse('activity', { host: 'studio', id: 's1', activity: { state: 'working', since: new Date().toISOString() } });
+  assert.equal(r.drawer.activity.state, 'working');
+  assert.equal(r.drawer.card.model, null, 'a daemon that reports activity says what the session waits on');
 });
