@@ -1,0 +1,6 @@
+{
+  "ok": true,
+  "ms": 60,
+  "cache": null,
+  "result": { "ok": true, "via": "inbox", "queuedBehindTurn": true, "event": "ev-demo-0121", "session": { "id": "00000000-demo-4000-8000-000000000103", "name": "demo-work", "status": "busy" } }
+}

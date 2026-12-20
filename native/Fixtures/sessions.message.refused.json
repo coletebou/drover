@@ -1,0 +1,8 @@
+{
+  "ok": true,
+  "ms": 20,
+  "cache": null,
+  "result": { "ok": false, "refused": "request", "reason": "demo-approve is waiting on a request (Bash: rm -rf dist): answer it first, or send with force",
+    "request": { "id": "rq_demo_0001", "kind": "approval", "tool": "Bash", "title": "Bash command", "summary": "rm -rf dist",
+      "choices": [{ "id": "allow", "label": "Allow" }, { "id": "deny", "label": "Deny" }], "via": "hook", "answer": "hook", "hash": "rq_demo_0001" } }
+}

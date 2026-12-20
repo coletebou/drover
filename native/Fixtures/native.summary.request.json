@@ -1,0 +1,18 @@
+{
+  "ok": true,
+  "ms": 6,
+  "cache": null,
+  "result": {
+    "generatedAt": "2026-12-20T06:00:00.000Z",
+    "hosts": [{ "name": "local", "up": true, "waiting": 2, "working": 1, "idle": 0 }],
+    "waiting": [
+      { "id": "00000000-demo-4000-8000-000000000101", "name": "demo-approve", "host": "local", "engine": "claude", "since": "2026-12-20T05:59:00.000Z", "kind": "decision", "headline": "asks to run Bash: rm -rf dist",
+        "answer": "request", "hash": "rq_demo_0001", "keys": ["1", "2", "3"], "request": { "id": "rq_demo_0001", "kind": "approval", "tool": "Bash", "summary": "rm -rf dist" } },
+      { "id": "00000000-demo-4000-8000-000000000102", "name": "demo-ask", "host": "local", "engine": "claude", "since": "2026-12-20T05:57:30.000Z", "kind": "question", "headline": "asks: Which color should the demo badge be?",
+        "answer": "request", "hash": "rq_demo_0002", "request": { "id": "rq_demo_0002", "kind": "question", "tool": "AskUserQuestion", "summary": "Which color should the demo badge be?" } }
+    ],
+    "working": [{ "id": "00000000-demo-4000-8000-000000000103", "name": "demo-work", "host": "local", "engine": "claude", "headline": "Running the demo tests" }],
+    "totals": { "waiting": 2, "working": 1, "idle": 0, "hosts": 1 },
+    "manager": { "up": false, "lastNoteAt": null }
+  }
+}

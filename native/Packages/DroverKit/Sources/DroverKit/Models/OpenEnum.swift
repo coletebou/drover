@@ -138,6 +138,8 @@ public struct AnswerMode: RawRepresentable, Sendable, Hashable, Codable, CustomS
     public static let reply = AnswerMode("reply")
     /// A Grok bot's approval request: `POST /api/approvals/answer` by its id.
     public static let approval = AnswerMode("approval")
+    /// A request the daemon holds (`activity.request`): `sessions.answer { request, decision | answers }` by its id.
+    public static let request = AnswerMode("request")
 }
 
 /// What a Grok bot's approval request asks for (`approval.kind`).

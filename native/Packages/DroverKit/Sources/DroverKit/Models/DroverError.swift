@@ -29,6 +29,18 @@ public enum DroverError: Error, Sendable, Equatable, LocalizedError {
         }
     }
 
+    /// The daemon predates the op ("unknown op ..."): fall back to what an older client does.
+    public var isUnknownOp: Bool {
+        if case .server(_, let m, _) = self { return (m ?? "").localizedCaseInsensitiveContains("unknown op") }
+        return false
+    }
+
+    /// The daemon could not find the session (a window-only agent on an older daemon, a session that ended).
+    public var isNotFound: Bool {
+        if case .server(let status, let m, _) = self { return status == 404 || (m ?? "").localizedCaseInsensitiveContains("not found") }
+        return false
+    }
+
     /// The structured cross-host hint of a "session not found" error, if any.
     public var elsewhere: [ElsewhereSession] {
         if case .server(_, _, let e) = self { return e ?? [] }

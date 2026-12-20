@@ -1,0 +1,6 @@
+{
+  "ok": true,
+  "ms": 30,
+  "cache": null,
+  "result": { "ok": false, "refused": true, "reason": "that request was already answered in the pane" }
+}

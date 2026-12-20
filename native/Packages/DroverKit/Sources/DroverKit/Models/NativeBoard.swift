@@ -132,16 +132,19 @@ public struct NativeBoard: Sendable, Hashable, Codable {
         public var stale: Bool?
         /// Title, folder, host and window: what a person calls this session. Absent on an older daemon.
         public var identity: SessionIdentity?
+        /// What the session is doing right now and what it waits on (CONTRACT "One session"). Absent on an older daemon.
+        public var activity: SessionActivity?
 
-        public init(key: String? = nil, id: String, name: String, host: String, engine: Engine, lane: BoardLane, status: String? = nil, headline: String = "", tmux: String? = nil, reported: Bool? = nil, answer: AnswerMode? = nil, dialog: DialogInfo? = nil, hash: String? = nil, keys: [String]? = nil) {
+        public init(key: String? = nil, id: String, name: String, host: String, engine: Engine, lane: BoardLane, status: String? = nil, headline: String = "", tmux: String? = nil, reported: Bool? = nil, answer: AnswerMode? = nil, dialog: DialogInfo? = nil, hash: String? = nil, keys: [String]? = nil, activity: SessionActivity? = nil) {
             self.key = key ?? "\(host)|\(id)"; self.id = id; self.name = name; self.host = host; self.engine = engine; self.lane = lane; self.status = status
             self.headline = headline; self.tmux = tmux; self.reported = reported; self.answer = answer; self.dialog = dialog; self.hash = hash; self.keys = keys
+            self.activity = activity
         }
 
         private enum CodingKeys: String, CodingKey {
             case key, id, sessionId, name, host, engine, lane, status, kind, headline, screen, tmux, windowName, cwd, since, tail, ask, held, heldFrom, finished
             case entrypoint, faded, reported, unread, statusStale, statusReconciled, answer, dialog, hash, keys, approval, moreApprovals
-            case stale, identity
+            case stale, identity, activity
         }
 
         public init(from decoder: any Decoder) throws {
@@ -180,9 +183,14 @@ public struct NativeBoard: Sendable, Hashable, Codable {
             moreApprovals = try? c.decodeIfPresent(Int.self, forKey: .moreApprovals)
             stale = try? c.decodeIfPresent(Bool.self, forKey: .stale)
             identity = try? c.decodeIfPresent(SessionIdentity.self, forKey: .identity)
+            activity = try? c.decodeIfPresent(SessionActivity.self, forKey: .activity)
         }
 
         public var isReported: Bool { reported ?? false }
+        /// The request card for this strip (an approval or a question the daemon holds), or nil.
+        public var requestCard: RequestCard? { ActivityModel.requestModel(ActivityRow(self)) }
+        /// What it is doing, by the one rule every client shares.
+        public var state: SessionState { ActivityModel.stateOf(ActivityRow(self)) }
         /// The path an answer to this strip's dialog takes (see `AnswerRouting`).
         public var usesSessionsAnswer: Bool { AnswerRouting.usesSessionsAnswer(engine: engine, reported: isReported, tmux: tmux) }
         /// A reported dialog is not in the pane: never read the pane for it.

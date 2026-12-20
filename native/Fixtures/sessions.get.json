@@ -1,0 +1,11 @@
+{
+  "ok": true,
+  "ms": 12,
+  "cache": null,
+  "result": { "id": "00000000-demo-4000-8000-000000000102", "engine": "claude", "kind": "interactive", "name": "demo-ask", "status": "waiting", "live": true, "cwd": "~/code/demo", "tmux": "demo:@12.%22", "startedAt": 1797746400000,
+    "activity": { "state": "needs-you", "since": "2026-12-20T05:57:30.000Z", "source": "hook", "hooks": true,
+      "request": { "id": "rq_demo_0002", "kind": "question", "tool": "AskUserQuestion", "title": "Question", "summary": "Which color should the demo badge be?",
+        "questions": [{ "question": "Which color should the demo badge be?", "header": "Color", "multiSelect": false,
+          "options": [{ "label": "Amber", "description": "Matches the attention colour" }, { "label": "Steel", "description": "Matches the working colour" }] }],
+        "askedAt": "2026-12-20T05:57:30.000Z", "via": "hook", "answer": "hook", "hash": "rq_demo_0002" } } }
+}

@@ -1,0 +1,6 @@
+{
+  "ok": true,
+  "ms": 140,
+  "cache": null,
+  "result": { "ok": true, "via": "typed", "event": "ev-demo-0120", "session": { "id": "00000000-demo-4000-8000-000000000103", "name": "demo-work", "status": "idle" } }
+}

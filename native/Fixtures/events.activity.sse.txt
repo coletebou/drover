@@ -1,0 +1,11 @@
+: ping
+
+event: activity
+data: {"host":"local","id":"00000000-demo-4000-8000-000000000103","activity":{"state":"working","since":"2026-12-20T05:58:48.000Z","source":"hook","turn":{"startedAt":"2026-12-20T05:58:48.000Z"},"tool":{"name":"Bash","summary":"npm test"}}}
+
+event: activity
+data: {"host":"demo-box","id":"00000000-demo-4000-8000-000000000102","activity":{"state":"idle","since":"2026-12-20T06:00:05.000Z","source":"hook"}}
+
+event: activity
+data: {"id":"00000000-demo-4000-8000-000000000101"}
+

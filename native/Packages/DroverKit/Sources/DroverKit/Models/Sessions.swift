@@ -33,15 +33,18 @@ public struct SessionInfo: Sendable, Hashable, Codable, Identifiable {
     public var statusReconciled: StatusReconciled?
     /// A Grok bot's replies the owner has not read.
     public var unread: Int?
+    /// What the session is doing right now and what it waits on (CONTRACT "One session"). Absent on an older daemon.
+    public var activity: SessionActivity?
 
-    public init(id: String, engine: Engine, kind: String? = nil, name: String? = nil, status: String? = nil, live: Bool? = nil, cwd: String? = nil, tmux: String? = nil, model: String? = nil, startedAt: DroverTimestamp? = nil, createdAt: DroverTimestamp? = nil, updatedAt: DroverTimestamp? = nil, statusUpdatedAt: DroverTimestamp? = nil, statusStale: Bool? = nil, statusReconciled: StatusReconciled? = nil, unread: Int? = nil) {
+    public init(id: String, engine: Engine, kind: String? = nil, name: String? = nil, status: String? = nil, live: Bool? = nil, cwd: String? = nil, tmux: String? = nil, model: String? = nil, startedAt: DroverTimestamp? = nil, createdAt: DroverTimestamp? = nil, updatedAt: DroverTimestamp? = nil, statusUpdatedAt: DroverTimestamp? = nil, statusStale: Bool? = nil, statusReconciled: StatusReconciled? = nil, unread: Int? = nil, activity: SessionActivity? = nil) {
         self.id = id; self.engine = engine; self.kind = kind; self.name = name; self.status = status; self.live = live; self.cwd = cwd; self.tmux = tmux; self.model = model
         self.startedAt = startedAt; self.createdAt = createdAt; self.updatedAt = updatedAt; self.statusUpdatedAt = statusUpdatedAt
-        self.statusStale = statusStale; self.statusReconciled = statusReconciled; self.unread = unread
+        self.statusStale = statusStale; self.statusReconciled = statusReconciled; self.unread = unread; self.activity = activity
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, engine, kind, name, status, live, cwd, tmux, model, startedAt, createdAt, updatedAt, statusUpdatedAt, statusStale, statusReconciled, unread
+        case activity
     }
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -61,6 +64,7 @@ public struct SessionInfo: Sendable, Hashable, Codable, Identifiable {
         statusStale = try? c.decodeIfPresent(Bool.self, forKey: .statusStale)
         statusReconciled = try? c.decodeIfPresent(StatusReconciled.self, forKey: .statusReconciled)
         unread = try? c.decodeIfPresent(Int.self, forKey: .unread)
+        activity = try? c.decodeIfPresent(SessionActivity.self, forKey: .activity)
     }
 
     public var isStatusStale: Bool { statusStale ?? false }
@@ -185,13 +189,23 @@ public struct MessageDelivery: Sendable, Hashable, Codable {
     public var resolvedFrom: String?
     public var resolvedTo: JSONValue?
     public var resolvedWhy: String?
+    /// Not sent, and why (CONTRACT "One session"): `"request"` when the session waits on a request (`request`; answer it,
+    /// or send with `force`), `"true"` for any other refusal. nil: not refused.
+    public var refused: String?
+    public var reason: String?
+    /// The request a `refused: "request"` send ran into: show its card, never type into it.
+    public var request: SessionRequest?
+    /// The offline mailbox it waits in (`via: "mailbox"`), and that mailbox's host.
+    public var mailbox: String?
+    public var host: String?
 
-    public init(ok: Bool, via: String? = nil, queuedBehindTurn: Bool? = nil, event: String? = nil, error: String? = nil, reply: String? = nil, session: SessionRef? = nil, warning: String? = nil, queued: Bool? = nil, pending: Bool? = nil, turnId: String? = nil, resolvedFrom: String? = nil, resolvedTo: JSONValue? = nil, resolvedWhy: String? = nil) {
+    public init(ok: Bool, via: String? = nil, queuedBehindTurn: Bool? = nil, event: String? = nil, error: String? = nil, reply: String? = nil, session: SessionRef? = nil, warning: String? = nil, queued: Bool? = nil, pending: Bool? = nil, turnId: String? = nil, resolvedFrom: String? = nil, resolvedTo: JSONValue? = nil, resolvedWhy: String? = nil, refused: String? = nil, reason: String? = nil, request: SessionRequest? = nil, mailbox: String? = nil, host: String? = nil) {
         self.ok = ok; self.via = via; self.queuedBehindTurn = queuedBehindTurn; self.event = event; self.error = error; self.reply = reply; self.session = session
         self.warning = warning; self.queued = queued; self.pending = pending; self.turnId = turnId; self.resolvedFrom = resolvedFrom; self.resolvedTo = resolvedTo; self.resolvedWhy = resolvedWhy
+        self.refused = refused; self.reason = reason; self.request = request; self.mailbox = mailbox; self.host = host
     }
 
-    private enum CodingKeys: String, CodingKey { case ok, via, queuedBehindTurn, event, error, reply, session, warning, queued, pending, turnId, resolvedFrom, resolvedTo, resolvedWhy }
+    private enum CodingKeys: String, CodingKey { case ok, via, queuedBehindTurn, event, error, reply, session, warning, queued, pending, turnId, resolvedFrom, resolvedTo, resolvedWhy, refused, reason, request, mailbox, host }
     /// `ok` may be missing (the manager's `{pending, event, turnId}`): then it is "no error".
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -209,7 +223,19 @@ public struct MessageDelivery: Sendable, Hashable, Codable {
         resolvedFrom = try? c.decodeIfPresent(String.self, forKey: .resolvedFrom)
         resolvedTo = try c.decodeIfPresent(JSONValue.self, forKey: .resolvedTo)
         resolvedWhy = try c.decodeIfPresent(String.self, forKey: .resolvedWhy)
+        // `refused` is `true` or a word (`"request"`).
+        if let word = try? c.decodeIfPresent(String.self, forKey: .refused) { refused = word }
+        else { refused = (try? c.decodeIfPresent(Bool.self, forKey: .refused)) == true ? "true" : nil }
+        reason = try? c.decodeIfPresent(String.self, forKey: .reason)
+        request = try? c.decodeIfPresent(SessionRequest.self, forKey: .request)
+        mailbox = try? c.decodeIfPresent(String.self, forKey: .mailbox)
+        host = try? c.decodeIfPresent(String.self, forKey: .host)
     }
+
+    /// The daemon did not send it (a request is pending, or another refusal).
+    public var isRefused: Bool { refused != nil }
+    /// Refused because the session waits on a request: show the request card; `force` sends anyway.
+    public var isRefusedForRequest: Bool { refused == "request" }
 
     public struct SessionRef: Sendable, Hashable, Codable {
         public var id: String?

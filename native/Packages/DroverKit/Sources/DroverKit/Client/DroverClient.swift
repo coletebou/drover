@@ -118,10 +118,42 @@ public struct DroverClient: Sendable {
         return try await call("sessions.lastReply", args, as: JSONValue.self)
     }
 
-    public func sendMessage(id: String, text: String, host: String? = nil) async throws -> MessageDelivery {
+    /// `sessions.message`: the one composer's Send. The daemon picks the transport and says which in `via` (show it with
+    /// `ActivityModel.receiptText`). A send to a session that waits on a request comes back refused (`refused:
+    /// "request"`, with the request): show the request; `force: true` sends anyway. `via` overrides the daemon's choice
+    /// (`inbox` or `typed`) for a caller that knows what it wants; clients never offer it as a choice.
+    public func sendMessage(id: String, text: String, host: String? = nil, force: Bool = false, via: String? = nil) async throws -> MessageDelivery {
         var args: [String: JSONValue] = ["id": .string(id), "text": .string(text), "actor": .string(actor)]
         Self.put(&args, host: host)
+        if force { args["force"] = .bool(true) }
+        if let via, !via.isEmpty { args["via"] = .string(via) }
         return try await call("sessions.message", args, as: MessageDelivery.self)
+    }
+
+    /// `sessions.get`: one session row (with its `activity`), what a client reads once when it opens a session before it
+    /// lives on SSE `activity` and `turn` events.
+    public func session(id: String, host: String? = nil) async throws -> SessionInfo {
+        var args: [String: JSONValue] = ["id": .string(id)]
+        Self.put(&args, host: host)
+        return try await call("sessions.get", args, as: SessionInfo.self)
+    }
+
+    /// `sessions.answer { id, request, decision | answers }`: answer a request card by its id (`ActivityModel.requestAnswer`
+    /// builds the arguments). The result names how it went (`via`: hook, keys, gateway); a refusal (answered already,
+    /// elsewhere or in the pane) is `ok: false, refused: true`: drop the card and read the session again.
+    public func answer(_ answer: RequestAnswer) async throws -> AnswerResult {
+        try requireMain("sessions.answer")
+        return try await call("sessions.answer", answer.arguments(actor: actor), as: AnswerResult.self)
+    }
+
+    /// `sessions.interrupt`: Stop. Ends the running turn (Escape into a Claude or Codex pane when it was working, the
+    /// gateway for Hermes, a control request for headless). An older daemon answers "unknown op" (`DroverError
+    /// .isUnknownOp`): fall back to `sendKeys(target:keys: ["Escape"])` on the session's window.
+    public func interrupt(id: String, host: String? = nil) async throws -> InterruptResult {
+        try requireMain("sessions.interrupt")
+        var args: [String: JSONValue] = ["id": .string(id), "actor": .string(actor)]
+        Self.put(&args, host: host)
+        return try await call("sessions.interrupt", args, as: InterruptResult.self)
     }
 
     public func capture(target: String, host: String? = nil, lines: Int? = nil) async throws -> PaneCapture {

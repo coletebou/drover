@@ -39,12 +39,15 @@ public struct AnswerResult: Sendable, Hashable, Codable {
     public var target: String?
     /// The pane's last lines when the screen changed.
     public var preview: String?
+    /// How a request's answer went (`hook`, `keys`, `gateway`; CONTRACT "One session").
+    public var via: String?
 
-    public init(ok: Bool, refused: Bool? = nil, reason: String? = nil, key: String? = nil, hash: String? = nil, screen: PaneCapture.Screen? = nil, dialog: DialogInfo? = nil, target: String? = nil, preview: String? = nil) {
+    public init(ok: Bool, refused: Bool? = nil, reason: String? = nil, key: String? = nil, hash: String? = nil, screen: PaneCapture.Screen? = nil, dialog: DialogInfo? = nil, target: String? = nil, preview: String? = nil, via: String? = nil) {
         self.ok = ok; self.refused = refused; self.reason = reason; self.key = key; self.hash = hash; self.screen = screen; self.dialog = dialog; self.target = target; self.preview = preview
+        self.via = via
     }
 
-    private enum CodingKeys: String, CodingKey { case ok, refused, reason, key, hash, screen, dialog, target, preview }
+    private enum CodingKeys: String, CodingKey { case ok, refused, reason, key, hash, screen, dialog, target, preview, via }
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         refused = try c.decodeIfPresent(Bool.self, forKey: .refused)
@@ -56,6 +59,7 @@ public struct AnswerResult: Sendable, Hashable, Codable {
         dialog = try? c.decodeIfPresent(DialogInfo.self, forKey: .dialog)
         target = try c.decodeIfPresent(String.self, forKey: .target)
         preview = try c.decodeIfPresent(String.self, forKey: .preview)
+        via = try? c.decodeIfPresent(String.self, forKey: .via)
     }
 
     public var wasRefused: Bool { !ok || refused == true }

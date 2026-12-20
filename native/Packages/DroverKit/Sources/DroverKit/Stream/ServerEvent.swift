@@ -12,6 +12,8 @@ public struct ServerEvent: Sendable, Equatable {
         case manager
         /// The session the owner is looking at changed (`focus`: `{id, host, name, source, at}`).
         case focus
+        /// A session's activity changed (`activity`: `{host, id, activity}`).
+        case activity
         case unknown
     }
 
@@ -47,6 +49,12 @@ public struct ServerEvent: Sendable, Equatable {
     public var sweepEvent: SweepEvent? {
         guard kind == .manager else { return nil }
         return try? decode(SweepEvent.self)
+    }
+
+    /// The payload of an `activity` event.
+    public var activityEvent: ActivityEvent? {
+        guard kind == .activity else { return nil }
+        return try? decode(ActivityEvent.self)
     }
 
     /// The payload of a `focus` event.

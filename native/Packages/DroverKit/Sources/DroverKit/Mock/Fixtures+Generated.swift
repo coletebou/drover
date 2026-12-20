@@ -80,6 +80,19 @@ public enum Fixtures {
         "error.unauthorized.json": #"""
 { "error": "unauthorized" }
 """#,
+        "events.activity.sse.txt": #"""
+: ping
+
+event: activity
+data: {"host":"local","id":"00000000-demo-4000-8000-000000000103","activity":{"state":"working","since":"2026-12-20T05:58:48.000Z","source":"hook","turn":{"startedAt":"2026-12-20T05:58:48.000Z"},"tool":{"name":"Bash","summary":"npm test"}}}
+
+event: activity
+data: {"host":"demo-box","id":"00000000-demo-4000-8000-000000000102","activity":{"state":"idle","since":"2026-12-20T06:00:05.000Z","source":"hook"}}
+
+event: activity
+data: {"id":"00000000-demo-4000-8000-000000000101"}
+
+"""#,
         "events.board.sse.txt": #"""
 : ping
 
@@ -262,6 +275,59 @@ data: "line"}
   "manager": {
     "up": true,
     "lastNoteAt": "2026-10-11T21:40:00.000Z"
+  }
+}
+"""#,
+        "native.board.activity.json": #"""
+{
+  "ok": true,
+  "ms": 7,
+  "cache": null,
+  "result": {
+    "generatedAt": "2026-12-20T06:00:00.000Z",
+    "hosts": [
+      { "name": "local", "up": true, "waiting": 2, "working": 1, "idle": 3 },
+      { "name": "demo-box", "up": true, "waiting": 1, "working": 0, "idle": 1 }
+    ],
+    "strips": [
+      { "key": "local|00000000-demo-4000-8000-000000000101", "id": "00000000-demo-4000-8000-000000000101", "name": "demo-approve", "host": "local", "engine": "claude", "lane": "wait", "status": "waiting", "kind": "decision", "headline": "asks to run Bash: rm -rf dist", "since": "2026-12-20T05:59:00.000Z", "tmux": "demo:@11.%21", "cwd": "~/code/demo",
+        "answer": "request", "hash": "rq_demo_0001", "keys": ["1", "2", "3"],
+        "dialog": { "question": "Do you want to proceed?", "options": [{ "n": 1, "label": "Yes", "selected": true }, { "n": 2, "label": "Yes, and do not ask again" }, { "n": 3, "label": "No" }] },
+        "activity": { "state": "needs-you", "since": "2026-12-20T05:59:00.000Z", "source": "hook", "hooks": true,
+          "turn": { "startedAt": "2026-12-20T05:58:00.000Z", "prompt": "Clean the demo build output" },
+          "request": { "id": "rq_demo_0001", "kind": "approval", "tool": "Bash", "title": "Bash command", "summary": "rm -rf dist",
+            "detail": "rm -rf dist\n# remove the demo build output before a clean build",
+            "choices": [{ "id": "allow", "label": "Allow" }, { "id": "deny", "label": "Deny" }],
+            "askedAt": "2026-12-20T05:59:00.000Z", "via": "hook", "answer": "hook", "hash": "rq_demo_0001", "keys": ["1", "2", "3"],
+            "dialog": { "question": "Do you want to proceed?", "options": [{ "n": 1, "label": "Yes", "selected": true }, { "n": 2, "label": "Yes, and do not ask again" }, { "n": 3, "label": "No" }] } } } },
+      { "key": "demo-box|00000000-demo-4000-8000-000000000102", "id": "00000000-demo-4000-8000-000000000102", "name": "demo-ask", "host": "demo-box", "engine": "claude", "lane": "wait", "status": "waiting", "kind": "question", "headline": "asks: Which color should the demo badge be?", "since": "2026-12-20T05:57:30.000Z", "tmux": "demo:@12.%22",
+        "answer": "request", "hash": "rq_demo_0002", "keys": ["1", "2", "3"],
+        "activity": { "state": "needs-you", "since": "2026-12-20T05:57:30.000Z", "source": "hook", "hooks": true,
+          "request": { "id": "rq_demo_0002", "kind": "question", "tool": "AskUserQuestion", "title": "Question",
+            "summary": "Which color should the demo badge be?",
+            "questions": [{ "question": "Which color should the demo badge be?", "header": "Color", "multiSelect": false,
+              "options": [{ "label": "Amber", "description": "Matches the attention colour" }, { "label": "Steel", "description": "Matches the working colour" }] }],
+            "askedAt": "2026-12-20T05:57:30.000Z", "via": "hook", "answer": "hook", "hash": "rq_demo_0002", "keys": ["1", "2", "3"] } } },
+      { "key": "local|00000000-demo-4000-8000-000000000103", "id": "00000000-demo-4000-8000-000000000103", "name": "demo-work", "host": "local", "engine": "claude", "lane": "work", "status": "busy", "kind": "session", "headline": "Running the demo tests", "tmux": "demo:@13.%23",
+        "activity": { "state": "working", "since": "2026-12-20T05:58:48.000Z", "source": "hook", "hooks": true,
+          "turn": { "startedAt": "2026-12-20T05:58:48.000Z", "prompt": "Run the demo tests and fix what fails" },
+          "tool": { "name": "Bash", "summary": "npm test", "startedAt": "2026-12-20T05:59:40.000Z" } } },
+      { "key": "local|00000000-demo-4000-8000-000000000104", "id": "00000000-demo-4000-8000-000000000104", "name": "demo-shell", "host": "local", "engine": "claude", "lane": "idle", "status": "shell", "kind": "session", "headline": "Started the demo server in the background", "tmux": "demo:@14.%24",
+        "activity": { "state": "idle", "since": "2026-12-20T05:50:00.000Z", "source": "registry", "background": 1 } },
+      { "key": "local|00000000-demo-4000-8000-000000000105", "id": "00000000-demo-4000-8000-000000000105", "name": "demo-limit", "host": "local", "engine": "claude", "lane": "idle", "status": "idle", "kind": "session", "headline": "usage limit reached", "tmux": "demo:@15.%25",
+        "activity": { "state": "error", "since": "2026-12-20T05:40:00.000Z", "source": "hook", "error": { "kind": "limit", "text": "usage limit reached" } } },
+      { "key": "demo-box|00000000-demo-4000-8000-000000000106", "id": "00000000-demo-4000-8000-000000000106", "name": "demo-gone", "host": "demo-box", "engine": "codex", "lane": "idle", "status": "exited", "kind": "session", "headline": "",
+        "activity": { "state": "ended", "since": "2026-12-20T05:00:00.000Z", "source": "registry" } },
+      { "key": "local|demo:@16", "id": "demo:@16", "name": "demo-cursor", "host": "local", "engine": "cursor", "lane": "idle", "status": "idle", "kind": "window", "headline": "Ready for the next demo task", "tmux": "demo:@16", "windowName": "demo-cursor",
+        "activity": { "state": "idle", "since": "2026-12-20T05:55:00.000Z", "source": "screen" } },
+      { "key": "local|00000000-demo-4000-8000-000000000107", "id": "00000000-demo-4000-8000-000000000107", "name": "demo-legacy", "host": "local", "engine": "antigravity", "lane": "wait", "status": "waiting", "kind": "decision", "headline": "Allow the demo command to run?", "screen": "dialog", "tmux": "demo:@17",
+        "answer": "keys", "dialog": { "question": "Allow the demo command to run?", "options": [{ "n": 1, "label": "Yes", "selected": true }, { "n": 2, "label": "No" }] },
+        "hash": "h-demo-agy-07", "keys": ["1", "2", "y", "n"] },
+      { "key": "local|00000000-demo-4000-8000-000000000108", "id": "00000000-demo-4000-8000-000000000108", "name": "demo-future", "host": "local", "engine": "claude", "lane": "work", "status": "busy", "kind": "session", "headline": "",
+        "activity": { "state": "paused", "source": "a-new-source", "background": "two" } }
+    ],
+    "totals": { "waiting": 3, "working": 2, "idle": 4, "hosts": 2 },
+    "manager": { "up": false, "host": null, "lastNoteAt": null }
   }
 }
 """#,
@@ -539,6 +605,26 @@ data: "line"}
   }
 }
 """#,
+        "native.summary.request.json": #"""
+{
+  "ok": true,
+  "ms": 6,
+  "cache": null,
+  "result": {
+    "generatedAt": "2026-12-20T06:00:00.000Z",
+    "hosts": [{ "name": "local", "up": true, "waiting": 2, "working": 1, "idle": 0 }],
+    "waiting": [
+      { "id": "00000000-demo-4000-8000-000000000101", "name": "demo-approve", "host": "local", "engine": "claude", "since": "2026-12-20T05:59:00.000Z", "kind": "decision", "headline": "asks to run Bash: rm -rf dist",
+        "answer": "request", "hash": "rq_demo_0001", "keys": ["1", "2", "3"], "request": { "id": "rq_demo_0001", "kind": "approval", "tool": "Bash", "summary": "rm -rf dist" } },
+      { "id": "00000000-demo-4000-8000-000000000102", "name": "demo-ask", "host": "local", "engine": "claude", "since": "2026-12-20T05:57:30.000Z", "kind": "question", "headline": "asks: Which color should the demo badge be?",
+        "answer": "request", "hash": "rq_demo_0002", "request": { "id": "rq_demo_0002", "kind": "question", "tool": "AskUserQuestion", "summary": "Which color should the demo badge be?" } }
+    ],
+    "working": [{ "id": "00000000-demo-4000-8000-000000000103", "name": "demo-work", "host": "local", "engine": "claude", "headline": "Running the demo tests" }],
+    "totals": { "waiting": 2, "working": 1, "idle": 0, "hosts": 1 },
+    "manager": { "up": false, "lastNoteAt": null }
+  }
+}
+"""#,
         "openclaw.sweep.json": #"""
 {
   "ok": true,
@@ -674,6 +760,43 @@ data: "line"}
   "result": { "ok": false, "refused": true, "reason": "the screen changed since you read it; read it again", "screen": { "state": "dialog" }, "hash": "h-demo-claude-02", "target": "demo:@1" }
 }
 """#,
+        "sessions.answer.request-refused.json": #"""
+{
+  "ok": true,
+  "ms": 30,
+  "cache": null,
+  "result": { "ok": false, "refused": true, "reason": "that request was already answered in the pane" }
+}
+"""#,
+        "sessions.answer.request.json": #"""
+{
+  "ok": true,
+  "ms": 90,
+  "cache": null,
+  "result": { "ok": true, "via": "hook" }
+}
+"""#,
+        "sessions.get.json": #"""
+{
+  "ok": true,
+  "ms": 12,
+  "cache": null,
+  "result": { "id": "00000000-demo-4000-8000-000000000102", "engine": "claude", "kind": "interactive", "name": "demo-ask", "status": "waiting", "live": true, "cwd": "~/code/demo", "tmux": "demo:@12.%22", "startedAt": 1797746400000,
+    "activity": { "state": "needs-you", "since": "2026-12-20T05:57:30.000Z", "source": "hook", "hooks": true,
+      "request": { "id": "rq_demo_0002", "kind": "question", "tool": "AskUserQuestion", "title": "Question", "summary": "Which color should the demo badge be?",
+        "questions": [{ "question": "Which color should the demo badge be?", "header": "Color", "multiSelect": false,
+          "options": [{ "label": "Amber", "description": "Matches the attention colour" }, { "label": "Steel", "description": "Matches the working colour" }] }],
+        "askedAt": "2026-12-20T05:57:30.000Z", "via": "hook", "answer": "hook", "hash": "rq_demo_0002" } } }
+}
+"""#,
+        "sessions.interrupt.json": #"""
+{
+  "ok": true,
+  "ms": 50,
+  "cache": null,
+  "result": { "ok": true, "via": "keys" }
+}
+"""#,
         "sessions.list.json": #"""
 {
   "ok": true,
@@ -716,6 +839,32 @@ data: "line"}
   "ms": 120,
   "cache": null,
   "result": { "ok": true, "via": "inbox socket", "queuedBehindTurn": false, "event": "ev-demo-0100", "session": { "id": "00000000-demo-4000-8000-000000000001", "name": "demo-build", "status": "idle" } }
+}
+"""#,
+        "sessions.message.queued.json": #"""
+{
+  "ok": true,
+  "ms": 60,
+  "cache": null,
+  "result": { "ok": true, "via": "inbox", "queuedBehindTurn": true, "event": "ev-demo-0121", "session": { "id": "00000000-demo-4000-8000-000000000103", "name": "demo-work", "status": "busy" } }
+}
+"""#,
+        "sessions.message.refused.json": #"""
+{
+  "ok": true,
+  "ms": 20,
+  "cache": null,
+  "result": { "ok": false, "refused": "request", "reason": "demo-approve is waiting on a request (Bash: rm -rf dist): answer it first, or send with force",
+    "request": { "id": "rq_demo_0001", "kind": "approval", "tool": "Bash", "title": "Bash command", "summary": "rm -rf dist",
+      "choices": [{ "id": "allow", "label": "Allow" }, { "id": "deny", "label": "Deny" }], "via": "hook", "answer": "hook", "hash": "rq_demo_0001" } }
+}
+"""#,
+        "sessions.message.typed.json": #"""
+{
+  "ok": true,
+  "ms": 140,
+  "cache": null,
+  "result": { "ok": true, "via": "typed", "event": "ev-demo-0120", "session": { "id": "00000000-demo-4000-8000-000000000103", "name": "demo-work", "status": "idle" } }
 }
 """#,
         "sessions.message.warning.json": #"""

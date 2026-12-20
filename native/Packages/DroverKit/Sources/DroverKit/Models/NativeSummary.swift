@@ -103,14 +103,17 @@ public struct NativeSummary: Sendable, Hashable, Codable {
         public var moreApprovals: Int?
         /// Title, folder, host (and window): what a person calls this session. Absent on an older daemon.
         public var identity: SessionIdentity?
+        /// The request it waits on, widget-sized: `{ id, kind, tool, summary }` (no detail, no questions). Answer it by
+        /// id with the main token (`sessions.answer { request, decision }`); a question opens the app.
+        public var request: SessionRequest?
 
-        public init(id: String, name: String, host: String, engine: Engine, since: DroverTimestamp?, kind: AskKind, headline: String, answer: AnswerMode? = nil, dialog: DialogInfo? = nil, hash: String? = nil, keys: [String]? = nil, reported: Bool? = nil, approval: ApprovalRequest? = nil, moreApprovals: Int? = nil, identity: SessionIdentity? = nil) {
+        public init(id: String, name: String, host: String, engine: Engine, since: DroverTimestamp?, kind: AskKind, headline: String, answer: AnswerMode? = nil, dialog: DialogInfo? = nil, hash: String? = nil, keys: [String]? = nil, reported: Bool? = nil, approval: ApprovalRequest? = nil, moreApprovals: Int? = nil, identity: SessionIdentity? = nil, request: SessionRequest? = nil) {
             self.id = id; self.name = name; self.host = host; self.engine = engine; self.since = since; self.kind = kind; self.headline = headline
             self.answer = answer; self.dialog = dialog; self.hash = hash; self.keys = keys; self.reported = reported; self.approval = approval; self.moreApprovals = moreApprovals
-            self.identity = identity
+            self.identity = identity; self.request = request
         }
 
-        private enum CodingKeys: String, CodingKey { case id, name, host, engine, since, kind, headline, answer, dialog, hash, keys, reported, approval, moreApprovals, identity }
+        private enum CodingKeys: String, CodingKey { case id, name, host, engine, since, kind, headline, answer, dialog, hash, keys, reported, approval, moreApprovals, identity, request }
         /// Lenient on the newer fields: a malformed dialog or approval drops that field, never the whole summary.
         public init(from decoder: any Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -129,9 +132,12 @@ public struct NativeSummary: Sendable, Hashable, Codable {
             approval = try? c.decodeIfPresent(ApprovalRequest.self, forKey: .approval)
             moreApprovals = try? c.decodeIfPresent(Int.self, forKey: .moreApprovals)
             identity = try? c.decodeIfPresent(SessionIdentity.self, forKey: .identity)
+            request = try? c.decodeIfPresent(SessionRequest.self, forKey: .request)
         }
 
         public var isReported: Bool { reported ?? false }
+        /// The request card for this item (widget-sized: an approval's allow/deny; a question has no options here).
+        public var requestCard: RequestCard? { ActivityModel.requestModel(ActivityRow(self)) }
         /// Two hosts can hold the same session id: key rows by both.
         public var hostKey: String { "\(host)|\(id)" }
     }
