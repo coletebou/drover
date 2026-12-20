@@ -95,9 +95,9 @@ export function receiptText(r) {
   if (r.queued && (r.mailbox || r.via === 'mailbox' || r.ok === false)) return ['Waiting in the mailbox until it is collected.', 'queued'];
   if (safeMessage(r.warning)) return [safeMessage(r.warning), 'warn'];
   if (r.waitingOn && typeof r.waitingOn === 'object') return [`Queued: it waits on ${r.waitingOn.kind === 'question' ? 'a question' : 'an approval'}, answered first.`, 'queued'];
-  if (r.via === 'typed') return ['Typed into the pane.', 'ok'];
-  if (r.queuedBehindTurn) return ['Queued: it runs after the current turn.', 'queued'];
-  if (r.via === 'queue') return ['Queued for the thread.', 'queued'];
+  if (r.via === 'typed' || r.via === 'tmux paste') return ['Typed into the pane.', 'ok'];
+  if (r.queuedBehindTurn || r.status === 'queued') return ['Queued: it runs after the current turn.', 'queued'];
+  if (r.via === 'queue' || r.via === 'codex queue') return ['Queued for the thread.', 'queued'];
   return ['Sent.', 'ok'];
 }
 
