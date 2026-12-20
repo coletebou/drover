@@ -1,0 +1,272 @@
+// agents.* (core/agents.js): one agent, one send. A private tmux server (its own TMUX_TMPDIR, no TMUX variable), a
+// fake Claude registry whose sessions run in its panes, and a fake inbox socket per session; nothing here reaches
+// the user's tmux, sessions or hosts.
+import { test, describe, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, writeFile, chmod, readFile, utimes } from 'node:fs/promises';
+import { readFileSync, existsSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { hasTmux, startPrivateTmux } from './private-tmux.js';
+
+const tmp = await mkdtemp(path.join(tmpdir(), 'drover-agents-'));
+process.env.DROVER_CACHE = path.join(tmp, 'cache');
+process.env.DROVER_STATE = path.join(tmp, 'state');
+process.env.DROVER_DOTFILES = path.join(tmp, 'dotfiles');
+process.env.DROVER_EVENTS = path.join(tmp, 'dotfiles', 'claude', 'drover-events.jsonl');
+process.env.CLAUDE_CONFIG_DIR = path.join(tmp, 'claude');
+process.env.HERMES_HOME = path.join(tmp, 'hermes');
+await mkdir(path.join(tmp, 'dotfiles', 'claude'), { recursive: true });
+await writeFile(path.join(tmp, 'dotfiles', 'claude', 'fleet-hosts.txt'), '');
+await mkdir(path.join(tmp, 'claude', 'sessions'), { recursive: true });
+const bin = path.join(tmp, 'bin');
+await mkdir(bin);
+await writeFile(path.join(bin, 'claude'), '#!/bin/sh\necho "[]"\n');
+await chmod(path.join(bin, 'claude'), 0o755);
+process.env.PATH = `${bin}:${process.env.PATH}`;
+
+const { dispatch } = await import('../core/api.js');
+const tmuxMod = await import('../core/tmux.js');
+const claude = await import('../core/claude.js');
+const reports = await import('../core/agent-reports.js');
+const { capture, screenHash } = tmuxMod;
+
+const IDLE = '\n All 12 tests pass.\n\n────────────────────────────────\n❯ \n────────────────────────────────\n  ? for shortcuts\n';
+const BUSY = '\n Running the suite\n\n✻ Working… (12s · esc to interrupt)\n';
+const PERMISSION = '\n Bash command\n\n   npm test\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and don\'t ask again for npm commands\n   3. No, and tell Claude what to do differently (esc)\n\n Esc to cancel\n';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+describe('real tmux: agents.* reach an agent by one rule set, whatever names it and whatever channel carries it', { skip: hasTmux ? false : 'tmux is not installed here' }, () => {
+  let server, tdir, tmuxCmd, n = 0;
+  const SESSION = 'drover-agents-test';
+  const servers = [];
+  before(async () => {
+    server = await startPrivateTmux({ prefix: 'droverag-', session: SESSION, sessionArgs: ['-x', '120', '-y', '40'] });
+    ({ dir: tdir, tmux: tmuxCmd } = server);
+  });
+  after(async () => { for (const s of servers) s.close(); await server?.stop(); });
+
+  /**
+   * An agent in its own window: a pane that draws `screen` and logs every byte typed into it; with `sid`, a Claude
+   * registry entry for a session running there (the pane's own process is its pid, so it is alive), an inbox socket
+   * that records what is delivered (inbox: false leaves the socket path dangling, null lists none), and a transcript.
+   */
+  const agent = async ({ screen = IDLE, sid = null, status = 'idle', inbox = true, lines = null, marker } = {}) => {
+    const name = `a${++n}`;
+    const log = path.join(tdir, `${name}.keys`), script = path.join(tdir, `${name}.cjs`);
+    await writeFile(log, '');
+    await writeFile(script, `const fs = require('node:fs'); process.stdout.write(${JSON.stringify(screen)}); process.stdin.setRawMode?.(true); process.stdin.on('data', (b) => fs.appendFileSync(${JSON.stringify(log)}, b)); setInterval(() => {}, 1000);`);
+    assert.equal(tmuxCmd(['new-window', '-d', '-t', SESSION, '-n', name, process.execPath, script]).status, 0);
+    const [winId, paneId, panePid, index] = tmuxCmd(['display-message', '-p', '-t', `${SESSION}:${name}`, '#{window_id} #{pane_id} #{pane_pid} #{window_index}']).stdout.trim().split(' ');
+    const want = marker ?? screen.trim().split('\n').at(-1).trim();
+    for (let i = 0; i < 100 && !(await capture(`${SESSION}:${name}`, { lines: 60 })).includes(want); i++) await sleep(50);
+    const got = [];
+    let sock = null;
+    if (sid && inbox !== null) {
+      sock = path.join(tdir, `${name}.sock`);
+      if (inbox) {
+        const srv = createServer((c) => { let buf = ''; c.on('data', (d) => { buf += d; }); c.on('end', () => { for (const l of buf.split('\n').filter(Boolean)) got.push(JSON.parse(l)); }); });
+        await new Promise((r) => srv.listen(sock, r));
+        servers.push(srv);
+      }
+    }
+    const cwd = path.join(tdir, name);
+    if (sid) {
+      await mkdir(cwd, { recursive: true });
+      await writeFile(path.join(tmp, 'claude', 'sessions', `${panePid}.json`), JSON.stringify({ pid: Number(panePid), sessionId: sid, cwd, name, status, statusUpdatedAt: Date.now() - 60_000, startedAt: new Date(Date.now() - 3600_000).toISOString(), tmux: `${SESSION}:${winId}.${paneId}`, ...(sock ? { messagingSocketPath: sock } : {}) }));
+      if (lines) { const file = claude.transcriptPath(cwd, sid); await mkdir(path.dirname(file), { recursive: true }); await writeFile(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n'); }
+    }
+    return {
+      name, sid, window: `${SESSION}:${winId}`, target: `${SESSION}:${index}`, pane: paneId, cwd,
+      typed: async () => { await sleep(350); return readFileSync(log, 'utf8'); },
+      inbox: async () => { await sleep(150); return got.filter((f) => f.type === 'user').map((f) => (typeof f.message.content === 'string' ? f.message.content : JSON.stringify(f.message.content))); },
+    };
+  };
+  const uuid = (k) => `${String(k).repeat(8)}-${String(k).repeat(4)}-4${String(k).repeat(3)}-8${String(k).repeat(3)}-${String(k).repeat(12)}`;
+
+  test('a plain message goes through the inbox, whether the agent is named by id, by name or by its tmux window', async () => {
+    const a = await agent({ sid: uuid(1) });
+    const byId = await dispatch('agents.send', { id: a.sid, text: 'status?' });
+    assert.deepEqual([byId.ok, byId.via, byId.agent.state, byId.agent.engine], [true, 'inbox', 'idle', 'claude'], JSON.stringify(byId));
+    const byWindow = await dispatch('agents.send', { id: a.target, text: 'and the window?' });
+    assert.deepEqual([byWindow.ok, byWindow.via, byWindow.agent.id], [true, 'inbox', a.sid], 'a window that holds a known session is that session');
+    const byPane = await dispatch('agents.send', { id: a.pane, text: 'and the pane?' });
+    assert.equal(byPane.via, 'inbox');
+    const byName = await dispatch('agents.send', { id: a.name, text: 'and the name?' });
+    assert.equal(byName.via, 'inbox');
+    const got = await a.inbox();
+    assert.equal(got.length, 4);
+    assert.match(got[0], /status\?/);
+    assert.equal(await a.typed(), '', 'nothing was typed into its terminal');
+  });
+
+  test('a slash command is typed into the terminal, where commands run; // sends the words; via inbox is honoured', async () => {
+    const a = await agent({ sid: uuid(2) });
+    const cmd = await dispatch('agents.send', { id: a.sid, text: '/compact' });
+    assert.deepEqual([cmd.ok, cmd.via, cmd.command], [true, 'pane', '/compact'], JSON.stringify(cmd));
+    assert.match(await a.typed(), /\/compact\r$/);
+    assert.deepEqual(await a.inbox(), []);
+    const words = await dispatch('agents.send', { id: a.sid, text: '//compact is the command I mean' });
+    assert.deepEqual([words.via, words.command], ['inbox', undefined]);
+    const asText = await dispatch('agents.send', { id: a.sid, text: '/model opus', via: 'inbox' });
+    assert.equal(asText.via, 'inbox'); assert.match(asText.note, /plain words/);
+    const got = await a.inbox();
+    assert.match(got[0], /\/compact is the command I mean/); assert.doesNotMatch(got[0], /\/\/compact/);
+    assert.match(got[1], /\/model opus/);
+  });
+
+  test('a dialog on screen refuses the send on both channels, with what it asks; queue and force are the ways past', async () => {
+    const a = await agent({ sid: uuid(3), screen: PERMISSION, status: 'busy' });
+    for (const via of ['auto', 'inbox', 'pane']) {
+      const r = await dispatch('agents.send', { id: a.sid, text: 'yes do it', via });
+      assert.deepEqual([r.ok, r.refused, r.blocked, r.agent.state], [false, true, true, 'blocked'], via);
+      assert.equal(r.ask.text, 'Do you want to proceed?');
+      assert.deepEqual([r.answer, r.keys.includes('1'), typeof r.hash], ['keys', true, 'string']);
+      assert.match(r.hint, /agents\.answer/);
+    }
+    assert.equal(await a.typed(), ''); assert.deepEqual(await a.inbox(), []);
+    const queued = await dispatch('agents.send', { id: a.sid, text: 'after you answer: run the suite', queue: true });
+    assert.deepEqual([queued.ok, queued.via], [true, 'inbox']);
+    assert.equal((await a.inbox()).length, 1);
+    const forced = await dispatch('agents.send', { id: a.sid, text: '3', via: 'pane', force: true, enter: false });
+    assert.deepEqual([forced.ok, forced.via], [true, 'pane']);
+    assert.equal(await a.typed(), '3');
+  });
+
+  test('agents.answer presses one key on the agent\'s own pane, only on the screen that was read', async () => {
+    const a = await agent({ sid: uuid(4), screen: PERMISSION, status: 'busy' });
+    const row = await dispatch('agents.get', { id: a.sid });
+    assert.deepEqual([row.state, row.stateSource, row.ask.options.length, row.channels], ['blocked', 'screen', 3, ['inbox', 'pane']]);
+    assert.equal(row.hash, screenHash(await capture(a.window, { lines: 40 })));
+    const stale = await dispatch('agents.answer', { id: a.sid, key: '1', expect: '0000000000000000' });
+    assert.equal(stale.refused, true);
+    const ok = await dispatch('agents.answer', { id: a.name, key: '2', expect: row.hash });
+    assert.equal(ok.ok, true, ok.reason);
+    assert.equal(await a.typed(), '2');
+  });
+
+  test('an agent only known as a tmux window is reached through its terminal; keys go there too', async () => {
+    const a = await agent({});
+    const r = await dispatch('agents.send', { id: a.target, text: 'ls' });
+    assert.deepEqual([r.ok, r.via, r.agent.engine], [true, 'pane', 'shell'], JSON.stringify(r));
+    assert.match(await a.typed(), /ls\r$/);
+    const k = await dispatch('agents.keys', { id: a.target, keys: ['Escape'] });
+    assert.equal(k.ok ?? true, true);
+    assert.match(await a.typed(), /\x1b$/);
+    await assert.rejects(dispatch('agents.send', { id: 'no-such-agent-anywhere', text: 'x' }), /agent not found/);
+    await assert.rejects(dispatch('agents.send', { id: `${SESSION}:999`, text: 'x' }), /agent not found/);
+  });
+
+  test('an inbox that cannot be written to falls back to the terminal when the agent sits at its prompt, and says so', async () => {
+    const a = await agent({ sid: uuid(5), inbox: false });   // a socket path with nothing listening
+    const r = await dispatch('agents.send', { id: a.sid, text: 'are you there' });
+    assert.deepEqual([r.ok, r.via, r.fallback.from], [true, 'pane', 'inbox'], JSON.stringify(r));
+    assert.match(r.fallback.why, /ENOENT|ECONNREFUSED/);
+    assert.match(await a.typed(), /are you there\r$/);
+    // Asked for by name, the inbox failing is an error: nothing is typed behind the caller's back.
+    await assert.rejects(dispatch('agents.send', { id: a.sid, text: 'inbox only', via: 'inbox' }), /ENOENT|ECONNREFUSED/);
+    // A session listed with no socket has no inbox at all: its channel is its terminal.
+    const b = await agent({ sid: uuid(6), inbox: null });
+    const row = await dispatch('agents.get', { id: b.sid });
+    assert.deepEqual(row.channels, ['pane']);
+    assert.equal((await dispatch('agents.send', { id: b.sid, text: 'typed' })).via, 'pane');
+  });
+
+  test('the same key is one message', async () => {
+    const a = await agent({ sid: uuid(7) });
+    const first = await dispatch('agents.send', { id: a.sid, text: 'once', key: 'job-41-step-2' });
+    const again = await dispatch('agents.send', { id: a.sid, text: 'once', key: 'job-41-step-2' });
+    assert.deepEqual([first.ok, first.duplicate, again.ok, again.duplicate], [true, undefined, true, true]);
+    assert.equal((await a.inbox()).length, 1);
+  });
+
+  test('state comes from what is structured: the registry, the transcript, a report; the screen verifies', async () => {
+    const ask = { type: 'assistant', timestamp: new Date().toISOString(), message: { role: 'assistant', content: [{ type: 'text', text: 'I need one decision.' }, { type: 'tool_use', id: 'toolu_1', name: 'AskUserQuestion', input: { questions: [{ question: 'Which region?', options: [{ label: 'us-east-1' }, { label: 'eu-west-1' }] }] } }] } };
+    // A question in the transcript: blocked, with its words, though its screen only shows a running turn.
+    const q = await agent({ sid: uuid(8), status: 'busy', screen: BUSY, lines: [ask] });
+    const row = await dispatch('agents.get', { id: q.sid });
+    assert.deepEqual([row.state, row.stateSource, row.ask.text, row.ask.options.map((o) => o.label)], ['blocked', 'transcript', 'Which region?', ['us-east-1', 'eu-west-1']]);
+    // Working by its registry; a report of a block that its screen does not show was answered.
+    const tool = { type: 'assistant', timestamp: new Date().toISOString(), message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_2', name: 'Bash', input: { command: 'npm test', description: 'Run the suite' } }] } };
+    const w = await agent({ sid: uuid(9), status: 'busy', screen: BUSY, lines: [tool] });
+    assert.deepEqual(await dispatch('agents.get', { id: w.sid }).then((r) => [r.state, r.stateSource, r.activity]), ['working', 'engine', 'Bash: Run the suite']);
+    await dispatch('agents.report', { session: w.sid, state: 'blocked', event: 'permission', message: 'Bash' });
+    assert.deepEqual(await dispatch('agents.get', { id: w.sid, read: false }).then((r) => [r.state, r.stateSource, r.ask.text]), ['blocked', 'report', 'Bash'], 'not read: the report stands');
+    assert.deepEqual(await dispatch('agents.get', { id: w.sid }).then((r) => [r.state, r.stateSource]), ['working', 'engine'], 'read: no dialog there');
+    // A reported block its screen shows too is verified.
+    const p = await agent({ sid: uuid(0), status: 'busy', screen: PERMISSION });
+    await dispatch('agents.report', { session: p.sid, state: 'blocked', event: 'permission', message: 'Bash' });
+    const both = await dispatch('agents.get', { id: p.sid });
+    assert.deepEqual([both.state, both.stateSource, both.verified], ['blocked', 'report', true]);
+    const why = await dispatch('agents.explain', { id: p.sid });
+    assert.deepEqual([why.decided.by, why.evidence.report.event, why.evidence.screen.state, why.reach.aMessage.refused, why.boardReadsItsScreen.why], ['report', 'permission', 'dialog', true, 'verify']);
+    assert.equal((await dispatch('agents.release', { session: p.sid })).removed, 1);
+    assert.equal((await dispatch('agents.get', { id: p.sid })).stateSource, 'screen');
+  });
+
+  test('agents.wait returns at once on a block, with what it asks; and when the agent has answered', async () => {
+    const p = await agent({ sid: uuid('a'), status: 'busy', screen: PERMISSION });
+    const t0 = Date.now();
+    const r = await dispatch('agents.wait', { id: p.sid, timeoutSec: 30 });
+    assert.deepEqual([r.done, r.state, r.ask.text, r.keys.includes('Enter')], [true, 'blocked', 'Do you want to proceed?', true]);
+    assert.ok(Date.now() - t0 < 5000, 'no waiting out the timeout on a dialog');
+    const reply = { type: 'assistant', timestamp: new Date(Date.now() - 1000).toISOString(), message: { role: 'assistant', content: [{ type: 'text', text: 'Done: all 12 tests pass.' }] } };
+    const a = await agent({ sid: uuid('b'), lines: [reply] });
+    const since = Date.now() - 60_000;
+    const done = await dispatch('agents.wait', { id: a.sid, since, timeoutSec: 30 });
+    assert.equal(done.done, true); assert.ok(['idle', 'done'].includes(done.state), done.state);
+    assert.equal(done.reply.text, 'Done: all 12 tests pass.');
+    // Nothing new since "now": it waits, then says it has not answered.
+    const not = await dispatch('agents.wait', { id: a.sid, timeoutSec: 1 });
+    assert.deepEqual([not.done, typeof not.note], [false, 'string']);
+    const read = await dispatch('agents.read', { id: a.sid });
+    assert.deepEqual([read.source, read.reply.text], ['chat', 'Done: all 12 tests pass.']);
+    const screen = await dispatch('agents.read', { id: a.sid, source: 'screen' });
+    assert.equal(screen.source, 'screen'); assert.match(screen.text, /All 12 tests pass/);
+    const where = await dispatch('agents.attach', { id: a.sid });
+    assert.deepEqual([where.session, where.window, where.pane], [SESSION, a.window, a.pane]);
+  });
+
+  test('the board reads a pane only when it has to, and remembers one that has not changed', async () => {
+    const tool = { type: 'assistant', timestamp: new Date().toISOString(), message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_3', name: 'Bash', input: { command: 'npm test' } }] } };
+    const busy = await agent({ sid: uuid('c'), status: 'busy', screen: BUSY, lines: [tool] });
+    const rest = await agent({ sid: uuid('d') });
+    const win = async (a) => (await dispatch('tmux.windows', { name: a.name })).find((w) => w.name === a.name);
+    // Working, nothing reports on it: its pane is read, as before.
+    assert.deepEqual(await win(busy).then((w) => [w.scrape, w.scrapeWhy, w.screen.state]), ['read', 'unreported', 'busy']);
+    // It reports and its transcript was just written: not read, and its window says so.
+    await dispatch('agents.report', { session: busy.sid, state: 'working', event: 'prompt' });
+    const skipped = await win(busy);
+    assert.deepEqual([skipped.scrape, skipped.screen.inferred, skipped.report.state], ['skip', true, 'working']);
+    // Its transcript went quiet: a turn that stops writing may sit on a dialog, so it is read again.
+    const file = claude.transcriptPath(busy.cwd, busy.sid);
+    const old = new Date(Date.now() - 60_000);
+    await utimes(file, old, old);
+    assert.deepEqual(await win(busy).then((w) => [w.scrape, w.scrapeWhy]), ['read', 'quiet']);
+    // At rest: read once the window's activity second is over, then remembered until it changes.
+    await sleep(3200);
+    const first = await win(rest);
+    const second = await win(rest);
+    assert.deepEqual([first.scrapeWhy, second.scrape, second.screen.state], ['at-rest', 'memo', 'idle']);
+    assert.equal(tmuxCmd(['send-keys', '-t', rest.window, 'x']).status, 0);   // nothing echoes: the pane is unchanged
+    // classify "all" reads every agent pane, whatever reports.
+    assert.equal((await dispatch('tmux.windows', { name: busy.name, classify: 'all' }))[0].scrape, 'read');
+    assert.equal(existsSync(path.join(reports.reportsDir(), `${busy.sid}.json`)), true);
+    assert.equal(JSON.parse(await readFile(path.join(reports.reportsDir(), `${busy.sid}.json`), 'utf8')).state, 'working');
+  });
+
+  test('agents.list: every agent in one list with one state word, filtered where it is asked', async () => {
+    const all = await dispatch('agents.list', { fresh: true });
+    assert.ok(all.agents.length >= 10, `agents: ${all.agents.length}`);
+    assert.equal(all.agents.every((a) => typeof a.state === 'string' && Array.isArray(a.channels)), true);
+    assert.equal(all.counts.total, all.matched);
+    assert.match(all.summary, /need|working|idle/);
+    const blocked = await dispatch('agents.list', { state: 'blocked' });
+    assert.ok(blocked.agents.length >= 2);
+    assert.equal(blocked.agents.every((a) => a.state === 'blocked' && a.ask), true);
+    const one = await dispatch('agents.list', { q: 'a1 ' });
+    assert.equal(one.agents.some((a) => a.name === 'a1'), true);
+    await assert.rejects(dispatch('agents.list', { state: 'sleeping' }), /state must be one of/);
+  });
+});

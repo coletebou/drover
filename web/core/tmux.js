@@ -42,19 +42,22 @@ export async function serverUp() {
 /** All windows across all sessions, with the active pane's pid/cmd/path and optional @ai_state/@ai_gist summaries. */
 export async function listWindows() {
   if (!(await serverUp())) return [];
-  const fmt = ['#{session_name}', '#{window_index}', '#{window_id}', '#{window_name}', '#{window_active}', '#{window_panes}', '#{pane_id}', '#{pane_pid}', '#{pane_current_command}', '#{pane_current_path}', '#{window_activity}', '#{session_attached}', '#{@ai_state}', '#{@ai_gist}'].join(SEP);
+  const fmt = ['#{session_name}', '#{window_index}', '#{window_id}', '#{window_name}', '#{window_active}', '#{window_panes}', '#{pane_id}', '#{pane_pid}', '#{pane_current_command}', '#{pane_current_path}', '#{window_activity}', '#{session_attached}', '#{@ai_state}', '#{@drover_state}', '#{@ai_gist}'].join(SEP);
   const { stdout } = await run('tmux', ['list-windows', '-a', '-F', fmt]);
   return stdout.split('\n').filter(Boolean).map((line) => {
     const parts = line.split(SEP);
-    const [session, index, windowId, name, active, panes, paneId, panePid, cmd, cwd, activity, attached, aiStateRaw] = parts;
+    const [session, index, windowId, name, active, panes, paneId, panePid, cmd, cwd, activity, attached, aiStateRaw, droverStateRaw] = parts;
     const aiState = (aiStateRaw ?? '').trim();
-    const aiGist = parts.slice(13).join(SEP).trim();
+    // What the agent in this window last reported through its hooks (integrations/claude-code/drover-hooks).
+    const droverState = (droverStateRaw ?? '').trim();
+    const aiGist = parts.slice(14).join(SEP).trim();
     return {
       target: `${session}:${index}`, session, index: Number(index), windowId, name,
       active: active === '1', panes: Number(panes), paneId, panePid: Number(panePid), cmd, cwd,
       activityTs: Number(activity) * 1000 || null, sessionAttached: attached !== '0',
       ...(aiGist ? { aiGist } : {}),
       ...(aiState ? { aiState } : {}),
+      ...(droverState ? { droverState } : {}),
     };
   });
 }
@@ -380,6 +383,57 @@ const KEY_SHORTCUT = { y: /\(y\)/i, n: /\(n\)/i };   // "1. Yes, proceed (y)"
  * y/n in 2.1.280 (Enter, Escape or a digit only), so a y/n sent there is a
  * silent no-op; refuse it and name the keys that work.
  */
+/**
+ * What an agent's pane shows, as the board needs it: { screen { state, reason }, held?, heldFrom?, dialog?, hash?,
+ * input?, tail }. screen is classifyScreen's; a dialog or a held peer message comes with its question, options and
+ * the fingerprint that answering it must match (answer's expect); text typed and not sent is input; tail is the
+ * last three lines that say something. One capture, and a second with escapes only when the input box holds text
+ * (to tell typed text from a faint suggestion).
+ */
+export async function readScreen(target, { lines = 40 } = {}) {
+  const text = await capture(target, { lines });
+  const out = { screen: classifyScreen(text) };
+  const held = heldMessage(text);
+  if (held) { out.held = true; out.heldFrom = held.from; }
+  if (out.screen.state === 'dialog' || held) { out.dialog = dialogSummary(text); out.hash = screenHash(text); }
+  else if (inputBox(text)?.text) { const typed = typedInput(await capture(target, { lines, escapes: true })); if (typed) out.input = typed; }
+  // Last meaningful lines of the pane (skip the agent's footer and prompt box).
+  out.tail = withoutSidePane(text).split('\n').map((l) => l.trimEnd()).filter((l) => l.trim()
+    && !/^[╭╰│╮╯─\s>›]+$/.test(l)
+    && !/\? for shortcuts|bypass permissions on|accept edits on|plan mode on/i.test(l)
+    && (l.match(/\|/g) ?? []).length < 3   /* tmux / claude status lines are pipe-separated */
+    && !/^\s*[▶►⏵]{1,2}\s/.test(l)).slice(-3);
+  return out;
+}
+
+// A pane that has not changed is not read again. tmux keeps each window's last activity (output from any of its
+// panes), to the second: a read taken once that second was over shows everything it wrote, and stays true until
+// the activity time moves. A board of forty idle agents then costs forty comparisons, not forty captures.
+const screenMemo = new Map();   // key -> { activityTs, at, value }
+const SCREEN_MEMO_MAX = 2000;
+/** How long after a window's activity second a read is final: later output would have moved the activity time. */
+export const SCREEN_SETTLE_MS = 2000;
+export const scrapeTotals = { read: 0, memo: 0, skip: 0, since: Date.now() };
+
+/**
+ * readScreen, remembered: { ...readScreen's, from: 'read' | 'memo' }. key names the pane across calls (its target);
+ * activityTs is its window's last activity (listWindows), in ms. Without an activity time nothing is remembered.
+ */
+export async function readScreenOnce(target, { key = target, activityTs = null, lines = 40, now = Date.now } = {}) {
+  const hit = activityTs ? screenMemo.get(key) : null;
+  if (hit && hit.activityTs === activityTs && hit.at >= activityTs + SCREEN_SETTLE_MS) { scrapeTotals.memo++; return { ...hit.value, from: 'memo' }; }
+  const value = await readScreen(target, { lines });
+  scrapeTotals.read++;
+  if (activityTs) {
+    screenMemo.delete(key);
+    screenMemo.set(key, { activityTs, at: now(), value });
+    if (screenMemo.size > SCREEN_MEMO_MAX) screenMemo.delete(screenMemo.keys().next().value);
+  }
+  return { ...value, from: 'read' };
+}
+/** Forget what a pane showed: something was just typed or pressed there, and its next read must be a real one. */
+export function forgetScreen(key) { if (key === undefined) screenMemo.clear(); else for (const k of screenMemo.keys()) if (k === key || k.startsWith(`${key}.`) || key.startsWith(`${k}.`)) screenMemo.delete(k); }
+
 export function keyFitsDialog(text, key) {
   if (key !== 'y' && key !== 'n') return { ok: true };
   const tail = withoutSidePane(text).split('\n').slice(-40).join('\n');

@@ -58,6 +58,9 @@ import { OWNER, OWNER_NAME } from './owner.js';
 import { UPDATE_HINT } from './util.js';
 import { classifyAsk, ASK_LABELS, ownerAsk } from '../ui/notify-policy.js';
 import { stallsFor, launchDeclarations } from '../ui/stalls.js';
+import * as agentReports from './agent-reports.js';
+import { agentOps, ROUTED as AGENT_OPS, legacy as agentLegacy } from './agents.js';
+import { screenNeeded, TMUX_TARGET as TMUX_TARGET_RE } from '../ui/agents.js';
 
 /**
  * What a stopped Claude session is waiting for: its pane (a dialog or held peer
@@ -522,7 +525,8 @@ const NO_PANE = 'this session has no tmux pane; reply with a message instead';
 async function answerTarget(id) {
   if (WINDOW_TARGET.test(id)) return id;
   const s = await claude.findSession(id);
-  if (s) { if (!s.tmux) throw new Error(NO_PANE); return windowOf(s.tmux); }
+  // The session's own pane ("work:@12.%40"), not its window's active one: a split window has more than one.
+  if (s) { if (!s.tmux) throw new Error(NO_PANE); return s.tmux; }
   // An Antigravity session draws its dialog in its tmux pane, like a Claude one — but answered only at the pane its
   // own process holds (verified by pid), never the listing's cwd heuristic, which can name another session's window.
   const a = antigravity.configured() ? await antigravity.findSession(id).catch(() => null) : null;
@@ -587,9 +591,35 @@ export async function replyBrief(file) {
   if (replyMemo.size > REPLY_MEMO_MAX) replyMemo.delete(replyMemo.keys().next().value);
   return value;
 }
+/** A report as it travels with a session or a window: its state, when, the event and what it named. */
+const reportBrief = (r) => ({ state: r.state, at: r.at, event: r.event ?? null, ...(r.message ? { message: r.message } : {}), source: r.source ?? 'hook' });
+
+/**
+ * What the board needs of each session beyond its registry row, all of it structured (no pane is read here):
+ *   reply        what a Claude session that is not working said last (replyBrief)
+ *   pendingAsk   a question or a plan a working Claude session put to its owner and nobody answered (claude.turnBrief)
+ *   activity     one line of what a working Claude session is on: its open tool call, else its last line
+ *   transcriptAt when its transcript was last written (ms)
+ *   report       what the session's own hooks last said (core/agent-reports.js)
+ *   seenAt       when its owner last looked at it (ms): what makes a finished turn "done" or not
+ */
 async function withReplies(list) {
-  return Promise.all(list.map(async (s) => {
-    if (s.engine !== 'claude' || s.status === 'busy' || !s.transcript || s.kind === 'headless') return s;
+  const [reports, seen] = await Promise.all([agentReports.readReports().catch(() => null), agentReports.readSeen().catch(() => new Map())]);
+  const baseline = seen.get('*') ?? 0;
+  return Promise.all(list.map(async (s0) => {
+    if (s0.live === false) return s0;
+    let s = s0;
+    const sid = s.sessionId ?? s.id;
+    const filed = agentReports.reportFor(reports, { sessionId: sid, pane: String(s.tmux ?? '').match(/\.(%\d+)$/)?.[1] });
+    // A report filed under a pane belongs to whoever ran there then: not to a session that started later.
+    if (filed && (filed.session || filed.at >= (Date.parse(s.startedAt ?? 0) || 0))) s = { ...s, report: reportBrief(filed) };
+    const seenAt = Math.max(seen.get(sid) ?? 0, seen.get(s.id) ?? 0, baseline);
+    if (seenAt) s = { ...s, seenAt };
+    if (s.engine !== 'claude' || !s.transcript || s.kind === 'headless') return s;
+    if (s.status === 'busy') {
+      const turn = await claude.turnBrief(s.transcript).catch(() => null);
+      return turn ? { ...s, transcriptAt: turn.at, ...(turn.pendingAsk ? { pendingAsk: turn.pendingAsk } : {}), ...(turn.line ? { activity: turn.line } : {}) } : s;
+    }
     const reply = await replyBrief(s.transcript);
     return reply ? { ...s, reply } : s;
   }));
@@ -626,42 +656,57 @@ export const local = {
     const agy = antigravity.configured() ? await antigravity.paneAgents(wins).catch(() => []) : [];
     // Agent match: registry tmux field is "session:@win.%pane"; match on window id.
     const byWin = new Map();
-    for (const r of reg) { const m = r.tmux?.match(/^(.+?):(@\d+)\.(%\d+)$/); if (m) byWin.set(`${m[1]}|${m[2]}`, r); }
+    // A window that held an earlier session too: the one still running is its agent.
+    for (const r of reg) { const m = r.tmux?.match(/^(.+?):(@\d+)\.(%\d+)$/); if (m && (r.alive !== false || !byWin.has(`${m[1]}|${m[2]}`))) byWin.set(`${m[1]}|${m[2]}`, r); }
     // An Antigravity session is matched by the pid holding its presence lock, else a lone antigravity pane in its cwd.
     const agyByWin = new Map();
     for (const a of agy) { const m = String(a.target).match(/^(.+?):(@\d+)$/); if (m) agyByWin.set(`${m[1]}|${m[2]}`, a); }
     const all = wins.map((w) => {
       const r = byWin.get(`${w.session}|${w.windowId}`);
-      if (r) return { ...w, agent: { engine: 'claude', sessionId: r.sessionId, name: r.name, status: r.status, pid: r.pid } };
+      // agentPane: the pane the session itself runs in (a window can be split), which is the one read and answered.
+      if (r) return { ...w, agent: { engine: 'claude', sessionId: r.sessionId, name: r.name, status: r.status, pid: r.pid }, agentPane: r.tmux.match(/\.(%\d+)$/)[1] };
       const a = agyByWin.get(`${w.session}|${w.windowId}`);
       if (a) return { ...w, agent: { engine: antigravity.ENGINE, sessionId: a.sessionId, name: a.name, status: a.status, pid: a.pid } };
       return { ...w, agent: /codex/i.test(w.cmd) ? { engine: 'codex', status: 'unknown' } : null };
     });
     // session, name, agentOnly and limit (core/session-filter.js) narrow the list before any pane is captured.
     const out = windowFiltersGiven(filters) ? filterWindows(all, filters) : all;
-    if (classify && classify !== 'false') {
-      // Screen classification for agent windows (idle / busy / dialog) in one pass,
-      // so the Home view does not have to capture every pane itself.
-      await Promise.all(out.filter((w) => w.agent).map(async (w) => {
+    // What the agents' panes show (tmux.readScreen), for the board. The screen is the fallback and the check, so a
+    // pane is read only when something has to be learned from it (ui/agents.js screenNeeded): to verify a block and
+    // get its dialog, for an agent nothing reports on, for a running turn that went quiet, and for an agent at rest,
+    // whose screen is remembered until its window's activity time moves (tmux.readScreenOnce). A turn that reports
+    // and writes its transcript is not read at all: its window says so (scrape: 'skip'). classify "all" reads every
+    // agent pane, as before; false reads none.
+    const mode = classify === false || classify === 'false' ? 'none' : classify === 'all' ? 'all' : 'smart';
+    if (mode !== 'none') {
+      const agents = out.filter((w) => w.agent);
+      const reports = agents.length ? await agentReports.readReports().catch(() => null) : null;
+      const bySession = new Map(reg.map((r) => [r.sessionId, r]));
+      const now = Date.now();
+      const looked = [];
+      await Promise.all(agents.map(async (w) => {
+        const r = w.agent.engine === 'claude' ? bySession.get(w.agent.sessionId) : null;
+        // Its own report (its hooks, by session; by pane for an agent that names none), else the window option the hooks set.
+        const filed = agentReports.reportFor(reports, { sessionId: w.agent.sessionId, pane: w.agentPane ?? (w.panes === 1 ? w.paneId : null) });
+        const report = filed && !(r && !filed.session && filed.at < Date.parse(r.startedAt ?? 0)) ? reportBrief(filed) : w.droverState ? { state: w.droverState, source: 'tmux' } : null;
+        if (report) w.report = report;
+        // The window in front of an attached client is being looked at: its agent's finished turn is seen.
+        if (w.active && w.sessionAttached && w.agent.sessionId) looked.push(w.agent.sessionId);
+        const target = w.agentPane ? `${w.session}:${w.windowId}.${w.agentPane}` : w.target;
+        let why = 'all';
+        if (mode === 'smart') {
+          const working = /^(?:busy|active|running|working)$/i.test(String(w.agent.status ?? ''));
+          const turn = working && r?.transcript ? await claude.turnBrief(r.transcript).catch(() => null) : null;
+          why = screenNeeded({ pane: true, live: true, status: w.agent.status, report: report ?? (w.aiState ? { state: w.aiState } : null), pendingAsk: Boolean(turn?.pendingAsk), reporting: Boolean(report || w.aiState), quietMs: turn ? now - turn.at : undefined });
+        }
+        if (!why) { w.scrape = 'skip'; w.screen = { state: 'busy', reason: 'its turn reports and writes its transcript: the pane was not read', inferred: true }; w.tail = []; tmux.scrapeTotals.skip++; return; }
         try {
-          const text = await tmux.capture(w.target, { lines: 40 });
-          w.screen = tmux.classifyScreen(text);
-          // Alert inputs: Claude's held-peer-message dialog, the dialog's question and
-          // options, and a fingerprint so tmux.answer only answers the screen the owner saw.
-          const held = tmux.heldMessage(text);
-          if (held) { w.held = true; w.heldFrom = held.from; }
-          if (w.screen.state === 'dialog' || held) { w.dialog = tmux.dialogSummary(text); w.hash = tmux.screenHash(text); }
-          // Text in the input box: read again with escapes, only then, to tell typed text from a faint suggestion.
-          else if (tmux.inputBox(text)?.text) { const typed = tmux.typedInput(await tmux.capture(w.target, { lines: 40, escapes: true })); if (typed) w.input = typed; }
-          // Last meaningful lines of the pane (skip Claude's footer/prompt box), for the board strips.
-          const lines = tmux.withoutSidePane(text).split('\n').map((l) => l.trimEnd()).filter((l) => l.trim()
-            && !/^[╭╰│╮╯─\s>›]+$/.test(l)
-            && !/\? for shortcuts|bypass permissions on|accept edits on|plan mode on/i.test(l)
-            && (l.match(/\|/g) ?? []).length < 3   /* tmux / claude status lines are pipe-separated */
-            && !/^\s*[▶►⏵]{1,2}\s/.test(l));
-          w.tail = lines.slice(-3);
+          const { from, ...read } = mode === 'smart' ? await tmux.readScreenOnce(target, { activityTs: w.activityTs }) : { ...(await tmux.readScreen(target)), from: 'read' };
+          Object.assign(w, read);
+          w.scrape = from; if (mode === 'smart') w.scrapeWhy = why;
         } catch (e) { w.screen = { state: 'unknown', reason: e.message }; w.tail = []; }
       }));
+      if (looked.length) await agentReports.markSeen(looked, { now, minGapMs: 30_000 }).catch(() => {});
     }
     return compact === true || compact === 'true' ? out.map(compactWindow) : out;
   },
@@ -703,8 +748,9 @@ export const local = {
     const h = WINDOW_TARGET.test(sid) || !hermes.configured() || (await claude.findSession(sid)) ? null
       : (await headlessHermesSession(await readHeadless(sid))) ?? await hermes.findSession(sid).catch(() => null);
     if (h) return answerHermes(h, str(key, 'key', { max: 20 }), expect, actor);
+    // The key goes to the session's own pane; the answer names its window, as it always has.
     const target = await answerTarget(sid);
-    return { ...(await local['tmux.answer']({ target, key, expect, actor })), target };
+    return { ...(await local['tmux.answer']({ target, key, expect, actor })), target: windowOf(target) };
   },
   async 'tmux.new'({ session, name, cwd, argv }) {
     if (argv !== undefined && (!Array.isArray(argv) || argv.some((a) => typeof a !== 'string'))) throw new Error('argv must be string[]');
@@ -1046,7 +1092,7 @@ function stallMinutes(v) {
 }
 
 /** Ops that must never be forwarded (they are about the front itself). */
-const FRONT_ONLY = new Set(['host.list', 'host.probe', 'fleet.summary', 'fleet.vitals', 'fleet.place', 'fleet.versions', 'native.summary', 'native.board', 'native.notifications', 'search.fleet', 'search.grepFleet', 'docker.fleet', 'prompts.list', 'focus.set', 'focus.get', 'daemon.perf']);
+const FRONT_ONLY = new Set(['agents.list', 'host.list', 'host.probe', 'fleet.summary', 'fleet.vitals', 'fleet.place', 'fleet.versions', 'native.summary', 'native.board', 'native.notifications', 'search.fleet', 'search.grepFleet', 'docker.fleet', 'prompts.list', 'focus.set', 'focus.get', 'daemon.perf']);
 
 // Per-host board data goes through the shared cache (stale-while-revalidate,
 // persisted) so the board renders at once and a down host still shows its last
@@ -1706,6 +1752,8 @@ export const _waitReply = { now: () => Date.now(), sleep: (ms) => new Promise((r
 
 export function hostTimeoutMs(op, args = {}) {
   if (op === 'files.wait') return waitLimits(args).timeoutSec * 1000 + 60_000;
+  if (op === 'agents.wait') return waitReplyLimits(args).timeoutSec * 1000 + 60_000;
+  if (op === 'agents.send' && Number(args.waitFor) > 0) return waitReplyLimits({ timeoutSec: args.waitFor }).timeoutSec * 1000 + 90_000;
   if (op === 'sessions.waitReply') return waitReplyLimits(args).timeoutSec * 1000 + 60_000;
   return HOST_TIMEOUT_MS[op] ?? (op.startsWith('launch') ? 120_000 : 60_000);
 }
@@ -1809,7 +1857,9 @@ async function dispatchRouted(op, args = {}) {
     delete rest.callerCwd;
   }
   // host is an argument of these, not where they run.
-  if ((op === 'search.fleet' || op === 'prompts.list' || op === 'focus.set') && host !== undefined) rest.host = host;
+  if ((op === 'search.fleet' || op === 'prompts.list' || op === 'focus.set' || op === 'agents.list') && host !== undefined) rest.host = host;
+  // An op on one agent runs where the agent is: the host named, else here, else the one host whose board shows it.
+  if (AGENT_OPS.has(op)) return agentRouted(op, host, rest);
   // A docker op this table does not have (down, rm, kill, ...) is refused here, never forwarded for another host to refuse.
   if (typeof op === 'string' && op.startsWith('docker.') && !local[op] && !front[op]) return dispatchLocal(op, rest);
   if (!host && op === 'sessions.message' && !openclaw.isManagerId(rest.id) && !grok.isGrokTarget(rest.id)) return messageHereOrWhereItLives(rest);
@@ -1845,6 +1895,45 @@ async function dispatchRouted(op, args = {}) {
  * missing seenAgoS) stays the error with its hint.
  */
 const ROUTE_SEEN_MAX_S = 120;
+/**
+ * An op on one agent (core/agents.js ROUTED). The manager and a Grok bot are reached as sessions.message reaches them
+ * (their gateway, their inbox: no screen to read). With a host named it runs there; a host whose Drover predates
+ * agents.* gets the same act through the ops it has (agents.js legacy), and a send to a host that cannot be reached
+ * waits in the mailbox as sessions.message's does. With no host it runs here, and when this machine has no such agent
+ * and the board shows it live on exactly one other host (read in the last two minutes), there.
+ */
+async function agentRouted(op, host, rest) {
+  const id = typeof rest.id === 'string' ? rest.id.trim() : '';
+  if (op === 'agents.send' && (openclaw.isManagerId(id) || grok.isGrokTarget(id))) {
+    const r = await dispatchRouted('sessions.message', { ...(host ? { host } : {}), id, text: rest.text, actor: rest.actor, ...(rest.wait === undefined ? {} : { wait: rest.wait }), ...(rest.thread === undefined ? {} : { thread: rest.thread }) });
+    return { ...r, ok: r?.ok !== false, via: 'inbox' };
+  }
+  const there = async (h, args) => {
+    const call = (o, a) => callOn(h, o, a, dispatchLocal, { timeoutMs: hostTimeoutMs(o, a) });
+    try { return await call(op, args); }
+    catch (e) {
+      if (String(e?.message ?? '').includes(`unknown op ${op}`)) return agentLegacy(op, args, call, h);
+      // That host cannot be reached at all: a plain message waits for it, as sessions.message's does.
+      if (op === 'agents.send' && mailbox.isUnreachable(e)) return { ...(await messageOrQueue(h, { id: args.id, text: args.text, actor: args.actor })), via: 'inbox' };
+      throw e;
+    }
+  };
+  if (host && host !== hosts.LOCAL) return there(host, rest);
+  try { return await dispatchLocal(op, rest); }
+  catch (e) {
+    if (!e?.agentNotFound || host === hosts.LOCAL) throw e;
+    // Not on this machine: the board's cached rows (no ssh) may show it live on another.
+    const elsewhere = TMUX_TARGET_RE.test(id) ? [] : await elsewhereFromCache(id, { exclude: [hosts.LOCAL] }).catch(() => []);
+    const only = elsewhere.length === 1 ? elsewhere[0] : null;
+    if (!only || !(only.id === id || only.name === id) || !(Number.isFinite(only.seenAgoS) && only.seenAgoS <= ROUTE_SEEN_MAX_S) || !only.route || only.route === hosts.LOCAL) {
+      if (elsewhere.length) { e.message = withElsewhere(e.message, elsewhere); e.elsewhere = elsewhere; }
+      throw e;
+    }
+    const r = await there(only.route, { ...rest, id: only.id });
+    return { ...r, routedTo: { host: only.route, id: only.id, name: only.name ?? null, why: `not on this machine; the board shows it on ${only.route} only` } };
+  }
+}
+
 async function messageHereOrWhereItLives(rest) {
   try { return await dispatchLocal('sessions.message', rest); }
   catch (e) {
@@ -1945,10 +2034,12 @@ export const CACHE_POLICY = {
   'events.state': 5_000, 'events.tail': 5_000, 'features.list': 5_000, 'features.get': 5_000, 'memory.overview': 30_000, 'memory.repos': 300_000,
   'reflections.list': 30_000, 'reflections.repos': 30_000, 'skills.workshop.list': 15_000, 'skills.workshop.changes': 15_000, 'skills.workshop.drafts': 15_000, 'skills.workshop.usage': 60_000, 'terminals.list': 5_000, 'headless.list': 3_000,
   'credentials.status': 3_000, 'survey.list': 10_000,
-  'files.roots': 30_000, 'openclaw.status': 30_000, 'openclaw.check': 30_000, 'openclaw.feed': 10_000, 'native.summary': 5_000, 'native.board': 3_000, 'openclaw.threads': 3_000, 'prompts.list': 15_000,
+  'files.roots': 30_000, 'openclaw.status': 30_000, 'openclaw.check': 30_000, 'openclaw.feed': 10_000, 'native.summary': 5_000, 'native.board': 3_000, 'agents.list': 3_000, 'openclaw.threads': 3_000, 'prompts.list': 15_000,
   'docker.stacks': 30_000, 'hermes.status': 10_000,
 };
 const INVALIDATES = {
+  'agents.send': ['events.', 'tmux.', 'openclaw.threads', 'native.'], 'agents.answer': ['tmux.', 'fleet.', 'events.', 'native.'], 'agents.keys': ['tmux.'],
+  'agents.seen': ['sessions.', 'fleet.', 'native.', 'agents.'], 'agents.report': ['sessions.', 'tmux.', 'fleet.', 'native.', 'agents.'], 'agents.release': ['sessions.', 'tmux.', 'fleet.', 'native.', 'agents.'],
   'tmux.send': ['tmux.'], 'tmux.keys': ['tmux.'], 'tmux.new': ['tmux.', 'fleet.', 'native.'], 'tmux.kill': ['tmux.', 'fleet.', 'native.'], 'tmux.rename': ['tmux.', 'fleet.'],
   'sessions.message': ['events.', 'openclaw.threads'], 'launch.start': ['sessions.', 'tmux.', 'fleet.', 'events.', 'headless.', 'credentials.', 'native.'],
   'headless.send': ['headless.', 'events.'], 'headless.stop': ['headless.', 'sessions.', 'fleet.', 'native.'],
@@ -2102,6 +2193,16 @@ local['cache.stats'] = async () => cache.stats();
 // What this process's event loop and ops cost (core/perf.js): the daemon measures its loop, any process its ops.
 local['daemon.perf'] = perf.ops_['daemon.perf'];
 Object.assign(local, focus.ops);
+// agents.*: one agent, one send (core/agents.js), built from the ops above.
+const agentsApi = agentOps({
+  local, dispatch: (op, args) => dispatch(op, args), sessionById,
+  successor: (id) => handoffSuccessor(id, null),
+  // An Antigravity session names no pane in its record: the one its own process holds, verified by pid.
+  panelessTarget: async (s) => (s?.engine === antigravity.ENGINE && antigravity.configured() ? antigravity.verifiedPane(s) : null),
+  waitLimits: waitReplyLimits, now: () => _waitReply.now(), sleep: (ms) => _waitReply.sleep(ms),
+});
+Object.assign(local, agentsApi.local);
+Object.assign(front, agentsApi.front);
 local['cache.invalidate'] = async ({ ops: prefixes } = {}) => ({ dropped: cache.invalidate(...(Array.isArray(prefixes) && prefixes.length ? prefixes : ['']) ) });
 export { cache, notifier };
 

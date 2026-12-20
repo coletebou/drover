@@ -532,6 +532,82 @@ export async function askContext(file, { tailBytes = 384 * 1024 } = {}) {
   } finally { await fh.close(); }
 }
 
+/** One line that says what a tool call is doing: "Bash: run the tests", "Edit: api.js", "Agent: review the diff". Pure. */
+export function toolLine(name, input = {}) {
+  const base = (p) => String(p ?? '').split('/').filter(Boolean).at(-1) ?? '';
+  const first = (v) => String(v ?? '').split('\n').find((l) => l.trim())?.trim() ?? '';
+  const what = input.description ? first(input.description)
+    : input.command ? first(input.command)
+    : input.file_path || input.notebook_path ? base(input.file_path ?? input.notebook_path)
+    : input.pattern ? first(input.pattern)
+    : input.url ? first(input.url)
+    : input.query ? first(input.query)
+    : input.prompt ? first(input.prompt)
+    : input.skill ? first(input.skill) : '';
+  const line = what ? `${name}: ${what}` : String(name);
+  return line.length > 100 ? `${line.slice(0, 99)}…` : line;
+}
+
+/**
+ * What a turn is on, from the lines at the end of a transcript: { text, ts, pendingAsk, tool, line }.
+ *   pendingAsk  a question the session asked and nobody answered yet (askFromLines), or a plan it wants approved
+ *               (ExitPlanMode with no result): { question, options, plan? }. It waits on its owner, whatever its
+ *               status says.
+ *   tool        the tool call still open (no result yet): { name, line }; null between calls.
+ *   line        one line for a board: the open tool call, else the last line it said.
+ * Pure.
+ */
+export function turnFromLines(lines) {
+  const { text, ts, pendingAsk } = askFromLines(lines);
+  const open = new Map();   // tool_use id -> { name, input }
+  for (const line of lines) {
+    if (!line || line[0] !== '{') continue;
+    let d; try { d = JSON.parse(line); } catch { continue; }
+    if (d.isSidechain) continue;
+    const content = d.message?.content;
+    if (!Array.isArray(content)) { if (d.type === 'user' && typeof content === 'string' && !d.isMeta) open.clear(); continue; }
+    if (d.type === 'assistant') { for (const b of content) if (b.type === 'tool_use' && b.id) open.set(b.id, { name: String(b.name ?? 'tool'), input: b.input ?? {} }); }
+    else if (d.type === 'user') {
+      for (const b of content) if (b.type === 'tool_result' && b.tool_use_id) open.delete(b.tool_use_id);
+      if (content.some((b) => b.type === 'text') && !d.isMeta) open.clear();   // a new prompt: whatever was open is over
+    }
+  }
+  const last = [...open.values()].at(-1) ?? null;
+  const plan = [...open.values()].some((t) => t.name === 'ExitPlanMode');
+  const ask = pendingAsk ?? (plan ? { question: 'Approve this plan?', options: [], plan: true } : null);
+  const tool = last ? { name: last.name, line: toolLine(last.name, last.input) } : null;
+  const said = text ? lastLine(text) : null;
+  return { text, ts, pendingAsk: ask, tool, line: tool?.line ?? (said ? (said.length > 100 ? `${said.slice(0, 99)}…` : said) : null) };
+}
+
+const turnMemo = new Map();   // transcript path -> { size, mtimeMs, value }
+const TURN_MEMO_MAX = 500;
+/**
+ * turnFromLines for a transcript file, with at (when the file was last written, ms): the structured read of a
+ * running session that the board uses instead of its screen. Read again only when the file changed; null when
+ * there is no file.
+ */
+export async function turnBrief(file, { tailBytes = 128 * 1024 } = {}) {
+  if (!file) return null;
+  let st; try { st = await stat(file); } catch { return null; }
+  const hit = turnMemo.get(file);
+  if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) return hit.value;
+  const start = Math.max(0, st.size - tailBytes);
+  let value = null;
+  const fh = await open(file, 'r');
+  try {
+    const buf = Buffer.alloc(st.size - start);
+    await fh.read(buf, 0, buf.length, start);
+    const lines = buf.toString('utf8').split('\n');
+    if (start > 0) lines.shift();
+    value = { ...turnFromLines(lines), at: Math.round(st.mtimeMs) };
+  } finally { await fh.close(); }
+  turnMemo.delete(file);
+  turnMemo.set(file, { size: st.size, mtimeMs: st.mtimeMs, value });
+  if (turnMemo.size > TURN_MEMO_MAX) turnMemo.delete(turnMemo.keys().next().value);
+  return value;
+}
+
 /** The last non-empty line of a reply, trimmed for an alert ("Done. 3 files changed."). */
 export function lastLine(text, max = 200) {
   const lines = String(text ?? '').split('\n').map((l) => l.replace(/^[#>*\-\s`]+/, '').trim()).filter(Boolean);

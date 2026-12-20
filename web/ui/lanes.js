@@ -81,8 +81,11 @@ export function stripsFor(hostSummary, notifyMap = {}, now = Date.now(), finishe
     const finishedAt = Math.max(toMs(fin0?.ts), report?.event === 'stop' ? toMs(report.at) : 0, toMs(s.reply?.ts));
     const verdict = resolveState({
       live: true, status: s.status, statusAt: s.statusUpdatedAt ?? s.updatedAt, own: Boolean(own), approval: Boolean(approval), pendingAsk: Boolean(pending),
-      screen: own ? undefined : w?.screen?.state, held: Boolean(!own && w?.held), report,
-      asked: Boolean(asked) && askOfNotify(n).kind !== 'finished', waiting: Boolean(reportedAsk(s)), finishedAt, seenAt: s.seenAt,
+      // A screen that was not read (its turn reports and writes: tmux.windows) says nothing.
+      screen: own || w?.screen?.inferred ? undefined : w?.screen?.state, held: Boolean(!own && w?.held), report,
+      asked: Boolean(asked) && askOfNotify(n).kind !== 'finished', waiting: Boolean(reportedAsk(s)), finishedAt,
+      // The window in front of an attached client is being looked at.
+      seenAt: w?.active && w?.sessionAttached ? now : s.seenAt, now,
     });
     const waits = verdict.state === 'blocked';
     // Blocked by a report alone says that it needs its owner, and what the report said of why.
@@ -91,7 +94,8 @@ export function stripsFor(hostSummary, notifyMap = {}, now = Date.now(), finishe
     const fin = lane === 'idle' ? fin0 : null;
     const finished = fin && now - Date.parse(fin.ts) < 2 * 3600_000 ? { text: fin.ask?.text ?? fin.body ?? '', ts: fin.ts } : null;
     const tmuxTarget = w?.target ?? tmuxWindowTarget(s.tmux);
-    const channels = channelsFor({ engine: s.engine ?? s.kind, headless: s.headless === true || s.kind === 'headless', tmux: tmuxTarget, inbox: s.engine !== 'claude' || s.kind === 'headless' || Boolean(s.socket) });
+    // A Claude Code session listed with no messaging socket (an old version, a background run) has no inbox.
+    const channels = channelsFor({ engine: s.engine ?? 'claude', headless: s.headless === true || s.kind === 'headless', tmux: tmuxTarget, inbox: !((s.engine ?? 'claude') === 'claude' && s.kind !== 'headless' && (s.socket === null || s.socket === '')) });
     out.push({
       key: `${host}|${s.id}`, host, lane, state: verdict.state, stateSource: verdict.source, stateWhy: verdict.why, ...(verdict.verified ? { verified: true } : {}), channels,
       engine: s.engine ?? s.kind, name: s.name ?? s.preview ?? String(s.id).slice(0, 8), id: s.id, sessionId: s.sessionId ?? s.id, status: s.status, screen, entrypoint: s.entrypoint ?? null,
@@ -100,7 +104,9 @@ export function stripsFor(hostSummary, notifyMap = {}, now = Date.now(), finishe
       ...(w?.aiGist ? { aiGist: w.aiGist } : {}), ...(w?.aiState ? { aiState: w.aiState } : {}),
       ...(own ? { reported: true, ...(Array.isArray(own.keys) ? { keys: own.keys } : {}), ...(own.answer === 'reply' ? { answer: 'reply' } : {}) } : {}),
       ask: waits ? ask : null, finished,
-      tail: waits ? [ask.text, ...(w?.tail ?? []).slice(-1)].filter(Boolean) : finished?.text ? [finished.text] : (w?.tail ?? reportedTail(s)), question: waits ? ask.text : null,
+      // What it is on, from its transcript (the open tool call, else its last line): the working row's text when its screen was not read.
+      ...(s.activity ? { activity: s.activity } : {}),
+      tail: waits ? [ask.text, ...(w?.tail ?? []).slice(-1)].filter(Boolean) : finished?.text ? [finished.text] : (w?.tail?.length ? w.tail : s.activity ? [s.activity] : (w?.tail ?? reportedTail(s))), question: waits ? ask.text : null,
       since: approval ? Date.parse(approval.createdAt) : asked && !w?.held && screen !== 'dialog' && !own ? Date.parse(n.ts) : (s.statusUpdatedAt ?? s.updatedAt ?? s.startedAt ?? w?.activityTs), cwd: s.cwd ?? w?.cwd, kind: 'session', asked: Boolean(waits),
       // A Grok bot's replies the owner has not read (read receipts, core/bots/grok.js).
       ...(s.engine === 'grok' && Number(s.unread) > 0 ? { unread: Number(s.unread) } : {}),
@@ -113,7 +119,7 @@ export function stripsFor(hostSummary, notifyMap = {}, now = Date.now(), finishe
   for (const w of windows) {
     if (seen.has(w.target) || !w.agent) continue;
     const report = w.report ?? (w.aiState ? { state: w.aiState } : null);
-    const verdict = resolveState({ live: true, status: w.agent.status, screen: w.screen?.state, held: Boolean(w.held), report });
+    const verdict = resolveState({ live: true, status: w.agent.status, screen: w.screen?.inferred ? undefined : w.screen?.state, held: Boolean(w.held), report });
     const lane = laneOf(verdict.state);
     const ask = lane === 'wait' ? (w.screen?.state === 'dialog' || w.held ? classifyAsk({ screenState: w.screen?.state, dialog: w.dialog, held: w.held, heldFrom: w.heldFrom }) : { kind: 'decision', label: ASK_LABELS.decision, text: report?.message ?? 'it needs you', options: [] }) : null;
     out.push({ key: `${host}|${w.target}`, host, lane, state: verdict.state, stateSource: verdict.source, stateWhy: verdict.why, ...(verdict.verified ? { verified: true } : {}), channels: ['pane'], ...(w.agentPane ? { pane: w.agentPane } : {}), project: projectOf(w.cwd), ask, engine: w.agent.engine ?? 'shell', name: w.agent.name ?? w.name, id: w.target, sessionId: w.agent.sessionId, status: w.agent.status ?? w.screen?.state, screen: w.screen?.state, tmux: w.target, windowName: w.name, held: Boolean(w.held), heldFrom: w.heldFrom ?? null, dialog: w.dialog ?? null, hash: w.hash ?? null, ...(w.aiGist ? { aiGist: w.aiGist } : {}), ...(w.aiState ? { aiState: w.aiState } : {}), tail: ask ? [ask.text, ...(w.tail ?? []).slice(-1)] : w.tail ?? [], question: ask?.text ?? null, since: w.activityTs, cwd: w.cwd, kind: 'window', faded: !w.agent.sessionId });

@@ -1,0 +1,16 @@
+{
+  "name": "drover-hooks",
+  "version": "0.1.0",
+  "description": "Claude Code tells Drover what it is doing: a turn started, ended, failed, or stopped on a question. Drover then knows a session's state from the session itself and reads its terminal only as a fallback.",
+  "author": {
+    "name": "Drover"
+  },
+  "homepage": "https://github.com/coletebou/drover",
+  "license": "Apache-2.0",
+  "keywords": [
+    "drover",
+    "fleet",
+    "agents",
+    "hooks"
+  ]
+}

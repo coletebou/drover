@@ -65,6 +65,8 @@ export const reportedState = (word) => REPORT_WORDS[String(word ?? '').trim().to
 
 /** A report and the engine's status are compared by time; this much apart they count as the same moment. */
 const SKEW_MS = 2000;
+/** How long a finished turn nobody looked at stays "done". */
+export const DONE_MAX_AGE_MS = 24 * 3600_000;
 
 /**
  * An agent's state from the evidence at hand, and who decided it: { state, source, why, verified? }.
@@ -80,7 +82,7 @@ const SKEW_MS = 2000;
  *              sets (no time: a hint)
  *   asked      a fresh ask the agent raised that it has not moved on from (a Notification hook, an agent ask)
  *   waiting    the engine says it waits on its owner with nothing to show (a bot that reported needs-owner)
- *   finishedAt when it last finished a turn; seenAt when its owner last looked at it
+ *   finishedAt when it last finished a turn; seenAt when its owner last looked at it; now, to age a done out
  *
  * The order is the trust order: what is structured first, the screen last.
  *   - A prompt the engine holds, a pending approval and a question in the transcript are facts: blocked.
@@ -127,7 +129,8 @@ export function resolveState(ev = {}) {
   if (word === 'error' && (timed ? current && repAt > seenAt : true)) return { state: 'error', source: 'report', why: 'its last turn failed' };
   const idleBy = engineKnown ? 'engine' : current && (word === 'idle' || word === 'error' || word === 'blocked') ? 'report' : screen === 'idle' ? 'screen' : null;
   if (!idleBy) return { state: 'unknown', source: screen === undefined ? 'engine' : 'screen', why: 'nothing says what it is doing' };
-  if (finishedAt && finishedAt > seenAt) return { state: 'done', source: idleBy, why: 'it finished and has not been looked at since' };
+  // Done is news: a turn that ended a day ago and was never opened is idle.
+  if (finishedAt && finishedAt > seenAt && (!ev.now || ev.now - finishedAt < DONE_MAX_AGE_MS)) return { state: 'done', source: idleBy, why: 'it finished and has not been looked at since' };
   return { state: 'idle', source: idleBy, why: idleBy === 'engine' ? `its status is ${ev.status}` : idleBy === 'report' ? 'it reported that its turn ended' : 'its screen shows an empty prompt' };
 }
 
@@ -145,7 +148,7 @@ export function resolveState(ev = {}) {
  * the screens that redraw every second. A caller that remembers a pane's last read by its window's activity time pays
  * for the other reasons only when the pane has changed.
  */
-export function screenNeeded(ev = {}, { quietAfterMs = 20_000 } = {}) {
+export function screenNeeded(ev = {}, { quietAfterMs = 8_000 } = {}) {
   if (!ev.pane || ev.live === false) return null;
   if (ev.own || ev.approval) return null;   // the engine holds the prompt: nothing on screen answers it
   const engineWorking = WORKING_STATUS.test(String(ev.status ?? ''));

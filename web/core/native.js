@@ -342,11 +342,16 @@ function sessionsById(hs) {
 export function boardStrip(st, host, byId = null, numbers = null) {
   const engine = st.engine ?? 'claude';
   const last = [...(st.tail ?? [])].reverse().find((l) => l && String(l).trim());
-  const head = st.lane === 'wait' ? st.ask?.text || st.question || (st.tail ?? []).join(' ') : st.lane === 'work' ? st.aiGist || last || st.status || '' : st.finished?.text || st.aiGist || '';
+  const head = st.lane === 'wait' ? st.ask?.text || st.question || (st.tail ?? []).join(' ') : st.lane === 'work' ? st.aiGist || st.activity || last || st.status || '' : st.finished?.text || st.aiGist || '';
   const out = {
     key: `${host}|${st.id}`, id: st.sessionId ?? st.id, name: displayName(st), host, engine, lane: st.lane, status: st.status ?? null, kind: st.kind ?? 'session',
     headline: headline(head),
   };
+  // The agent (ui/agents.js): one state word for every client, who decided it, and how a message reaches it.
+  if (st.state) { out.state = st.state; out.stateSource = st.stateSource ?? null; if (st.stateWhy) out.stateWhy = clean(st.stateWhy, 160); if (st.verified) out.verified = true; }
+  if (Array.isArray(st.channels)) out.channels = st.channels;
+  if (st.pane) out.pane = st.pane;
+  if (st.project) out.project = clean(st.project, 80);
   out.identity = identityOf(st, host, { window: true, numbers });
   if (st.sessionId && st.sessionId !== out.id) out.sessionId = st.sessionId;
   if (st.screen) out.screen = st.screen;
