@@ -8,7 +8,7 @@ import path, { dirname } from 'node:path';
 import { envvar } from '../core/envvars.js';
 import { stateDir } from '../core/paths.js';
 import { fileURLToPath } from 'node:url';
-import { dispatch, dispatchCached, OPS, cache, notifier, askContextFor, noteProgress } from '../core/api.js';
+import { dispatch, dispatchCached, OPS, cache, notifier, askContextFor, noteProgress, localBoardChanged } from '../core/api.js';
 import { router as askRouter } from '../core/ask/router.js';
 import { isHub as isAskHub, HUB_ONLY_OPS, hubOnlyRefusal, pageOwner } from '../core/ask/ops.js';
 import * as delegates from '../core/delegates.js';
@@ -41,6 +41,7 @@ import * as openclaw from '../core/openclaw.js';
 import * as vitals from '../core/vitals.js';
 import * as placement from '../core/placement.js';
 import * as mailbox from '../core/mailbox.js';
+import * as agentWatch from '../core/agent-watch.js';
 
 const UI_DIR = path.join(dirname(fileURLToPath(import.meta.url)), '..', 'ui');
 const STATE_DIR = stateDir();
@@ -450,9 +451,9 @@ export async function startServer({ port = 7337, bind = '127.0.0.1' } = {}) {
       if (req.method === 'GET' && (isMutating(op) || /\.(send|message|new|kill|rename|start|append|upsert|write|add|mark|open|close|stop|keys|importLegacy|comment|create|save|promote|discard|review|run|import|throttle|invalidate|exec|set|reset|mute|unmute|test|put|remove|answer)$/.test(op))) return json(res, 405, { error: 'use POST for mutating ops' });
       const t0 = Date.now();
       const { result, cache: meta } = await dispatchCached(op, args);
-      if (/^(launch\.start|sessions\.(message|answer)|tmux\.(send|answer|keys)|events\.append|features\.upsert|mrs\.(comment|create|draft\.\w+|review)|channel\.audit\.import|memory\.handoff\.write|reflections\.(add|mark|edit|apply)|files\.write|uploads\.(put|remove))$/.test(op)) broadcast('mutation', { op, args: { ...args, text: undefined, body: undefined, data: undefined, content: undefined }, ms: Date.now() - t0 });
+      if (/^(launch\.start|sessions\.(message|answer)|agents\.(send|answer|keys|report|release)|tmux\.(send|answer|keys)|events\.append|features\.upsert|mrs\.(comment|create|draft\.\w+|review)|channel\.audit\.import|memory\.handoff\.write|reflections\.(add|mark|edit|apply)|files\.write|uploads\.(put|remove))$/.test(op)) broadcast('mutation', { op, args: { ...args, text: undefined, body: undefined, data: undefined, content: undefined }, ms: Date.now() - t0 });
       // After something that changes what a board shows, the light events follow within a second, not the next warm.
-      if (/^(sessions\.(message|answer)|tmux\.(send|answer|keys|new|kill)|launch\.start|headless\.stop)$/.test(op)) lightSoon(800);
+      if (/^(sessions\.(message|answer)|agents\.(send|answer|keys|report|release|seen)|tmux\.(send|answer|keys|new|kill)|launch\.start|headless\.stop)$/.test(op)) lightSoon(800);
       return json(res, 200, { ok: true, result, ms: Date.now() - t0, cache: meta });
     } catch (e) {
       const code = e.conflict ? 409 : /not found|no such/i.test(e.message) ? 404 : /^refused|outside the editable/i.test(e.message) ? 403 : /must|bad |required|unknown op|unknown setting|unknown category|unknown sound|too long|too large|invalid|expected|empty/i.test(e.message) ? 400 : 500;
@@ -541,8 +542,23 @@ export function startSnapshots({ everyMs = 15_000 } = {}) {
     broadcast('snapshot', { ts: Date.now(), windows: lastWin, sessions: lastSess.sessions });
     notifier.observe(localName, { ok: true, sessions: lastSess.sessions, windows: lastWin }, { lastReply: localReply }).catch(() => {});
   };
-  stops.push(cache.warm(cache.keyFor('tmux.windows', { classify: true }), () => dispatch('tmux.windows', { classify: true }), { every: everyMs, onValue: (v) => { lastWin = v; emitSnapshot(); } }));
-  stops.push(cache.warm(cache.keyFor('sessions.list', { includeRecent: false, compact: true }), () => dispatch('sessions.list', { includeRecent: false, compact: true }), { every: everyMs, onValue: (v) => { lastSess = v; emitSnapshot(); lightSoon(300); } }));
+  const winKey = cache.keyFor('tmux.windows', { classify: true });
+  const sessKey = cache.keyFor('sessions.list', { includeRecent: false, compact: true });
+  stops.push(cache.warm(winKey, () => dispatch('tmux.windows', { classify: true }), { every: everyMs, onValue: (v) => { lastWin = v; emitSnapshot(); } }));
+  stops.push(cache.warm(sessKey, () => dispatch('sessions.list', { includeRecent: false, compact: true }), { every: everyMs, onValue: (v) => { lastSess = v; emitSnapshot(); lightSoon(300); } }));
+  // A Claude Code session's registry status or an agent's report changed what the board shows (core/agent-watch.js):
+  // read it again now, not on the next pass: the light events, the snapshot and the alerts it raises follow in about a
+  // second. Invalidated before the kicks, so the kicked loads are the ones stored and heard. DROVER_AGENT_WATCH=off
+  // leaves only the pass (a file system that delivers no watch events, or to measure the difference).
+  if (envvar('AGENT_WATCH') !== 'off') stops.push(agentWatch.start({
+    onChange: () => {
+      localBoardChanged();
+      cache.invalidate('agents.', 'tmux.');
+      cache.kick(winKey);
+      cache.kick(sessKey);
+      lightSoon(150);
+    },
+  }));
   stops.push(cache.warm(cache.keyFor('fleet.summary', {}), () => dispatch('fleet.summary', { maxAgeMs: 1 }), { every: 20_000, onValue: (v) => { broadcast('fleet', v); alertsFromFleet(v); lightSoon(0); } }));
   stops.push(cache.warm(cache.keyFor('host.probe', {}), async () => { const r = await dispatch('host.probe', {}); broadcast('probe', r); return r; }, { every: 120_000, persist: false }));
   stops.push(cache.warm(cache.keyFor('events.state', {}), () => dispatch('events.state', {}), { every: 30_000 }));

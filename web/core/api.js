@@ -653,6 +653,8 @@ function botsChanged() {
   if (notifier.daemon) hostSummary('', { fresh: true }).catch(() => {});   // only the daemon keeps a board
 }
 approvals._deps.changed = botsChanged;
+/** Something this machine's board shows changed outside an op (core/agent-watch.js): the same refresh. */
+export const localBoardChanged = () => botsChanged();
 /** Receipts were written (marked > 0): the bot's session now says less unread. Returns marked. */
 function afterSeen(marked) {
   if (marked > 0) botsChanged();

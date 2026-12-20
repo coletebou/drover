@@ -7,7 +7,7 @@
 //   {"type":"auth","token":<peerToken>}
 //   {"type":"user","message":{"role":"user","content":"..."}}
 import { readdir, readFile, stat, open } from 'node:fs/promises';
-import { existsSync, createReadStream } from 'node:fs';
+import { existsSync, createReadStream, watch as fsWatch } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { connect } from 'node:net';
 import path from 'node:path';
@@ -70,6 +70,46 @@ export async function listRegistry() {
     });
   }
   return out.sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
+}
+
+/**
+ * Watch the registry: onRow(row) each time a session's pid file changes, so a status change (busy, waiting while a
+ * dialog is up, idle, shell) reaches the board in about a second instead of on the next pass. row: { sessionId, pid,
+ * status, alive, statusUpdatedAt, waitingFor?, tmux, name, cwd }. A pid file that goes away is that session ending
+ * (Claude Code removes it on exit): status dead. Coalesced per file (100 ms). Returns a stop(); a directory that cannot
+ * be watched stops nothing.
+ */
+export function watchRegistry(onRow, { dir = SESSIONS_DIR, watch = fsWatch } = {}) {
+  if (!existsSync(dir)) return () => {};
+  const due = new Map();
+  const known = new Map();   // file name -> { sessionId, pid }: who a removed file was
+  let w;
+  const read = async (name) => {
+    due.delete(name);
+    let d;
+    try { d = JSON.parse(await readFile(path.join(dir, name), 'utf8')); }
+    catch (e) {
+      // Gone: the session ended. Half written: the next change reads it.
+      if (e?.code === 'ENOENT' && known.has(name)) { const k = known.get(name); known.delete(name); onRow({ sessionId: k.sessionId, pid: k.pid, status: 'dead', alive: false, statusUpdatedAt: Date.now(), tmux: null, name: null, cwd: null }); }
+      return;
+    }
+    if (!d?.pid || !d.sessionId) return;
+    known.set(name, { sessionId: d.sessionId, pid: d.pid });
+    const alive = pidAlive(d.pid);
+    onRow({
+      sessionId: d.sessionId, pid: d.pid, status: alive ? (d.status ?? 'unknown') : 'dead', alive, statusUpdatedAt: d.statusUpdatedAt ?? null,
+      ...(typeof d.waitingFor === 'string' && d.waitingFor.trim() ? { waitingFor: d.waitingFor.trim().slice(0, 120) } : {}),
+      tmux: d.tmux ?? null, name: d.name ?? null, cwd: d.cwd ?? null,
+    });
+  };
+  try {
+    w = watch(dir, { persistent: false }, (_type, name) => {
+      if (!name || !/^\d+\.json$/.test(String(name)) || due.has(String(name))) return;
+      due.set(String(name), setTimeout(() => read(String(name)), 100));
+    });
+    w.on?.('error', () => {});
+  } catch { return () => {}; }
+  return () => { for (const t of due.values()) clearTimeout(t); due.clear(); try { w?.close(); } catch { /* closed */ } };
 }
 
 // After a timed-out `claude agents` (a hung keychain makes every call hang), skip the CLI for a doubling pause

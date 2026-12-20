@@ -866,7 +866,9 @@ drover op files.wait '{"host":"box-a","path":"~/runs/status","glob":"WS-*.md","s
 
 ## Alerts, sounds and the browser
 
-- The daemon detects transitions from its snapshot warmers (`core/notify.js`):
+- The daemon detects transitions from its snapshot warmers (`core/notify.js`), which run every 15 s and at once
+  when a Claude Code session's registry status or an agent's report changes state (`core/agent-watch.js`; a
+  permission dialog reaches the board in under a second):
   a dialog or held peer message appearing ("needs a decision"), a session that
   stops on a question or an unanswered AskUserQuestion ("asked you a question"),
   busy to idle ("finished", with an excerpt of the reply), a session dying, a
@@ -1611,6 +1613,7 @@ value already in the environment wins. The settings a fleet usually sets:
 | `DROVER_DOTFILES` | `~/.dotfiles` | the repository that holds the truth file (`claude/drover-events.jsonl`) and the fleet host list |
 | `DROVER_UPDATE_HINT` | "pull its Drover checkout and restart its daemon" | what an error tells you to do about a host on older code |
 | `DROVER_HANDOFF_CHAINS` | `HANDOFF_CHAIN_STATE_DIR`, else `~/.claude/state/handoff-chain` | where the handoff chains' session markers are (Handoff successors) |
+| `DROVER_AGENT_WATCH` | on | `off`: the board follows a Claude Code registry status or an agent's report only on the 15 s pass, not within a second (`core/agent-watch.js`), for a file system that delivers no watch events |
 | `DROVER_MAILBOX_PULL` | unset | comma-separated aliases this host collects mail under (Mailbox). Unset, the puller does not run |
 | `DROVER_MAILBOX_EVERY_MS` | `60000` | how often that puller asks the fleet. Never under 10 seconds. The first pull is 15 seconds after the daemon starts |
 

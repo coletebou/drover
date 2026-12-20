@@ -15,6 +15,7 @@
 // Seen. "done" is a turn that finished and that its owner has not looked at since. Looking (opening the agent in a
 // client, reading it, sending to it) marks it seen: <state dir>/agents-seen.json, { "<agent id>": <ms> }.
 import { readFile, readdir, stat, writeFile, rename, mkdir, unlink } from 'node:fs/promises';
+import { watch as fsWatch, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { stateDir } from './paths.js';
 
@@ -78,6 +79,39 @@ export async function readReports({ env = process.env, now = Date.now() } = {}) 
   }));
   for (const f of memo.keys()) if (f.startsWith(dir + path.sep) && !live.has(f)) memo.delete(f);
   return { bySession, byPane, count: bySession.size + [...byPane.values()].filter((r) => !r.session).length };
+}
+
+/**
+ * Watch the reports: onReport({ name, report }) each time a report file is written (report: the parsed report) or goes
+ * away (report: null), so a change of state reaches the board in about a second instead of on the next pass. name is
+ * the file's base name (`<session id>` or `pane-<n>`). Coalesced per file (100 ms); temporary files (a writer's
+ * `.<name>.<pid>...` before its rename) are not reports. The directory is made when missing (mode 0700, as writers
+ * make it). Returns a stop(); a directory that cannot be watched stops nothing.
+ */
+export function watchReports(onReport, { env = process.env, watch = fsWatch } = {}) {
+  const dir = reportsDir(env);
+  try { mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch { return () => {}; }
+  const due = new Map();
+  let w;
+  const read = async (file) => {
+    due.delete(file);
+    const name = file.slice(0, -'.json'.length);
+    const full = path.join(dir, file);
+    let st;
+    try { st = await stat(full); } catch { memo.delete(full); onReport({ name, report: null }); return; }
+    let report = null;
+    try { report = parseReport(await readFile(full, 'utf8'), { mtimeMs: st.mtimeMs }); } catch { return; /* replaced while it was read: the next change */ }
+    onReport({ name, report });
+  };
+  try {
+    w = watch(dir, { persistent: false }, (_type, file) => {
+      const f = file == null ? '' : String(file);
+      if (!f.endsWith('.json') || f.startsWith('.') || due.has(f)) return;
+      due.set(f, setTimeout(() => read(f), 100));
+    });
+    w.on?.('error', () => {});
+  } catch { return () => {}; }
+  return () => { for (const t of due.values()) clearTimeout(t); due.clear(); try { w?.close(); } catch { /* closed */ } };
 }
 
 /** The report for one agent: by its session id, else by the pane it runs in. */

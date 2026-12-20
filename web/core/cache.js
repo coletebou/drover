@@ -152,15 +152,29 @@ export function invalidate(...opPrefixes) {
 /** Keep a key warm: refresh every `every` ms; listeners get each new value (SSE snapshots). */
 export function warm(key, loader, { every, onValue, persist: persistIt = true } = {}) {
   let w = warmers.get(key);
-  if (!w) { w = { every, loader, listeners: new Set(), timer: null }; warmers.set(key, w); }
+  if (!w) { w = { every, loader, listeners: new Set(), timer: null, persistIt }; warmers.set(key, w); }
   if (onValue) w.listeners.add(onValue);
   w.loader = loader;
+  w.persistIt = persistIt;
   if (!w.timer) {
-    const tick = () => refresh(key, w.loader, { persistIt }).catch(() => {});
+    const tick = () => refresh(key, w.loader, { persistIt: w.persistIt }).catch(() => {});
     w.timer = setInterval(tick, every); w.timer.unref();
     tick();
   }
   return () => { if (onValue) w.listeners.delete(onValue); };
+}
+
+/**
+ * Run a warm key's loader now, when something it reads just changed (core/agent-watch.js), instead of on its next
+ * tick: its listeners get the new value as on a tick. A load already running may have read before that change, so a
+ * kick never joins it: it starts its own, and that one's value is the one stored and heard (the older load still
+ * answers its own caller). The value held meanwhile is still served. A key nothing warms is left alone (null).
+ */
+export function kick(key) {
+  const w = warmers.get(key);
+  if (!w) return null;
+  gens.set(key, (gens.get(key) ?? 0) + 1);
+  return refresh(key, w.loader, { persistIt: w.persistIt }).catch(() => null);
 }
 
 export function stopWarmers() { for (const w of warmers.values()) { clearInterval(w.timer); w.timer = null; } }
