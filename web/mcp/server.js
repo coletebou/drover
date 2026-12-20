@@ -11,7 +11,8 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 import { META, OPS_KNOWN, describe, schemaFor, isMutating, addMeta } from '../core/ops-meta.js';
 import * as plugins from '../core/plugins.js';
 import { envvar } from '../core/envvars.js';
-import { isManagerActor, isOwnerClient, UPDATE_HINT } from '../core/util.js';
+import { isManagerActor, UPDATE_HINT } from '../core/util.js';
+import { isReservedActor } from '../core/owner.js';
 import { daemonEndpoint, callDaemon } from '../core/daemon-client.js';
 import { ALL_EFFORTS, EFFORT_LEVELS } from '../core/effort.js';
 import { filterSessions, filtersGiven, filterWindows, windowFiltersGiven, compactWindow } from '../core/session-filter.js';
@@ -84,9 +85,10 @@ const ACTOR = /^[a-z][a-z0-9:_-]{0,40}$/i.test(envvar('MCP_ACTOR') ?? '') ? envv
 // A manager's server writes as the manager, whatever actor a call names: the WAL shows who did what, so a
 // manager must not be able to pass the owner's actor. It runs every op, like any other agent.
 const PINNED = isManagerActor(ACTOR);
-// Any other server keeps an actor a call names (an automation's own name), but never one of the owner's clients: those
-// speak to the manager in the owner's own conversation, and an agent (a prompt injected into one) must not.
-const writeActor = (named) => (PINNED || !named || isOwnerClient(named) ? ACTOR : named);
+// Any other server keeps an actor a call names (an automation's own name), but never one of the owner's clients (those
+// speak to the manager in the owner's own conversation) nor the owner's delegate (it acts through its own token, never a
+// tool call): each of them passes a delegate's hold on a dialog, and an agent (a prompt injected into one) must not.
+const writeActor = (named) => (PINNED || !named || isReservedActor(named) ? ACTOR : named);
 export const TOOLS = [
   {
     name: 'drover_fleet',

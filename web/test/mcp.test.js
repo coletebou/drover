@@ -470,6 +470,11 @@ describe('a manager server pins its actor', () => {
     assert.equal(callAs('mcp', 'Chrome'), 'mcp', 'in any case');
     assert.equal(callAs(null, 'tui', true), 'mcp', 'drover_op too, for a message to the manager');
   });
+  test('nor the owner\'s delegate: it acts through its own token, and a delegate actor passes the hold on a dialog', () => {
+    assert.equal(callAs(null, 'delegate:sam'), 'mcp', 'a generated tool (tmux.answer) naming the delegate writes as mcp');
+    assert.equal(callAs('mcp', 'delegate:sam', true), 'mcp', 'drover_op too');
+    assert.equal(callAs(null, 'delegates-bot'), 'delegates-bot', 'a name that is not the delegate form is an automation\'s own');
+  });
 });
 
 describe('the agent tools are one dispatch each, to the agents.* ops', () => {
