@@ -80,3 +80,16 @@ export function mcpDialog(server, title, args, description = 'Does a thing') {
     ` About the ${server} — ${title} Tool:`, ` │ ${description}`, '', ' Do you want to proceed?', ' ❯ 1. Yes',
     `   2. Yes, and don't ask again for ${server} — ${title} commands in /work/project`, '   3. No', ' tab to amend · esc to cancel', ''].join('\n');
 }
+
+/**
+ * Claude Code's "Allow external CLAUDE.md file imports?" (2.1.353, at the start of a session whose CLAUDE.md imports
+ * files from outside its folder): two options that are not numbered, the highlighted one marked ❯.
+ */
+export function importsDialog({ highlighted = 'no', above = '' } = {}) {
+  return [above, rule, '  Allow external CLAUDE.md file imports?',
+    '  This project\'s CLAUDE.md or .claude/rules imports files outside the current working directory. Never allow this for third-party repositories.',
+    '  External imports:', '    /Users/dev/notes/shared.CLAUDE.md',
+    '  Important: Only use Claude Code with files you trust. Accessing untrusted files may pose security risks https://code.claude.com/docs/en/security',
+    `  ${highlighted === 'no' ? '❯' : ' '} No, disable external imports`, `  ${highlighted === 'yes' ? '❯' : ' '} Yes, allow external imports`,
+    '  enter to confirm · esc to disable', ''].join('\n');
+}

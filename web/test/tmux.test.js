@@ -8,7 +8,7 @@ import { classifyScreen, dialogSummary, heldMessage, assertTarget, assertName, k
 import { hasTmux, startPrivateTmux } from './private-tmux.js';
 import { withoutSidePane, inputBox as boxOf, answer as answerDialog, newWindow, dialogRegion } from '../core/tmux.js';
 import { WIDTH, PANE, PANE_LATER, DIALOG, dialogScreen, dialogAlone, idleScreen } from './docked-screen.js';
-import { bashDialog, writeDialog, questionDialog, conversation, planDialog } from './dialog-screens.js';
+import { bashDialog, writeDialog, questionDialog, conversation, planDialog, importsDialog } from './dialog-screens.js';
 
 test('assertTarget accepts tmux target forms and rejects shell-ish input', () => {
   for (const ok of ['agents:30', 'agents:@68.%73', 'films:1', '=main:2', '%5', 'fleet-channel-merge:1']) assert.equal(assertTarget(ok), ok);
@@ -425,4 +425,18 @@ test('dialogSummary: the question is what asks, not the footer that names the ke
   assert.deepEqual(dialogSummary(later).options.map((o) => o.label), ['Yes', 'Ask me later?'], 'an option that ends in a question mark is an option');
   assert.equal(dialogSummary('Installed.\n\nPress Enter to continue').question, 'Press Enter to continue', 'a screen with nothing but that line keeps it');
   assert.equal(dialogSummary('  enter to confirm · esc to cancel').question, 'enter to confirm · esc to cancel');
+});
+
+test('Claude Code\'s CLAUDE.md imports dialog is a dialog, though its options are not numbered: a send waits, and only Enter or Escape answers it', () => {
+  for (const highlighted of ['no', 'yes']) {
+    const s = importsDialog({ highlighted, above: conversation() });
+    assert.equal(classifyScreen(s).state, 'dialog', highlighted);
+    assert.deepEqual(dialogSummary(s), { question: 'Allow external CLAUDE.md file imports?', options: [] });
+    for (const key of ['Enter', 'Escape']) assert.equal(keyFitsDialog(s, key).ok, true);
+    assert.equal(keyFitsDialog(s, 'y').ok, false, 'no y: the dialog does not take it');
+  }
+  // Answered: the prompt under it is the screen, the dialog only scrollback.
+  assert.equal(classifyScreen(`${importsDialog()}\n────\n❯ \n────\n  ? for shortcuts`).state, 'idle');
+  // Its words in the conversation (a session quoting them) are no dialog without its footer, nor is typed text after ❯.
+  assert.notEqual(classifyScreen(`⏺ It asked "Allow external CLAUDE.md file imports?" and I said no.\n────\n❯ No, disable external imports\n────\n  ? for shortcuts`).state, 'dialog');
 });

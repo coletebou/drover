@@ -5,6 +5,7 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { answerModel, deriveKeys, pressKey, afterRefusal, pressedLabel, readScreen, screenHash, isUnknownOp } from '../ui/answer-model.js';
+import { importsDialog } from './dialog-screens.js';
 
 const strip = (extra = {}) => ({ key: 'h|s1', id: 's1', sessionId: 's1', kind: 'session', host: 'local', name: 'api', lane: 'wait', screen: 'dialog', tmux: 'work:@3', hash: 'abc123', dialog: { question: 'Do you want to proceed?', options: [{ n: 1, label: 'Yes', selected: true }, { n: 2, label: "Yes, and don't ask again" }, { n: 3, label: 'No' }] }, ...extra });
 
@@ -139,6 +140,8 @@ describe('reading a screen', () => {
       // A footer that only names keys under the options, and a question with no question mark.
       '  Teach auto mode about your environment?\n  Auto mode works better when it knows your environment.\n  ❯ 1. Yes\n    2. Not now\n  enter to confirm · esc to cancel',
       'Send usage data to improve the product\n ❯ 1. Yes\n   2. Ask me later?\n Enter to confirm',
+      // Claude Code's CLAUDE.md imports dialog: options that are not numbered; and the same once answered (the prompt under it).
+      importsDialog(), importsDialog({ highlighted: 'yes' }), `${importsDialog()}\n❯ \n  ? for shortcuts`,
     ];
     for (const s of screens) {
       const mine = readScreen(s);

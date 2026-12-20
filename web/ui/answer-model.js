@@ -221,6 +221,9 @@ const OPTION_LIST = /^[^\S\n\r\u2028\u2029]*(?:[❯>›]\s*)?\d\.\s+\S/m;
 const DIALOG_PATTERNS = [/Do you want to (proceed|allow|run|make this edit|create|continue)/i, /Run a dynamic workflow\?/i, /Allow .{1,80} to (run|read|write|edit)/i, /\(y\/n\)/i, /\[Y\/n\]/, /\[y\/N\]/, /Enter to confirm/i, /Select an option/i, /Press Enter to continue/i, /Would you like to/i,
   // AskUserQuestion with several questions ends on a review screen: "Review your answers", then 1. Submit answers.
   /Ready to submit your answers\?/i, /Review your answers/i];
+// Dialogs whose options are not numbered, known by their own words and their footer (core/tmux.js UNNUMBERED_DIALOGS).
+const UNNUMBERED_DIALOGS = [/Allow external CLAUDE\.md file imports\?/i];
+const unnumberedDialog = (tail) => UNNUMBERED_DIALOGS.some((re) => re.test(tail)) && /Enter to confirm/i.test(tail);
 
 // Claude Code's idle prompt footer (core/tmux.js CLAUDE_IDLE). A dialog takes the bottom of its pane, its own footer
 // last ("Esc to cancel", "Enter to select"); a pane whose last line is the prompt's footer shows no dialog, whatever
@@ -245,7 +248,7 @@ export function readScreen(text) {
   const yn = YN.test(tail);
   const question = DIALOG_PATTERNS.some((re) => re.test(tail));
   const options = OPTION_LIST.test(tail) && /❯|Esc to cancel|Enter to (select|confirm)/i.test(tail);
-  const dialogOn = yn || (question && options) || (options && /Esc to cancel/i.test(tail));
+  const dialogOn = yn || (question && options) || (options && /Esc to cancel/i.test(tail)) || unnumberedDialog(tail);
   if (!dialogOn && !heldOn) return null;
   const lines = s.split('\n').map((l) => l.replace(/[│╭╮╰╯]/g, '').trimEnd()).filter((l) => l.trim()).slice(-30);
   // As core/tmux.js dialogSummary: the question is the lowest line that asks and is neither an option nor the footer

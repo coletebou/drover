@@ -200,6 +200,13 @@ const DIALOG_PATTERNS = [
   /Ready to submit your answers\?/i,
   /Review your answers/i,
 ];
+// Dialogs whose options are not numbered (a ❯ marks the highlighted one), known by their own words and the footer
+// that names their keys. Claude Code 2.1.353 asks this one when a session starts whose CLAUDE.md imports files from
+// outside its folder ("❯ No, disable external imports", "Yes, allow external imports", "enter to confirm · esc to
+// disable"): Enter takes the highlighted option, Escape disables the imports. A bare "❯ text" is also the input box
+// holding typed text, so such options alone never make a dialog.
+const UNNUMBERED_DIALOGS = [/Allow external CLAUDE\.md file imports\?/i];
+const unnumberedDialog = (tail) => UNNUMBERED_DIALOGS.some((re) => re.test(tail)) && /Enter to confirm/i.test(tail);
 // Claude Code's footer under its prompt: the shortcuts hint, or the permission mode it is in (auto mode included).
 const CLAUDE_IDLE = /\? for shortcuts|bypass permissions on|accept edits on|plan mode on|auto mode on/i;
 
@@ -222,7 +229,7 @@ export function classifyScreen(text) {
   const yn = /\(y\/n\)|\[Y\/n\]|\[y\/N\]/i.test(tail);
   const question = DIALOG_PATTERNS.some((re) => re.test(tail));
   const options = OPTION_LIST.test(tail) && /❯|Esc to cancel|Enter to (select|confirm)/i.test(tail);
-  if (yn || (question && options) || (options && /Esc to cancel/i.test(tail))) return { state: 'dialog', reason: 'a selector or permission prompt is on screen' };
+  if (yn || (question && options) || (options && /Esc to cancel/i.test(tail)) || unnumberedDialog(tail)) return { state: 'dialog', reason: 'a selector or permission prompt is on screen' };
   if (/esc to interrupt/i.test(tail)) return { state: 'busy', reason: 'agent is working (esc to interrupt visible)' };
   // An Antigravity background command still running sits under its prompt even when the turn itself is idle.
   if (tail.split('\n').some((l) => AGY_TASK_LINE.test(l) && /\brunning\b/i.test(l))) return { state: 'busy', reason: 'an Antigravity background task is still running' };
