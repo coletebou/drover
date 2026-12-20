@@ -90,7 +90,7 @@ export async function readReports({ env = process.env, now = Date.now() } = {}) 
  * make it), so a watch started again after it was removed watches the new one. Returns a stop(), whose armed() says
  * whether it still hears the directory (core/dir-watch.js; core/agent-watch.js rearm).
  */
-export function watchReports(onReport, { env = process.env, watch = fsWatch } = {}) {
+export function watchReports(onReport, { env = process.env, watch = fsWatch, readFirst = false } = {}) {
   const dir = reportsDir(env);
   try { mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch { /* watchDir says it is not armed */ }
   const read = async (file) => {
@@ -102,7 +102,7 @@ export function watchReports(onReport, { env = process.env, watch = fsWatch } = 
     try { report = parseReport(await readFile(full, 'utf8'), { mtimeMs: st.mtimeMs }); } catch { return; /* replaced while it was read: the next change */ }
     onReport({ name, report });
   };
-  return watchDir(dir, read, { accept: (f) => f.endsWith('.json') && !f.startsWith('.'), watch });
+  return watchDir(dir, read, { accept: (f) => f.endsWith('.json') && !f.startsWith('.'), watch, readFirst });
 }
 
 /** The report for one agent: by its session id, else by the pane it runs in. */

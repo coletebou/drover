@@ -5,6 +5,7 @@ import './isolate-cache.js';
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, writeFile, rm, mkdir, rename } from 'node:fs/promises';
+import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -187,6 +188,13 @@ describe('agent-watch start', () => {
   });
 });
 
+/** A stand-in for fs.watch: its events are sent by hand (send), its errors emitted on w; closed once closed. */
+function fakeWatch() {
+  let cb;
+  const w = Object.assign(new EventEmitter(), { closed: false, close: () => { w.closed = true; } });
+  return { watch: (_dir, _opts, fn) => { cb = fn; return w; }, w, send: (type, file) => cb(type, file) };
+}
+
 describe('the watchers on a real directory', () => {
   test('watchRegistry: a status change, what it waits for, and a removed pid file as the session ending', async () => {
     const dir = path.join(tmp, 'sessions');
@@ -248,6 +256,82 @@ describe('the watchers on a real directory', () => {
       await mkdir(moved);
       assert.equal(stop3.armed(), false, 'its folder was replaced by another one of the same name');
     } finally { stop3(); }
+  });
+
+  test('watchDir: a folder removed and made again is not the one watched; a watcher error, or the folder named in its own event, ends the watch', async () => {
+    const dir = path.join(tmp, 'armed-4');
+    await mkdir(dir, { recursive: true });
+    const stop = watchDir(dir, () => {});
+    try {
+      await rm(dir, { recursive: true });
+      await mkdir(dir);   // ext4 can hand the freed inode number straight back: the device, inode and birth time say
+      assert.equal(stop.armed(), false, 'removed and made again');
+    } finally { stop(); }
+    const dir5 = path.join(tmp, 'armed-5');
+    await mkdir(dir5, { recursive: true });
+    const a = fakeWatch();
+    const seen = [];
+    const s5 = watchDir(dir5, (f) => seen.push(f), { watch: a.watch, coalesceMs: 0 });
+    a.send('rename', 'armed-5');   // a file in it with the folder's own name: the folder is still the same one
+    assert.equal(s5.armed(), true);
+    a.w.emit('error', new Error('EMFILE'));
+    assert.equal(s5.armed(), false, 'a watcher error');
+    assert.equal(a.w.closed, true, 'and the watcher is closed');
+    const b = fakeWatch();
+    const s6 = watchDir(dir5, () => {}, { watch: b.watch });
+    await rename(dir5, path.join(tmp, 'armed-5-old'));
+    b.send('rename', 'armed-5');   // Linux: the last event of a watch on a folder moved or removed names it
+    assert.equal(s6.armed(), false);
+    assert.equal(b.w.closed, true);
+    s5(); s6();
+  });
+
+  test('readFirst: every file already there is read once at the start; a pid file there before the start, removed after, is the session ending', async () => {
+    const dir = path.join(tmp, 'sessions-first');
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, `${process.pid}.json`), JSON.stringify({ pid: process.pid, sessionId: 'sess-first-1', status: 'waiting', waitingFor: 'permission prompt', statusUpdatedAt: 1 }));
+    await writeFile(path.join(dir, 'notes.txt'), 'not a pid file');
+    // A stand-in watcher that hears nothing by itself (macOS also reports a write made just before a watch started,
+    // which would read the file a second time): what is read here is read by the start alone.
+    const fw = fakeWatch();
+    const rows = [];
+    const stop = watchRegistry((row) => rows.push(row), { dir, readFirst: true, watch: fw.watch });
+    try {
+      const first = await until(() => rows.find((r) => r.sessionId === 'sess-first-1'));
+      assert.ok(first, 'read at the start, with no change to it');
+      assert.deepEqual([first.status, first.waitingFor], ['waiting', 'permission prompt']);
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(rows.length, 1, 'once, and only pid files');
+      await rm(path.join(dir, `${process.pid}.json`));
+      fw.send('rename', `${process.pid}.json`);
+      const d = await until(() => rows.find((r) => r.status === 'dead'));
+      assert.equal(d?.sessionId, 'sess-first-1', 'the start told it which session that file was');
+    } finally { stop(); }
+    // Without readFirst nothing is read until something changes, as before.
+    await writeFile(path.join(dir, `${process.pid}.json`), JSON.stringify({ pid: process.pid, sessionId: 'sess-first-2', status: 'idle', statusUpdatedAt: 2 }));
+    const quiet = [];
+    const stop2 = watchRegistry((row) => quiet.push(row), { dir, watch: fakeWatch().watch });
+    try { await new Promise((r) => setTimeout(r, 150)); assert.deepEqual(quiet, []); } finally { stop2(); }
+  });
+
+  test('a watch whose start throws is a deaf one, started again on the next period; the period never throws', () => {
+    let tries = 0, period = null;
+    const ok = () => { const s = () => {}; s.armed = () => true; return s; };
+    const stop = start({
+      onChange: () => {}, rearmMs: 15_000,
+      watchRegistry: () => { if (++tries < 3) throw new Error('EACCES: the registry folder'); return ok(); },
+      watchReports: ok,
+      setEvery: (fn) => { period = fn; return {}; }, clearEvery: () => {},
+    });
+    try {
+      assert.equal(tries, 1, 'the start threw, and start() did not');
+      assert.doesNotThrow(() => period());
+      assert.equal(tries, 2, 'tried again on the period');
+      assert.equal(stop.rearm(), 2, 'and once it starts, it hears');
+      assert.equal(tries, 3);
+      assert.equal(stop.rearm(), 2);
+      assert.equal(tries, 3, 'a watch that hears is left alone');
+    } finally { stop(); }
   });
 
   test('a registry folder made after the start is watched from the next rearm', async () => {
@@ -388,5 +472,69 @@ describe('cache.renew', () => {
     release();
     await running;
     assert.equal(cache.peek(kept)?.value, 'k2', 'the load that was running when the rest went is stored');
+  });
+
+  test('a running load that throws does not strand the one queued behind it', async () => {
+    const key = cache.keyFor('test.renew', { n: 2 });
+    let fail;
+    const running = cache.renew(key, () => new Promise((_, reject) => { fail = () => reject(new Error('ssh went away')); }), { persistIt: false });
+    const queued = cache.renew(key, async () => 'after', { persistIt: false });
+    fail();
+    await assert.rejects(running, /ssh went away/);
+    assert.equal((await queued).value, 'after');
+    assert.equal(cache.peek(key)?.value, 'after');
+    assert.equal(cache.peek(key)?.meta.error, null, 'the stored value carries no error');
+  });
+
+  /** p, or a failure after ms: a load stuck for good shows as a failed test, not a hung run. */
+  const within = (p, ms, what) => Promise.race([p, new Promise((_, reject) => setTimeout(() => reject(new Error(`${what} did not settle in ${ms} ms`)), ms).unref())]);
+
+  test('a load that never settles is taken for stuck: what queued behind it loads, reads stop joining it, and its late value never overwrites a newer one', async () => {
+    const was = cache.limits.stuckMs;
+    cache.limits.stuckMs = 80;
+    try {
+      const key = cache.keyFor('test.renew', { n: 3 });
+      let lateRelease;
+      const hung = cache.renew(key, () => new Promise((r) => { lateRelease = () => r('late'); }), { persistIt: false });
+      const t0 = Date.now();
+      const queued = cache.renew(key, async () => 'fresh', { persistIt: false });
+      assert.equal((await within(queued, 2000, 'the renew queued behind it')).value, 'fresh');
+      assert.ok(Date.now() - t0 >= 70, `it waited for the cap first (${Date.now() - t0} ms)`);
+      assert.equal(cache.peek(key)?.value, 'fresh');
+      lateRelease();
+      assert.equal((await hung).value, 'late', 'the stuck load still answers its own caller');
+      assert.equal(cache.peek(key)?.value, 'fresh', 'and does not overwrite the newer value');
+      // A read (a warm tick, a get) joins a running load until the cap, then starts its own; a stuck load that fails
+      // later is its caller's failure only.
+      let fail;
+      const hung2 = cache.renew(key, () => new Promise((_, reject) => { fail = () => reject(new Error('hung read')); }), { persistIt: false });
+      const joined = cache.get(key, async () => 'never used', { fresh: true, persist: false });
+      await new Promise((r) => setTimeout(r, 100));
+      const own = await within(cache.get(key, async () => 'past the cap', { fresh: true, persist: false }), 2000, 'a read past the cap');
+      assert.equal(own.value, 'past the cap');
+      fail();
+      await assert.rejects(hung2, /hung read/);
+      await assert.rejects(joined, /hung read/, 'the read that joined before the cap shares that load');
+      assert.equal(cache.peek(key)?.value, 'past the cap');
+      assert.equal(cache.peek(key)?.meta.error, null, 'the stuck load\'s failure is not the key\'s');
+    } finally { cache.limits.stuckMs = was; }
+  });
+
+  test('a load that is slow, not stuck, still lands when it ends before the one started past it', async () => {
+    const was = cache.limits.stuckMs;
+    cache.limits.stuckMs = 50;
+    try {
+      const key = cache.keyFor('test.renew', { n: 4 });
+      let releaseSlow, releaseNext;
+      const slow = cache.renew(key, () => new Promise((r) => { releaseSlow = () => r('slow'); }), { persistIt: false });
+      await new Promise((r) => setTimeout(r, 70));
+      const next = cache.get(key, () => new Promise((r) => { releaseNext = () => r('next'); }), { fresh: true, persist: false });
+      releaseSlow();
+      await slow;
+      assert.equal(cache.peek(key)?.value, 'slow', 'nothing newer was stored: the slow load lands');
+      releaseNext();
+      await next;
+      assert.equal(cache.peek(key)?.value, 'next', 'then the later one');
+    } finally { cache.limits.stuckMs = was; }
   });
 });

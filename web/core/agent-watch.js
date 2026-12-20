@@ -53,38 +53,46 @@ export function start({
     timer = setTimer(() => { timer = null; const r = why; why = null; fire(r); }, wait);
     timer?.unref?.();
   };
-  // Each watch, how to start it, and the signatures it has seen (forgotten when it starts again: what it missed while
-  // deaf is on the board from the pass, and its first event after that must count).
+  // Each watch, how to start it, and the signatures it has seen (forgotten when it starts again, and each start reads
+  // its folder once: what changed while it was deaf is heard then, a held request sees those rows, and a pid file
+  // removed later still names the session that ended).
   const watches = [
     { seen: rows, start: () => watchRegistry((row) => {
       if (!row?.sessionId) return;
       try { onRow(row); } catch { /* the listener's own failure */ }
       const sig = rowSignature(row);
       if (remember(rows, row.sessionId, sig)) changed(`registry ${row.sessionId} ${sig}`);
-    }) },
+    }, { readFirst: true }) },
     { seen: reports, start: () => watchReports(({ name, report }) => {
       if (!name) return;
       try { onReport({ name, report }); } catch { /* the listener's own failure */ }
       const sig = reportSignature(report);
       if (remember(reports, name, sig)) changed(`report ${name} ${sig}`);
-    }) },
+    }, { readFirst: true }) },
   ];
-  for (const w of watches) w.stop = w.start();
+  // A start that throws is a watch that hears nothing, tried again on the next period: never an exception out of the
+  // daemon's timer.
+  const deaf = () => {};
+  deaf.armed = () => false;
+  const begin = (w) => { try { return w.start(); } catch { return deaf; } };
+  for (const w of watches) w.stop = begin(w);
   let stopped = false;
   const rearm = () => {
     let hearing = 0;
     for (const w of watches) {
       if (stopped) break;
       // A watch that cannot say (a test's stand-in) is taken as hearing.
-      if (typeof w.stop?.armed !== 'function' || w.stop.armed()) { hearing++; continue; }
+      let armed;
+      try { armed = typeof w.stop?.armed !== 'function' || w.stop.armed(); } catch { armed = false; }
+      if (armed) { hearing++; continue; }
       try { w.stop(); } catch { /* stopped */ }
       w.seen.clear();
-      w.stop = w.start();
-      if (w.stop?.armed?.() !== false) hearing++;
+      w.stop = begin(w);
+      try { if (w.stop?.armed?.() !== false) hearing++; } catch { /* deaf until the next period */ }
     }
     return hearing;
   };
-  const every = rearmMs > 0 ? setEvery(rearm, rearmMs) : null;
+  const every = rearmMs > 0 ? setEvery(() => { try { rearm(); } catch { /* the next period */ } }, rearmMs) : null;
   every?.unref?.();
   const stop = () => {
     stopped = true;

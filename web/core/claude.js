@@ -81,7 +81,7 @@ export async function listRegistry() {
  * whether it still hears the directory (core/dir-watch.js): false when it was missing (Claude Code makes it; it is
  * never made here) or the watch failed, so the board's pass can start it again (core/agent-watch.js rearm).
  */
-export function watchRegistry(onRow, { dir = SESSIONS_DIR, watch = fsWatch } = {}) {
+export function watchRegistry(onRow, { dir = SESSIONS_DIR, watch = fsWatch, readFirst = false } = {}) {
   const known = new Map();   // file name -> { sessionId, pid }: who a removed file was
   const read = async (name) => {
     let d;
@@ -100,7 +100,7 @@ export function watchRegistry(onRow, { dir = SESSIONS_DIR, watch = fsWatch } = {
       tmux: d.tmux ?? null, name: d.name ?? null, cwd: d.cwd ?? null,
     });
   };
-  return watchDir(dir, read, { accept: (f) => /^\d+\.json$/.test(f), watch });
+  return watchDir(dir, read, { accept: (f) => /^\d+\.json$/.test(f), watch, readFirst });
 }
 
 // After a timed-out `claude agents` (a hung keychain makes every call hang), skip the CLI for a doubling pause

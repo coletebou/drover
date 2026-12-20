@@ -14,7 +14,7 @@ import { envvar } from './envvars.js';
 
 const DIR = cacheDir();
 const mem = new Map();      // key -> { value, ts, ms, error }
-const inflight = new Map(); // key -> { p, gen }: the load running for a key, and the generation it started in
+const inflight = new Map(); // key -> { p, gen, seq, at }: the load running for a key, the generation it started in, its start
 const warmers = new Map();  // key -> { every, timer, loader, listeners }
 // A key's generation goes up each time it is invalidated. A load that started in an older generation may hold the value
 // from before the change that invalidated it (a docker.stacks read racing a docker.restart): it answers its own caller
@@ -24,6 +24,17 @@ const gens = new Map();     // key -> generation
 const lastDrop = new Map(); // op prefix -> ms of its last invalidation
 // renew(): the one load waiting behind a running one, per key: { after: the job it waits for, loader, persistIt, p }.
 const queued = new Map();
+// Loads are numbered as they start; a key keeps the number of the load its value came from, so a load that ends after
+// a later one was stored (one taken for stuck, below) answers its caller but never overwrites the newer value.
+let loads = 0;
+const storedSeq = new Map(); // key -> seq of the load its value came from
+/**
+ * A load running this long is taken for stuck (a hung call the subprocess timeouts did not catch, a promise that never
+ * settles): it is not joined or waited for any more, and the next read or renew starts another. Its value still lands
+ * if it ends before the new one, so a load that is slow rather than stuck is not starved. Tests lower it.
+ */
+export const limits = { stuckMs: 60_000 };
+const stuck = (job) => Date.now() - job.at >= limits.stuckMs;
 const LAST_DROP_MAX = 500;
 let dirReady = false;
 let longLived = false;
@@ -76,8 +87,8 @@ async function persist(key, entry) {
 async function refresh(key, loader, { persistIt = true } = {}) {
   const gen = gens.get(key) ?? 0;
   const cur = inflight.get(key);
-  if (cur && cur.gen === gen) return cur.p;
-  const job = { gen, p: null };
+  if (cur && cur.gen === gen && !stuck(cur)) return cur.p;
+  const job = { gen, seq: ++loads, at: Date.now(), p: null };
   inflight.set(key, job);   // before the loader starts: it may settle at once
   const current = () => (gens.get(key) ?? 0) === gen;
   job.p = (async () => {
@@ -85,13 +96,16 @@ async function refresh(key, loader, { persistIt = true } = {}) {
     try {
       const value = await loader();
       const entry = { value, ts: Date.now(), ms: Date.now() - t0 };
-      if (!current()) return entry;   // invalidated meanwhile: this caller's answer, not the cache's
+      // Invalidated meanwhile, or a later load already stored: this caller's answer, not the cache's.
+      if (!current() || job.seq < (storedSeq.get(key) ?? 0)) return entry;
       mem.set(key, entry);
+      storedSeq.set(key, job.seq);
       if (persistIt) persist(key, entry);
       for (const l of warmers.get(key)?.listeners ?? []) { try { l(value, entry); } catch { /* listener error */ } }
       return entry;
     } catch (e) {
-      if (!current()) throw e;
+      // Invalidated, or overtaken by a later load (this one was taken for stuck): its failure is not the key's.
+      if (!current() || job.seq < (storedSeq.get(key) ?? 0) || (inflight.has(key) && inflight.get(key) !== job)) throw e;
       const prev = mem.get(key);
       const entry = { ...(prev ?? { value: undefined, ts: 0 }), error: e.message, errorTs: Date.now() };
       mem.set(key, entry);
@@ -151,6 +165,7 @@ export function invalidate(...args) {
     if (keep.has(key) || !opPrefixes.some((p) => op.startsWith(p))) continue;
     gens.set(key, (gens.get(key) ?? 0) + 1);
     if (mem.delete(key)) n++;
+    storedSeq.delete(key);
     unlink(fileFor(key)).catch(() => {});
   }
   return n;
@@ -184,17 +199,24 @@ const noop = () => {};
  */
 export function renew(key, loader, { persistIt = true } = {}) {
   const cur = inflight.get(key);
-  if (!cur || cur.gen !== (gens.get(key) ?? 0)) return refresh(key, loader, { persistIt });
+  if (!cur || cur.gen !== (gens.get(key) ?? 0) || stuck(cur)) return refresh(key, loader, { persistIt });
   let q = queued.get(key);
   if (q?.after === cur) { q.loader = loader; q.persistIt = persistIt; return q.p; }
   q = { after: cur, loader, persistIt, p: null };
   queued.set(key, q);
   const job = q;
-  q.p = cur.p.then(noop, noop).then(() => {
+  q.p = endOrStuck(cur).then(() => {
     if (queued.get(key) === job) queued.delete(key);
     return refresh(key, job.loader, { persistIt: job.persistIt });
   });
   return q.p;
+}
+
+/** Resolves when a load ends, or once it has run long enough to be taken for stuck, whichever comes first. */
+function endOrStuck(job) {
+  let timer;
+  const late = new Promise((resolve) => { timer = setTimeout(resolve, Math.max(0, job.at + limits.stuckMs - Date.now())); timer.unref?.(); });
+  return Promise.race([job.p.then(noop, noop), late]).finally(() => clearTimeout(timer));
 }
 
 /**
