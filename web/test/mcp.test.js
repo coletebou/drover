@@ -3,7 +3,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
-import { createServer, serve, TOOLS, RESOURCES, LATEST_PROTOCOL, RPC, validateArgs } from '../mcp/server.js';
+import { createServer, serve, TOOLS, RESOURCES, LATEST_PROTOCOL, RPC, validateArgs, allTools } from '../mcp/server.js';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -71,7 +71,7 @@ describe('tools/list', () => {
       for (const [k, p] of Object.entries(t.inputSchema.properties)) assert.equal(typeof p.description, 'string', `${t.name}.${k} needs a description`);
       assert.equal(t.run, undefined);
     }
-    for (const expected of ['drover_fleet', 'drover_sessions', 'drover_session_transcript', 'drover_send', 'drover_tmux_windows', 'drover_capture', 'drover_tmux_send', 'drover_launch', 'drover_headless', 'drover_state', 'drover_events_tail', 'drover_event_append', 'drover_feature_upsert', 'drover_memory', 'drover_handoff_write', 'drover_reflections', 'drover_learned_skills', 'drover_terminals']) {
+    for (const expected of ['drover_agents', 'drover_agent', 'drover_answer', 'drover_read', 'drover_wait', 'drover_keys', 'drover_agents_report', 'drover_fleet', 'drover_sessions', 'drover_session_transcript', 'drover_send', 'drover_tmux_windows', 'drover_capture', 'drover_tmux_send', 'drover_launch', 'drover_headless', 'drover_state', 'drover_events_tail', 'drover_event_append', 'drover_feature_upsert', 'drover_memory', 'drover_handoff_write', 'drover_reflections', 'drover_learned_skills', 'drover_terminals']) {
       assert.ok(names.has(expected), `missing ${expected}`);
     }
   });
@@ -100,7 +100,7 @@ describe('tools/call', () => {
     await s.handleMessage(req(7, 'tools/call', { name: 'drover_handoff_write', arguments: { text: '# h' } }));
     await s.handleMessage(req(8, 'tools/call', { name: 'drover_event_append', arguments: { event: { type: 'note', about: 'x', text: 'y' } } }));
     assert.deepEqual(dispatch.calls, [
-      { op: 'sessions.message', args: { id: 'abc', text: 'hi', host: 'devbox', actor: 'mcp' } },
+      { op: 'agents.send', args: { id: 'abc', text: 'hi', host: 'devbox', actor: 'mcp' } },
       { op: 'launch.start', args: { engine: 'codex', mode: 'tmux', prompt: 'go', actor: 'mcp' } },
       { op: 'features.upsert', args: { fid: 'f1', state: 'shipped', links: ['!1'], actor: 'mcp' } },
       { op: 'memory.handoff.write', args: { text: '# h', actor: 'mcp' } },
@@ -472,6 +472,36 @@ describe('a manager server pins its actor', () => {
   });
 });
 
+describe('the agent tools are one dispatch each, to the agents.* ops', () => {
+  test('list, get and explain, send with its ways past a dialog, answer, read, wait and keys', async () => {
+    const dispatch = fakeDispatch();
+    const s = createServer({ dispatch, log: quiet });
+    const call = (name, args) => s.handleMessage(req(name, 'tools/call', { name, arguments: args }));
+    await call('drover_agents', { state: 'blocked', host: 'devbox' });
+    await call('drover_agent', { id: 'work:3' });
+    await call('drover_agent', { id: 'reviewer', explain: true });
+    await call('drover_send', { agent: '%40', message: '/compact', queue: true, force: true, via: 'pane', key: 'k1', waitFor: 30 });
+    await call('drover_answer', { id: 'reviewer', key: '1', expect: 'h1' });
+    await call('drover_read', { id: 'reviewer', source: 'screen', lines: 50 });
+    await call('drover_wait', { id: 'reviewer', until: 'idle,blocked', timeoutSec: 120 });
+    await call('drover_keys', { id: 'reviewer', keys: ['Escape'] });
+    assert.deepEqual(dispatch.calls, [
+      { op: 'agents.list', args: { limit: 80, state: 'blocked', host: 'devbox' } },
+      { op: 'agents.get', args: { id: 'work:3' } },
+      { op: 'agents.explain', args: { id: 'reviewer' } },
+      { op: 'agents.send', args: { id: '%40', text: '/compact', via: 'pane', queue: true, force: true, key: 'k1', waitFor: 30, actor: 'mcp' } },
+      { op: 'agents.answer', args: { id: 'reviewer', key: '1', expect: 'h1', actor: 'mcp' } },
+      { op: 'agents.read', args: { id: 'reviewer', source: 'screen', lines: 50 } },
+      { op: 'agents.wait', args: { id: 'reviewer', until: 'idle,blocked', timeoutSec: 120 } },
+      { op: 'agents.keys', args: { id: 'reviewer', keys: ['Escape'] } },
+    ]);
+  });
+  test('ops for a person\'s client have no tool of their own', () => {
+    const names = new Set(allTools().map((t) => t.name));
+    for (const hidden of ['drover_agents_attach', 'drover_agents_seen', 'drover_agents_release', 'drover_agents_send', 'drover_agents_list']) assert.equal(names.has(hidden), false, hidden);
+  });
+});
+
 describe('a manager server has full powers, like any other agent', () => {
   test('tmux input, launches and every other write reach dispatch, as for any server', () => {
     // The actor is read when the module loads, so the manager runs in its own process.
@@ -493,7 +523,7 @@ describe('a manager server has full powers, like any other agent', () => {
     assert.equal(r.status, 0, r.stderr);
     const { ops, errors } = JSON.parse(r.stdout);
     assert.deepEqual(errors, []);
-    assert.deepEqual(ops, ['tmux.send', 'tmux.keys', 'launch.start', 'sessions.message']);
+    assert.deepEqual(ops, ['tmux.send', 'tmux.keys', 'launch.start', 'agents.send']);
   });
 });
 

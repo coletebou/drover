@@ -23,8 +23,10 @@ export const SUPPORTED_PROTOCOLS = new Set(['2025-06-18', '2025-03-26', '2024-11
 
 const INSTRUCTIONS = [
   'Drover is the control plane for a fleet of agent machines (laptops, desktops and servers).',
-  'Start with drover_fleet to learn the host aliases, then drover_sessions / drover_tmux_windows to find agents on a machine.',
-  'drover_capture reads a tmux screen; drover_send messages a live Claude Code or Codex session as if the user typed it; drover_tmux_send pastes into a tmux pane and is guarded against open dialogs (refused:true means read the screen first).',
+  'The unit is the agent: a Claude Code, Codex, Hermes or Antigravity session, a headless agent, a bot, the manager, or an agent only seen as a tmux window. Name one by its id, an id prefix, its name, or its tmux window or pane; the agent tools take any of them as id.',
+  'drover_agents lists every agent on the fleet with one state word (blocked: it needs the owner; error; done: finished and not looked at; working; idle; unknown) and, for a blocked one, what it asks. drover_agent reads one now (explain: true gives the evidence behind its state).',
+  'drover_send messages an agent as if the user typed it, by the best channel (its inbox, else its terminal) under one rule set: a slash command is typed into its terminal, and a dialog on its screen refuses the send (refused: true, blocked: true) with what it asks; answer that with drover_answer. After a send use drover_wait (or waitFor on the send), never sleep and read the pane: it returns when the agent is idle, done, blocked or failed, with its reply or its question. drover_read is what it last said or what its terminal shows; drover_keys sends raw keys (Escape interrupts a turn).',
+  'Under those: drover_fleet (host aliases), drover_sessions and drover_session_transcript (session records and whole transcripts), drover_tmux_windows, drover_capture and drover_tmux_send (raw terminals, for a window that is not an agent).',
   'drover_launch starts new Claude or Codex agents (tmux window or headless); drover_headless manages headless ones.',
   'drover_state, drover_events_tail, drover_event_append and drover_feature_upsert work on the append-only truth file (drover-events.jsonl) shared across the fleet; drover_features_list and drover_features_get answer feature questions (by state, repo, title prefix such as "needs-owner:", or words) without the whole state.',
   'drover_memory, drover_handoff_write and drover_reflections cover the per-repo memory surfaces (session handoff, MEMORY.md, reflections; drover_reflections also finds items by meaning and applies batches of changes).',
@@ -151,15 +153,91 @@ export const TOOLS = [
     },
   },
   {
-    name: 'drover_send',
-    title: 'Message a live session',
-    description: 'Send a message to a live agent session; it is delivered as if the user typed it. Claude Code sessions (by session id or registry name) receive it through their UDS inbox, Codex threads through turn/start, Hermes sessions (by id or exact title) as a turn through their gateway (a question the session is waiting on gets the message as its answer), headless agents through stdin, and id "manager" reaches the OpenClaw fleet manager through its loopback gateway (its reply comes back in the result and is recorded as a "chat" event; thread picks the conversation, default main, and each thread is its own manager conversation). id "grok:<name>" (on the host that runs the bot gateway) messages one of the owner\'s Grok bots: its Routine webhook runs the bot, or without one the message waits in the bot\'s inbox; the bot answers later (a "chat" event quoting the returned ref; read it with drover_session_transcript). "grok:*" queues it for every bot. Appends a "message" event to the truth file with actor "mcp" and returns the delivery result. A Claude Code session that handed off (its handoff chain records the session that continues it) and is no longer live is not a dead end: the message goes to the chain\'s newest live generation, and resolvedFrom, resolvedTo and resolvedWhy in the result and the event say so. Never when the session you named is live, and never when the name belongs to more than one chain. Fails when the session is not live or delivery is refused; for a session in a handoff chain the error also lists the chain\'s later generations and where each is (live, ended, or on another host to resend with host). With no host named, a session that is not on this machine and that the board saw live within two minutes on exactly one other host (by its full id or exact name) gets the message there, and the result says so (routedTo); anything less certain gets an error naming the host and session, to resend with host. To read what it answers, call drover_sessions_waitReply with since set to the time you sent (it returns when the session has replied and stopped working): do not sleep and capture its pane. Text starting with / (/goal, /compact) reaches a Claude Code session as plain user text, not as a command: the result carries a warning; type slash commands into its pane with drover_tmux_send. To type into an arbitrary tmux pane use drover_tmux_send instead.',
+    name: 'drover_agents',
+    title: 'Agents on the fleet',
+    description: 'Every agent on the fleet, one row each, most urgent first: Claude Code and Codex sessions, Hermes and Antigravity sessions, headless agents, bots, and agents only seen as a tmux window. Each row has one state word: blocked (it needs the owner: a dialog, a question, an approval), error (its last turn failed), done (it finished and nobody has looked since), working, idle or unknown; stateSource says who decided it (report: the agent\'s own hooks; engine; transcript; screen: its pane, the fallback). A blocked row carries ask { kind, text, options } and, when keys answer it, answer "keys" with keys and hash (pass hash to drover_answer as expect). Also summary ("2 need you · 5 working · 12 idle"), counts per state and the hosts that answered. The whole fleet can be long: narrow it with state, host, project or q. Use this first to find who to talk to and who is waiting.',
     inputSchema: schema({
-      id: { type: 'string', description: 'Session id or Claude session name, from drover_sessions.' },
+      host: { type: 'string', description: 'Only agents on this host (an ssh alias from drover_fleet).' },
+      state: { type: 'string', description: 'Only these states, comma-separated: blocked, error, done, working, idle, unknown. "blocked" is who waits on the owner.' },
+      engine: { type: 'string', description: 'Only this engine: claude, codex, hermes, antigravity, grok, openclaw ...' },
+      project: { type: 'string', description: 'Only agents working in this project (the folder name).' },
+      q: { type: 'string', description: 'Only agents whose name, project, headline, id or window holds every one of these words.' },
+      limit: { type: 'number', description: 'At most this many rows, most urgent first. Default 80; truncated says how many more there are.' },
+      fresh: { type: 'boolean', description: 'Read every host again instead of the board cached a few seconds ago. Default false.' },
+    }),
+    // Most urgent first, so a cap keeps who matters: a fleet's idle agents would fill a conversation.
+    run: (dispatch, args) => dispatch('agents.list', { limit: 80, ...pick(args, ['host', 'state', 'engine', 'project', 'q', 'limit', 'fresh']) }),
+  },
+  {
+    name: 'drover_agent',
+    title: 'One agent, now',
+    description: 'One agent, read now: its state and who decided it, what it asks and how that is answered (ask, answer, keys, hash, dialog), what it is doing (activity: its open tool call), how a message reaches it (channels: inbox, pane) and where it runs (host, tmux window, pane, cwd). explain: true returns the evidence instead: its engine status, what its hooks reported, its transcript, its screen, which of them decided, and which channel a message and a slash command would travel by; read that when a state looks wrong.',
+    inputSchema: schema({
+      id: { type: 'string', description: 'The agent: its id, an id prefix (4 or more characters), its name, or the tmux window or pane it runs in (work:3, work:@12, %40). From drover_agents.' },
+      explain: { type: 'boolean', description: 'Return the evidence behind its state and how a send would travel. Default false.' },
+    }, ['id']),
+    run: (dispatch, args) => (args.explain === true ? dispatch('agents.explain', pick(args, ['id', 'host'])) : dispatch('agents.get', pick(args, ['id', 'host']))),
+  },
+  {
+    name: 'drover_send',
+    title: 'Message an agent',
+    description: 'Send a message to an agent; it is delivered as if the user typed it, by the best channel: its inbox when its engine has one (a Claude Code session\'s messaging socket, a Codex thread, a Hermes gateway, a headless agent\'s stdin), else typed into its terminal. id is a session id, an id prefix, a name, or a tmux window or pane: a window that holds a known session is that session. One rule set for every channel. A slash command (/compact, /model opus) is typed into the terminal, the only place a command runs; start the text with // to send words that begin with a slash. A dialog on its screen refuses the send: { ok: false, refused: true, blocked: true, ask, keys, hash } and nothing is delivered; answer it with drover_answer, or pass queue: true to deliver through the inbox anyway (it is read once the dialog is answered), or force: true to type into the terminal anyway (Enter would answer the dialog). Returns { ok, via: "inbox" | "pane", agent, queued: true when it is mid-turn (read at its next step), fallback when its inbox could not be written to and the message was typed instead }. waitFor waits that many seconds for it to settle and adds waited: { done, state, reply, ask } (as drover_wait). key makes a retry safe: the same key within ten minutes is delivered once. id "manager" reaches the OpenClaw fleet manager through its loopback gateway (its reply comes back in the result and is recorded as a "chat" event; thread picks the conversation, default main). id "grok:<name>" (on the host that runs the bot gateway) messages one of the owner\'s Grok bots: its Routine webhook runs the bot, or the message waits in its inbox; the bot answers later (a "chat" event quoting the returned ref; read it with drover_session_transcript). "grok:*" queues it for every bot. A Claude Code session that handed off and is no longer live is not a dead end: the message goes to the live session that carries on (resolvedFrom, resolvedTo, resolvedWhy say so). With no host, an agent that is not on this machine is reached on the one host whose board shows it (routedTo). Appends a "message" event to the truth file with actor "mcp".',
+    inputSchema: schema({
+      id: { type: 'string', description: 'The agent: its id, an id prefix (4 or more characters), its name, or the tmux window or pane it runs in (work:3, work:@12, %40). From drover_agents. Also "manager" and "grok:<name>".' },
       text: { type: 'string', description: 'The message to deliver.' },
+      via: { type: 'string', description: 'auto (default: inbox when there is one, else the terminal), inbox or pane.' },
+      queue: { type: 'boolean', description: 'Deliver through the inbox even though a dialog is on its screen. Default false.' },
+      force: { type: 'boolean', description: 'Type into the terminal even though a dialog is on its screen (Enter would answer it). Default false. Only after reading what the dialog asks.' },
+      key: { type: 'string', description: 'An idempotency key: the same key is delivered once.' },
+      waitFor: { type: 'number', description: 'After sending, wait this many seconds (at most 600) for the agent to become idle, done, blocked or failed, and return that as waited.' },
       thread: { type: 'string', description: 'Manager only: the conversation (default main), 1 to 64 of A-Z a-z 0-9 _ . : @ % -.' },
     }, ['id', 'text']),
-    run: (dispatch, args) => dispatch('sessions.message', { ...pick(args, ['id', 'text', 'host', 'thread']), actor: ACTOR }),
+    run: (dispatch, args) => dispatch('agents.send', { ...pick(args, ['id', 'text', 'host', 'via', 'queue', 'force', 'key', 'waitFor', 'thread']), actor: ACTOR }),
+  },
+  {
+    name: 'drover_answer',
+    title: 'Answer an agent\'s dialog',
+    description: 'Answer the dialog or question an agent shows with one key: Enter (the highlighted option), Escape (deny or cancel), 1..9 (that option), y or n where the prompt takes them, Space, Tab, Up, Down. Pass expect, the hash drover_agents, drover_agent or a refused drover_send gave: the key is pressed only if that is still the screen, and refused: true with the reason and the dialog now on screen otherwise. A prompt the agent\'s engine holds (a Hermes approval) is answered through the engine. The key goes to the agent\'s own pane, also in a split window. Read what it asks before answering: approving a dialog is a real action.',
+    inputSchema: schema({
+      id: { type: 'string', description: 'The agent: its id, an id prefix (4 or more characters), its name, or the tmux window or pane it runs in (work:3, work:@12, %40). From drover_agents.' },
+      key: { type: 'string', description: 'Enter, Escape, 1..9, y, n, Space, Tab, Up or Down.' },
+      expect: { type: 'string', description: 'The hash of the ask as it was read: press only if the screen is still that one.' },
+    }, ['id', 'key']),
+    run: (dispatch, args) => dispatch('agents.answer', { ...pick(args, ['id', 'key', 'expect', 'host']), actor: ACTOR }),
+  },
+  {
+    name: 'drover_read',
+    title: 'Read an agent',
+    description: 'Read an agent: the last thing it said (source chat: reply { text, line, ts }; with limit, its last turns), or what its terminal shows (source screen: the text and a screen classification). auto (default) is chat for an agent with a transcript and screen for one only known as a tmux window. Comes with its row (state, ask ...). Reading marks a finished turn seen (done becomes idle). For a whole transcript use drover_session_transcript.',
+    inputSchema: schema({
+      id: { type: 'string', description: 'The agent: its id, an id prefix (4 or more characters), its name, or the tmux window or pane it runs in (work:3, work:@12, %40). From drover_agents.' },
+      source: { type: 'string', description: 'auto (default), chat or screen.' },
+      limit: { type: 'number', description: 'chat: this many of its last turns instead of the last reply.' },
+      lines: { type: 'number', description: 'screen: how many lines to return. Default 200.' },
+    }, ['id']),
+    run: (dispatch, args) => dispatch('agents.read', pick(args, ['id', 'source', 'limit', 'lines', 'host'])),
+  },
+  {
+    name: 'drover_wait',
+    title: 'Wait for an agent',
+    description: 'Wait until an agent is idle, done, blocked or failed (or the states in until), then return { done: true, state, reply, ask ... }. Use it after drover_send instead of sleeping and capturing the pane. idle and done count once it has said something after since (default: when this call began; pass the time the message was sent, or 0 to take whatever it last said). blocked and error return at once with what it asks, which a wait for a reply alone would sit through until the timeout. After timeoutSec (default 60, at most 600): { done: false, state, reply, note }; call again with the same since to keep waiting.',
+    inputSchema: schema({
+      id: { type: 'string', description: 'The agent: its id, an id prefix (4 or more characters), its name, or the tmux window or pane it runs in (work:3, work:@12, %40). From drover_agents.' },
+      until: { type: 'string', description: 'States to wait for, comma-separated. Default idle,done,blocked,error.' },
+      since: { type: 'string', description: 'ISO time or epoch ms: idle and done only count with a reply after this. Default now; 0 for any.' },
+      timeoutSec: { type: 'number', description: 'How long to wait. Default 60, at most 600.' },
+    }, ['id']),
+    run: (dispatch, args) => dispatch('agents.wait', pick(args, ['id', 'until', 'since', 'timeoutSec', 'host'])),
+  },
+  {
+    name: 'drover_keys',
+    title: 'Keys to an agent\'s terminal',
+    description: 'Send raw keys to an agent\'s terminal, in order, with tmux key names: Escape (interrupt a running turn), C-c, Enter, Up, BSpace ... For a dialog use drover_answer, which checks the screen first; for text use drover_send.',
+    inputSchema: schema({
+      id: { type: 'string', description: 'The agent: its id, an id prefix (4 or more characters), its name, or the tmux window or pane it runs in (work:3, work:@12, %40). From drover_agents.' },
+      keys: { type: 'array', items: { type: 'string' }, description: 'tmux key names, e.g. ["Escape"].' },
+    }, ['id', 'keys']),
+    run: (dispatch, args) => dispatch('agents.keys', pick(args, ['id', 'keys', 'host'])),
   },
   {
     name: 'drover_ask',
@@ -203,7 +281,7 @@ export const TOOLS = [
   {
     name: 'drover_capture',
     title: 'Capture a tmux pane',
-    description: 'Capture the recent scrollback of a tmux window or pane (default last 200 lines, max 5000). Returns the text plus a `screen` classification: "dialog" (a selector or permission prompt is up), "busy" (agent working, esc to interrupt visible), "idle", or "unknown". Read this before drover_tmux_send.',
+    description: 'Capture the recent scrollback of a tmux window or pane (default last 200 lines, max 5000). Returns the text plus a `screen` classification: "dialog" (a selector or permission prompt is up), "busy" (agent working, esc to interrupt visible), "idle", or "unknown". For an agent, drover_read (source screen) and drover_agent give this with its state; this is the raw terminal, for any window. Read it before drover_tmux_send.',
     inputSchema: schema({
       target: { type: 'string', description: 'tmux target such as "work:3", "main:@12" or a pane id like "%7".' },
       lines: { type: 'number', description: 'How many lines of scrollback to return (1 to 5000). Default 200.' },
@@ -213,7 +291,7 @@ export const TOOLS = [
   {
     name: 'drover_tmux_send',
     title: 'Type into a tmux pane',
-    description: 'Paste text into a tmux pane through a tmux buffer (no shell, no key-by-key typing) and press Enter unless enter=false. DIALOG GUARD: if a selector or permission dialog is on screen the send is refused and returns {ok:false, refused:true, screen, preview} with nothing typed, because Enter on an unread dialog would pick an option. When you get refused:true, call drover_capture, read what the dialog asks, and only re-send with force=true if answering it is the right thing to do. Prefer drover_send for live Claude Code or Codex sessions. A successful send appends a "message" event.',
+    description: 'Paste text into a tmux pane through a tmux buffer (no shell, no key-by-key typing) and press Enter unless enter=false. DIALOG GUARD: if a selector or permission dialog is on screen the send is refused and returns {ok:false, refused:true, screen, preview} with nothing typed, because Enter on an unread dialog would pick an option. When you get refused:true, call drover_capture, read what the dialog asks, and only re-send with force=true if answering it is the right thing to do. For an agent use drover_send: it picks the channel and applies the same guard. This is the raw terminal, for a window that is not an agent. A successful send appends a "message" event.',
     inputSchema: schema({
       target: { type: 'string', description: 'tmux target such as "work:3", "main:@12" or a pane id like "%7".' },
       text: { type: 'string', description: 'Text to paste. May be empty to press Enter only.' },
@@ -493,6 +571,8 @@ function need(args, required, keys) {
 // The ask hub's calls to the asking host (core/ask/ops.js): an agent that could make them could plant an answer, so
 // they are no tools, and drover_op refuses them.
 const HUB_ONLY = new Set(['ask.deliver', 'ask.mark']);
+// Ops for a person's client (jump to a terminal, mark a row looked at) or a hook's cleanup: no tool of their own; drover_op still runs them.
+const CLIENT_ONLY = new Set(['agents.attach', 'agents.seen', 'agents.release']);
 // Op names may be camelCase after a dot (skills.workshop.applyDraft), so the pattern takes capitals too.
 const COVERED = new Set(TOOLS.flatMap((t) => [...String(t.run).matchAll(/dispatch\('([a-zA-Z.]+)'/g)].map((m) => m[1])));
 // A tool call holds its session until it returns, and the daemon call behind it gives up at 130 s, so over MCP a
@@ -540,7 +620,7 @@ const generatedTool = (op) => ({
   run: (dispatch, args) => dispatch(op, mcpArgs(op, isMutating(op) ? { ...args, actor: writeActor(args.actor) } : args)),
 });
 /** One tool per op no hand-written tool covers, built from the op table as it is now (plugins included once loaded). */
-export const generatedTools = () => OPS_KNOWN.filter((op) => !COVERED.has(op) && !HUB_ONLY.has(op)).map(generatedTool);
+export const generatedTools = () => OPS_KNOWN.filter((op) => !COVERED.has(op) && !HUB_ONLY.has(op) && !CLIENT_ONLY.has(op)).map(generatedTool);
 export const GENERATED_TOOLS = generatedTools();
 export const GENERIC_TOOL = {
   name: 'drover_op',
@@ -593,7 +673,7 @@ export const RESOURCES = [
 
 const typeOf = (v) => (Array.isArray(v) ? 'array' : v === null ? 'null' : typeof v);
 
-const ARG_ALIASES = [['target', 'id'], ['session', 'id'], ['sessionId', 'id'], ['message', 'text'], ['prompt', 'text'], ['id', 'fid'], ['feature', 'fid']];
+const ARG_ALIASES = [['target', 'id'], ['session', 'id'], ['sessionId', 'id'], ['agent', 'id'], ['message', 'text'], ['prompt', 'text'], ['id', 'fid'], ['feature', 'fid']];
 /** For a missing argument: what the tool takes, and what was passed that it does not know. */
 function argHint(inputSchema, args) {
   const known = Object.keys(inputSchema.properties ?? {});
