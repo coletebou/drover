@@ -268,8 +268,10 @@ strips for a request keep `answer: "keys"` with `dialog`, `hash` and `keys` (so 
 
 **Send.** `sessions.message { id, text, via?, force?, actor }` picks the transport; never offer a Session/Pane choice.
 The result's `via` says which: `inbox` (Claude's socket; `queuedBehindTurn` while a turn runs), `typed` (pasted into
-the pane: a Claude slash command, or an agent with no inbox), `queue` / `turn` (Codex), `gateway` (Hermes), `http`
-(the manager), `stdin` (headless), `mailbox` (queued for a host that cannot be reached). `id` may be a window target
+the pane: a Claude slash command, or an agent with no inbox), `stdin` (headless), `bot`, `mailbox` (queued for a host
+that cannot be reached), or the engine's own method, as before: `turn/start` or `codex queue` (Codex), `hermes
+prompt.submit` / `hermes clarify.respond` (Hermes), `tmux paste` (Antigravity). Tolerate others; `receiptText` reads
+them all. `id` may be a window target
 (an agent window with no engine): it is typed. A typed send is refused rather than typed into a dialog: `{ ok:
 false, refused: "request" | "dialog" | "input", request?, reason }` (a request the hook holds, a dialog on screen, text
 already in the input box); show the request or the reason, and `force: true` sends anyway. A plain inbox message to a

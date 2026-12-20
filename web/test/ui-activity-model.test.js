@@ -123,6 +123,9 @@ describe('requestModel and requestAnswer', () => {
 describe('receiptText', () => {
   test('each transport says what happened', () => {
     assert.deepEqual(receiptText({ ok: true, via: 'typed' }), ['typed into the pane', 'ok']);
+    assert.deepEqual(receiptText({ ok: true, via: 'tmux paste' }), ['typed into the pane', 'ok'], 'an engine\'s own method names are read too');
+    assert.deepEqual(receiptText({ ok: true, via: 'codex queue' }), ['queued for the thread', 'queued']);
+    assert.deepEqual(receiptText({ ok: true, via: 'hermes prompt.submit', status: 'queued' }), ['queued: it runs after the current turn', 'queued']);
     assert.deepEqual(receiptText({ ok: true, via: 'inbox', queuedBehindTurn: true }), ['queued: it runs after the current turn', 'queued']);
     assert.deepEqual(receiptText({ ok: false, queued: true, mailbox: 'm1', host: 'box-b' }), ["waiting in box-b's mailbox until it is collected", 'queued']);
     assert.deepEqual(receiptText({ ok: true, warning: 'arrived as text' }), ['arrived as text', 'warn']);

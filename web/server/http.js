@@ -8,7 +8,7 @@ import path, { dirname } from 'node:path';
 import { envvar } from '../core/envvars.js';
 import { stateDir } from '../core/paths.js';
 import { fileURLToPath } from 'node:url';
-import { dispatch, dispatchCached, OPS, cache, notifier, askContextFor, noteProgress } from '../core/api.js';
+import { dispatch, dispatchCached, OPS, cache, notifier, askContextFor, noteProgress, localBoardChanged } from '../core/api.js';
 import { router as askRouter } from '../core/ask/router.js';
 import { isHub as isAskHub, HUB_ONLY_OPS, hubOnlyRefusal, pageOwner } from '../core/ask/ops.js';
 import * as delegates from '../core/delegates.js';
@@ -524,12 +524,26 @@ async function startActivity(token) {
   activity._deps.classify = (text) => tmux.classifyScreen(text);
   const host = hosts.localShortName();
   const stops = [];
+  // Every change goes out as an activity event (clients apply it as it is). The board is read again only when what it
+  // shows moved (a state, a request), at most every 1.5 s: hook events come with every tool call, and a board read
+  // captures every agent pane on the host.
+  const shown = new Map();
+  let boardTimer = null, boardAt = 0;
+  const boardSoon = () => {
+    if (boardTimer) return;
+    const wait = Math.max(0, 1500 - (Date.now() - boardAt));
+    boardTimer = setTimeout(() => { boardTimer = null; boardAt = Date.now(); localBoardChanged(); lightSoon(150); }, wait);
+    boardTimer.unref?.();
+  };
   stops.push(activity.onChange(({ id, activity: a }) => {
     broadcast('activity', { host, id, activity: a });
-    cache.invalidate('sessions.', 'native.');
-    cache.kick(cache.keyFor('sessions.list', { includeRecent: false, compact: true }));
-    lightSoon(150);
+    const sig = `${a?.state ?? ''}|${a?.request?.id ?? ''}|${a?.request?.answer ?? ''}`;
+    if (shown.get(id) === sig) return;
+    shown.set(id, sig);
+    if (shown.size > 2000) shown.delete(shown.keys().next().value);
+    boardSoon();
   }));
+  stops.push(() => { if (boardTimer) clearTimeout(boardTimer); });
   stops.push(claude.watchRegistry((row) => { activity.noteRow(row); }));
   return () => { for (const s of stops) { try { s(); } catch { /* stopped */ } } };
 }

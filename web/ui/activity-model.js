@@ -185,9 +185,9 @@ export function receiptText(r) {
   if (r.refused) return [r.reason ?? (r.request ? 'the session is waiting on a request: answer it first' : 'refused'), 'refused'];
   if (r.queued && (r.mailbox || r.via === 'mailbox')) return [`waiting in ${r.host ? `${r.host}'s` : 'the'} mailbox until it is collected`, 'queued'];
   if (r.warning) return [r.warning, 'warn'];
-  if (r.via === 'typed') return ['typed into the pane', 'ok'];
-  if (r.queuedBehindTurn) return ['queued: it runs after the current turn', 'queued'];
-  if (r.via === 'queue') return ['queued for the thread', 'queued'];
+  if (r.via === 'typed' || r.via === 'tmux paste') return ['typed into the pane', 'ok'];
+  if (r.queuedBehindTurn || r.status === 'queued') return ['queued: it runs after the current turn', 'queued'];
+  if (r.via === 'queue' || r.via === 'codex queue') return ['queued for the thread', 'queued'];
   if (r.pending) return ['sent, the reply streams', 'ok'];
   return ['sent', 'ok'];
 }

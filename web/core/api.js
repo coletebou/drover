@@ -66,10 +66,17 @@ import { stallsFor, launchDeclarations } from '../ui/stalls.js';
  * message) and its transcript tail (an unanswered AskUserQuestion, or a last
  * reply that ends with a question). { kind, label, text, options, lastText }.
  */
-export async function askContextFor({ transcript, tmux: pane } = {}) {
+export async function askContextFor({ transcript, tmux: pane, session = null } = {}) {
   // The session's own pane (session:@win.%pane): a window's active pane may be another one.
-  const win = pane ? String(pane) : null;
+  let win = pane ? String(pane) : null;
   let screen = null, held = null, dialog = null, hash = null;
+  // What the session reports needs no screen read (docs/specs/2026-12-20-one-session.md): a request its hook holds is
+  // the dialog; a registry that says busy or idle has none on screen (it says waiting while one is up). Only waiting
+  // with no request (what is asked is on the screen alone), or nothing known, reads the pane. sessions.waitReply asks
+  // this every 2 s per waiter, so the reported state spares a capture each time.
+  const a = session?.sessionId ? activity.activityOf(session.sessionId, session) : null;
+  if (a?.request) { screen = { state: 'dialog' }; dialog = a.request.dialog; hash = a.request.hash; win = null; }
+  else if (a && (a.state === 'working' || a.state === 'idle' || a.state === 'ended') && (a.source === 'registry' || a.source === 'hook')) { screen = { state: a.state === 'working' ? 'busy' : 'idle' }; win = null; }
   // 60 lines, as tmux.answer reads: the hash of this screen is what an answer from the alert passes as expect.
   if (win) { try { const text = await tmux.capture(win, { lines: 60 }); screen = tmux.classifyScreen(text); held = tmux.heldMessage(text); if (screen.state === 'dialog' || held) { dialog = tmux.dialogSummary(text); hash = tmux.screenHash(text); } } catch { /* window gone */ } }
   const t = transcript ? await claude.askContext(transcript).catch(() => null) : null;
@@ -83,7 +90,7 @@ async function enrichHookNotify(ev) {
   try {
     const s = await claude.findSession(ev.sessionId);
     if (!s) return ev;
-    const ask = await askContextFor({ transcript: s.transcript, tmux: s.tmux ?? ev.tmux });
+    const ask = await askContextFor({ transcript: s.transcript, tmux: s.tmux ?? ev.tmux, session: s });
     const { lastText, lastTs, hash, ...rest } = ask;
     // A dialog on screen: its hash goes with the alert, so a notification can answer that dialog and no other.
     return { ...ev, category: ask.kind === 'finished' ? 'finished' : 'needs-you', sessionName: ev.sessionName ?? s.name ?? null, tmuxTarget: ev.tmuxTarget ?? (s.tmux ? String(s.tmux).replace(/\.%\d+$/, '') : null), ask: { ...rest, options: rest.options.slice(0, 9) }, ...(hash ? { meta: { ...(ev.meta ?? {}), hash, options: rest.options.slice(0, 9) } } : {}) };
@@ -144,21 +151,31 @@ const interruptHeadless = (id) => (isOwnHeadless(id) ? launchMod.headlessInterru
  * hash is the request id, and an older client's key on it is mapped to a decision (sessions.answer). The hook reports
  * to the daemon, so another process (a peer's rpc, the CLI) reads the daemon's view.
  */
-async function withActivity(list) {
+async function withActivity(list, { live = false } = {}) {
   const daemon = isDaemon();
   const view = daemon ? null : await preferDaemon('activity.list', {}, () => ({})).catch(() => ({}));
-  return list.map((s) => {
+  // What the board last read off each agent's screen (the warmed tmux.windows, no new capture): a dialog only the
+  // screen shows (no hook, a Claude that does not write "waiting", a held peer message) is needs-you here too, as on
+  // the board. live (sessions.get, one session): with no board read to go on, its pane is read once.
+  const screens = new Map();
+  for (const w of cachedOnly(cache.keyFor('tmux.windows', { classify: true }), 60_000) ?? []) if (w?.agent?.sessionId) screens.set(w.agent.sessionId, w);
+  return Promise.all(list.map(async (s) => {
     const id = s.sessionId ?? s.id;
     let a = null;
     if (s.engine === 'claude' && s.kind !== 'headless' && !s.headless && id) {
       if (daemon && s.live !== false) activity.noteRow(s);
       a = (daemon ? null : view?.[id]?.activity) ?? activity.activityOf(id, s);
+      if (a && a.state !== 'needs-you' && a.state !== 'ended' && s.tmux) {
+        let w = screens.get(id);
+        if (!w && live) { try { const text = await tmux.capture(String(s.tmux), { lines: 60 }); w = { screen: tmux.classifyScreen(text), held: Boolean(tmux.heldMessage(text)) }; } catch { /* the pane is gone */ } }
+        if (w && (w.screen?.state === 'dialog' || w.held)) a = { ...a, state: 'needs-you', source: 'screen' };
+      }
     } else a = activity.statusActivity(s);
     if (!a) return s;
     const out = { ...s, activity: a };
     if (a.request && !s.dialog) Object.assign(out, { dialog: a.request.dialog, hash: a.request.hash, keys: a.request.keys, prompt: { kind: a.request.kind === 'question' ? 'clarify' : 'approval', id: a.request.id } });
     return out;
-  });
+  }));
 }
 
 /** Merge Claude registry, Codex threads, headless sessions, the OpenClaw manager, the Grok bots, Hermes and Antigravity sessions into one list. */
@@ -534,8 +551,9 @@ function withElsewhere(message, elsewhere, onHost = hosts.localShortName()) {
 function slashWarning(s, text) {
   if (s?.engine !== 'claude' || s.headless || typeof text !== 'string' || !text.trimStart().startsWith('/')) return null;
   const cmd = text.trimStart().split(/\s/)[0];
-  const where = s.tmux ? ` (its window is ${windowOf(s.tmux)})` : '';
-  return `${cmd} was delivered through the session's inbox as plain user text: Claude Code does not run a slash command that arrives this way. To run it, type it into the session's tmux pane with drover_tmux_send / tmux.send${where}.`;
+  // With a pane a slash command is typed (sessions.message); it reaches the inbox only with via inbox, or with no pane.
+  const how = s.tmux ? ` To run it, send it again without via "inbox": it is then typed into the session's pane (${String(s.tmux)}).` : ' This session has no tmux pane to type it into.';
+  return `${cmd} was delivered through the session's inbox as plain user text: Claude Code does not run a slash command that arrives this way.${how}`;
 }
 
 // A tmux target that names a window or pane itself: "work:3", "work:@12", "%7".
@@ -617,22 +635,25 @@ async function typeInto(target, text, { actor, force = false, session = null } =
       if (typed) return { ok: false, refused: 'input', input: typed, reason: 'its input box holds text that was not sent; send or clear it first, or send with force' };
     }
   }
-  const r = await tmux.send(target, text, { enter: true, force });
+  let r;
+  try { r = await tmux.send(target, text, { enter: true, force }); }
+  catch (e) { return { ok: false, refused: 'pane', target, reason: `its pane ${target} is not there any more (${String(e.stderr ?? e.message).trim().slice(0, 120)}): nothing was typed` }; }
   if (!r.ok) return { ok: false, refused: 'dialog', screen: r.screen, preview: r.preview, reason: 'a dialog is on screen: answer it first, or send with force' };
   const to = { kind: session?.engine ?? 'tmux', host: hosts.localShortName(), id: session?.sessionId ?? session?.id ?? target, name: session?.name ?? null };
   const ev = await events.append({ type: 'message', to, text, delivery: { ok: true, via: 'typed', target } }, { actor });
   return { ok: true, via: 'typed', target, event: ev.id, ...(session ? { session: { id: session.sessionId ?? session.id, name: session.name ?? null, status: session.status ?? null } } : {}) };
 }
 
-/** The transport a delivery used, in the contract's words (inbox, queue, turn, gateway, stdin, typed, bot, http). */
+/**
+ * The transport a delivery used, for the deliveries that did not say: inbox (Claude), stdin (headless), bot. One that
+ * names its own method keeps it (turn/start, codex queue, hermes prompt.submit, tmux paste): clients and agents read it.
+ */
 function viaOf(s, delivery) {
+  if (delivery?.via) return delivery.via;
   if (s.headless) return 'stdin';
   if (s.engine === 'claude') return 'inbox';
   if (s.engine === grok.ENGINE) return 'bot';
-  if (s.engine === hermes.ENGINE) return 'gateway';
-  if (s.engine === antigravity.ENGINE) return 'typed';
-  if (s.engine === 'codex') return delivery?.via === 'turn/start' ? 'turn' : 'queue';
-  return delivery?.via ?? null;
+  return null;
 }
 
 /**
@@ -709,6 +730,8 @@ function botsChanged() {
   if (notifier.daemon) hostSummary('', { fresh: true }).catch(() => {});   // only the daemon keeps a board
 }
 approvals._deps.changed = botsChanged;
+/** Something this host's board shows changed outside an op (a hook reported a request, a turn ended): as botsChanged. */
+export const localBoardChanged = botsChanged;
 /** Receipts were written (marked > 0): the bot's session now says less unread. Returns marked. */
 function afterSeen(marked) {
   if (marked > 0) botsChanged();
@@ -838,7 +861,7 @@ export const local = {
     const out = !filtersGiven(args) ? (sessions === r.sessions ? r : { ...r, sessions }) : { ...r, ...filterSessions(sessions, args) };
     return args.subagents === true || args.subagents === 'true' ? { ...out, sessions: await withSubagents(out.sessions) } : out;
   },
-  async 'sessions.get'({ id }) { const s = await sessionById(str(id, 'id')); return s ? (await withActivity([s]))[0] : s; },
+  async 'sessions.get'({ id }) { const s = await sessionById(str(id, 'id')); return s ? (await withActivity([s], { live: true }))[0] : s; },
   /** What the hook told the daemon, per session (core/activity.js): every other process reads activity from here. */
   async 'activity.list'() { return isDaemon() ? activity.list() : preferDaemon('activity.list', {}, () => activity.list()); },
   /**
@@ -931,7 +954,7 @@ export const local = {
       if (file) { const t = (await codex.readRollout(file, { limit: 40 })).turns?.filter((x) => x.role === 'assistant' && x.text?.trim()).at(-1); if (t) r = { text: t.text, ts: t.ts ?? null }; }
     }
     let ask = null;
-    if (s.engine === 'claude' && !s.headless) { const a = await askContextFor({ transcript: s.transcript, tmux: s.tmux }); const { lastText, lastTs, ...rest } = a; ask = rest; }
+    if (s.engine === 'claude' && !s.headless) { const a = await askContextFor({ transcript: s.transcript, tmux: s.tmux, session: s }); const { lastText, lastTs, ...rest } = a; ask = rest; }
     // A prompt the Hermes gateway holds is what it waits on, whatever its last reply said.
     else if (s.engine === hermes.ENGINE && s.dialog) ask = classifyAsk({ screenState: 'dialog', dialog: s.dialog });
     else if (r?.text) ask = classifyAsk({ text: r.text });
@@ -1014,7 +1037,7 @@ export const local = {
     const warning = slashWarning(s, text);
     // A Claude session that waits on a request still queues the message (it runs after the dialog): the result says so.
     const waitingOn = s.engine === 'claude' && s.sessionId ? activity.openRequest(s.sessionId) : null;
-    return { ...delivery, via: viaOf(s, delivery) ?? delivery.via, event: ev.id, session: { id: s.id ?? s.sessionId ?? s.threadId, name: s.name, status: s.status }, ...resolved, ...(warning ? { warning } : {}), ...(waitingOn ? { waitingOn: activity.requestBrief(waitingOn) } : {}) };
+    return { ...delivery, via: viaOf(s, delivery), event: ev.id, session: { id: s.id ?? s.sessionId ?? s.threadId, name: s.name, status: s.status }, ...resolved, ...(warning ? { warning } : {}), ...(waitingOn ? { waitingOn: activity.requestBrief(waitingOn) } : {}) };
   },
 
   // ---- launch
