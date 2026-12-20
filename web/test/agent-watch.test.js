@@ -1,9 +1,10 @@
 // The board follows a change of state within about a second (core/agent-watch.js): the registry and report watches,
-// what counts as a change, the throttle, and cache.kick, the early refresh they drive.
+// what counts as a change, the throttle, a deaf watch started again, and cache.kick / cache.renew, the early refresh
+// they drive (one load running and one waiting per key).
 import './isolate-cache.js';
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, rm, mkdir } from 'node:fs/promises';
+import { mkdtemp, writeFile, rm, mkdir, rename } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -13,6 +14,7 @@ process.env.DROVER_STATE = path.join(tmp, 'state');
 const { start, rowSignature, reportSignature } = await import('../core/agent-watch.js');
 const { watchRegistry } = await import('../core/claude.js');
 const { watchReports, writeReport, releaseReport } = await import('../core/agent-reports.js');
+const { watchDir } = await import('../core/dir-watch.js');
 const cache = await import('../core/cache.js');
 
 /** Wait until check() is truthy (real fs.watch events), at most ms. */
@@ -35,21 +37,33 @@ async function writeUntil(file, content, check, { tries = 6, ms = 1500 } = {}) {
   return check();
 }
 
-/** A fake clock and timers, and fake watchers whose callbacks the test calls. */
-function harness({ throttleMs = 1000 } = {}) {
+/**
+ * A fake clock and timers, and fake watchers whose callbacks the test calls. armed: { registry, reports }, what each
+ * fake watch's armed() answers (a function of how many times it was started), or no armed() at all when not given.
+ */
+function harness({ throttleMs = 1000, armed = null, rearmMs = 0 } = {}) {
   let t = 10_000;
   const timers = [];
-  const h = { changes: [], rows: [], reports: [], emitRow: null, emitReport: null, stopped: 0 };
+  const h = { changes: [], rows: [], reports: [], emitRow: null, emitReport: null, stopped: 0, started: { registry: 0, reports: 0 }, every: null };
+  const fake = (kind, set) => (fn) => {
+    set(fn);
+    const n = ++h.started[kind];
+    const stop = () => { h.stopped++; };
+    if (armed?.[kind]) stop.armed = () => armed[kind](n);
+    return stop;
+  };
   h.stop = start({
-    throttleMs,
+    throttleMs, rearmMs,
     onChange: (why) => h.changes.push({ at: t, why }),
     onRow: (row) => h.rows.push(row),
     onReport: (r) => h.reports.push(r),
-    watchRegistry: (fn) => { h.emitRow = fn; return () => { h.stopped++; }; },
-    watchReports: (fn) => { h.emitReport = fn; return () => { h.stopped++; }; },
+    watchRegistry: fake('registry', (fn) => { h.emitRow = fn; }),
+    watchReports: fake('reports', (fn) => { h.emitReport = fn; }),
     now: () => t,
     setTimer: (fn, ms) => { const x = { at: t + ms, fn, done: false }; timers.push(x); return x; },
     clearTimer: (x) => { x.done = true; },
+    setEvery: (fn, ms) => { h.every = { fn, ms, cleared: false }; return h.every; },
+    clearEvery: (x) => { x.cleared = true; },
   });
   h.advance = (ms) => {
     const end = t + ms;
@@ -134,6 +148,43 @@ describe('agent-watch start', () => {
   test('onChange is required', () => {
     assert.throws(() => start({ watchRegistry: () => () => {}, watchReports: () => () => {} }), /onChange/);
   });
+
+  test('rearm starts again only a watch that hears nothing, and it forgets what that watch had seen', () => {
+    // The registry watch is deaf until its second start (its folder appeared); the reports watch always hears.
+    const h = harness({ armed: { registry: (n) => n >= 2, reports: () => true } });
+    h.emitReport({ name: 's1', report: { state: 'working' } });
+    h.advance(2000);
+    assert.equal(h.changes.length, 1);
+    assert.equal(h.stop.rearm(), 2, 'both hear now');
+    assert.deepEqual(h.started, { registry: 2, reports: 1 }, 'only the deaf one was started again');
+    assert.equal(h.stopped, 1, 'the deaf one was stopped before it was started again');
+    assert.equal(h.stop.rearm(), 2);
+    assert.deepEqual(h.started, { registry: 2, reports: 1 }, 'a watch that hears is left alone');
+    // A watch started again forgets its signatures: its first event after that counts (what it missed is on the
+    // board from the pass, and may be what this event undoes).
+    const g = harness({ armed: { registry: (n) => n !== 1, reports: () => true } });
+    g.emitRow({ sessionId: 's1', status: 'busy' });
+    g.advance(2000);
+    g.stop.rearm();
+    g.emitRow({ sessionId: 's1', status: 'busy' });
+    assert.equal(g.changes.length, 2, 'the same status after a restart is a change');
+  });
+
+  test('rearm runs on its period, and stop() ends that too; a watch that cannot say is taken as hearing', () => {
+    const h = harness({ rearmMs: 15_000, armed: { registry: (n) => n >= 3, reports: () => true } });
+    assert.equal(h.every?.ms, 15_000);
+    h.every.fn();
+    h.every.fn();
+    assert.equal(h.started.registry, 3, 'started again on each period until it hears');
+    h.stop();
+    assert.equal(h.every.cleared, true);
+    assert.equal(h.stop.rearm(), 0, 'nothing is started after stop()');
+    assert.equal(h.started.registry, 3);
+    const quiet = harness();   // fakes without armed()
+    assert.equal(quiet.stop.rearm(), 2);
+    assert.deepEqual(quiet.started, { registry: 1, reports: 1 });
+    assert.equal(quiet.every, null, 'rearmMs 0: no period');
+  });
 });
 
 describe('the watchers on a real directory', () => {
@@ -163,10 +214,59 @@ describe('the watchers on a real directory', () => {
     } finally { stop(); }
   });
 
-  test('watchRegistry on a directory that does not exist stops nothing and throws nothing', () => {
+  test('watchRegistry on a directory that does not exist stops nothing, throws nothing and says it hears nothing', () => {
     const stop = watchRegistry(() => {}, { dir: path.join(tmp, 'no-such-dir') });
     assert.equal(typeof stop, 'function');
+    assert.equal(stop.armed(), false);
     stop();
+  });
+
+  test('watchDir: armed while its folder is there; not once it is removed, or stopped', async () => {
+    const dir = path.join(tmp, 'armed-1');
+    await mkdir(dir, { recursive: true });
+    const seen = [];
+    const stop = watchDir(dir, (f) => seen.push(f), { accept: (f) => f.endsWith('.json') });
+    try {
+      assert.equal(stop.armed(), true);
+      assert.ok(await writeUntil(path.join(dir, 'a.json'), '{}', () => seen.includes('a.json')), 'a file is heard');
+      await writeFile(path.join(dir, 'b.txt'), 'x');
+      await new Promise((r) => setTimeout(r, 250));
+      assert.ok(!seen.includes('b.txt'), 'accept() filters');
+      await rm(dir, { recursive: true });
+      assert.equal(stop.armed(), false, 'its folder is gone');
+    } finally { stop(); }
+    const dir2 = path.join(tmp, 'armed-2');
+    await mkdir(dir2, { recursive: true });
+    const stop2 = watchDir(dir2, () => {});
+    stop2();
+    assert.equal(stop2.armed(), false, 'stopped');
+    const moved = path.join(tmp, 'armed-3');
+    await mkdir(moved, { recursive: true });
+    const stop3 = watchDir(moved, () => {});
+    try {
+      await rename(moved, path.join(tmp, 'armed-3-old'));
+      await mkdir(moved);
+      assert.equal(stop3.armed(), false, 'its folder was replaced by another one of the same name');
+    } finally { stop3(); }
+  });
+
+  test('a registry folder made after the start is watched from the next rearm', async () => {
+    const dir = path.join(tmp, 'late-sessions');
+    const rows = [];
+    const stop = start({
+      onChange: () => {}, onRow: (row) => rows.push(row), rearmMs: 0,
+      watchRegistry: (fn) => watchRegistry(fn, { dir }),
+      watchReports: () => { const s = () => {}; s.armed = () => true; return s; },
+    });
+    try {
+      assert.equal(stop.rearm(), 1, 'the registry watch hears nothing yet');
+      await mkdir(dir, { recursive: true });
+      assert.equal(stop.rearm(), 2, 'started again on its folder');
+      const file = path.join(dir, `${process.pid}.json`);
+      const row = await writeUntil(file, JSON.stringify({ pid: process.pid, sessionId: 'sess-late-1', status: 'waiting', statusUpdatedAt: 1 }), () => rows.find((r) => r.sessionId === 'sess-late-1'));
+      assert.ok(row, 'a change in the late folder reaches onRow');
+      assert.equal(row.status, 'waiting');
+    } finally { stop(); }
   });
 
   test('watchReports: a report filed, its state changed, and released; a writer\'s temp file is not one', async () => {
@@ -202,7 +302,10 @@ describe('cache.kick', () => {
     } finally { off(); }
   });
 
-  test('a kick does not join a load that started before it: the newer value is the one heard and kept', async () => {
+  // Changed with the review of 78230c5: a kick used to start a load beside one already running, so on a box where a
+  // load outlasts the watch's one-second throttle the kicked loads ran side by side and, each invalidating the last,
+  // none was kept until the changes stopped. Now it waits behind the running load, which still counts.
+  test('a kick while a load runs waits for it, then loads once: both values are heard in order and the newer is kept', async () => {
     let n = 0;
     let releaseFirst;
     const heard = [];
@@ -210,13 +313,80 @@ describe('cache.kick', () => {
     const firstGate = new Promise((r) => { releaseFirst = r; });
     const off = cache.warm(key, async () => { const k = ++n; if (k === 1) await firstGate; return `v${k}`; }, { every: 3600_000, onValue: (v) => heard.push(v), persist: false });
     try {
-      // The first tick is still loading (it read before the change); the kick starts its own load.
+      // The first tick is still loading (it may have read before the change): the kick queues one load behind it.
       const kicked = cache.kick(key);
-      await kicked;
-      releaseFirst();
       await new Promise((r) => setTimeout(r, 20));
-      assert.deepEqual(heard, ['v2'], 'only the kick\'s value is heard: the older load answered no listener');
+      assert.equal(n, 1, 'no second load beside the running one');
+      releaseFirst();
+      const e = await kicked;
+      assert.equal(e?.value, 'v2', 'the kick resolves to the load that started after it');
+      assert.deepEqual(heard, ['v1', 'v2'], 'the running load still counts, then the kicked one');
       assert.equal(cache.peek(key)?.value, 'v2');
     } finally { off(); }
+  });
+
+  test('a burst of kicks during a slow load costs one more load; a kick during that one queues one more', async () => {
+    const gates = [];
+    let n = 0;
+    const heard = [];
+    const key = cache.keyFor('test.kick', { n: 3 });
+    const off = cache.warm(key, () => { const k = ++n; return new Promise((r) => gates.push(() => r(`v${k}`))); }, { every: 3600_000, onValue: (v) => heard.push(v), persist: false });
+    try {
+      await until(() => gates.length === 1);
+      const burst = [1, 2, 3, 4, 5].map(() => cache.kick(key));
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(n, 1, 'five kicks, still one load running');
+      gates[0]();
+      await until(() => gates.length === 2);
+      assert.equal(n, 2, 'one more load for the whole burst');
+      const late = cache.kick(key);   // a change while that one runs: one more behind it
+      gates[1]();
+      const got = await Promise.all(burst);
+      assert.ok(got.every((e) => e?.value === 'v2'), 'every kick of the burst resolves to the same load');
+      await until(() => gates.length === 3);
+      gates[2]();
+      assert.equal((await late)?.value, 'v3');
+      assert.equal(n, 3, 'three loads in all: never two at once');
+      assert.deepEqual(heard, ['v1', 'v2', 'v3'], 'every load is heard: a stream of changes does not starve the key');
+    } finally { off(); }
+  });
+});
+
+describe('cache.renew', () => {
+  test('the queued load uses the newest loader; a running load that was invalidated is not waited for', async () => {
+    const key = cache.keyFor('test.renew', { n: 1 });
+    let release;
+    const slow = cache.renew(key, () => new Promise((r) => { release = () => r('slow'); }), { persistIt: false });
+    const a = cache.renew(key, async () => 'a', { persistIt: false });
+    const b = cache.renew(key, async () => 'b', { persistIt: false });
+    assert.equal(a, b, 'one queued load shared by every renew meanwhile');
+    release();
+    assert.equal((await slow).value, 'slow');
+    assert.equal((await b).value, 'b', 'the newest loader ran');
+    assert.equal(cache.peek(key)?.value, 'b');
+    // A running load invalidated since will not be stored: renew starts its own at once.
+    let releaseOld;
+    const old = cache.renew(key, () => new Promise((r) => { releaseOld = () => r('old'); }), { persistIt: false });
+    cache.invalidate('test.renew');
+    const now = await cache.renew(key, async () => 'now', { persistIt: false });
+    assert.equal(now.value, 'now', 'did not wait for the invalidated load');
+    releaseOld();
+    assert.equal((await old).value, 'old', 'which still answers its own caller');
+    assert.equal(cache.peek(key)?.value, 'now', 'and is not stored');
+  });
+
+  test('invalidate with keep leaves the kept keys alone: their values stay served and a load of theirs still counts', async () => {
+    const kept = cache.keyFor('test.keep', { n: 1 });
+    const dropped = cache.keyFor('test.keep', { n: 2 });
+    await cache.get(kept, async () => 'k1', { persist: false });
+    await cache.get(dropped, async () => 'd1', { persist: false });
+    let release;
+    const running = cache.renew(kept, () => new Promise((r) => { release = () => r('k2'); }), { persistIt: false });
+    assert.equal(cache.invalidate('test.keep', { keep: [kept] }), 1, 'only the other key was dropped');
+    assert.equal(cache.peek(kept)?.value, 'k1', 'the kept value is still served');
+    assert.equal(cache.peek(dropped), null);
+    release();
+    await running;
+    assert.equal(cache.peek(kept)?.value, 'k2', 'the load that was running when the rest went is stored');
   });
 });

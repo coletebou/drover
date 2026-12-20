@@ -18,6 +18,7 @@ import { readFile, readdir, stat, writeFile, rename, mkdir, unlink } from 'node:
 import { watch as fsWatch, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { stateDir } from './paths.js';
+import { watchDir } from './dir-watch.js';
 
 export const REPORT_STATES = ['blocked', 'working', 'idle', 'error'];
 const SESSION = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
@@ -86,15 +87,13 @@ export async function readReports({ env = process.env, now = Date.now() } = {}) 
  * away (report: null), so a change of state reaches the board in about a second instead of on the next pass. name is
  * the file's base name (`<session id>` or `pane-<n>`). Coalesced per file (100 ms); temporary files (a writer's
  * `.<name>.<pid>...` before its rename) are not reports. The directory is made when missing (mode 0700, as writers
- * make it). Returns a stop(); a directory that cannot be watched stops nothing.
+ * make it), so a watch started again after it was removed watches the new one. Returns a stop(), whose armed() says
+ * whether it still hears the directory (core/dir-watch.js; core/agent-watch.js rearm).
  */
 export function watchReports(onReport, { env = process.env, watch = fsWatch } = {}) {
   const dir = reportsDir(env);
-  try { mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch { return () => {}; }
-  const due = new Map();
-  let w;
+  try { mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch { /* watchDir says it is not armed */ }
   const read = async (file) => {
-    due.delete(file);
     const name = file.slice(0, -'.json'.length);
     const full = path.join(dir, file);
     let st;
@@ -103,15 +102,7 @@ export function watchReports(onReport, { env = process.env, watch = fsWatch } = 
     try { report = parseReport(await readFile(full, 'utf8'), { mtimeMs: st.mtimeMs }); } catch { return; /* replaced while it was read: the next change */ }
     onReport({ name, report });
   };
-  try {
-    w = watch(dir, { persistent: false }, (_type, file) => {
-      const f = file == null ? '' : String(file);
-      if (!f.endsWith('.json') || f.startsWith('.') || due.has(f)) return;
-      due.set(f, setTimeout(() => read(f), 100));
-    });
-    w.on?.('error', () => {});
-  } catch { return () => {}; }
-  return () => { for (const t of due.values()) clearTimeout(t); due.clear(); try { w?.close(); } catch { /* closed */ } };
+  return watchDir(dir, read, { accept: (f) => f.endsWith('.json') && !f.startsWith('.'), watch });
 }
 
 /** The report for one agent: by its session id, else by the pane it runs in. */

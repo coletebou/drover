@@ -18,6 +18,7 @@ import { checkEffort } from './effort.js';
 import { toolSummary, toolDescription, resultEntry } from './toolcalls.js';
 import { peerSender, queuedMessage } from './claude-queued.js';
 import { endedStatus } from './session-filter.js';
+import { watchDir } from './dir-watch.js';
 
 export const CLAUDE_HOME = process.env.CLAUDE_CONFIG_DIR ?? path.join(process.env.HOME, '.claude');
 const SESSIONS_DIR = path.join(CLAUDE_HOME, 'sessions');
@@ -76,16 +77,13 @@ export async function listRegistry() {
  * Watch the registry: onRow(row) each time a session's pid file changes, so a status change (busy, waiting while a
  * dialog is up, idle, shell) reaches the board in about a second instead of on the next pass. row: { sessionId, pid,
  * status, alive, statusUpdatedAt, waitingFor?, tmux, name, cwd }. A pid file that goes away is that session ending
- * (Claude Code removes it on exit): status dead. Coalesced per file (100 ms). Returns a stop(); a directory that cannot
- * be watched stops nothing.
+ * (Claude Code removes it on exit): status dead. Coalesced per file (100 ms). Returns a stop(), whose armed() says
+ * whether it still hears the directory (core/dir-watch.js): false when it was missing (Claude Code makes it; it is
+ * never made here) or the watch failed, so the board's pass can start it again (core/agent-watch.js rearm).
  */
 export function watchRegistry(onRow, { dir = SESSIONS_DIR, watch = fsWatch } = {}) {
-  if (!existsSync(dir)) return () => {};
-  const due = new Map();
   const known = new Map();   // file name -> { sessionId, pid }: who a removed file was
-  let w;
   const read = async (name) => {
-    due.delete(name);
     let d;
     try { d = JSON.parse(await readFile(path.join(dir, name), 'utf8')); }
     catch (e) {
@@ -102,14 +100,7 @@ export function watchRegistry(onRow, { dir = SESSIONS_DIR, watch = fsWatch } = {
       tmux: d.tmux ?? null, name: d.name ?? null, cwd: d.cwd ?? null,
     });
   };
-  try {
-    w = watch(dir, { persistent: false }, (_type, name) => {
-      if (!name || !/^\d+\.json$/.test(String(name)) || due.has(String(name))) return;
-      due.set(String(name), setTimeout(() => read(String(name)), 100));
-    });
-    w.on?.('error', () => {});
-  } catch { return () => {}; }
-  return () => { for (const t of due.values()) clearTimeout(t); due.clear(); try { w?.close(); } catch { /* closed */ } };
+  return watchDir(dir, read, { accept: (f) => /^\d+\.json$/.test(f), watch });
 }
 
 // After a timed-out `claude agents` (a hung keychain makes every call hang), skip the CLI for a doubling pause

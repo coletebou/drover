@@ -6,11 +6,14 @@
 //
 // Only a change the board shows counts: a report rewritten for every tool call (working, again) or a registry file
 // touched with the same status is not one. Changes are coalesced: at most one refresh a second, and the last change in
-// a burst is always followed by one.
+// a burst is always followed by one. A watch that hears nothing (the registry folder did not exist yet when the daemon
+// started, the watcher failed, the folder was removed or replaced) is started again on the pass's period, so after one
+// of those only that period is lost, not every change until the daemon restarts.
 import * as claude from './claude.js';
 import { watchReports as watchReportsDir } from './agent-reports.js';
 
 export const THROTTLE_MS = 1000;
+export const REARM_MS = 15_000;
 const KEEP = 5000;
 
 /** What of a registry row the board shows: its status (dead once its process is gone) and what it waits for. Pure. */
@@ -29,12 +32,14 @@ function remember(map, key, sig) {
 /**
  * Start watching. onRow(row) and onReport({ name, report }) see every event as it comes (a request held for the
  * session settles on them); onChange(why) runs, throttled, when the board would show something new. Returns a stop(),
- * whose stop.changed(why) is the same throttled refresh for a change that comes from elsewhere (core/requests.js).
+ * whose stop.changed(why) is the same throttled refresh for a change that comes from elsewhere (core/requests.js), and
+ * stop.rearm(), run every rearmMs (0: only when called), which starts again each watch whose stop() says armed() false
+ * (core/dir-watch.js) and returns how many now hear their folder.
  */
 export function start({
-  onChange, onRow = () => {}, onReport = () => {}, throttleMs = THROTTLE_MS,
+  onChange, onRow = () => {}, onReport = () => {}, throttleMs = THROTTLE_MS, rearmMs = REARM_MS,
   watchRegistry = claude.watchRegistry, watchReports = watchReportsDir,
-  now = () => Date.now(), setTimer = setTimeout, clearTimer = clearTimeout,
+  now = () => Date.now(), setTimer = setTimeout, clearTimer = clearTimeout, setEvery = setInterval, clearEvery = clearInterval,
 } = {}) {
   if (typeof onChange !== 'function') throw new Error('onChange must be a function');
   const rows = new Map(), reports = new Map();
@@ -48,25 +53,47 @@ export function start({
     timer = setTimer(() => { timer = null; const r = why; why = null; fire(r); }, wait);
     timer?.unref?.();
   };
-  const stops = [
-    watchRegistry((row) => {
+  // Each watch, how to start it, and the signatures it has seen (forgotten when it starts again: what it missed while
+  // deaf is on the board from the pass, and its first event after that must count).
+  const watches = [
+    { seen: rows, start: () => watchRegistry((row) => {
       if (!row?.sessionId) return;
       try { onRow(row); } catch { /* the listener's own failure */ }
       const sig = rowSignature(row);
       if (remember(rows, row.sessionId, sig)) changed(`registry ${row.sessionId} ${sig}`);
-    }),
-    watchReports(({ name, report }) => {
+    }) },
+    { seen: reports, start: () => watchReports(({ name, report }) => {
       if (!name) return;
       try { onReport({ name, report }); } catch { /* the listener's own failure */ }
       const sig = reportSignature(report);
       if (remember(reports, name, sig)) changed(`report ${name} ${sig}`);
-    }),
+    }) },
   ];
+  for (const w of watches) w.stop = w.start();
+  let stopped = false;
+  const rearm = () => {
+    let hearing = 0;
+    for (const w of watches) {
+      if (stopped) break;
+      // A watch that cannot say (a test's stand-in) is taken as hearing.
+      if (typeof w.stop?.armed !== 'function' || w.stop.armed()) { hearing++; continue; }
+      try { w.stop(); } catch { /* stopped */ }
+      w.seen.clear();
+      w.stop = w.start();
+      if (w.stop?.armed?.() !== false) hearing++;
+    }
+    return hearing;
+  };
+  const every = rearmMs > 0 ? setEvery(rearm, rearmMs) : null;
+  every?.unref?.();
   const stop = () => {
+    stopped = true;
     if (timer) { clearTimer(timer); timer = null; }
-    for (const s of stops) { try { s?.(); } catch { /* stopped */ } }
+    if (every) clearEvery(every);
+    for (const w of watches) { try { w.stop?.(); } catch { /* stopped */ } }
   };
   /** Something else the board shows changed (a held request came or went): the same throttled refresh. */
   stop.changed = (reason = 'changed') => changed(String(reason));
+  stop.rearm = rearm;
   return stop;
 }

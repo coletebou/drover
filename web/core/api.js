@@ -722,17 +722,37 @@ async function withReplies(list) {
 }
 
 /**
- * A bot's session changed outside an op (a receipt was written, an approval was asked or answered): the cached session
- * lists and boards go, and in the daemon this host's board data is read again behind its cached copy (the other hosts'
- * stay: dropping them would make the next board wait on every ssh).
+ * The two reads behind a host's board row (hostSummary). For this machine the daemon keeps them warm (server/http.js
+ * startSnapshots: the `snapshot` event), and a row built right after they were renewed reads them instead of loading
+ * the same two ops again (localBoardChanged).
  */
-function botsChanged() {
-  cache.invalidate('sessions.', 'native.');
-  if (notifier.daemon) hostSummary('', { fresh: true }).catch(() => {});   // only the daemon keeps a board
+export const BOARD_READS = Object.freeze({
+  sessions: Object.freeze({ op: 'sessions.list', args: Object.freeze({ includeRecent: false, compact: true }) }),
+  windows: Object.freeze({ op: 'tmux.windows', args: Object.freeze({ classify: true }) }),
+});
+/** The cache key of this machine's warm board read ('sessions' or 'windows'). */
+export const boardReadKey = (which) => cache.keyFor(BOARD_READS[which].op, BOARD_READS[which].args);
+
+/**
+ * Something this machine's board shows changed outside an op: a bot's session (a receipt was written, an approval was
+ * asked or answered), or, through the daemon's watch (core/agent-watch.js), an agent's registry status, its report or
+ * a request its hook holds. The cached reads of it go (also: more op prefixes to drop with them). In the daemon, which
+ * alone keeps a board, it is read again once: the two warm reads behind this host's row are renewed (one load running
+ * and one waiting at most per key, core/cache.js renew) and the row is built from what they read, not loaded a second
+ * time; until then their values and the row's are still served. The other hosts' rows stay: dropping them would make
+ * the next board wait on every ssh. Resolves when the row is (null when nothing was read).
+ */
+export function localBoardChanged({ also = [] } = {}) {
+  const keys = { sessions: boardReadKey('sessions'), windows: boardReadKey('windows') };
+  const renewed = notifier.daemon ? Object.values(keys).filter(cache.isWarm) : [];
+  cache.invalidate('sessions.', 'native.', ...also, { keep: renewed });
+  if (!notifier.daemon) return Promise.resolve(null);
+  const reads = { sessions: cache.kick(keys.sessions), windows: cache.kick(keys.windows) };
+  const rowKey = cache.keyFor('fleet.host', {}, { host: hosts.LOCAL });
+  return cache.renew(rowKey, hostRowLoader('', rowKey, reads)).catch(() => null);
 }
+function botsChanged() { localBoardChanged(); }
 approvals._deps.changed = botsChanged;
-/** Something this machine's board shows changed outside an op (core/agent-watch.js): the same refresh. */
-export const localBoardChanged = () => botsChanged();
 /** Receipts were written (marked > 0): the bot's session now says less unread. Returns marked. */
 function afterSeen(marked) {
   if (marked > 0) botsChanged();
@@ -1230,15 +1250,23 @@ export function failedHostRow(name, prev, { error, ms, now = Date.now(), invento
   return { host: name, ok: false, ms, error, sessions: [], windows: inventory?.windows ?? [], fallback: inventory ? { source: inventory.source, ts: inventory.ts } : null, ts };
 }
 
-async function hostSummary(host, { maxAgeMs, fresh = false }) {
+/**
+ * The loader of a host's board row (fleet.host). reads: { sessions, windows }, promises of renewed warm reads of this
+ * machine (core/cache.js entries, localBoardChanged) to build it from; a read that failed, or none, is loaded here.
+ */
+function hostRowLoader(host, key, reads = null) {
   const name = host || hosts.LOCAL;
-  const key = cache.keyFor('fleet.host', {}, { host: name });
-  const loader = async () => {
+  const read = async (which) => {
+    const e = reads?.[which] ? await reads[which] : null;
+    if (e && e.value !== undefined && !e.error) return e.value;
+    return callOn(host, BOARD_READS[which].op, { ...BOARD_READS[which].args }, dispatchLocal, { timeoutMs: 25_000 });
+  };
+  return async () => {
     const t0 = Date.now();
     try {
       const [sess, wins, recent] = await Promise.all([
-        callOn(host, 'sessions.list', { includeRecent: false, compact: true }, dispatchLocal, { timeoutMs: 25_000 }),
-        callOn(host, 'tmux.windows', { classify: true }, dispatchLocal, { timeoutMs: 25_000 }),
+        read('sessions'),
+        read('windows'),
         // That host's own alerts (its daemon's detector ring). An older host without the op answers an error: fine.
         host ? callOn(host, 'notify.recent', { limit: 60 }, dispatchLocal, { timeoutMs: 15_000 }).catch(() => null) : null,
       ]);
@@ -1254,7 +1282,11 @@ async function hostSummary(host, { maxAgeMs, fresh = false }) {
       return failedHostRow(name, null, { error: e.message, ms: Date.now() - t0, inventory: inv });
     }
   };
-  const r = await cache.get(key, loader, { ttl: maxAgeMs, maxStale: 24 * 3600_000, fresh });
+}
+
+async function hostSummary(host, { maxAgeMs, fresh = false }) {
+  const key = cache.keyFor('fleet.host', {}, { host: host || hosts.LOCAL });
+  const r = await cache.get(key, hostRowLoader(host, key), { ttl: maxAgeMs, maxStale: 24 * 3600_000, fresh });
   return { ...r.value, cache: r.meta };
 }
 
@@ -2315,7 +2347,10 @@ const agentsApi = agentOps({
 });
 Object.assign(local, agentsApi.local);
 Object.assign(front, agentsApi.front);
-local['cache.invalidate'] = async ({ ops: prefixes } = {}) => ({ dropped: cache.invalidate(...(Array.isArray(prefixes) && prefixes.length ? prefixes : ['']) ) });
+local['cache.invalidate'] = async ({ ops } = {}) => {
+  const prefixes = Array.isArray(ops) ? ops.filter((p) => typeof p === 'string') : [];   // strings only: a last object is invalidate's options
+  return { dropped: cache.invalidate(...(prefixes.length ? prefixes : [''])) };
+};
 export { cache, notifier };
 
 export const OPS = [...Object.keys(local), ...Object.keys(front)];

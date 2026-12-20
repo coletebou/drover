@@ -22,6 +22,8 @@ const warmers = new Map();  // key -> { every, timer, loader, listeners }
 // was being persisted while it was dropped (the unlink can land before the write) is never hydrated afterwards.
 const gens = new Map();     // key -> generation
 const lastDrop = new Map(); // op prefix -> ms of its last invalidation
+// renew(): the one load waiting behind a running one, per key: { after: the job it waits for, loader, persistIt, p }.
+const queued = new Map();
 const LAST_DROP_MAX = 500;
 let dirReady = false;
 let longLived = false;
@@ -131,9 +133,14 @@ export function peek(key) { const e = mem.get(key); return e ? wrap(e, { hit: tr
 
 /**
  * Drop keys whose op segment matches any of the given op prefixes (after a mutation), with their persisted copies; a
- * load of such a key already running is left to finish for its caller but will not be stored or joined.
+ * load of such a key already running is left to finish for its caller but will not be stored or joined. A last
+ * argument { keep: [keys] } leaves those keys alone: the caller renews them (renew, kick), so their values stay served
+ * until the new load lands, and a load of theirs already running still counts.
  */
-export function invalidate(...opPrefixes) {
+export function invalidate(...args) {
+  const opts = args.length && typeof args[args.length - 1] === 'object' && args[args.length - 1] !== null ? args.pop() : {};
+  const opPrefixes = args;
+  const keep = new Set(opts.keep ?? []);
   let n = 0;
   const now = Date.now();
   // Deleted first so a prefix dropped again moves to the end: the cap below forgets the ones dropped longest ago.
@@ -141,7 +148,7 @@ export function invalidate(...opPrefixes) {
   while (lastDrop.size > LAST_DROP_MAX) lastDrop.delete(lastDrop.keys().next().value);
   for (const key of new Set([...mem.keys(), ...inflight.keys()])) {
     const op = opOf(key);
-    if (!opPrefixes.some((p) => op.startsWith(p))) continue;
+    if (keep.has(key) || !opPrefixes.some((p) => op.startsWith(p))) continue;
     gens.set(key, (gens.get(key) ?? 0) + 1);
     if (mem.delete(key)) n++;
     unlink(fileFor(key)).catch(() => {});
@@ -164,18 +171,45 @@ export function warm(key, loader, { every, onValue, persist: persistIt = true } 
   return () => { if (onValue) w.listeners.delete(onValue); };
 }
 
+const noop = () => {};
+
 /**
- * Run a warm key's loader now, when something it reads just changed (core/agent-watch.js), instead of on its next
- * tick: its listeners get the new value as on a tick. A load already running may have read before that change, so a
- * kick never joins it: it starts its own, and that one's value is the one stored and heard (the older load still
- * answers its own caller). The value held meanwhile is still served. A key nothing warms is left alone (null).
+ * Load a key again because something it reads just changed (core/agent-watch.js). One load runs per key and at most
+ * one waits behind it: while a load of the current generation runs (it may have read before the change), renew queues
+ * one more, started when that one ends, and every renew meanwhile shares it (with the newest loader). The running load
+ * still answers, is stored and is heard, so under a steady stream of changes on a slow box the key still takes a new
+ * value with every load instead of only once the stream stops, and a burst costs two loads, not one per change. A
+ * load of an older generation (invalidated since: it will not be stored) is not waited for. The value held meanwhile
+ * is still served. Resolves to the entry of a load that started after the call.
+ */
+export function renew(key, loader, { persistIt = true } = {}) {
+  const cur = inflight.get(key);
+  if (!cur || cur.gen !== (gens.get(key) ?? 0)) return refresh(key, loader, { persistIt });
+  let q = queued.get(key);
+  if (q?.after === cur) { q.loader = loader; q.persistIt = persistIt; return q.p; }
+  q = { after: cur, loader, persistIt, p: null };
+  queued.set(key, q);
+  const job = q;
+  q.p = cur.p.then(noop, noop).then(() => {
+    if (queued.get(key) === job) queued.delete(key);
+    return refresh(key, job.loader, { persistIt: job.persistIt });
+  });
+  return q.p;
+}
+
+/**
+ * Run a warm key's loader again now, when something it reads just changed (core/agent-watch.js), instead of on its
+ * next tick: renew() with the key's own loader, so its listeners hear the new value as on a tick. Resolves to that
+ * load's entry, or null when it failed; a key nothing warms is left alone (null).
  */
 export function kick(key) {
   const w = warmers.get(key);
   if (!w) return null;
-  gens.set(key, (gens.get(key) ?? 0) + 1);
-  return refresh(key, w.loader, { persistIt: w.persistIt }).catch(() => null);
+  return renew(key, w.loader, { persistIt: w.persistIt }).catch(() => null);
 }
+
+/** True when something keeps this key warm (warm()). */
+export const isWarm = (key) => warmers.has(key);
 
 export function stopWarmers() { for (const w of warmers.values()) { clearInterval(w.timer); w.timer = null; } }
 
