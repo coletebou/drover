@@ -20,6 +20,19 @@ struct AnyResult: Decodable, Sendable {
 }
 
 /// `sessions.message` result: only the `warning` matters to the menu bar. Plain text, never markup; blank reads as none.
+/// What a reply refused by its agent says (`agents.send`, native/CONTRACT.md "Agents"): that it waits on you and what
+/// it asks, with its options; any other refusal, its reason.
+enum ReplyRefusalText {
+    static func text(_ r: AgentSendResult) -> String {
+        guard r.isBlockedRefusal else { return "Not sent: \(r.reason ?? "the daemon refused it")" }
+        var out = "Not sent: it is waiting on you."
+        if let q = r.question { out += " It asks: \(q)" }
+        let options = r.options.map { "\($0.n) \($0.label)" }
+        if !options.isEmpty { out += " (\(options.joined(separator: " \u{00B7} ")))" }
+        return out
+    }
+}
+
 struct MessageResult: Decodable, Sendable, Equatable {
     var warning: String?
 

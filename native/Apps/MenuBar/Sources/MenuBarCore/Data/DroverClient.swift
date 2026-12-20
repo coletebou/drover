@@ -1,3 +1,4 @@
+import DroverKit
 import Foundation
 
 /// JSON argument values for ops. Literals make call sites read naturally: `["id": "s-1"]`.
@@ -136,6 +137,19 @@ struct DroverClient: Sendable {
         var args: [String: JSONValue] = ["id": .string(id), "text": .string(text), "actor": .string(AppIdentifiers.actor)]
         if !host.isEmpty { args["host"] = .string(host) }
         return try await call("sessions.message", args: args, token: .main, as: MessageResult.self).warning
+    }
+
+    /// `agents.send {id, text, host?, queue?, force?, via?, actor}` (native/CONTRACT.md "Agents"): one send for every agent;
+    /// the daemon picks its inbox or its terminal. A refusal because a dialog is on its screen is a result (`ok: false,
+    /// refused: true, blocked: true` with what it asks), not a throw. A daemon without the op throws `unknown op agents.send`.
+    func sendToAgent(id: String, host: String, text: String, queue: Bool = false, force: Bool = false,
+                     via: String? = nil) async throws -> AgentSendResult {
+        var args: [String: JSONValue] = ["id": .string(id), "text": .string(text), "actor": .string(AppIdentifiers.actor)]
+        if !host.isEmpty { args["host"] = .string(host) }
+        if queue { args["queue"] = true }
+        if force { args["force"] = true }
+        if let via, via == "inbox" || via == "pane" { args["via"] = .string(via) }
+        return try await call("agents.send", args: args, token: .main, timeout: 60, as: AgentSendResult.self)
     }
 
     func sweep(host: String? = nil) async throws {

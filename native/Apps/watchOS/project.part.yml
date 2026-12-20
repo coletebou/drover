@@ -51,3 +51,5 @@ targets:
       - target: DroverWidgets-watchOS
         embed: true
         codeSign: true
+      # AgentState: the state word and SF Symbol every Drover surface shows for an agent (CONTRACT.md "Agents").
+      - package: DroverKit

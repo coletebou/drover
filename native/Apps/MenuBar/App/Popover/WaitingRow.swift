@@ -122,6 +122,12 @@ struct WaitingRow: View {
                 Text(errorText).font(.caption).foregroundStyle(Theme.error)
             }
 
+            // The reply just sent was refused: a dialog is on its screen. What it asks, and the two ways past it; the
+            // typed text stays in the field, and the key buttons above answer the dialog once the board shows it.
+            if let refusal = store.refusal(for: item) {
+                refusalRow(refusal)
+            }
+
             // The daemon's warning about the reply just sent (a slash command typed into the inbox does not run).
             if let warning = store.messageWarning(for: item) {
                 HStack(alignment: .top, spacing: 6) {
@@ -139,6 +145,37 @@ struct WaitingRow: View {
             }
         }
         .padding(.vertical, 6)
+    }
+
+    private func refusalRow(_ r: AgentSendResult) -> some View {
+        let words = ReplyRefusalText.text(r)
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: AgentState.blocked.symbol)
+                    .foregroundStyle(Theme.waiting)
+                    .accessibilityHidden(true)
+                Text(words)
+                    .font(.caption)
+                    .foregroundStyle(Theme.text)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(words)
+            HStack(spacing: 6) {
+                if r.isBlockedRefusal {
+                    if r.canQueue {
+                        Button("Queue it anyway") { send(text, queue: true) }
+                            .help("Delivered through its inbox: read once the dialog is answered")
+                    }
+                    Button("Type it anyway") { send(text, force: true, via: "pane") }
+                        .help("Typed into its terminal now: Enter may answer the dialog")
+                }
+                Button("Dismiss") { store.dismissRefusal() }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(sending || !store.canAct || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
     }
 
     private func question(_ plan: AnswerPlan) -> String {
@@ -189,17 +226,21 @@ struct WaitingRow: View {
         errorText = nil
     }
 
+    /// One send; `queue` and `force` (with `via: "pane"`) are the two ways past a refusal. A refused reply keeps the
+    /// field open with its text (the row shows why); a delivered one closes it.
     @MainActor
-    private func send(_ raw: String) {
+    private func send(_ raw: String, queue: Bool = false, force: Bool = false, via: String? = nil) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !sending, store.canAct else { return }
         sending = true
         errorText = nil
         Task {
             do {
-                try await store.reply(to: item, text: trimmed)
-                text = ""
-                replying = false
+                let r = try await store.reply(to: item, text: trimmed, queue: queue, force: force, via: via)
+                if r?.ok != false {
+                    text = ""
+                    replying = false
+                }
             } catch {
                 errorText = (error as? DroverError)?.userMessage ?? "Could not send."
             }

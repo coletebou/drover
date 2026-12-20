@@ -1,3 +1,4 @@
+import DroverKit
 import SwiftUI
 
 struct SessionDetailView: View {
@@ -14,6 +15,12 @@ struct SessionDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 6) {
                 Text(item.name).font(Palette.title(.title3)).foregroundStyle(Palette.ink)
+                if let state = ListFormatting.agentState(item) {
+                    // The agent's state, glyph and word, as on every Drover surface.
+                    Label(state.title, systemImage: state.symbol)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(item.kind.tint)
+                }
                 Text(ListFormatting.kindLabel(item))
                     .font(.caption2)
                     .foregroundStyle(item.kind.tint)

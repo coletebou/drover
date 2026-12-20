@@ -184,6 +184,9 @@ Show the state as a glyph and a word, never colour alone. The words every surfac
 "failed", done "done", working "working", idle "idle", unknown "unknown", ended "ended". A strip from an older daemon
 has no `state`: read it from `lane` (`wait` blocked, `work` working, anything else idle), or show `status` as before.
 A `state` this client does not know reads as `unknown` (or falls back to `lane`).
+`native.summary` items carry no `state`: a client that reads only the summary (the watch) takes it from
+the list an item is in, as the board's lane: `waiting[]` is blocked, except `kind: "finished"`, which is done;
+`working[]` is working; a `kind: "resource"` item is a machine, not an agent, and has no state.
 
 **One send.** `agents.send {id, text, host?, via?, queue?, force?, key?, actor}` (main token, a write). `via` is
 `auto` (default; leave it out), `inbox` or `pane`. The daemon picks the channel: the inbox when the agent has one,

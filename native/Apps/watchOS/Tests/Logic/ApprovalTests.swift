@@ -249,7 +249,7 @@ let approvalTests: [TestCase] = [
         var spoken = item
         spoken.since = FlexibleDate(t0.addingTimeInterval(-120))
         try expectEqual(ListFormatting.accessibilityLabel(spoken, now: t0),
-                        "Demo-alpha, approval, waiting 2 minutes, Buy the demo plan, 1 month, $9.99 on the demo store?")
+                        "Demo-alpha, needs you, approval, waiting 2 minutes, Buy the demo plan, 1 month, $9.99 on the demo store?")
         let n = try NotificationContent.make(for: [item]).unwrapOrThrow()
         try expectEqual(n.title, "Demo-alpha, a Grok bot")
         try expectEqual(n.body, "Asks to buy: Buy the demo plan, 1 month, $9.99 on the demo store?")

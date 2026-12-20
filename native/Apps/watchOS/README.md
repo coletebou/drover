@@ -18,7 +18,10 @@ reply (yes, no, continue, go ahead, status?) or by dictation. New waiting items 
 | `project.part.yml` | XcodeGen target `DroverWatch`, included by the root `project.yml` |
 
 Core is self-contained (it predates DroverKit, now in `Packages/DroverKit`) and matches CONTRACT.md one for one;
-it can be swapped for DroverKit types later without touching the views.
+it can be swapped for DroverKit types later without touching the views. The one DroverKit type in use is `AgentState`:
+rows and the detail show the agent's state as its glyph and word, the same on every surface (the waiting list is
+`needs you`, a finished turn `done`; `ListFormatting.agentState`). The app target links the package, and both test
+scripts compile it first.
 
 ## Data flow
 - Foreground: on scene activation the app fetches `native.summary`, writes the bare `result` JSON to

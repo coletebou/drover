@@ -138,7 +138,10 @@ struct SessionDetailView: View {
     }
 
     /// The state word every surface shows (DroverKit `AgentState`), from what this app knows of the agent.
-    private var agentState: AgentState { state.agentState }
+    /// A turn that finished waits in the summary too: it reads "done", not "needs you" (as on the watch).
+    private var agentState: AgentState {
+        state == .waiting && model.waitingItem(for: ref)?.kind == "finished" ? .done : state.agentState
+    }
 
     private var subtitleText: String {
         var parts = [state == .manager ? state.label : agentState.title, engine?.label ?? "Agent", ref.displayHost]

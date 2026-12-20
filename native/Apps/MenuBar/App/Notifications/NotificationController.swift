@@ -1,3 +1,4 @@
+import DroverKit
 import Foundation
 import UserNotifications
 
@@ -218,8 +219,14 @@ final class NotificationController: NSObject, UNUserNotificationCenterDelegate {
                 id: sessionId, name: sessionId, host: r.host ?? "local", engine: "", since: nil,
                 kind: .unknown, headline: "")
             do {
-                // Sent, but the daemon may say it will not do what the sender meant (a slash command).
-                if let warning = try await store.reply(to: item, text: text) {
+                let sent = try await store.reply(to: item, text: text)
+                if let sent, !sent.ok {
+                    // Refused: a dialog is on its screen. A notification has no room to answer it: say what it asks,
+                    // and open the agent in the main app, where its answer buttons are.
+                    postFailure("Reply not sent", ReplyRefusalText.text(sent), sessionId: sessionId, host: r.host)
+                    if sent.isBlockedRefusal { open(sessionId, r.host) }
+                } else if let warning = sent?.warning {
+                    // Sent, but the daemon may say it will not do what the sender meant (a slash command).
                     postFailure("Sent, with a warning", warning, sessionId: sessionId, host: r.host)
                 }
             } catch {
