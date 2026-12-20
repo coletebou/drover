@@ -592,6 +592,68 @@ describe('cache.renew', () => {
     } finally { cache.limits.stuckMs = was; }
   });
 
+  test('once a load of the key stores a value, the loads left hung before it count no more: the next is taken for stuck after one cap again', async () => {
+    const was = cache.limits.stuckMs;
+    cache.limits.stuckMs = 400;   // wide margins: a busy box overshoots its timers
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    try {
+      const key = cache.keyFor('test.renew', { n: 7 });
+      const started = [], releases = [];
+      const hangs = (name) => () => { started.push(name); return new Promise((r) => releases.push(() => r(name))); };
+      const read = (name, loader = hangs(name)) => cache.get(key, loader, { fresh: true, persist: false });
+      const a = read('a');   // never settles while the test runs
+      await sleep(500);
+      const b = await read('b', async () => { started.push('b'); return 'b'; });   // a is left hung; b stores at once
+      assert.equal(b.value, 'b');
+      const c = read('c');
+      await sleep(500);
+      const d = read('d');   // c has run one cap: with a still counted it would take two, and d would join c
+      assert.deepEqual(started, ['a', 'b', 'c', 'd']);
+      for (const r of releases) r();
+      await Promise.all([a, c, d]);
+    } finally { cache.limits.stuckMs = was; }
+  });
+
+  test('at most maxHung loads of a key are left hung: past that a read gets the value it holds with an error that says so, or that error, until one ends', async () => {
+    const was = { ...cache.limits };
+    Object.assign(cache.limits, { stuckMs: 100, maxHung: 2 });
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    try {
+      const key = cache.keyFor('test.renew', { n: 8 });
+      const started = [], fails = [];
+      const hangs = (name) => () => { started.push(name); return new Promise((_, reject) => fails.push(() => reject(new Error(`${name} gave up`)))); };
+      const read = (name) => cache.get(key, hangs(name), { fresh: true, persist: false });
+      const a = read('a').catch((e) => e);
+      await sleep(130);
+      const b = read('b').catch((e) => e);   // a left hung (one): the next cap is 200 ms
+      await sleep(260);
+      const c = read('c').catch((e) => e);   // b left hung (two): the next cap is 400 ms
+      await sleep(520);
+      await assert.rejects(within(read('d'), 2000, 'a read past the cap'), /2 loads of this key were taken for stuck and have not ended: no other starts until one ends/);
+      assert.deepEqual(started, ['a', 'b', 'c'], 'no fourth load while two are hung and the third is stuck');
+      // One of them ends (it fails: nothing is stored, so the others still count): the next read starts its own.
+      fails[0]();
+      await a;
+      const e = read('e').catch((x) => x);
+      assert.deepEqual(started, ['a', 'b', 'c', 'e']);
+      for (const f of fails) f();
+      await Promise.all([b, c, e]);
+      // A key that holds a value is served it meanwhile, with the error.
+      const k2 = cache.keyFor('test.renew', { n: 9 });
+      await cache.get(k2, async () => 'held', { fresh: true, persist: false });
+      const f2 = [];
+      const stuckRead = () => cache.get(k2, () => new Promise((_, reject) => f2.push(() => reject(new Error('gave up')))), { fresh: true, persist: false }).catch((x) => x);
+      const p1 = stuckRead(); await sleep(130);
+      const p2 = stuckRead(); await sleep(260);
+      const p3 = stuckRead(); await sleep(520);
+      const served = await within(cache.get(k2, async () => 'never used', { fresh: true, persist: false }), 2000, 'a read past the cap');
+      assert.equal(served.value, 'held');
+      assert.match(served.meta.error, /no other starts until one ends/);
+      for (const f of f2) f();
+      await Promise.all([p1, p2, p3]);
+    } finally { Object.assign(cache.limits, was); }
+  });
+
   test('a load that is slow, not stuck, still lands when it ends before the one started past it', async () => {
     const was = cache.limits.stuckMs;
     cache.limits.stuckMs = 50;

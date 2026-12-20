@@ -35,20 +35,35 @@ const storedSeq = new Map(); // key -> seq of the load its value came from
  *
  * Loads of a key that keep hanging do not pile up one a minute: each one of its loads still hung doubles how long the
  * next runs before it too is taken for stuck (1, 2, 4 … 64 minutes), so a key whose every load hangs holds a handful
- * a day, never stops trying, and is back to a minute once they end. Timed on the monotonic clock: a wall clock that
- * steps back must not make a stuck load look young again.
+ * a day, never stops trying, and is back to a minute once they end, or once any load of it stores a value (the ones
+ * left hung before it count no more: a promise that never settles would otherwise keep the key at an hour for good).
+ * At most maxHung of its loads are left hung at once: past that no other starts until one of them ends or a load
+ * stores, and a read gets the value the key holds with an error that says so (that error alone when it holds none).
+ * Timed on the monotonic clock: a wall clock that steps back must not make a stuck load look young again.
  */
-export const limits = { stuckMs: 60_000 };
+export const limits = { stuckMs: 60_000, maxHung: 8 };
 const clock = () => performance.now();
-const hung = new Map(); // key -> how many of its loads were taken for stuck and have not ended
-const stuckAfter = (key) => limits.stuckMs * 2 ** Math.min(hung.get(key) ?? 0, 6);
+const hung = new Map(); // key -> the loads taken for stuck that have not ended since its last stored value
+const hungCount = (key) => hung.get(key)?.size ?? 0;
+const stuckAfter = (key) => limits.stuckMs * 2 ** Math.min(hungCount(key), 6);
 const stuck = (key, job) => clock() - job.at >= stuckAfter(key);
-/** A load left running behind a newer one: counted while it runs (stuckAfter). */
+/** A load left running behind a newer one: counted while it runs (stuckAfter), until a load of its key stores. */
 function leftHung(key, job) {
   if (job.hung || !job.p) return;
   job.hung = true;
-  hung.set(key, (hung.get(key) ?? 0) + 1);
-  job.p.then(noop, noop).then(() => { const n = (hung.get(key) ?? 1) - 1; if (n > 0) hung.set(key, n); else hung.delete(key); });
+  let set = hung.get(key);
+  if (!set) { set = new Set(); hung.set(key, set); }
+  set.add(job);
+  job.p.then(noop, noop).then(() => { set.delete(job); if (!set.size && hung.get(key) === set) hung.delete(key); });
+}
+/** Too many of a key's loads hang: what it holds, with why nothing loads it now (the error alone when it holds nothing). */
+function hungTooMany(key) {
+  const error = `${hungCount(key)} loads of this key were taken for stuck and have not ended: no other starts until one ends`;
+  const prev = mem.get(key);
+  if (!prev || prev.value === undefined) return Promise.reject(Object.assign(new Error(error), { hung: true }));
+  const entry = { ...prev, error, errorTs: Date.now() };
+  mem.set(key, entry);
+  return Promise.resolve(entry);
 }
 const LAST_DROP_MAX = 500;
 let dirReady = false;
@@ -104,7 +119,10 @@ async function refresh(key, loader, { persistIt = true, past = false } = {}) {
   const gen = gens.get(key) ?? 0;
   const cur = inflight.get(key);
   if (cur && cur.gen === gen && !past && !stuck(key, cur)) return cur.p;
-  if (cur && cur.gen === gen) leftHung(key, cur);
+  if (cur && cur.gen === gen) {
+    if (hungCount(key) >= limits.maxHung) return hungTooMany(key);
+    leftHung(key, cur);
+  }
   const job = { gen, seq: ++loads, at: clock(), p: null };
   inflight.set(key, job);   // before the loader starts: it may settle at once
   const current = () => (gens.get(key) ?? 0) === gen;
@@ -117,6 +135,7 @@ async function refresh(key, loader, { persistIt = true, past = false } = {}) {
       if (!current() || job.seq < (storedSeq.get(key) ?? 0)) return entry;
       mem.set(key, entry);
       storedSeq.set(key, job.seq);
+      hung.delete(key);   // its loads end: the ones left hung before this one count no more
       if (persistIt) persist(key, entry);
       for (const l of warmers.get(key)?.listeners ?? []) { try { l(value, entry); } catch { /* listener error */ } }
       return entry;
