@@ -19,6 +19,21 @@ struct ComposerView: View {
         var refusal: AgentSendResult? = nil
         /// Offer "Type it in its terminal": the same text into the pane (a daemon warning said the inbox cannot run it).
         var paneText: String? = nil
+
+        /// After a refused send: what the agent asks, with the "anyway" buttons when its screen refused it.
+        static func refused(_ r: AgentSendResult) -> Notice {
+            Notice(kind: r.isBlockedRefusal ? .warning : .error, text: ComposerLogic.refusalText(r),
+                   refusal: r.isBlockedRefusal ? r : nil)
+        }
+
+        /// After a delivered send: its receipt ("Queued: read at its next step", "Ran /compact in its terminal").
+        static func receipt(_ r: AgentSendResult) -> Notice { Notice(kind: .info, text: ComposerLogic.receiptText(r)) }
+    }
+
+    /// `notice` is one to show from the start (the snapshot harness: a refusal or a receipt).
+    init(session: SessionItem, notice: Notice? = nil) {
+        self.session = session
+        _notice = State(initialValue: notice)
     }
 
     @State private var text = ""
@@ -256,8 +271,7 @@ struct ComposerView: View {
                 guard r.ok else {
                     // Refused: the text stays. A dialog's buttons come up above; the notice says what it asks.
                     model.noteRefusal(r, for: session)
-                    notice = Notice(kind: r.isBlockedRefusal ? .warning : .error, text: ComposerLogic.refusalText(r),
-                                    refusal: r.isBlockedRefusal ? r : nil)
+                    notice = .refused(r)
                     return
                 }
                 sent(submittedRevision, submittedIDs)
@@ -265,7 +279,7 @@ struct ComposerView: View {
                 if let w = ComposerLogic.warningNotice(r.warning, body: body, hasPane: session.tmuxTarget != nil) {
                     notice = Notice(kind: .warning, text: w.text, paneText: w.paneText)
                 } else {
-                    flash(Notice(kind: .info, text: ComposerLogic.receiptText(r)))
+                    flash(.receipt(r))
                 }
             } catch {
                 notice = Notice(kind: .error, text: error.localizedDescription)
