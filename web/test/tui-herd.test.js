@@ -10,7 +10,8 @@ import path from 'node:path';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { glyphSet, agentStateOf, summarySegs, sidebarRows, sidebarRow, keepCursor, moveCursor, herdLayout, paneTabs, defaultTab, askOf, explainLines, gotoMatches, groupsOf, attentionOf, filterAgents, nextGrouping, showWhy, needYou, finishKey } from '../tui/herd-model.js';
+import { glyphSet, agentStateOf, summarySegs, sidebarRows, sidebarRow, keepCursor, moveCursor, herdLayout, paneTabs, defaultTab, askOf, explainLines, gotoMatches, groupsOf, attentionOf, filterAgents, nextGrouping, showWhy, needYou, finishKey, countsText, countsSegs } from '../tui/herd-model.js';
+import { TABLES } from '../tui/views/tables.js';
 import { receiptOf, sendToAgent, answerAgent, keysToAgent, readScreen, markSeen, attachInfo, legacyChannels, agentIdOf, seeFinish } from '../tui/agent-send.js';
 import { jumpPlan, popupClient } from '../tui/jump.js';
 import { score } from '../tui/views/overlays.js';
@@ -454,6 +455,26 @@ test('the tab bar\'s count: one count in the agents\' words, the same strips as 
   assert.equal(needYou([DONE, WORK]).text, '✓1 done');
   assert.equal(needYou([WORK, FAR, { ...MGR, state: 'blocked' }]).text, 'nothing needs you', 'the manager is not counted');
   assert.equal(needYou(FLEET).first, BUILD); assert.equal(needYou([WORK]).first, null);
+});
+
+test('the board\'s counts in the agents\' words (Lanes\' and the Wall\'s headers): most urgent first, zero parts left out, the manager not counted', () => {
+  assert.equal(countsText(FLEET), '1 needs you · 1 failed · 1 done · 1 working · 2 idle');
+  assert.equal(countsText([BUILD, { ...BUILD, key: 'local|s-b2', id: 's-b2' }, WORK, FAR]), '2 need you · 1 working · 1 idle');
+  assert.equal(countsText([WORK, MGR]), '1 working');
+  assert.equal(countsText([{ key: 'local|old', lane: 'wait' }, { key: 'local|run', lane: 'idle', status: 'failed' }]), '1 needs you · 1 failed', 'an older board\'s lane and run status count the same');
+  assert.equal(countsText([MGR]), 'no agents'); assert.equal(countsText(null), 'no agents');
+  assert.deepEqual(countsSegs([BUILD, WORK]), [['1 needs you', 'waitBold'], [' · ', 'dim'], ['1 working', 'dim']]);
+});
+
+test('List and Windows: a row that is an agent on the board shows its one state, glyph and word; any other row keeps the daemon\'s word', () => {
+  const v = { host: 'local', app: { board: { strips: FLEET }, frontHost: 'devbox', env: { LANG: 'en_US.UTF-8' } } };
+  const col = (id) => TABLES.find((t) => t.id === id).columns.find((c) => c.title === 'state');
+  assert.deepEqual(col('sessions').get({ sessionId: 's-build', live: true, status: 'busy' }, v), ['◉ needs you', 'waitBold']);
+  assert.deepEqual(col('sessions').get({ sessionId: 's-done', live: true, status: 'idle' }, v), ['✓ done', 'doneBold']);
+  assert.deepEqual(col('sessions').get({ sessionId: 's-gone', live: true, status: 'busy' }, v), ['busy', 'work'], 'not on the board: the daemon\'s word');
+  assert.deepEqual(col('sessions').get({ sessionId: 's-build', live: false }, v), ['on disk', 'dim'], 'a recent session is not live');
+  assert.deepEqual(col('tmux').get({ target: 'demo:2', agent: { sessionId: 's-work', status: 'busy' } }, v), ['● working', 'work']);
+  assert.deepEqual(col('tmux').get({ target: 'misc:1', screen: { state: 'idle' } }, v), ['idle', 'idle'], 'a shell window: its screen\'s word');
 });
 
 test('a finished turn: finishKey names it; seeFinish asks agents.seen once per finish, and never for the finish an agent showed when it came on screen', async () => {

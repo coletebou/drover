@@ -103,7 +103,7 @@ test('app: the sub-tab row shows the workspace\'s sub-views and its question; cl
     let fr = f.frame();
     const subRow = rowText(fr[1]);
     assert.match(subRow, /Herd\s+Lanes\s+List\s+Windows\s+Wall\s+Space/);
-    assert.match(subRow, /What is every agent doing, and who waits on me\?/);
+    assert.match(subRow, /What is every agent doing, and who needs me\?/);
     assert.ok(fr[1].some(([t, st]) => t === ' Windows ' && st === 'subOn'), 'the active sub-view is drawn on');
     f.app.mouse(click(subRow.indexOf('Wall') + 1, 1));
     assert.equal(f.app.where(), 'agents/wall');

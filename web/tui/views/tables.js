@@ -9,6 +9,8 @@ import { spawn } from 'node:child_process';
 import { Prompt } from './overlays.js';
 import { stripFor, stripKey } from '../board.js';
 import { identityOf } from '../cohesion.js';
+import { agentStateOf, stateCell, glyphSet } from '../herd-model.js';
+import { stateLabel } from '../../ui/agents.js';
 
 /** Open a URL in this machine's browser (the TUI's machine, wherever the daemon is). */
 export function openUrl(url, app) {
@@ -58,6 +60,10 @@ const updatedOf = (s) => s.statusUpdatedAt ?? s.updatedAt ?? s.mtime ?? s.starte
 const agentOfSession = (s, v) => stripKey(stripFor(v.app.board?.strips, { host: v.host, sessionId: s.sessionId ?? s.threadId ?? s.id, tmux: s.tmux }, v.app.frontHost));
 const sessionStrip = (s, v) => stripFor(v.app.board?.strips, { host: v.host, sessionId: s.sessionId ?? s.threadId ?? s.id, tmux: s.tmux }, v.app.frontHost);
 const agentOfWindow = (w, v) => stripKey(stripFor(v.app.board?.strips, { host: v.host, sessionId: w.agent?.sessionId, tmux: w.target }, v.app.frontHost));
+const windowStrip = (w, v) => stripFor(v.app.board?.strips, { host: v.host, sessionId: w.agent?.sessionId, tmux: w.target }, v.app.frontHost);
+// The state column of a row that is an agent on the board: its one state, glyph and word, as every other view says
+// it (ui/agents.js). A row with no strip (a recent session, a shell window) keeps what the daemon or its screen said.
+const oneState = (strip, v) => { const st = agentStateOf(strip); const [g, gs] = stateCell(st, v.app.glyphs ??= glyphSet(v.app.env ?? process.env)); return [`${g} ${stateLabel(st)}`, gs]; };
 // A search hit's kind that is also the engine its session is opened as (an openclaw hit opens the manager's view).
 const SEARCH_ENGINES = new Set(['claude', 'codex', 'openclaw', 'antigravity', 'hermes', 'cursor']);
 /** The host a search hit is opened on: its route (the alias the front reached it by), else its host; here is 'local'. */
@@ -75,7 +81,7 @@ export const TABLES = [
       // The title the board shows for this session now (its strip's identity), else the row's own name.
       { title: 'name', flex: 2, get: (s, v) => identityOf(sessionStrip(s, v) ?? s, { frontHost: v.app.frontHost, fallback: nameOf(s) }).primary },
       // (stale): a busy the daemon could not confirm on screen; (fixed): a stale busy it corrected to idle.
-      { title: 'state', w: 13, get: (s) => [s.live ? `${s.status}${s.statusStale ? ' (stale)' : s.statusReconciled ? ' (fixed)' : ''}` : 'on disk', s.live ? (s.statusStale ? 'dim' : stateStyle(s.status)) : 'dim'] },
+      { title: 'state', w: 13, get: (s, v) => (s.live && v?.app && sessionStrip(s, v) ? oneState(sessionStrip(s, v), v) : [s.live ? `${s.status}${s.statusStale ? ' (stale)' : s.statusReconciled ? ' (fixed)' : ''}` : 'on disk', s.live ? (s.statusStale ? 'dim' : stateStyle(s.status)) : 'dim']) },
       { title: 'directory', flex: 1, get: (s) => [tilde(s.cwd), 'dim'] },
       { title: 'tmux', w: 14, get: (s) => [s.tmux ?? '', 'dim'] },
       { title: 'updated', w: 7, align: 'right', get: (s) => [ago(updatedOf(s)), 'dim'] },
@@ -96,7 +102,7 @@ export const TABLES = [
       { title: 'window', flex: 1, get: (w) => w.name },
       { title: 'summary', flex: 2, get: (w) => [w.aiGist ?? '', w.aiGist ? null : 'dim'] },
       { title: 'agent', flex: 1, get: (w) => [w.agent ? `${w.agent.engine}${w.agent.name ? ` ${w.agent.name}` : ''}` : w.cmd, w.agent ? null : 'dim'] },
-      { title: 'state', w: 8, get: (w) => [w.screen?.state ?? w.agent?.status ?? w.aiState ?? '', stateStyle(w.screen?.state ?? w.agent?.status ?? w.aiState)] },
+      { title: 'state', w: 13, get: (w, v) => (v?.app && windowStrip(w, v) ? oneState(windowStrip(w, v), v) : [w.screen?.state ?? w.agent?.status ?? w.aiState ?? '', stateStyle(w.screen?.state ?? w.agent?.status ?? w.aiState)]) },
       { title: 'cwd', flex: 1, get: (w) => [tilde(w.cwd), 'dim'] },
       { title: 'active', w: 6, align: 'right', get: (w) => [ago(w.activityTs), 'dim'] },
     ],
@@ -193,7 +199,7 @@ export const TABLES = [
       { title: 'host', w: 18, get: (x, v) => [x.name === 'local' ? `${v.app.frontHost ?? x.display} (here)` : x.name, 'accent'] },
       { title: 'source', w: 10, get: (x) => [x.source, 'dim'] },
       { title: 'board', w: 6, get: (x, v) => { const b = boardHost(x, v); return b ? [b.up === false ? 'down' : 'up', b.up === false ? 'err' : 'idle'] : ['', 'dim']; } },
-      { title: 'wait', w: 4, align: 'right', get: (x, v) => { const n = boardHost(x, v)?.waiting; return [n ?? '', n ? 'waitBold' : 'dim']; } },
+      { title: 'need', w: 4, align: 'right', get: (x, v) => { const n = boardHost(x, v)?.waiting; return [n ?? '', n ? 'waitBold' : 'dim']; } },
       { title: 'work', w: 4, align: 'right', get: (x, v) => boardHost(x, v)?.working ?? '' },
       { title: 'idle', w: 4, align: 'right', get: (x, v) => boardHost(x, v)?.idle ?? '' },
       { title: 'note', flex: 1, get: (x, v) => { const b = boardHost(x, v); return [b?.error ?? (b?.stale ? 'last inventory' : ''), 'err']; } },

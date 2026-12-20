@@ -213,7 +213,7 @@ test('scopes and the filter: Active by default (old idle sessions and program ru
   const ids = () => v.strips().map((s) => s.id);
   assert.deepEqual(ids(), ['ask', 'busy', 'newer', 'fresh'], 'Active: waiting however old, working, idle within a day, the newest first');
   let head = rowText(v.render(160, 40)[0]);
-  assert.match(head, /^ Wall {2}1 waiting · 2 working · 3 idle {3}Active 4 of 6 {3}2×2/, 'the board\'s counts, then what this scope shows of it');
+  assert.match(head, /^ Wall {2}1 needs you · 1 failed · 2 working · 2 idle {3}Active 4 of 6 {3}2×2/, 'the board\'s counts in the agents\' words (the failed run is failed, not idle), then what this scope shows of it');
   assert.match(rowText(v.hints()), /f show live/);
   v.key({ id: 'f' }); assert.equal(v.scope, 'live'); assert.deepEqual(ids(), ['ask', 'busy']);
   v.key({ id: 'f' }); assert.equal(v.scope, 'all'); assert.deepEqual(ids(), ['ask', 'busy', 'helper', 'newer', 'fresh', 'ancient'], 'All: every agent but the manager');

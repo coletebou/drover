@@ -10,11 +10,11 @@ import { LANES, answerKeys, pressDrawn } from '../board.js';
 import { answerCardRows, keyHints } from '../chat.js';
 import { rule, hints, block, keepVisible, sideBySide, ago, tilde } from '../ui.js';
 import { fit, truncate, oneLine, padStart, wrap } from '../width.js';
-import { attentionOf, attentionText, freshnessOf, identityOf, hostStateText, ageText } from '../cohesion.js';
-import { agentStateOf, stateCell, STATE_STYLE, glyphSet } from '../herd-model.js';
+import { attentionOf, freshnessOf, identityOf, hostStateText, ageText } from '../cohesion.js';
+import { agentStateOf, stateCell, STATE_STYLE, glyphSet, countsText } from '../herd-model.js';
 import { stateLabel } from '../../ui/agents.js';
 
-const EMPTY = { wait: 'Nothing waits on you.', work: 'No one is working.', idle: 'Nothing idle.' };
+const EMPTY = { wait: 'Nothing needs you.', work: 'No one is working.', idle: 'Nothing idle.' };
 
 export class BoardView {
   constructor(app) { this.app = app; this.id = 'board'; this.title = 'Lanes'; this.armed = null; this.hoverKey = null; this.top = 0; this.filter = ''; this.filtering = false; }
@@ -136,13 +136,13 @@ export class BoardView {
 
   #detailRows(s, width) {
     if (!s) {
-      const t = this.app.board.totals ?? {};
-      const out = [[[' Select an agent with j/k', 'dim']], [], [[` ${t.waiting ?? 0} waiting, ${t.working ?? 0} working, ${t.idle ?? 0} idle`, null]]];
+      const strips = this.app.board.strips ?? [];
+      const out = [[[' Select an agent with j/k', 'dim']], [], [[` ${countsText(strips)}`, null]]];
       const now = Date.now();
       for (const h of this.app.board.hosts ?? []) {
         const asOf = Date.parse(h.asOf ?? '');
         const state = h.stale ? hostStateText({ name: h.name, stale: true, ageMs: Number.isFinite(asOf) ? now - asOf : NaN }).replace(/^[^:]*: /, '') : '';
-        out.push([[`  ${h.up === false ? '○' : '●'} `, h.up === false ? 'err' : 'idle'], [fit(h.name === 'local' ? this.app.frontHost ?? 'local' : h.name, 18), null], [`${h.waiting ?? 0} waiting  ${h.working ?? 0} working  ${h.idle ?? 0} idle`, 'dim'], [h.error ? `  ${truncate(oneLine(h.error), 40)}` : '', 'err'], [state ? `  ${state}` : '', 'wait']]);
+        out.push([[`  ${h.up === false ? '○' : '●'} `, h.up === false ? 'err' : 'idle'], [fit(h.name === 'local' ? this.app.frontHost ?? 'local' : h.name, 18), null], [countsText(strips.filter((x) => (x.host ?? 'local') === h.name)), 'dim'], [h.error ? `  ${truncate(oneLine(h.error), 40)}` : '', 'err'], [state ? `  ${state}` : '', 'wait']]);
       }
       return out;
     }
@@ -171,8 +171,9 @@ export class BoardView {
     const t = b.totals ?? {};
     const att = attentionOf(b);
     const fr = freshnessOf(b, { stream: this.app.live });
-    // The number is the daemon's (attention); what is old is said so, with the last good rows kept below it.
-    const meta = b.loading && !b.strips.length && !b.error ? 'reading the fleet…' : `${attentionText(att)} · ${t.working ?? 0} working · ${t.idle ?? 0} idle on ${b.hosts?.length ?? t.hosts ?? 0} hosts${b.source === 'fleet.summary' ? ' (fleet.summary: this daemon has no native.board)' : ''}`;
+    // The counts in the agents' words, the frame's and the Wall's (herd-model.js countsText), and what stalled, which
+    // is the daemon's word (its attention); what is old is said so, with the last good rows kept below it.
+    const meta = b.loading && !b.strips.length && !b.error ? 'reading the fleet…' : `${countsText(b.strips)} on ${b.hosts?.length ?? t.hosts ?? 0} hosts${att.stalled ? ` · ${att.stalled} stalled` : ''}${b.source === 'fleet.summary' ? ' (fleet.summary: this daemon has no native.board)' : ''}`;
     const old = fr.state === 'stale' ? `  ·  ${fr.text}${b.error ? `: ${oneLine(b.error)}` : ''}` : fr.state === 'reconnecting' ? '  ·  reconnecting…' : '';
     const lost = fr.staleHosts.map((x) => hostStateText(x)).join('  ·  ');
     const head = [[' Lanes  ', 'bold'], [meta, 'dim'], [old, 'wait'], ...(lost ? [[`  ·  ${truncate(lost, Math.max(10, width - 70))}`, 'wait']] : []), ...(this.filtering || this.filter ? [['   filter: ', 'dim'], [this.filter, 'accent'], [this.filtering ? '▍' : '', 'accent']] : [])];

@@ -8,7 +8,7 @@
 
 export const WORKSPACES = Object.freeze([
   { id: 'manager', title: 'Manager', ask: 'What should I do next?', subs: [{ id: 'manager', title: 'Manager', view: 'manager' }] },
-  { id: 'agents', title: 'Agents', ask: 'What is every agent doing, and who waits on me?', subs: [
+  { id: 'agents', title: 'Agents', ask: 'What is every agent doing, and who needs me?', subs: [
     { id: 'herd', title: 'Herd', view: 'herd' }, { id: 'lanes', title: 'Lanes', view: 'board' }, { id: 'list', title: 'List', view: 'sessions' }, { id: 'windows', title: 'Windows', view: 'tmux' },
     { id: 'wall', title: 'Wall', view: 'wall' }, { id: 'space', title: 'Space', view: 'space' }] },
   { id: 'prompts', title: 'Prompts', ask: 'What did I ask, where, and when?', subs: [{ id: 'mine', title: 'Mine', view: 'prompts', mode: 'mine' }, { id: 'all', title: 'All', view: 'prompts', mode: 'all' }] },

@@ -16,7 +16,7 @@ import { parseAnsi } from '../../ui/ansi.js';
 import { paneContent, tailContent, keepsShape, hangingIndent, lastText } from '../../ui/pane-content.js';
 import { wallTiles, wantsReply, repliesDue, replyText, SCOPES } from '../../ui/wall-model.js';
 import { THEME } from '../style.js';
-import { agentStateOf, glyphSet } from '../herd-model.js';
+import { agentStateOf, glyphSet, countsSegs } from '../herd-model.js';
 import { stateGlyph, stateLabel } from '../../ui/agents.js';
 import { stripKey } from '../board.js';
 import { rowWidth } from '../screen.js';
@@ -392,13 +392,12 @@ export class WallView {
     this.topRow = Math.max(0, Math.min(this.topRow, Math.max(0, totalRows - L.rows)));
     const b = this.app.board ?? {};
     const board = (b.strips ?? []).filter((s) => s.engine !== 'openclaw');
-    const count = (lane) => board.filter((s) => s.lane === lane).length;
-    const waiting = count('wait');
     const scope = SCOPES.find(([id]) => id === this.scope) ?? SCOPES[0];
     const head = [[' Wall  ', 'bold']];
     if (b.loading && !board.length) head.push(['reading the fleet…', 'dim']);
     else {
-      head.push([`${waiting} waiting`, waiting ? 'waitBold' : 'dim'], [` · ${count('work')} working · ${count('idle')} idle`, 'dim'], ['   ', null], [scope[1], 'accentBold'],
+      // The counts in the agents' words, as Lanes and the frame say them (herd-model.js countsSegs).
+      head.push(...countsSegs(board), ['   ', null], [scope[1], 'accentBold'],
         [all.length === board.length ? ` ${all.length}` : ` ${all.length} of ${board.length}`, 'dim']);
       if (this.filtering || this.filter) head.push(['   filter: ', 'dim'], [this.filter, 'accent'], [this.filtering ? '▍' : '', 'accent']);
       const page = totalRows > L.rows ? ` · rows ${this.topRow + 1}-${Math.min(totalRows, this.topRow + L.rows)} of ${totalRows}` : '';
@@ -408,7 +407,7 @@ export class WallView {
     this.placed = [];
     if (!all.length) {
       const why = b.loading && !board.length ? ' reading the fleet…' : !board.length ? ' No agents on the board.' : this.filter ? ` Nothing matches "${this.filter}" in ${scope[1]}. Esc clears the filter.`
-        : ` Nothing is ${this.scope === 'live' ? 'waiting or working' : 'active'} right now: f shows more (${board.length} on the board).`;
+        : ` Nothing ${this.scope === 'live' ? 'needs you or is working' : 'is active'} right now: f shows more (${board.length} on the board).`;
       out.push([], [[why, 'dim']]); this.#pulse(false); return block(out, height);
     }
     const pulse = Math.floor(Date.now() / 500) % 2 === 1;

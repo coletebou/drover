@@ -117,12 +117,34 @@ export function needYou(strips, { set = 'unicode', wide = true } = {}) {
   const agents = (strips ?? []).filter((s) => !isManagerStrip(s));
   const c = countByState(agents);
   const parts = [];
-  if (c.blocked) parts.push(`${stateGlyph('blocked', set)}${c.blocked} ${c.blocked === 1 ? 'needs' : 'need'} you`);
+  if (c.blocked) parts.push(`${stateGlyph('blocked', set)}${needsYouText(c.blocked)}`);
   if (c.error) parts.push(`${stateGlyph('error', set)}${c.error} failed`);
   if (c.done) parts.push(`${stateGlyph('done', set)}${c.done} done`);
   const text = !parts.length ? 'nothing needs you' : wide ? parts.join(' · ') : parts[0];
   return { text, blocked: c.blocked, first: agents.find((s) => agentStateOf(s) === 'blocked') ?? null };
 }
+
+/** "1 needs you", "3 need you". */
+export const needsYouText = (n) => `${n} need${n === 1 ? 's' : ''} you`;
+
+const COUNT_WORDS = [['blocked', needsYouText, 'waitBold'], ['error', (n) => `${n} failed`, 'errBold'], ['done', (n) => `${n} done`, 'doneBold'], ['working', (n) => `${n} working`, 'dim'], ['idle', (n) => `${n} idle`, 'dim']];
+/**
+ * The board's counts in the agents' words, most urgent first, the manager left out: [[text, style]] with " · " between,
+ * "1 needs you · 1 failed · 1 done · 1 working · 5 idle" (a zero part left out; "no agents" at none). The words of
+ * ui/agents.js summaryLine, read with agentStateOf so an older board's lanes and run statuses count the same. The
+ * headers of Lanes and the Wall say this; the tab bar says its first parts (needYou).
+ */
+export function countsSegs(strips) {
+  const c = countByState((strips ?? []).filter((s) => !isManagerStrip(s)));
+  const out = [];
+  for (const [st, word, style] of COUNT_WORDS) {
+    if (!c[st]) continue;
+    if (out.length) out.push([' · ', 'dim']);
+    out.push([word(c[st]), style]);
+  }
+  return out.length ? out : [['no agents', 'dim']];
+}
+export const countsText = (strips) => countsSegs(strips).map(([t]) => t).join('');
 
 /**
  * Which finished turn a strip shows, or null when it is not done: its key and when it finished. An agent on screen

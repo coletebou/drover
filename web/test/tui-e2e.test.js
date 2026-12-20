@@ -40,10 +40,10 @@ function start(mode) {
 describe('drover tui against a current daemon', { skip: hasTmux ? false : 'tmux is not installed here' }, () => {
   const c = start('new');
 
-  test('the first frame: the manager view, the waiting strip with its keys, the conversation', async () => {
+  test('the first frame: the manager view, the strip that needs you with its keys, the conversation', async () => {
     const s = await c.until((x) => x.includes('thread main') && x.includes('demo-build'), 'the manager view');
     assert.match(s, /1 Manager/);
-    assert.match(s, /1 waiting/);
+    assert.match(s, / 1 needs you demo-build /, 'the manager\'s strip says it in the agents\' words');
     assert.match(s, /Do you want to proceed\?/);
     assert.match(s, /Enter approve \(1\)/);
     assert.ok(c.daemon.callsOf('stream').some((x) => x.args.topics === 'board,alerts,turn,manager,mutation,focus'), 'subscribed with the TUI topics');
@@ -61,9 +61,9 @@ describe('drover tui against a current daemon', { skip: hasTmux ? false : 'tmux 
     assert.ok(REPLY.startsWith('Two sessions'));
   });
 
-  test('the board shows the waiting strip; a digit on the selected strip calls agents.answer with the key and the hash', async () => {
+  test('the board shows the strip that needs you; a digit on the selected strip calls agents.answer with the key and the hash', async () => {
     c.tmux.keys('t', 'Escape'); c.tmux.keys('t', '2'); c.tmux.keys('t', '>');   // Agents opens on Herd; Lanes is next
-    await c.until((x) => x.includes('Waiting on you') && x.includes('Working') && x.includes('Select an agent'), 'the board');
+    await c.until((x) => x.includes('Needs you') && x.includes('Working') && x.includes('Select an agent'), 'the board');
     c.tmux.keys('t', '1');
     await new Promise((r) => setTimeout(r, 300));
     assert.equal(c.daemon.callsOf('agents.answer').length + c.daemon.callsOf('sessions.answer').length, 0, 'with nothing selected a digit answers nothing');
@@ -88,7 +88,7 @@ describe('drover tui against a current daemon', { skip: hasTmux ? false : 'tmux 
     c.tmux.keys('t', 'k'); c.tmux.keys('t', 'Enter');
     s = await c.until((x) => x.includes('1 failing: parser keeps line numbers'), 'the expanded group with results');
     c.tmux.keys('t', 'Escape');
-    await c.until((x) => x.includes('Waiting on you') && x.includes(' Lanes '), 'back on Agents › Lanes');
+    await c.until((x) => x.includes('Needs you') && x.includes(' Lanes '), 'back on Agents › Lanes');
     c.tmux.keys('t', '>');
     s = await c.until((x) => / Sessions {2}on fakehost/.test(x) && x.includes('demo-work'), 'Agents › List');
     assert.match(s.split('\n')[s.split('\n').findIndex((l) => / Sessions {2}on fakehost/.test(l)) + 3] ?? '', /demo-work/, 'the agent selected in Lanes is the row selected in List');
@@ -110,7 +110,7 @@ describe('drover tui against a current daemon', { skip: hasTmux ? false : 'tmux 
     c.tmux.mouse('t', at(s, '2 Agents').x + 1, 0);
     s = await c.until((x) => / Tmux {2}on fakehost/.test(x), 'Agents, by a click on its tab: the sub-view it showed last');
     c.tmux.mouse('t', at(s, ' Lanes ').x + 1, 1);
-    s = await c.until((x) => x.includes('Waiting on you') && x.includes('Esc clear'), 'Lanes, by a click on its sub-tab (the agent selected before is carried, not armed)');
+    s = await c.until((x) => x.includes('Needs you') && x.includes('Esc clear'), 'Lanes, by a click on its sub-tab (the agent selected before is carried, not armed)');
     c.tmux.keys('t', 'Escape');
     s = await c.until((x) => x.includes('Select an agent'), 'nothing selected');
     c.tmux.mouse('t', 20, 6, 65); c.tmux.mouse('t', 20, 6, 64);
@@ -179,9 +179,9 @@ describe('drover tui against a current daemon', { skip: hasTmux ? false : 'tmux 
     c.tmux.keys('t', '2');
     s = await c.until((x) => x.includes(' Lanes '), 'Agents');
     c.tmux.mouse('t', at(s, ' Lanes ', 1).x + 1, 1);   // its Lanes sub-tab by a click
-    s = await c.until((x) => x.includes('Waiting on you'), 'Lanes');
+    s = await c.until((x) => x.includes('Needs you'), 'Lanes');
     c.tmux.mouse('t', at(s, ' Wall ', 1).x + 1, 1);
-    s = await c.until((x) => x.includes(' Wall  1 waiting · 1 working · 1 idle   Active 3') && x.includes('✗ 1 failing'), 'the Wall with captured panes');
+    s = await c.until((x) => x.includes(' Wall  1 needs you · 1 working · 1 idle   Active 3') && x.includes('✗ 1 failing'), 'the Wall with captured panes');
     await c.until((x) => x.includes('Done. The parser keeps line numbers now'), 'the last reply of the agent with no pane');
     assert.ok(c.daemon.callsOf('tmux.captureMany').some((x) => x.args.escapes === true && x.args.targets.includes('work:1') && x.args.targets.includes('work:2')), 'one captureMany for both panes');
     assert.match(c.tmux.captureEscapes('t'), /\x1b\[[0-9;]*(32|38;5;\d+|38;2;13;188;121)[0-9;]*m✓/, 'the tick in green');

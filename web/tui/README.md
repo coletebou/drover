@@ -92,7 +92,12 @@ one way a message travels. The words and glyphs come from `../ui/agents.js`, sha
 failed `✗`, done `✓`, working `●`, idle `○`, unknown `·`, ended `▪` (in ASCII `! x v * o . _`: a locale that is not
 UTF-8, or `DROVER_ASCII=1`; `DROVER_ASCII=0` forces Unicode). A strip's state is its own `state`; an older board's
 lane and run status are read the same way (`herd-model.js` `agentStateOf`). Lanes, Wall and Space draw the same glyph
-and word.
+and word, so does the state column of List and Windows for a row that is an agent on the board (a recent session
+or a shell window keeps the daemon's own word), and every count says it in the same words (`herd-model.js`
+`countsText`, the words of `summaryLine`, the manager left out): Lanes' header `1 needs you · 1 working · 5 idle on 2 hosts` (then `· 2 stalled`, the daemon's own
+word for work that stopped, when it has any), the Wall's `1 needs you · 1 failed · 2 working · 2 idle`, the tab bar's
+`◉1 needs you`. Lanes keeps its three lanes, titled Needs you, Working and Idle (a failed, done or ended agent sits in
+Idle, its glyph saying which).
 
 ```
  ◉1 ✓1 ●2 ○3                  │ ◉ needs you  demo-build  claude · devbox · work:1 · demo
@@ -140,7 +145,7 @@ and in the same words: `◉2 need you`, with room `◉2 need you · ✗1 failed 
 cursor, in NAVIGATE: shown, nothing armed.
 
 **Sending** (`agent-send.js`, the one send helper every view uses: Herd, the session view, `r` replies, the
-manager's waiting strip). Enter calls `agents.send {id, text, host}`; the daemon picks the inbox or the terminal by one
+manager's strip of what needs you). Enter calls `agents.send {id, text, host}`; the daemon picks the inbox or the terminal by one
 rule, and a receipt line under the composer says what happened for 6 s:
 
 | Receipt | When |
@@ -208,11 +213,11 @@ while the view is shown; the selected prompt stays selected.
 
 ### Wall
 
-A grid of live tiles, one per strip, in the board's own order: waiting, working, idle, the newest first. A tile is a
-border in its lane's colour (heavy when selected; a waiting tile's border alternates bright and dim at 2 Hz while the
+A grid of live tiles, one per strip, in the board's own order: needs you, working, idle, the newest first. A tile is a
+border in its lane's colour (heavy when selected; the border of a tile that needs you alternates bright and dim at 2 Hz while the
 Wall is in front) around a header (lane dot, name, host, the state spelled out and its age: `idle 2h`, `working 3m`,
-`failed 4d`), what the agent's pane says, and a footer (the engine and the working directory; on a waiting tile what
-it asks).
+`failed 4d`), what the agent's pane says, and a footer (the engine and the working directory; on a tile that needs you
+what it asks). The header counts the board in the agents' words: ` Wall  1 needs you · 1 working · 1 idle   Active 3`.
 
 **A tile is what the agent said, not its status line.** The bottom rows of a Claude Code or Codex pane are always the
 same furniture: the input box, the status line, the mode line, a notice. A tile that drew the bottom of the pane drew
@@ -224,9 +229,9 @@ tile's edge; a rule, a box or a table row keeps its shape and is cut. The text s
 does not fit, its end is shown. A dialog is never cut (it is what the pane asks), and a pane the reader does not
 recognise (a shell) is shown whole. `c` shows the panes as they are, furniture and all, and back.
 
-**Scopes.** Active (the default): what waits, what works, and what went idle within a day. Live: waiting and working.
+**Scopes.** Active (the default): what needs you, what works, and what went idle within a day. Live: needs you and working.
 All: every agent on the board. A program's run with no pane (`claude -p`, the Agent SDK: it lives for seconds) is only
-in All; what waits on you is in every scope. `f` steps through them (`F` back); the header says how many of the board
+in All; what needs you is in every scope. `f` steps through them (`F` back); the header says how many of the board
 the scope shows. `/` filters by name, host, engine, directory or window.
 
 A strip with no pane shows its agent's last reply as Markdown (`sessions.lastReply`, for the tiles on screen only:
@@ -242,8 +247,8 @@ rest scroll (the wheel, or the arrows); `+`/`-` step from 1x1 to 6x5.
 |---|---|
 | Everywhere | `1`-`7` a workspace when no text box is focused; `<` `>` (or Shift-Left/Right) the workspace's sub-views; Tab / Shift-Tab next and previous workspace (in a session: its tabs); `:` or Ctrl-P the command palette (every workspace and sub-view, "Agents › Wall", found by its old names too); `?` or F1 help, grouped by workspace; Esc back; `q` quit (hide, in a popup); Ctrl-C clears a text box, else quits; Ctrl-L redraws; Ctrl-Z suspends |
 | Manager composer | Enter sends; Ctrl-J or Alt-Enter new line; Up/Down rows, then history; Ctrl-A/E/U/W/K, Alt-B/F; paste keeps newlines; PgUp/PgDn scroll; Tab completes a slash command; Esc leaves it |
-| Manager, Esc pressed | `i` or Enter types again, `j`/`k` scroll, `w` selects what waits on you: left and right choose, digits, Enter, Esc and y/n press that dialog's keys, `o` opens it, `r` replies |
-| Agents › Lanes | `j`/`k` select; on a waiting strip selected here, digits, Enter and Esc answer it (a strip carried from another view: Enter picks it here first); Enter or `o` opens; `r` replies with a message; `/` filters |
+| Manager, Esc pressed | `i` or Enter types again, `j`/`k` scroll, `w` selects what needs you: left and right choose, digits, Enter, Esc and y/n press that dialog's keys, `o` opens it, `r` replies |
+| Agents › Lanes | `j`/`k` select; on a strip that needs you selected here, digits, Enter and Esc answer it (a strip carried from another view: Enter picks it here first); Enter or `o` opens; `r` replies with a message; `/` filters |
 | Agents › Wall | arrows or `h` `j` `k` `l` move; `f` `F` the scope (Active, Live, All); `/` filters; `+` `-` density; `z` or a second click zooms the tile to the whole view, Esc unzooms; `c` the panes as they are, and back; Enter or `o` opens; `r` replies; `R` refreshes |
 | Prompts | `/` words (the daemon matches them); Enter or `o` opens the session; `y` copies; `l` launches a new agent with the prompt; `v` Mine / All; `[` `]` host; `j` past the end reads older ones |
 | Agents › Herd | see [the modes](#agents--herd-the-agent-frame): NAVIGATE, PROMPT, BLOCKED, FILTER |
@@ -341,13 +346,14 @@ daemon cannot mark agents seen, info shows the strip's own fields, and `a` reads
 ## The same words on every surface (`cohesion.js`)
 
 Pure helpers the views share, each falling back to what the TUI showed before when the daemon sends none of the new
-fields. Attention: Lanes' header shows `attention.count` from `native.board` (with the split, "7 need you · 2 waiting · 5
-stalled"); an older daemon gets the waiting lane, worded as before. The tab bar shows the agent frame's one count
-instead ([Agents › Herd](#agents--herd-the-agent-frame)). Freshness: "live"
+fields. Attention: the counts on screen come from the strips in the agents' words (the tab bar, Lanes' header and the
+Wall's, [Agents › Herd](#agents--herd-the-agent-frame)); of the daemon's `attention` from `native.board` only `stalled`
+is shown, in its own word: `· 2 stalled` in Lanes' header, and "nothing needs you · 2 stalled (Agents › Herd)" in the
+manager view, where stalled work is opened from the frame. Freshness: "live"
 only while the stream is open, the last read worked and the payload is under a minute old; else "reconnecting" or "last
 updated 3 min ago", the last good rows stay, and a host that did not answer is named ("box-a: last known 3 min ago",
 its strips dimmed). Identity: a session's title, then `folder · host` (the daemon's `identity`, `sessionTitle` on a prompt
-row, else the row's own fields) in Lanes, Sessions, Prompts and the manager's waiting strip. Focus: opening a session calls
+row, else the row's own fields) in Lanes, Sessions, Prompts and the manager's strip of what needs you. Focus: opening a session calls
 `focus.set` (source `tui`); a `focus` event from another surface shows "Opened in mac: <name> (Ctrl-O jumps)" in the bottom
 bar and never moves the TUI by itself. The manager view waits (up to 5 s) for the first board before its first read, says
 "connecting to the manager…", keeps its conversation when the manager's host stops answering ("Manager host box-a

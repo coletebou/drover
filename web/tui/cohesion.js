@@ -24,8 +24,10 @@ export function ageText(ms) {
 
 // ---------------------------------------------------------------- attention (contract 1)
 /**
- * The number that needs the owner. The daemon's `attention` when the board has one (never a count made here); else the
- * waiting lane the totals give. { count, waiting, stalled, oldestSince, items, fromServer }.
+ * The number that needs the owner. The daemon's `attention` when the board has one; else the blocked lane the totals
+ * give. { count, waiting, stalled, oldestSince, items, fromServer }. What is shown of it is `stalled` (the daemon's
+ * word, in Lanes' header and the manager view); the counts the TUI shows come from the strips in the agents' words
+ * (herd-model.js countsText, needYou), so the tab bar, the frame, Lanes and the Wall say one thing.
  */
 export function attentionOf(board) {
   const a = board?.attention;
@@ -36,13 +38,6 @@ export function attentionOf(board) {
   return { count: w, waiting: w, stalled: null, oldestSince: null, items: [], fromServer: false };
 }
 
-/** "7 need you", and with room "7 need you · 2 waiting · 5 stalled"; "nothing needs you" at 0. */
-export function attentionText(a, { split = true } = {}) {
-  if (!a.count) return a.fromServer ? 'nothing needs you' : '0 waiting';
-  if (!a.fromServer) return `${a.count} waiting`;
-  const parts = split && a.waiting != null && a.stalled != null ? [`${a.waiting} waiting`, `${a.stalled} stalled`].filter((x) => !x.startsWith('0 ')) : [];
-  return `${a.count} need you${parts.length ? ` · ${parts.join(' · ')}` : ''}`;
-}
 
 // ---------------------------------------------------------------- freshness (contract 2)
 /**
