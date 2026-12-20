@@ -28,7 +28,7 @@ import { resolveState, screenNeeded, sendPlan, channelsFor, stateOf, sortAgents,
 import { classifyAsk, ASK_LABELS } from '../ui/notify-policy.js';
 
 /** The ops that act on one agent: with no host named they run here, else wherever the board shows the agent. */
-export const ROUTED = new Set(['agents.get', 'agents.send', 'agents.answer', 'agents.keys', 'agents.read', 'agents.wait', 'agents.explain', 'agents.seen', 'agents.attach']);
+export const ROUTED = new Set(['agents.get', 'agents.send', 'agents.answer', 'agents.keys', 'agents.interrupt', 'agents.read', 'agents.wait', 'agents.explain', 'agents.seen', 'agents.attach']);
 
 const str = (v, name, { max = 200_000, allowEmpty = false } = {}) => {
   if (typeof v !== 'string') throw new Error(`${name} must be a string`);
@@ -192,10 +192,12 @@ export function agentOps(deps) {
     // The screen is read here whatever reports: the rule that a dialog is never typed over needs the pane as it is now.
     const d = await describe(h, { read: true });
     const row = d.row;
-    const plan = sendPlan({ engine: h.engine, channels: row.channels, screen: d.own ? undefined : d.scr?.screen.state, held: Boolean(!d.own && d.scr?.held), answer: row.answer, reported: Boolean(d.own), hash: row.hash }, body, { via, force: yes(force), queue: yes(queue) });
+    const plan = sendPlan({ engine: h.engine, channels: row.channels, screen: d.own ? undefined : d.scr?.screen.state, held: Boolean(!d.own && d.scr?.held), answer: row.answer, reported: Boolean(d.own), hash: row.hash, typed: Boolean(d.scr?.input?.text) }, body, { via, force: yes(force), queue: yes(queue) });
     if (plan.refused) {
       return {
         ok: false, refused: true, ...(plan.ask ? { blocked: true } : {}), via: plan.channel, reason: plan.reason, agent: brief(row), ...(plan.command ? { command: plan.command } : {}),
+        // Typed and not sent: what is there, so the caller can tell whose it is.
+        ...(plan.typed ? { typed: String(d.scr.input.text).slice(0, 200), hint: 'send or clear what is typed there first; force: true types after it anyway' } : {}),
         ...(plan.ask ? { ...blockedFields(row), hint: `answer it first (agents.answer${row.keys?.length ? `, one of: ${row.keys.join(' ')}` : ''}); or send anyway with ${plan.channel === 'inbox' ? 'queue: true (read once the dialog is answered)' : 'force: true (Enter would answer the dialog)'}` } : {}),
       };
     }
@@ -267,6 +269,24 @@ export function agentOps(deps) {
       const r = await local['tmux.keys']({ target: h.target, keys });
       tmux.forgetScreen(h.target);
       return { ...r, agent: { id: h.id, name: h.name, host: hosts.localShortName(), engine: h.engine } };
+    },
+
+    /**
+     * Stop the turn an agent is running: Escape in its terminal, only while it is working (at its prompt Escape would
+     * clear what is typed there, and on a dialog it would answer it: that is agents.answer's to do). force presses it
+     * whatever its state.
+     */
+    async 'agents.interrupt'({ id, force = false } = {}) {
+      const h = await find(id);
+      if (!h.target) throw new Error('this agent has no terminal (it runs without a tmux pane): nothing here can interrupt it');
+      const d = await describe(h, { read: true });
+      const who = { id: h.id, name: h.name, host: hosts.localShortName(), engine: h.engine, state: d.row.state };
+      if (!yes(force) && d.row.state !== 'working') {
+        return { ok: false, refused: true, reason: d.row.state === 'blocked' ? 'it is not working, it waits on a dialog: answer it (Escape there denies or cancels)' : `it is not working (it is ${d.row.state}): there is no turn to stop`, agent: who, ...(d.row.state === 'blocked' ? blockedFields(d.row) : {}) };
+      }
+      const r = await local['tmux.keys']({ target: h.target, keys: ['Escape'] });
+      tmux.forgetScreen(h.target);
+      return { ...r, ok: r?.ok !== false, interrupted: true, agent: who };
     },
 
     /**
@@ -438,6 +458,8 @@ export async function legacy(op, args, call, host) {
   }
   if (op === 'agents.answer') return TMUX_TARGET.test(id) ? call('tmux.answer', { target: id, key: args.key, expect: args.expect, actor: args.actor }) : call('sessions.answer', { id, key: args.key, expect: args.expect, actor: args.actor });
   if (op === 'agents.keys' && TMUX_TARGET.test(id)) return call('tmux.keys', { target: id, keys: args.keys });
+  // The older host cannot say whether a turn is running: only a named terminal is interrupted there, as before.
+  if (op === 'agents.interrupt' && TMUX_TARGET.test(id)) return { ...(await call('tmux.keys', { target: id, keys: ['Escape'] })), interrupted: true, legacy: `${host} runs Drover code from before agents.interrupt: Escape was sent without checking that a turn is running` };
   if (op === 'agents.read') return TMUX_TARGET.test(id) || args.source === 'screen' ? call('tmux.capture', { target: id, lines: args.lines }) : call('sessions.lastReply', { id });
   if (op === 'agents.wait' && !TMUX_TARGET.test(id)) {
     const r = await call('sessions.waitReply', { id, since: args.since, timeoutSec: args.timeoutSec });

@@ -213,6 +213,9 @@ export class HerdView {
   /** x: Escape to its terminal (interrupt its turn), after one confirming x. */
   interrupt(s) {
     if (!s) { this.app.toast('select an agent first', 'dim', 1500); return; }
+    // Only a running turn is stopped: at a prompt Escape clears what is typed there, and on a dialog it answers it.
+    const st = agentStateOf(s);
+    if (st !== 'working') { this.confirmX = null; this.app.toast(`${oneLine(s.name ?? '')} is not working (${st === 'blocked' ? 'it needs you: answer it' : st}): nothing to interrupt`, 'dim', 3000); return; }
     const k = stripKey(s);
     if (!this.confirmX || this.confirmX.key !== k || Date.now() - this.confirmX.at > 4000) {
       this.confirmX = { key: k, at: Date.now() };

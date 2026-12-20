@@ -33,6 +33,8 @@ test('send: the op is asked once with what was typed; a refusal prints what it a
   io = fake({ 'agents.send': BLOCKED });
   assert.equal(await agentCli('agent', ['prompt', 'reviewer', 'yes'], io), 3, 'prompt is send');
   assert.match(io.text, /not sent: reviewer@box-a is blocked/);
+  const typed = formatSend({ ok: false, refused: true, via: 'pane', typed: 'half a thought', reason: 'text is typed in its terminal and not sent', agent: BLOCKED.agent, command: '/compact' });
+  assert.match(typed, /not sent: reviewer@box-a has unsent text\..*typed there: half a thought.*--force/s);
   assert.match(io.text, /Do you want to proceed\?\n {4}1 {2}Yes\n {4}2 {2}No\n.*keys: 1 2 Enter Escape/s);
   assert.match(io.text, /drover agent answer reviewer <key>/);
   // The ways past it, a slash command's receipt, stdin as the text, and --wait.
@@ -61,10 +63,18 @@ test('answer, keys, interrupt, wait, read, get, seen ask the matching op', async
   assert.deepEqual(io.calls[0].slice(0, 2), ['agents.answer', { id: 'reviewer', key: '1', expect: 'h1' }]);
   io = fake({ 'agents.answer': { ok: false, refused: true, reason: 'the screen changed' } });
   assert.equal(await agentCli('agent', ['answer', 'reviewer', '1'], io), 3);
-  io = fake({ 'agents.keys': { ok: true, agent: SENT.agent } });
-  await agentCli('agent', ['interrupt', 'reviewer'], io);
+  io = fake({ 'agents.keys': { ok: true, agent: SENT.agent }, 'agents.interrupt': { ok: true, interrupted: true, agent: SENT.agent } });
+  assert.equal(await agentCli('agent', ['interrupt', 'reviewer'], io), 0);
   await agentCli('agent', ['keys', 'reviewer', 'C-c', 'Enter'], io);
-  assert.deepEqual(io.calls.map((c) => c[1].keys), [['Escape'], ['C-c', 'Enter']]);
+  assert.deepEqual(io.calls.map((c) => [c[0], c[1].keys]), [['agents.interrupt', undefined], ['agents.keys', ['C-c', 'Enter']]]);
+  assert.match(io.text, /^interrupted reviewer@box-a\n/);
+  // An agent that is not working is not interrupted: Escape at its prompt would clear what is typed there.
+  io = fake({ 'agents.interrupt': { ok: false, refused: true, reason: 'it is not working (it is idle): there is no turn to stop', agent: SENT.agent } });
+  assert.equal(await agentCli('agent', ['interrupt', 'reviewer'], io), 3);
+  assert.match(io.text, /not interrupted: it is not working/);
+  io = fake({ 'agents.interrupt': { ok: true, agent: SENT.agent } });
+  await agentCli('agent', ['interrupt', 'reviewer', '--force'], io);
+  assert.deepEqual(io.calls[0][1], { id: 'reviewer', force: true });
   io = fake({ 'agents.wait': { done: true, state: 'blocked', agent: BLOCKED.agent, ask: BLOCKED.ask, dialog: BLOCKED.dialog, keys: BLOCKED.keys } });
   assert.equal(await agentCli('agent', ['wait', 'reviewer', '--until', 'idle,blocked', '--timeout', '90'], io), 0);
   assert.deepEqual(io.calls[0][1], { id: 'reviewer', timeoutSec: 90, until: 'idle,blocked' });
@@ -236,7 +246,7 @@ test('integration: Drover\'s hooks go into a Claude Code settings file without t
 });
 
 test('the help text names every verb the command takes', () => {
-  for (const v of ['agents', 'agent start', 'agent send', 'agent answer', 'agent keys', 'agent read', 'agent wait', 'agent get', 'agent attach', 'agent seen', 'agent report', 'agent release', 'integration status', 'tmux status', 'tmux menu', 'tmux install']) assert.match(USAGE, new RegExp(`drover ${v}`), v);
+  for (const v of ['agents', 'agent start', 'agent send', 'agent answer', 'agent keys', 'agent interrupt', 'agent read', 'agent wait', 'agent get', 'agent attach', 'agent seen', 'agent report', 'agent release', 'integration status', 'tmux status', 'tmux menu', 'tmux install']) assert.match(USAGE, new RegExp(`drover ${v}`), v);
   const bin = fileURLToPath(new URL('../bin/drover', import.meta.url));
   const help = spawnSync(process.execPath, [bin, 'help'], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: tmp } });
   assert.equal(help.status, 0);

@@ -18,7 +18,8 @@ export const USAGE = `  drover agents [--state S,..] [--host H] [--engine E] [--
                                                             command is typed into its terminal (// sends the words). A dialog on its screen
                                                             refuses (exit 3) with what it asks. - reads the text from stdin. Alias: prompt
   drover agent answer <agent> <key> [--expect HASH]           one key for the dialog it shows: Enter, Escape, 1..9, y, n
-  drover agent keys <agent> <key...> | interrupt <agent>      raw keys to its terminal (Escape, C-c ...); interrupt is Escape
+  drover agent interrupt <agent> [--force]                    stop the turn it is running (refused, exit 3, when it is not working)
+  drover agent keys <agent> <key...>                          raw keys to its terminal (Escape, C-c, Up ...)
   drover agent read <agent> [--screen | --chat] [--turns N] [--lines N] [--json]
                                                             what it last said, or what its terminal shows
   drover agent wait <agent> [--until idle,blocked,..] [--timeout SEC] [--since T] [--json]
@@ -97,7 +98,8 @@ const who = (a) => (a ? `${a.name ?? a.id}${a.host ? `@${a.host}` : ''}` : 'the 
 /** One line for a send's result (and the ask, when it was refused). */
 export function formatSend(r, { color = false, id = '' } = {}) {
   if (r.refused) {
-    const lines = [`${paint(color, C.blocked, `${stateGlyph('blocked')} not sent`)}: ${who(r.agent)} ${r.blocked ? 'is blocked' : 'cannot take it'}. ${r.reason ?? ''}`.trim(), ...formatAsk(r, { color })];
+    const lines = [`${paint(color, C.blocked, `${stateGlyph('blocked')} not sent`)}: ${who(r.agent)} ${r.blocked ? 'is blocked' : r.typed ? 'has unsent text' : 'cannot take it'}. ${r.reason ?? ''}`.trim(), ...formatAsk(r, { color })];
+    if (r.typed) lines.push(`  typed there: ${r.typed}`, '  send anyway:      --force (typed after it)');
     if (r.blocked) lines.push(`  answer it:        drover agent answer ${id || r.agent?.id} <key>`, '  or send anyway:   --queue (its inbox: read once the dialog is answered)   --force (typed into its terminal)');
     return lines.join('\n') + '\n';
   }
@@ -319,8 +321,13 @@ export async function agentCli(cmd, args, io) {
     if (flags.json) json(r); else io.out(r.ok ? `pressed ${key} for ${who(r.agent)}${r.dialog?.question ? `: ${r.dialog.question}` : ''}\n` : `not pressed: ${r.reason ?? 'refused'}\n${formatAsk(r, { color }).join('\n')}${r.dialog ? '\n' : ''}`);
     return r.ok ? 0 : 3;
   }
-  if (verb === 'keys' || verb === 'interrupt') {
-    const keys = verb === 'interrupt' ? ['Escape'] : words.slice(1);
+  if (verb === 'interrupt') {
+    const r = await io.run('agents.interrupt', { id, ...host, ...(flags.force ? { force: true } : {}) });
+    if (flags.json) json(r); else io.out(r.ok ? `interrupted ${who(r.agent)}\n` : `not interrupted: ${r.reason ?? 'refused'}\n${formatAsk(r, { color }).join('\n')}${r.ask || r.dialog ? '\n' : ''}`);
+    return r.ok ? 0 : 3;
+  }
+  if (verb === 'keys') {
+    const keys = words.slice(1);
     if (!keys.length) return usage('drover agent keys <agent> <key...>   (tmux key names: Escape, C-c, Enter, Up)');
     const r = await io.run('agents.keys', { id, keys, ...host });
     if (flags.json) json(r); else io.out(`sent ${keys.join(' ')} to ${who(r.agent)}\n`);
@@ -377,7 +384,7 @@ export async function agentCli(cmd, args, io) {
   return usage('drover agent <verb> <agent>');
 }
 
-const WRITES = new Set(['agents.send', 'agents.answer', 'agents.keys', 'agents.seen', 'agents.report', 'agents.release']);
+const WRITES = new Set(['agents.send', 'agents.answer', 'agents.keys', 'agents.interrupt', 'agents.seen', 'agents.report', 'agents.release']);
 
 /**
  * The real io for agentCli. An op goes to the daemon when one answers (its board is already read, and a write is

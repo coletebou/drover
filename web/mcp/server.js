@@ -232,7 +232,7 @@ export const TOOLS = [
   {
     name: 'drover_keys',
     title: 'Keys to an agent\'s terminal',
-    description: 'Send raw keys to an agent\'s terminal, in order, with tmux key names: Escape (interrupt a running turn), C-c, Enter, Up, BSpace ... For a dialog use drover_answer, which checks the screen first; for text use drover_send.',
+    description: 'Send raw keys to an agent\'s terminal, in order, with tmux key names: Escape, C-c, Enter, Up, BSpace ... To stop a running turn use drover_agents_interrupt, which presses Escape only while the agent is working; for a dialog use drover_answer, which checks the screen first; for text use drover_send.',
     inputSchema: schema({
       id: { type: 'string', description: 'The agent: its id, an id prefix (4 or more characters), its name, or the tmux window or pane it runs in (work:3, work:@12, %40). From drover_agents.' },
       keys: { type: 'array', items: { type: 'string' }, description: 'tmux key names, e.g. ["Escape"].' },
