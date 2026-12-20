@@ -16,7 +16,7 @@ test('the stream request names the topics, the token stays in the header', () =>
   assert.ok(!r.url.includes('token'));
   assert.equal(c.streamRequest().url, 'http://127.0.0.1:7338/api/stream');
   assert.equal(c.streamRequest({ topics: ['turn', 'bad topic', 'x&y=1'] }).url, 'http://127.0.0.1:7338/api/stream?topics=turn');
-  assert.deepEqual(PANEL_TOPICS, ['turn', 'manager', 'board', 'focus']);
+  assert.deepEqual(PANEL_TOPICS, ['turn', 'manager', 'board', 'focus', 'activity']);
 });
 
 test('routeEvent', () => {

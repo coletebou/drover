@@ -3,9 +3,10 @@
 
 /** The popup (and the badge it refreshes): the light summary, alerts and the manager's stream and turns. */
 export const POPUP_TOPICS = Object.freeze(['summary', 'alerts', 'manager', 'turn']);
-/** The side panel: transcript turns, the manager, the compact board for its picker and answer card, and the focus
- *  other surfaces set (a daemon from before `focus` never sends it; one that knows no such topic just never matches). */
-export const PANEL_TOPICS = Object.freeze(['turn', 'manager', 'board', 'focus']);
+/** The side panel: transcript turns, the manager, the compact board for its picker and answer card, the focus
+ *  other surfaces set (a daemon from before `focus` never sends it; one that knows no such topic just never matches),
+ *  and each session's live activity (one session: its state and the request it waits on). */
+export const PANEL_TOPICS = Object.freeze(['turn', 'manager', 'board', 'focus', 'activity']);
 
 /** A daemon that honours topics echoes them in `hello`; one from before sends every event and no list. */
 export function honoursTopics(hello) {
@@ -23,6 +24,7 @@ export function routeEvent(name, data, topics) {
   if (topics.includes(name)) {
     if (name === 'turn' && (!data || typeof data !== 'object' || !data.id || !data.turn)) return { kind: 'ignore' };
     if ((name === 'summary' || name === 'board' || name === 'focus') && (!data || typeof data !== 'object')) return { kind: 'ignore' };
+    if (name === 'activity' && (!data || typeof data !== 'object' || !data.id || !data.activity)) return { kind: 'ignore' };
     return { kind: name, data };
   }
   return ['mutation', 'notify', 'alerts', 'fleet', 'snapshot'].includes(name) ? { kind: 'legacy', data } : { kind: 'ignore' };

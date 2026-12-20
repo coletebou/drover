@@ -7,6 +7,7 @@
 // degrades to an empty list instead of a thrown TypeError.
 
 // Waiting items may also carry the dialog answer fields (answer, dialog, hash, keys: lib/answer.js).
+import { activityFields } from './request.js';
 import { dialogFields } from './answer.js';
 import { normalizeApproval } from './approval.js';
 import { normalizeIdentity } from './identity.js';
@@ -192,6 +193,8 @@ export function normalizeBoard(raw) {
       finished: x.finished && typeof x.finished === 'object' ? { text: str(x.finished.text, 400), ts: time(x.finished.ts) } : null,
       ...dialogFields(x),
       ...sessionFlags(x),
+      // One session: the live state, and the request it waits on (lib/request.js).
+      ...(activityFields(x.activity) ? { activity: activityFields(x.activity) } : {}),
     };
   }).filter(Boolean);
   const m = r.manager && typeof r.manager === 'object' ? r.manager : null;

@@ -52,6 +52,25 @@ body.panel { min-width: 300px; max-width: 640px; margin: 0 auto; overflow: hidde
 .answer-status { font-size: var(--fs-0); color: var(--ink-3); }
 .answer-status.ok { color: var(--moss); }
 .answer-status.err { color: var(--brick); }
+/* The request card (one session): an approval or a question the session waits on, answered by its id. */
+.request { display: flex; flex-direction: column; gap: 6px; }
+.request .glyph { color: var(--amber); font-family: var(--mono); }
+.request-label { font-style: italic; color: var(--amber); }
+.request-tool { font-family: var(--mono); font-size: var(--fs-0); padding: 0 4px; border: 1px solid var(--line-2); border-radius: var(--r); }
+.request-summary, .request-detail { margin: 0; padding: 5px 7px; background: var(--bg-2); border: 1px solid var(--line); border-radius: var(--r); font-family: var(--mono); font-size: var(--fs-0); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink); }
+.request-detail { max-height: 40vh; overflow-y: auto; color: var(--ink-2); }
+.request-q { margin: 0; font-size: var(--fs-1); color: var(--ink); }
+.request-head { font-family: var(--mono); font-size: var(--fs-0); margin-right: 6px; color: var(--ink-3); }
+.request-opts { display: flex; flex-direction: column; gap: 4px; }
+.request-opt { display: flex; gap: 8px; text-align: left; align-items: baseline; padding: 4px 8px; }
+.request-opt .n { font-family: var(--mono); font-size: var(--fs-0); color: var(--ink-3); }
+.request-opt .desc { display: block; font-size: var(--fs-0); color: var(--ink-3); }
+.request-note { width: 100%; }
+.request-status { margin: 0; font-size: var(--fs-0); color: var(--ink-3); }
+.request-status.ok { color: var(--moss); } .request-status.err { color: var(--brick); }
+button.link { background: none; border: 0; padding: 2px 0; color: var(--ink-3); text-decoration: underline; cursor: pointer; align-self: flex-start; }
+button.danger { color: var(--brick); }
+.compose-row .stop { color: var(--brick); }
 .compose { border-top: 1px solid var(--line); background: var(--bg); padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; position: sticky; bottom: 0; }
 .compose label { font-size: var(--fs-1); color: var(--ink-3); }
 .compose textarea { min-height: 60px; max-height: 30vh; }

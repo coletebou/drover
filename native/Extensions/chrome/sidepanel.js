@@ -17,6 +17,7 @@ import { replyState, panelPoll, replyTone, deliveryError } from './lib/board.js'
 import { mergeTranscript, canIncrement, normalizeTurns, dedupeTurns, MAX_TURNS } from './lib/transcript.js';
 import { chatItems } from './lib/chat.js';
 import { answerPlan, pressKey, isUnknownOp } from './lib/answer.js';
+import { requestPlan, answerRequest, receiptText, stopSession, isWorking, applyActivity } from './lib/request.js';
 import { managerInit, managerReduce, managerBusy, MANAGER_ID, waitingText, catchUpDue, sweepNote, managerErrorText } from './lib/manager.js';
 import { PANEL_TOPICS, routeEvent, honoursTopics } from './lib/topics.js';
 import { normalizeBaseUrl } from './lib/api.js';
@@ -31,6 +32,7 @@ import { getClient, needsOptions } from './ext/client.js';
 import { readSummary, onSummary, requestRefresh } from './ext/summary-store.js';
 import { chatNodes } from './ui/chat.js';
 import { answerButtons, answerStatus } from './ui/answer.js';
+import { requestCard } from './ui/request.js';
 import { approvalControls } from './ui/approval.js';
 import { followSession } from './ext/follow.js';
 import { promptsSection } from './ui/prompts.js';
@@ -57,6 +59,7 @@ let pending = false;
 let conn = 'polling';       // 'live' | 'polling': is the stream open
 let sh = streamInit();      // what the stream is doing (open, retrying, rejected)
 let legacy = false;
+let frontHost = null;       // the daemon's own name (its hello): activity events name its sessions' host by it
 let reply = replyState(null, { type: 'edit' });
 let loadError = null;       // { message, options, gone }
 let answer = null;          // { pressing?, message?, error?, hash?, at } for the target
@@ -142,11 +145,15 @@ const notice = h('div', { class: 'sp-notice', hidden: true });
 const log = h('div', { class: 'log', role: 'log', 'aria-live': 'polite', 'aria-label': 'Transcript' });
 const card = h('div', { class: 'answer-card', hidden: true, role: 'region', 'aria-label': 'Answer the dialog' });
 const input = h('textarea', { id: 'msg', rows: '3', placeholder: 'Message', oninput: onEdit, onkeydown: onKey });
-const sendBtn = h('button', { type: 'button', class: 'primary', onclick: send }, 'Send');
+const sendBtn = h('button', { type: 'button', class: 'primary', onclick: () => send() }, 'Send');
+// Stop: while the session works (one session: sessions.interrupt, Escape into its pane on an older daemon).
+const stopBtn = h('button', { type: 'button', class: 'stop', hidden: true, title: 'Stop the running turn', onclick: () => stop() }, 'Stop');
+// Send anyway: after a refusal that was not about a request (the session's input box held text, a dialog was drawn).
+const forceBtn = h('button', { type: 'button', class: 'force', hidden: true, title: 'Deliver it anyway', onclick: () => send({ force: true }) }, 'Send anyway');
 const status = h('span', { class: 'compose-status', role: 'status', 'aria-live': 'polite' });
 const composeLabel = h('label', { for: 'msg' }, 'Message');
 const compose = h('form', { class: 'compose', onsubmit: (e) => e.preventDefault() },
-  composeLabel, input, h('div', { class: 'compose-row' }, status, sendBtn));
+  composeLabel, input, h('div', { class: 'compose-row' }, status, stopBtn, forceBtn, sendBtn));
 const prompts = promptsSection({
   getClient: getTracked,
   openTab: (url) => chrome.tabs.create({ url }),
@@ -591,10 +598,34 @@ function answerState() {
   return Date.now() - answer.at < ANSWER_SHOWN_MS ? answer : null;
 }
 
+// A request the daemon holds (activity.request): its own card, answered by its id. Kept across redraws while it is the same request.
+let reqCard = null;   // { id, el, busy }
+function renderRequest(strip) {
+  const plan = requestPlan(strip);
+  if (!plan) { reqCard = null; return false; }
+  if (reqCard?.id !== plan.id) {
+    const myGen = gen;
+    reqCard = { id: plan.id, el: requestCard(plan, {
+      onAnswer: async (choice, opts) => {
+        const { client, settings } = await getTracked();
+        if (myGen !== gen) return null;
+        const out = await answerRequest(client, plan, choice, { ...opts, actor: settings.actor }).catch((e) => ({ ok: false, message: deliveryError(e) }));
+        if (myGen === gen) { loadBoard(); scheduleRefresh(); }
+        return out;
+      },
+    }) };
+  }
+  card.hidden = false;
+  if (card.firstChild !== reqCard.el) render(card, reqCard.el);
+  return true;
+}
+
 function renderCard() {
   // A board painted from the cache may describe a dialog that is gone: no keys until a real read says so.
   if (boardFromCache) { card.hidden = true; return; }
   const strip = targetStrip();
+  renderStop(strip);
+  if (mode === 'chat' && renderRequest(strip)) return;
   if (strip?.hash !== blockedHash) blockedHash = null;
   if (strip?.approval?.id !== approvalCard?.id) approvalCard = null;
   if (mode === 'chat' && strip?.approval) {
@@ -645,6 +676,21 @@ async function press(strip, key) {
   scheduleRefresh();
 }
 
+/** Stop shows while the target works (not for the manager: it has its own turn). */
+function renderStop(strip = targetStrip()) { stopBtn.hidden = !target || isManager(target) || !isWorking(strip); }
+async function stop() {
+  const t = target; if (!t || isManager(t)) return;
+  const myGen = gen;
+  stopBtn.disabled = true;
+  try {
+    const { client, settings } = await getTracked();
+    if (myGen !== gen) return;
+    const out = await stopSession(client, t, targetStrip(), { actor: settings.actor });
+    if (myGen === gen) { flash(out.message, !out.ok); loadBoard(); scheduleRefresh(); }
+  } catch (e) { if (myGen === gen) flash(`Stop: ${deliveryError(e)}`, true); }
+  finally { stopBtn.disabled = false; }
+}
+
 // ---- compose ----
 function renderStatus() {
   // A manager reply is due: say how long it has been, in the same line the send outcome used.
@@ -667,9 +713,10 @@ function onEdit() { reply = replyState(reply, { type: 'edit' }); renderStatus();
 function onKey(e) {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
 }
-async function send() {
+async function send({ force = false } = {}) {
   const text = input.value.trim();
   if (!text || !target || reply.phase === 'sending') return;
+  forceBtn.hidden = true;
   const myGen = gen;
   const t = target;
   reply = replyState(reply, { type: 'send' });
@@ -686,7 +733,7 @@ async function send() {
     if (myGen !== gen) return;
     const res = isManager(t)
       ? await client.op('sessions.message', { id: MANAGER_ID, text, wait: false, actor: settings.actor, ...managerHostFor(t) }, { timeoutMs: 600_000 })
-      : await client.op('sessions.message', { host: t.host, id: t.id, text, actor: settings.actor });
+      : await client.op('sessions.message', { host: t.host, id: t.id, text, actor: settings.actor, ...(force ? { force: true } : {}) });
     if (myGen !== gen) return;
     if (isManager(t)) {
       mgr = managerReduce(mgr, { type: 'sent', res });
@@ -694,9 +741,19 @@ async function send() {
       if (!managerBusy(mgr)) mgrSentAt = null;
       renderLog(false);
       if (managerBusy(mgr)) startCatchUp(myGen);
+    } else if (res?.refused) {
+      // Not sent, and the text stays. Waiting on a request: its card is the answer (never typed into it); anything
+      // else says why and offers Send anyway.
+      const [said] = receiptText(res);
+      reply = replyState(reply, { type: 'fail', message: said });
+      if (res.refused === 'request' || res.request) loadBoard(); else forceBtn.hidden = false;
     } else {
       if (input.value.trim() === text) input.value = '';
-      reply = replyState(reply, { type: 'ok', result: res });
+      // How the daemon delivered it (one session: via), in the words every client uses; an older daemon says less.
+      if (res?.via || res?.queuedBehindTurn || res?.warning) {
+        const [said, tone] = receiptText(res);
+        reply = { phase: tone === 'ok' ? 'sent' : tone === 'warn' ? 'warning' : 'queued', message: said };
+      } else reply = replyState(reply, { type: 'ok', result: res });
       refresh(false);
       setTimeout(() => { if (myGen === gen) refresh(false); }, 2000);
     }
@@ -819,7 +876,7 @@ async function loadBoard() {
 function onStreamEvent(name, data) {
   const r = routeEvent(name, data, PANEL_TOPICS);
   switch (r.kind) {
-    case 'hello': legacy = !honoursTopics(r.data); break;
+    case 'hello': legacy = !honoursTopics(r.data); frontHost = typeof r.data?.host === 'string' ? r.data.host : frontHost; break;
     case 'board': {
       const wasWorking = workingStrip(targetStrip());
       if (!boardFromCache && Date.parse(board?.generatedAt) > Date.parse(r.data.generatedAt)) break;
@@ -846,6 +903,12 @@ function onStreamEvent(name, data) {
       } else if (target && !isManager(target) && r.data.id === target.id) applyTurn(r.data.turn);
       break;
     case 'focus': applyFocus(r.data, {}); break;
+    case 'activity': {
+      // A session's live state, the moment it changes: its strip (lane, request) moves now, not on the next board.
+      const wasWorking = workingStrip(targetStrip());
+      if (applyActivity(board, r.data, frontHost)) boardChanged(wasWorking);
+      break;
+    }
     case 'legacy':
       if (legacy && target && (name === 'snapshot' || (name === 'mutation' && data?.op === 'sessions.message'))) scheduleRefresh();
       break;
