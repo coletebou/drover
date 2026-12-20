@@ -144,21 +144,31 @@ const interruptHeadless = (id) => (isOwnHeadless(id) ? launchMod.headlessInterru
  * hash is the request id, and an older client's key on it is mapped to a decision (sessions.answer). The hook reports
  * to the daemon, so another process (a peer's rpc, the CLI) reads the daemon's view.
  */
-async function withActivity(list) {
+async function withActivity(list, { live = false } = {}) {
   const daemon = isDaemon();
   const view = daemon ? null : await preferDaemon('activity.list', {}, () => ({})).catch(() => ({}));
-  return list.map((s) => {
+  // What the board last read off each agent's screen (the warmed tmux.windows, no new capture): a dialog only the
+  // screen shows (no hook, a Claude that does not write "waiting", a held peer message) is needs-you here too, as on
+  // the board. live (sessions.get, one session): with no board read to go on, its pane is read once.
+  const screens = new Map();
+  for (const w of cachedOnly(cache.keyFor('tmux.windows', { classify: true }), 60_000) ?? []) if (w?.agent?.sessionId) screens.set(w.agent.sessionId, w);
+  return Promise.all(list.map(async (s) => {
     const id = s.sessionId ?? s.id;
     let a = null;
     if (s.engine === 'claude' && s.kind !== 'headless' && !s.headless && id) {
       if (daemon && s.live !== false) activity.noteRow(s);
       a = (daemon ? null : view?.[id]?.activity) ?? activity.activityOf(id, s);
+      if (a && a.state !== 'needs-you' && a.state !== 'ended' && s.tmux) {
+        let w = screens.get(id);
+        if (!w && live) { try { const text = await tmux.capture(String(s.tmux), { lines: 60 }); w = { screen: tmux.classifyScreen(text), held: Boolean(tmux.heldMessage(text)) }; } catch { /* the pane is gone */ } }
+        if (w && (w.screen?.state === 'dialog' || w.held)) a = { ...a, state: 'needs-you', source: 'screen' };
+      }
     } else a = activity.statusActivity(s);
     if (!a) return s;
     const out = { ...s, activity: a };
     if (a.request && !s.dialog) Object.assign(out, { dialog: a.request.dialog, hash: a.request.hash, keys: a.request.keys, prompt: { kind: a.request.kind === 'question' ? 'clarify' : 'approval', id: a.request.id } });
     return out;
-  });
+  }));
 }
 
 /** Merge Claude registry, Codex threads, headless sessions, the OpenClaw manager, the Grok bots, Hermes and Antigravity sessions into one list. */
@@ -844,7 +854,7 @@ export const local = {
     const out = !filtersGiven(args) ? (sessions === r.sessions ? r : { ...r, sessions }) : { ...r, ...filterSessions(sessions, args) };
     return args.subagents === true || args.subagents === 'true' ? { ...out, sessions: await withSubagents(out.sessions) } : out;
   },
-  async 'sessions.get'({ id }) { const s = await sessionById(str(id, 'id')); return s ? (await withActivity([s]))[0] : s; },
+  async 'sessions.get'({ id }) { const s = await sessionById(str(id, 'id')); return s ? (await withActivity([s], { live: true }))[0] : s; },
   /** What the hook told the daemon, per session (core/activity.js): every other process reads activity from here. */
   async 'activity.list'() { return isDaemon() ? activity.list() : preferDaemon('activity.list', {}, () => activity.list()); },
   /**
