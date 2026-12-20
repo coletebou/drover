@@ -534,8 +534,9 @@ function withElsewhere(message, elsewhere, onHost = hosts.localShortName()) {
 function slashWarning(s, text) {
   if (s?.engine !== 'claude' || s.headless || typeof text !== 'string' || !text.trimStart().startsWith('/')) return null;
   const cmd = text.trimStart().split(/\s/)[0];
-  const where = s.tmux ? ` (its window is ${windowOf(s.tmux)})` : '';
-  return `${cmd} was delivered through the session's inbox as plain user text: Claude Code does not run a slash command that arrives this way. To run it, type it into the session's tmux pane with drover_tmux_send / tmux.send${where}.`;
+  // With a pane a slash command is typed (sessions.message); it reaches the inbox only with via inbox, or with no pane.
+  const how = s.tmux ? ` To run it, send it again without via "inbox": it is then typed into the session's pane (${String(s.tmux)}).` : ' This session has no tmux pane to type it into.';
+  return `${cmd} was delivered through the session's inbox as plain user text: Claude Code does not run a slash command that arrives this way.${how}`;
 }
 
 // A tmux target that names a window or pane itself: "work:3", "work:@12", "%7".
@@ -617,7 +618,9 @@ async function typeInto(target, text, { actor, force = false, session = null } =
       if (typed) return { ok: false, refused: 'input', input: typed, reason: 'its input box holds text that was not sent; send or clear it first, or send with force' };
     }
   }
-  const r = await tmux.send(target, text, { enter: true, force });
+  let r;
+  try { r = await tmux.send(target, text, { enter: true, force }); }
+  catch (e) { return { ok: false, refused: 'pane', target, reason: `its pane ${target} is not there any more (${String(e.stderr ?? e.message).trim().slice(0, 120)}): nothing was typed` }; }
   if (!r.ok) return { ok: false, refused: 'dialog', screen: r.screen, preview: r.preview, reason: 'a dialog is on screen: answer it first, or send with force' };
   const to = { kind: session?.engine ?? 'tmux', host: hosts.localShortName(), id: session?.sessionId ?? session?.id ?? target, name: session?.name ?? null };
   const ev = await events.append({ type: 'message', to, text, delivery: { ok: true, via: 'typed', target } }, { actor });

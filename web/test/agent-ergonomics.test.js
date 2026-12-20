@@ -343,7 +343,9 @@ describe('sessions.message: another host, a slash command, a session that just s
       assert.equal(peers.calls.length, 3);
     } finally { remote.stopAll(); api.cache.invalidate('fleet.host'); }
   });
-  test('a slash command delivered through a Claude session\'s inbox comes back with a warning; plain text does not', async () => {
+  // A slash command to a Claude session with a pane is typed into it (docs/specs/2026-12-20-one-session.md); the inbox,
+  // which delivers it as words, is used for it only with via inbox, and then the warning says so.
+  test('a slash command goes to the pane; through the inbox (via inbox) it comes back with a warning; plain text does not', async () => {
     const sock = path.join(tmp, 'inbox.sock');
     const got = [];
     const server = netServer((c) => { let b = ''; c.on('data', (d) => { b += d; }); c.on('end', () => { got.push(b); c.end(); }); });
@@ -353,11 +355,17 @@ describe('sessions.message: another host, a slash command, a session that just s
       await writeFile(path.join(SESS, `${process.pid}.json`), JSON.stringify({ pid: process.pid, sessionId: sid, cwd: tmp, name: 'slash-target', status: 'idle', kind: 'interactive', startedAt: Date.now(), updatedAt: Date.now(), statusUpdatedAt: Date.now(), tmux: 'agents:@4.%9', messagingSocketPath: sock }));
       const sha = createHash('sha256').update(path.resolve(sock)).digest('hex');
       await writeFile(path.join(SESS, `${process.pid}.${sha}.key`), JSON.stringify({ peerToken: 'fake-peer-token' }));
-      const slash = await api.local['sessions.message']({ id: 'slash-target', text: '  /goal finish the parser' });
+      const typed = await api.local['sessions.message']({ id: 'slash-target', text: '  /goal finish the parser' });
+      assert.deepEqual([typed.ok, typed.refused], [false, 'pane'], 'its pane (agents:@4.%9) is tried, and is not there in this test');
+      assert.match(typed.reason, /its pane agents:@4\.%9 is not there any more .*nothing was typed$/);
+      assert.equal(got.length, 0, 'nothing reached the inbox');
+      const slash = await api.local['sessions.message']({ id: 'slash-target', text: '  /goal finish the parser', via: 'inbox' });
       assert.equal(slash.ok, true);
-      assert.match(slash.warning, /^\/goal was delivered through the session's inbox as plain user text: Claude Code does not run a slash command that arrives this way\. To run it, type it into the session's tmux pane with drover_tmux_send \/ tmux\.send \(its window is agents:@4\)\.$/);
+      assert.equal(slash.via, 'inbox');
+      assert.match(slash.warning, /^\/goal was delivered through the session's inbox as plain user text: Claude Code does not run a slash command that arrives this way\. To run it, send it again without via "inbox": it is then typed into the session's pane \(agents:@4\.%9\)\.$/);
       const plain = await api.local['sessions.message']({ id: 'slash-target', text: 'please finish /tmp/x' });
       assert.equal(plain.warning, undefined);
+      assert.equal(plain.via, 'inbox');
       assert.equal(got.length, 2);
     } finally { server.close(); await rm(path.join(SESS, `${process.pid}.json`), { force: true }); }
   });
@@ -406,7 +414,8 @@ describe('stale busy Claude sessions (claude.reconcileStaleBusy)', () => {
     assert.equal(r.status, 'idle');
     assert.deepEqual(r.statusReconciled.from, 'busy');
     assert.match(r.statusReconciled.why, /no status change or transcript write for 180 min, and the screen is idle/);
-    assert.deepEqual(seen, ['agents:@2'], 'the window is read, not every pane');
+    // The session's own pane (2026-12-20): a split window's active pane may be another one; still one read, not every pane.
+    assert.deepEqual(seen, ['agents:@2.%5'], 'the session\'s pane is read, not the window\'s active pane or every pane');
   });
   test('left busy: a recent status, a recent transcript write, a busy screen (a long tool), a dialog, no pane, an ended process', async () => {
     claude._resetStaleBusy();
