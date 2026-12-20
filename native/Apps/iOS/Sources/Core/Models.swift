@@ -1,3 +1,4 @@
+import DroverKit
 import Foundation
 
 // Models mirror CONTRACT.md and the server's real responses (~/code/drover/web core/api.js).
@@ -124,6 +125,9 @@ struct NativeSummary: Codable, Sendable, Hashable {
         /// The session reports this dialog itself (a Hermes approval or question its gateway holds): answer it with
         /// `sessions.answer` like any other, but never read or drive the pane for it.
         var reported: Bool? = nil
+        /// The request it waits on, widget-sized (`{ id, kind, tool, summary }`; CONTRACT "One session"). The full one is
+        /// on the session's `activity`.
+        var request: SessionRequest? = nil
         var ref: SessionRef { SessionRef(id: id, host: host) }
         var title: String { name?.isEmpty == false ? name! : id }
         /// The bot's name for "Asked by Alpha, a Grok bot".
@@ -172,6 +176,7 @@ extension NativeSummary.WaitingItem {
         hash = c.lenient(String.self, forKey: .hash)
         keys = c.lenient([String].self, forKey: .keys)
         reported = c.lenient(Bool.self, forKey: .reported)
+        request = c.lenient(SessionRequest.self, forKey: .request)
     }
 }
 
@@ -285,6 +290,9 @@ struct SessionInfo: Codable, Sendable, Hashable, Identifiable {
     var statusStale: Bool? = nil
     /// The daemon corrected the status after reading the screen: it was `from`, for `why`.
     var statusReconciled: StatusReconciled? = nil
+    /// What the session is doing right now and what it waits on (CONTRACT "One session"); nil on an older daemon. SSE
+    /// `activity` events replace it between reads (`AppModel.apply(activity:)`).
+    var activity: SessionActivity? = nil
 
     struct StatusReconciled: Codable, Sendable, Hashable {
         var from: String?
@@ -304,15 +312,15 @@ struct SessionInfo: Codable, Sendable, Hashable, Identifiable {
     var isLive: Bool { live ?? false }
 
     enum CodingKeys: String, CodingKey {
-        case id, engine, name, status, cwd, tmux, live, startedAt, updatedAt, host, statusStale, statusReconciled
+        case id, engine, name, status, cwd, tmux, live, startedAt, updatedAt, host, statusStale, statusReconciled, activity
     }
 
     init(id: String, engine: Engine, name: String? = nil, status: String? = nil, cwd: String? = nil,
          tmux: String? = nil, live: Bool? = nil, startedAt: LooseDate? = nil, updatedAt: LooseDate? = nil,
-         host: String? = nil, statusStale: Bool? = nil, statusReconciled: StatusReconciled? = nil) {
+         host: String? = nil, statusStale: Bool? = nil, statusReconciled: StatusReconciled? = nil, activity: SessionActivity? = nil) {
         self.id = id; self.engine = engine; self.name = name; self.status = status; self.cwd = cwd
         self.tmux = tmux; self.live = live; self.startedAt = startedAt; self.updatedAt = updatedAt; self.host = host
-        self.statusStale = statusStale; self.statusReconciled = statusReconciled
+        self.statusStale = statusStale; self.statusReconciled = statusReconciled; self.activity = activity
     }
 
     init(from decoder: Decoder) throws {
@@ -329,7 +337,19 @@ struct SessionInfo: Codable, Sendable, Hashable, Identifiable {
         host = c.lenient(String.self, forKey: .host)
         statusStale = c.lenient(Bool.self, forKey: .statusStale)
         statusReconciled = c.lenient(StatusReconciled.self, forKey: .statusReconciled)
+        activity = c.lenient(SessionActivity.self, forKey: .activity)
     }
+}
+
+extension SessionInfo {
+    /// What the shared activity model reads of this row.
+    var activityRow: ActivityRow { ActivityRow(activity: activity, status: status, live: live, host: host ?? localHostName, id: id) }
+    /// The state every client shows (before "done", which `AppModel.shownState` adds).
+    var state: SessionState { ActivityModel.stateOf(activityRow) }
+    /// The request card, when the daemon holds a request for this session (an approval or a question).
+    var requestCard: RequestCard? { ActivityModel.requestModel(activityRow) }
+    /// Working right now: the Stop button shows.
+    var isWorking: Bool { state == .working }
 }
 
 extension SessionInfo {
@@ -564,15 +584,26 @@ struct MessageResult: Decodable, Sendable, Hashable {
     /// The manager's reply when id is "manager".
     var reply: String?
     var error: String?
-    /// The message was delivered, but not the way it was meant: a slash command that arrives through the inbox is
-    /// plain user text and does not run. Shown to the sender, with a way to type it into the pane instead.
+    /// The message was delivered, but not the way it was meant: an older daemon's slash command through the inbox is
+    /// plain user text and does not run. Shown to the sender, with a way to Terminal (where pasting is offered).
     var warning: String?
+    /// The whole result as DroverKit reads it (CONTRACT "One session"): how it went (`via`), or why it was not sent
+    /// (`refused`, the `request`), and `waitingOn`.
+    var outcome: MessageDelivery?
 
     enum CodingKeys: String, CodingKey { case ok, queuedBehindTurn, reply, error, delivery, warning }
 
-    init(ok: Bool? = true, queuedBehindTurn: Bool? = nil, reply: String? = nil, error: String? = nil, warning: String? = nil) {
+    init(ok: Bool? = true, queuedBehindTurn: Bool? = nil, reply: String? = nil, error: String? = nil, warning: String? = nil,
+         outcome: MessageDelivery? = nil) {
         self.ok = ok; self.queuedBehindTurn = queuedBehindTurn; self.reply = reply; self.error = error; self.warning = warning
+        self.outcome = outcome
     }
+
+    /// What the sent turn's receipt says (the shared rule).
+    var receipt: Receipt { ActivityModel.receiptText(outcome) }
+    /// Not sent: refused for a request (show it), or another refusal (offer Send anyway).
+    var refused: Bool { outcome?.isRefused == true }
+    var refusedForRequest: Bool { outcome?.isRefusedForRequest == true }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -583,6 +614,7 @@ struct MessageResult: Decodable, Sendable, Hashable {
         error = c.lenient(String.self, forKey: .error) ?? delivery?["error"]?.string
         warning = (c.lenient(String.self, forKey: .warning) ?? delivery?["warning"]?.string)
             .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+        outcome = try? MessageDelivery(from: decoder)
     }
 }
 

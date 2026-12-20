@@ -1,10 +1,76 @@
+import DroverKit
 import Foundation
+
+/// The one-session calls a mock received (the logic tests read them).
+final class MockCallLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [String] = []
+    func add(_ s: String) { lock.withLock { items.append(s) } }
+    var calls: [String] { lock.withLock { items } }
+}
 
 /// Synthetic data for previews and tests. Invented names only (CONTRACT.md: no company data).
 struct MockDroverAPI: DroverAPI {
     var delay: Duration = .milliseconds(150)
     /// What `summary()` answers; a test that needs another board sets it.
     var summaryResult: NativeSummary = Self.summaryFixture
+    /// What `sessions(host:)` answers (filtered by host).
+    var sessionsResult: [SessionInfo] = Self.sessionsFixture
+    let log = MockCallLog()
+
+    // MARK: one session (requests the daemon holds, live activity)
+
+    static let approvalRequestFixture = SessionRequest(
+        id: "rq_demo_0001", kind: .approval, tool: "Bash", title: "Bash command", summary: "rm -rf dist && npm run build",
+        detail: "rm -rf dist && npm run build\n# clean the demo build output, then build it again",
+        choices: [.init(id: "allow", label: "Allow"), .init(id: "deny", label: "Deny")],
+        askedAt: DroverTimestamp(now.addingTimeInterval(-45)), via: "hook", answer: "hook", hash: "rq_demo_0001", keys: ["1", "2", "3"])
+    static let questionRequestFixture = SessionRequest(
+        id: "rq_demo_0002", kind: .question, tool: "AskUserQuestion", title: "Question", summary: "Which color should the demo badge be?",
+        questions: [.init(question: "Which color should the demo badge be?", header: "Color", multiSelect: false,
+                          options: [.init(label: "Amber", description: "Matches the attention colour"),
+                                    .init(label: "Steel", description: "Matches the working colour")])],
+        askedAt: DroverTimestamp(now.addingTimeInterval(-30)), via: "hook", answer: "hook", hash: "rq_demo_0002")
+    /// A session waiting on an approval its hook holds, one asking a question, and one in a turn.
+    static let oneSessionFixtures: [SessionInfo] = [
+        .init(id: "11111111-aaaa-4bbb-8ccc-000000000011", engine: .claude, name: "demo-clean", status: "waiting",
+              cwd: "~/code/demo", tmux: "demo:@11.%11", live: true, host: "local",
+              activity: SessionActivity(state: .needsYou, since: DroverTimestamp(now.addingTimeInterval(-45)), source: .hook,
+                                        request: approvalRequestFixture, hooks: true)),
+        .init(id: "11111111-aaaa-4bbb-8ccc-000000000012", engine: .claude, name: "demo-badge", status: "waiting",
+              cwd: "~/code/badge", tmux: "demo:@12.%12", live: true, host: "demo-box",
+              activity: SessionActivity(state: .needsYou, since: DroverTimestamp(now.addingTimeInterval(-30)), source: .hook,
+                                        request: questionRequestFixture, hooks: true)),
+        .init(id: "11111111-aaaa-4bbb-8ccc-000000000013", engine: .claude, name: "demo-tests", status: "busy",
+              cwd: "~/code/demo", tmux: "demo:@13.%13", live: true, host: "local",
+              activity: SessionActivity(state: .working, since: DroverTimestamp(now.addingTimeInterval(-72)), source: .hook,
+                                        turn: .init(startedAt: DroverTimestamp(now.addingTimeInterval(-72))),
+                                        tool: .init(name: "Bash", summary: "npm test"), hooks: true)),
+    ]
+
+    /// One composer: a session that waits on a request refuses a send unless forced.
+    func message(_ ref: SessionRef, text: String, force: Bool) async throws -> MessageResult {
+        log.add("message \(ref.id)\(force ? " force" : ""): \(text)")
+        if ref.id == SessionRef.manager.id { return try await message(ref, text: text) }
+        let s = sessionsResult.first { $0.id == ref.id }
+        if !force, let request = s?.activity?.request, request.isCard {
+            return MessageResult(ok: false, outcome: MessageDelivery(ok: false, refused: "request", reason: "\(s?.title ?? ref.id) is waiting on a request: answer it first", request: request))
+        }
+        let via = text.hasPrefix("/") ? "typed" : "inbox"
+        let busy = s?.isWorking == true && via == "inbox"
+        return MessageResult(ok: true, queuedBehindTurn: busy, outcome: MessageDelivery(ok: true, via: via, queuedBehindTurn: busy))
+    }
+
+    func answerRequest(_ answer: RequestAnswer) async throws -> SessionAnswerResult {
+        log.add("request \(answer.id ?? "-") \(answer.request) \(answer.decision ?? answer.answers.map { a in a.keys.sorted().map { "\($0)" }.joined(separator: ",") } ?? "-")")
+        if answer.request == "rq_demo_gone" { return SessionAnswerResult(ok: false, refused: true, reason: "that request was already answered in the pane") }
+        return SessionAnswerResult(ok: true, via: "hook")
+    }
+
+    func interrupt(_ ref: SessionRef, tmux: String?) async throws -> String {
+        log.add("interrupt \(ref.id)")
+        return "keys"
+    }
 
     /// Launch time: fixture times are relative to it, so ages read like a live fleet ("4 min. ago").
     static let now = Date()
@@ -100,7 +166,7 @@ struct MockDroverAPI: DroverAPI {
     func sessions(host: String?) async throws -> [SessionInfo] {
         try await Task.sleep(for: delay)
         let h = host ?? localHostName
-        return Self.sessionsFixture.filter { ($0.host ?? localHostName) == h }
+        return sessionsResult.filter { ($0.host ?? localHostName) == h }
     }
 
     func transcript(_ ref: SessionRef, since: Int?, limit: Int) async throws -> TranscriptPage {

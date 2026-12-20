@@ -1,3 +1,4 @@
+import DroverKit
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -11,17 +12,18 @@ struct ComposerAttachment: Identifiable {
     let thumbnail: UIImage?
 }
 
-enum ComposerTarget: String, CaseIterable, Identifiable {
-    case session = "Session", pane = "Pane"
-    var id: String { rawValue }
-}
-
+/// The one composer (CONTRACT "One session"): Send always calls `sessions.message`, and the daemon picks the transport
+/// (the inbox, typed into the pane for a slash command or an agent with no inbox, a queue, a gateway, a mailbox) and says
+/// which: the receipt shows under the sent message. There is no Session/Pane choice: raw keys are Terminal's. A send that
+/// runs into a request is never typed into it: the request card takes the composer's place. Stop shows while it works.
 struct ComposerView: View {
     let ref: SessionRef
     let tmux: String?
     let chat: ChatStore
-    let screen: ScreenStore
-    @Binding var target: ComposerTarget
+    /// The owner chose to write while a request waits ("Write instead"): the send goes past it (`force`).
+    var forceSend = false
+    /// "Open Terminal" on an older daemon's warning (Terminal's key row is where the pane is driven).
+    var onOpenTerminal: (() -> Void)? = nil
 
     @Environment(AppModel.self) private var model
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -40,6 +42,10 @@ struct ComposerView: View {
     /// The last message was delivered with a warning (a slash command that did not run): what it says, and, with a pane,
     /// a way to type the same text there.
     @State private var warning: SendWarning?
+    /// A send the daemon refused for another reason (a dialog on screen, unsent input): why, with Send anyway.
+    @State private var refusal: String?
+    /// The message waits behind a request (`waitingOn`): say so.
+    @State private var waitingNote: String?
     @State private var dictation = DictationController()
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var showPhotos = false
@@ -52,8 +58,17 @@ struct ComposerView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
+            ActivityStatusRow(ref: ref)
+            if forceSend {
+                Text("This session waits on a request: a message sent now goes anyway.")
+                    .font(.caption).foregroundStyle(Theme.waiting)
+            }
             if !attachments.isEmpty { chips }
             if let warning { warningRow(warning) }
+            if let refusal { refusalRow(refusal) }
+            if let waitingNote {
+                Text(waitingNote).font(.caption).foregroundStyle(Theme.textSecondary).fixedSize(horizontal: false, vertical: true)
+            }
             if let message = error ?? dictation.errorMessage {
                 Text(message).font(.caption).foregroundStyle(Theme.error)
             }
@@ -63,11 +78,9 @@ struct ComposerView: View {
             layout {
                 HStack(spacing: 4) {
                     attachMenu
-                    if tmux != nil { targetToggle }
                 }
                 HStack(alignment: .bottom, spacing: 6) {
-                    TextField(target == .pane && tmux != nil ? "Type into pane" : "Message session",
-                              text: editableText, axis: .vertical)
+                    TextField("Message \(model.session(for: ref)?.title ?? "session")", text: editableText, axis: .vertical)
                         .font(.subheadline)
                         .lineLimit(1...5)
                         .textFieldStyle(.plain)
@@ -115,31 +128,6 @@ struct ComposerView: View {
 
     // MARK: pieces
 
-    /// Compact inline toggle between Session inbox and raw tmux Pane (replaces the full-width segmented bar).
-    private var targetToggle: some View {
-        Button {
-            Haptics.tap()
-            target = target == .pane ? .session : .pane
-            A11y.announce("Sending to \(target.rawValue.lowercased())")
-        } label: {
-            Image(systemName: target == .pane ? "terminal" : "bubble.left")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(target == .pane ? Theme.waiting : Theme.textSecondary)
-                .frame(width: 34, height: 34)
-                .background(
-                    (target == .pane ? Theme.waiting.opacity(0.16) : Theme.surfaceRaised),
-                    in: Circle()
-                )
-                .overlay(
-                    Circle().stroke(target == .pane ? Theme.waiting.opacity(0.45) : Theme.separator, lineWidth: 0.75)
-                )
-        }
-        .buttonStyle(.plain)
-        .frame(minWidth: 36, minHeight: 36)
-        .accessibilityLabel("Send target: \(target.rawValue)")
-        .accessibilityHint("Switches between sending to the session inbox and typing into the tmux pane")
-    }
-
     /// The daemon delivered the message with a warning: say it in full, and offer to type the same text into the pane.
     private func warningRow(_ w: SendWarning) -> some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -149,16 +137,34 @@ struct ComposerView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 10) {
-                if w.canSendToPane {
-                    Button("Send to pane") { Task { await sendWarnedToPane(w) } }
+                if w.canSendToPane, let onOpenTerminal {
+                    Button("Open Terminal") { warning = nil; onOpenTerminal() }
                         .font(.caption.weight(.semibold))
                         .buttonStyle(DroverActionButtonStyle(tint: Theme.waiting, centered: true))
                         .fixedSize(horizontal: true, vertical: false)
-                        .disabled(!canWrite || chat.sendInFlight)
-                        .accessibilityHint("Types the same message into the terminal pane, where it runs")
+                        .accessibilityHint("Shows the live pane and its keys")
                 }
                 Button("Dismiss") { warning = nil }
                     .font(.caption).foregroundStyle(Theme.textSecondary).buttonStyle(.plain)
+            }
+        }
+        .accessibilityElement(children: .contain)
+    }
+
+    /// Not sent, and why (a dialog on screen, text already in the input box): Send anyway types it regardless.
+    private func refusalRow(_ why: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: "hand.raised.fill").font(.caption).foregroundStyle(Theme.waiting).accessibilityHidden(true)
+                Text("Not sent: \(why)").font(.caption).foregroundStyle(Theme.textPrimary).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 10) {
+                Button("Send anyway") { Task { await send(force: true) } }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(DroverActionButtonStyle(tint: Theme.waiting, centered: true))
+                    .fixedSize(horizontal: true, vertical: false)
+                    .disabled(!canWrite || chat.sendInFlight)
+                Button("Dismiss") { refusal = nil }.font(.caption).foregroundStyle(Theme.textSecondary).buttonStyle(.plain)
             }
         }
         .accessibilityElement(children: .contain)
@@ -260,7 +266,7 @@ struct ComposerView: View {
         .keyboardShortcut(.return, modifiers: .command)
         .accessibilityLabel("Send")
         .accessibilityValue(chat.sendInFlight ? "Sending" : "")
-        .accessibilityHint(target == .pane ? "Types the message into the terminal pane" : "Sends the message to the session")
+        .accessibilityHint("Sends the message; Drover picks how it gets there and says so under it")
     }
 
     // MARK: attachments
@@ -324,38 +330,13 @@ struct ComposerView: View {
 
     // MARK: send
 
-    /// Types the warned message into the pane (`tmux.send`), where a slash command runs as one.
-    private func sendWarnedToPane(_ w: SendWarning) async {
-        guard let pane = w.pane, canWrite, !chat.sendInFlight else { return }
-        chat.sendInFlight = true
-        defer { chat.sendInFlight = false }
-        let api = model.api
-        do {
-            let r = try await api.sendToPane(host: ref.hostArg, target: pane, text: w.message, enter: true)
-            if r.refused == true {
-                error = "A dialog is on screen. Answer it with the keys first."
-                Haptics.warning()
-                A11y.announce("Not sent to the pane. A dialog is on screen.")
-                return
-            }
-            if r.ok == false { throw DroverError.server(r.error ?? r.reason ?? "The pane did not accept the text.") }
-            warning = nil
-            error = nil
-            Haptics.success()
-            A11y.announce("Message sent to the pane")
-            await screen.refresh(host: ref.hostArg, target: pane, api: api)
-        } catch {
-            self.error = error.localizedDescription
-            Haptics.failure()
-            A11y.announce("Not sent to the pane. \(error.localizedDescription)")
-        }
-    }
-
-    private func send() async {
+    private func send(force: Bool = false) async {
         guard canSend else { return }
         dictation.stop()
         error = nil
         warning = nil
+        refusal = nil
+        waitingNote = nil
         chat.sendInFlight = true
         defer { chat.sendInFlight = false }
 
@@ -365,8 +346,8 @@ struct ComposerView: View {
         let sentAttachments = attachments
         let sentText = text
         let sentRevision = textRevision
-        let sentTarget = target
         let sentPane = tmux
+        let force = force || forceSend
         var outcome = "Message sent"
         do {
             var paths: [String] = []
@@ -375,35 +356,39 @@ struct ComposerView: View {
                 paths.append(r.path)
             }
             let message = ComposerText.build(text: sentText, paths: paths)
-
-            switch (sentTarget, sentPane) {
-            case (.pane, let pane?):
-                let r = try await api.sendToPane(host: ref.hostArg, target: pane, text: message, enter: true)
-                if r.refused == true {
-                    error = "A dialog is on screen. Answer it with the keys first."
-                    Haptics.warning()
-                    A11y.announce("Message not sent. A dialog is on screen.")
-                    return
-                }
-                if r.ok == false { throw DroverError.server(r.error ?? r.reason ?? "The pane did not accept the text.") }
-                _ = chat.addPending(message, status: .sent)
-                outcome = "Message sent to the pane"
-                await screen.refresh(host: ref.hostArg, target: pane, api: api)
-            default:
-                let id = chat.addPending(message, status: .sending)
-                do {
-                    let r = try await api.message(ref, text: message)
-                    if r.ok == false { throw DroverError.server(r.error ?? "The session did not accept the message.") }
-                    chat.setPending(id, status: r.queuedBehindTurn == true ? .queued : .sent)
-                    outcome = r.queuedBehindTurn == true ? "Message queued" : "Message sent"
-                    // Delivered, but maybe not as meant: a slash command through the inbox is plain text.
-                    if let w = ComposerText.warning(for: r, message: message, pane: sentPane) {
-                        warning = w
-                        outcome += ". " + w.text
-                    }
-                } catch {
+            let id = chat.addPending(message, status: .sending)
+            let r: MessageResult
+            do { r = try await api.message(ref, text: message, force: force) }
+            catch { chat.removePending(id); throw error }
+            switch RequestText.outcome(r) {
+            case .request(let request):
+                // Never typed into the request: its card takes the composer's place; the draft stays for later.
+                chat.removePending(id)
+                model.noteRefusal(request, for: ref)
+                Haptics.warning()
+                A11y.announce("Not sent. The session waits on a request: answer it first.")
+                return
+            case .refused(let why):
+                chat.removePending(id)
+                refusal = why
+                Haptics.warning()
+                A11y.announce("Not sent. \(why)")
+                return
+            case .sent(let waitingOn):
+                if r.ok == false && r.outcome?.isRefused != true {
                     chat.removePending(id)
-                    throw error
+                    throw DroverError.server(r.error ?? "The session did not accept the message.")
+                }
+                chat.setPending(id, status: r.queuedBehindTurn == true ? .queued : .sent, receipt: r.receipt)
+                outcome = "Message sent: " + r.receipt.text
+                if let waitingOn {
+                    waitingNote = RequestText.waiting(waitingOn)
+                    outcome += ". " + RequestText.waiting(waitingOn)
+                }
+                // Delivered, but maybe not as meant: an older daemon's slash command through the inbox is plain text.
+                if let w = ComposerText.warning(for: r, message: message, pane: sentPane) {
+                    warning = w
+                    outcome += ". " + w.text
                 }
             }
             Haptics.success()

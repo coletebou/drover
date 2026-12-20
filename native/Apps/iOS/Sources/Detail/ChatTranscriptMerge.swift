@@ -1,3 +1,4 @@
+import DroverKit
 import Foundation
 
 /// Pure transcript merge rules for the chat view (no UI, testable with plain swiftc).
@@ -86,13 +87,17 @@ struct ChatPending: Identifiable, Hashable, Sendable {
     var text: String
     var status: Status
     var createdAt: Date
+    /// How the daemon delivered it (CONTRACT "One session": "typed into the pane", "queued: it runs after the current
+    /// turn"), once it answered.
+    var receipt: Receipt? = nil
 
     init(id: UUID = UUID(), text: String, status: Status = .sending, createdAt: Date = Date()) {
         self.id = id; self.text = text; self.status = status; self.createdAt = createdAt
     }
 
     var statusLabel: String {
-        switch status {
+        if status != .sending, let receipt { return receipt.text.prefix(1).uppercased() + receipt.text.dropFirst() }
+        return switch status {
         case .sending: "Sending"
         case .sent: "Sent"
         case .queued: "Queued: the session is busy and reads this after its turn"

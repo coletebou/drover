@@ -1,8 +1,11 @@
+import DroverKit
 import SwiftUI
 import UIKit
 
-/// Chat transcript, tmux screen and composer for one session. Shown as the detail column of the
-/// Board and Sessions split views, so it never creates its own navigation stack.
+/// One session (CONTRACT "One session"): its chat and the one composer, or Terminal (the live pane, the only place for
+/// raw keys). While the session waits on a request the daemon holds, the request card takes the composer's place; Stop
+/// shows while it works. Shown as the detail column of the Board and Sessions split views, so it never creates its own
+/// navigation stack.
 struct SessionDetailView: View {
     let ref: SessionRef
     @Environment(AppModel.self) private var model
@@ -10,14 +13,15 @@ struct SessionDetailView: View {
     @State private var chat = ChatStore()
     @State private var screen = ScreenStore()
     @State private var mode: Mode = .chat
-    @State private var composerTarget: ComposerTarget = .session
+    /// The request card set aside ("Write instead"), for that request only.
+    @State private var writingPast: String?
     @State private var showInfo = false
     @State private var dialogCollapsed = false
     @State private var wrapScreen = true
     @State private var showKeys = true
 
     enum Mode: String, CaseIterable, Identifiable {
-        case chat = "Chat", screen = "Screen"
+        case chat = "Chat", terminal = "Terminal"
         var id: String { rawValue }
     }
 
@@ -26,7 +30,10 @@ struct SessionDetailView: View {
     private var engine: Engine? { info?.engine }
     private var title: String { info?.title ?? String(ref.id.prefix(8)) }
     private var state: BoardState { model.boardState(for: ref) }
-    private var hasDialogCard: Bool { model.dialogItem(for: ref) != nil }
+    /// The request the daemon holds for this session, answered by id.
+    private var card: RequestCard? { model.requestCard(for: ref) }
+    /// A screen dialog answered with keys (an older daemon, a session with no hook): only when there is no request card.
+    private var hasDialogCard: Bool { card == nil && model.dialogItem(for: ref) != nil }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -38,12 +45,14 @@ struct SessionDetailView: View {
         }
         .background(Theme.background)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 0) {
-                // Only show raw keys in Chat mode when the daemon has no structured dialog card above.
-                if mode == .chat, screen.isDialog, let tmux, !hasDialogCard {
-                    KeyButtonsRow(ref: ref, target: tmux, screen: screen)
+            // Raw keys are Terminal's (its key row); Chat has the one composer, or the request card in its place.
+            if mode == .chat {
+                if let card, writingPast != card.id {
+                    RequestCardView(ref: ref, card: card, onWriteInstead: { writingPast = card.id }).id(card.id)
+                } else {
+                    ComposerView(ref: ref, tmux: tmux, chat: chat, forceSend: card != nil,
+                                 onOpenTerminal: tmux == nil ? nil : { mode = .terminal })
                 }
-                ComposerView(ref: ref, tmux: tmux, chat: chat, screen: screen, target: $composerTarget)
             }
         }
         .navigationTitle(title)
@@ -65,7 +74,7 @@ struct SessionDetailView: View {
                                 .foregroundStyle(Theme.textSecondary)
                         }
                         HStack(spacing: 5) {
-                            StatusDot(color: Theme.color(for: state))
+                            StateGlyph(state: model.shownState(ref), size: 10)
                             Text(subtitleText)
                                 .font(.caption2)
                                 .foregroundStyle(Theme.textSecondary)
@@ -101,9 +110,9 @@ struct SessionDetailView: View {
                         Button {
                             UIPasteboard.general.string = text
                             Haptics.success()
-                            A11y.announce("Screen text copied")
+                            A11y.announce("Terminal text copied")
                         } label: {
-                            Label("Copy screen text", systemImage: "doc.on.doc")
+                            Label("Copy terminal text", systemImage: "doc.on.doc")
                         }
                     }
                     Button {
@@ -118,27 +127,21 @@ struct SessionDetailView: View {
                 }
             }
         }
-        .task(id: ref) { await chatLoop() }
+        .task(id: ref) { model.markSeen(ref); await chatLoop() }
         .task(id: tmux) {
             if let tmux, mode == .chat {
                 await screen.refresh(host: ref.hostArg, target: tmux, api: model.api)
             }
         }
-        .onChange(of: mode) { _, next in
-            if tmux != nil {
-                composerTarget = next == .screen ? .pane : .session
-            }
-        }
         .onChange(of: tmux) { _, new in
-            if new == nil {
-                mode = .chat
-                composerTarget = .session
-            }
+            if new == nil { mode = .chat }
         }
     }
 
     private var subtitleText: String {
-        var parts = [state.label, engine?.label ?? "Agent", ref.displayHost]
+        let shown = model.shownState(ref)
+        let label = info?.activity != nil ? RequestText.chip(shown, card: card) : state.label
+        var parts = [label, engine?.label ?? "Agent", ref.displayHost]
         if let note = info?.statusNote { parts[0] += " (\(note))" }
         return parts.joined(separator: " · ")
     }
@@ -148,7 +151,7 @@ struct SessionDetailView: View {
         switch mode {
         case .chat:
             ChatView(store: chat)
-        case .screen:
+        case .terminal:
             ScreenPeekView(
                 ref: ref,
                 target: tmux,
@@ -159,7 +162,7 @@ struct SessionDetailView: View {
         }
     }
 
-    /// Slim single control strip: Chat | Screen switcher + Wrap/Keys icons when viewing the terminal.
+    /// Slim single control strip: Chat | Terminal switcher + Wrap/Keys icons when viewing the terminal.
     private var modeStrip: some View {
         HStack(spacing: 8) {
             Picker("View", selection: $mode) {
@@ -167,7 +170,7 @@ struct SessionDetailView: View {
             }
             .pickerStyle(.segmented)
             .controlSize(.small)
-            if mode == .screen {
+            if mode == .terminal {
                 HStack(spacing: 4) {
                     screenToggleButton(
                         systemImage: wrapScreen ? "text.alignleft" : "arrow.left.and.right",
@@ -269,7 +272,7 @@ struct SessionDetailView: View {
                 .background(Theme.surface)
                 .overlay(alignment: .bottom) { Divider() }
         }
-        if let item = model.dialogItem(for: ref) {
+        if card == nil, let item = model.dialogItem(for: ref) {
             VStack(alignment: .leading, spacing: 6) {
                 Button {
                     withAnimation(.snappy(duration: 0.18)) { dialogCollapsed.toggle() }
@@ -298,7 +301,7 @@ struct SessionDetailView: View {
             .padding(.vertical, 8)
             .background(Theme.surface)
             .overlay(alignment: .bottom) { Divider() }
-        } else if let item = model.waitingItem(for: ref), item.answer == "reply", let question = DialogAnswer.question(item) {
+        } else if card == nil, let item = model.waitingItem(for: ref), item.answer == "reply", let question = DialogAnswer.question(item) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Asks you a question").font(.caption.weight(.semibold)).foregroundStyle(Theme.waiting)
                 Text(question).font(.subheadline).foregroundStyle(Theme.textPrimary).fixedSize(horizontal: false, vertical: true)

@@ -1,3 +1,4 @@
+import DroverKit
 import Foundation
 
 /// Everything the iOS app asks of Drover. `HTTPDroverAPI` is the live implementation, `MockDroverAPI` serves
@@ -31,6 +32,21 @@ protocol DroverAPI: PromptsAPI {
     func approval(id: String) async throws -> ApprovalRequest?
     /// Live server events (SSE). The stream ends on disconnect; callers reconnect with backoff.
     func events() -> AsyncThrowingStream<ServerEvent, Error>
+    /// The one composer's Send (CONTRACT "One session"): `sessions.message`, and the daemon picks the transport (`via`).
+    /// A send that runs into a request comes back refused with it; `force` sends anyway. There is no Pane send.
+    func message(_ ref: SessionRef, text: String, force: Bool) async throws -> MessageResult
+    /// Answers a request the daemon holds, by its id (`sessions.answer { request, decision | answers }`, main token).
+    func answerRequest(_ answer: RequestAnswer) async throws -> SessionAnswerResult
+    /// Stop: `sessions.interrupt` ends the running turn; an older daemon gets Escape in the session's pane (`tmux`).
+    /// Returns how it went (`via`).
+    func interrupt(_ ref: SessionRef, tmux: String?) async throws -> String
+}
+
+/// Defaults for clients without the one-session ops (the unconfigured client, test doubles).
+extension DroverAPI {
+    func message(_ ref: SessionRef, text: String, force: Bool) async throws -> MessageResult { try await message(ref, text: text) }
+    func answerRequest(_ answer: RequestAnswer) async throws -> SessionAnswerResult { throw DroverError.notConfigured }
+    func interrupt(_ ref: SessionRef, tmux: String?) async throws -> String { throw DroverError.notConfigured }
 }
 
 /// A session the daemon could not find on the host asked, but its board last saw elsewhere: `elsewhere` on an op's error
@@ -104,14 +120,19 @@ struct SessionAnswerResult: Decodable, Sendable, Hashable {
     var screenState: String?
     var hash: String?
     var dialog: SessionDialog?
+    /// How a request's answer went (`hook`, `keys`, `gateway`).
+    var via: String? = nil
 
-    enum CodingKeys: String, CodingKey { case ok, refused, reason, error, key, screen, hash, dialog }
+    enum CodingKeys: String, CodingKey { case ok, refused, reason, error, key, screen, hash, dialog, via }
 
     init(ok: Bool? = true, refused: Bool? = nil, reason: String? = nil, error: String? = nil, key: String? = nil,
-         screenState: String? = nil, hash: String? = nil, dialog: SessionDialog? = nil) {
+         screenState: String? = nil, hash: String? = nil, dialog: SessionDialog? = nil, via: String? = nil) {
         self.ok = ok; self.refused = refused; self.reason = reason; self.error = error; self.key = key
-        self.screenState = screenState; self.hash = hash; self.dialog = dialog
+        self.screenState = screenState; self.hash = hash; self.dialog = dialog; self.via = via
     }
+
+    /// Not answered (answered already, elsewhere or in the pane, or the screen changed).
+    var wasRefused: Bool { refused == true || ok == false }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -123,6 +144,7 @@ struct SessionAnswerResult: Decodable, Sendable, Hashable {
         screenState = c.lenient(JSONValue.self, forKey: .screen)?["state"]?.string
         hash = c.lenient(String.self, forKey: .hash)
         dialog = c.lenient(SessionDialog.self, forKey: .dialog)
+        via = c.lenient(String.self, forKey: .via)
     }
 }
 
@@ -291,11 +313,44 @@ struct HTTPDroverAPI: DroverAPI {
     }
 
     func message(_ ref: SessionRef, text: String) async throws -> MessageResult {
+        try await message(ref, text: text, force: false)
+    }
+
+    func message(_ ref: SessionRef, text: String, force: Bool) async throws -> MessageResult {
         // The manager answers inline and can take minutes; ordinary sessions return on delivery.
-        try await op("sessions.message",
-                     Self.merge(Self.hostArgs(ref.hostArg),
-                                ["id": .string(ref.id), "text": .string(text), "actor": .string(DroverIDs.actor)]),
+        try await op("sessions.message", Self.messageArgs(ref, text: text, force: force),
                      timeout: ref.id == SessionRef.manager.id ? 900 : 60)
+    }
+
+    /// What `sessions.message` is sent: the id, the text, who sends it, `host` off the local machine, `force` when set.
+    static func messageArgs(_ ref: SessionRef, text: String, force: Bool) -> [String: JSONValue] {
+        var args = merge(hostArgs(ref.hostArg), ["id": .string(ref.id), "text": .string(text), "actor": .string(DroverIDs.actor)])
+        if force { args["force"] = .bool(true) }
+        return args
+    }
+
+    func answerRequest(_ answer: RequestAnswer) async throws -> SessionAnswerResult {
+        try await op("sessions.answer", Self.arguments(answer.arguments(actor: DroverIDs.actor)))
+    }
+
+    /// DroverKit's argument values in this client's JSON (the same JSON, another type).
+    static func arguments(_ args: [String: DroverKit.JSONValue]) -> [String: JSONValue] {
+        guard let data = try? JSONEncoder().encode(args), let back = try? JSONDecoder().decode([String: JSONValue].self, from: data) else { return [:] }
+        return back
+    }
+
+    func interrupt(_ ref: SessionRef, tmux: String?) async throws -> String {
+        do {
+            let r: DroverKit.InterruptResult = try await op("sessions.interrupt",
+                                                            Self.merge(Self.hostArgs(ref.hostArg), ["id": .string(ref.id), "actor": .string(DroverIDs.actor)]))
+            if !r.ok || r.refused == true { throw DroverError.server(r.reason ?? "The session was not working.") }
+            return r.via ?? "interrupt"
+        } catch DroverError.server(let m) where m.localizedCaseInsensitiveContains("unknown op") {
+            // An older daemon: Escape in the pane, what Esc in the key row did.
+            guard let tmux else { throw DroverError.server("This daemon cannot stop a session that has no pane. Update the Drover daemon.") }
+            _ = try await sendKeys(host: ref.hostArg, target: tmux, keys: [.escape])
+            return "keys"
+        }
     }
 
     func capture(host: String?, target: String, lines: Int) async throws -> ScreenCapture {

@@ -1,3 +1,4 @@
+import DroverKit
 import Foundation
 import Observation
 
@@ -62,6 +63,13 @@ final class ChatStore {
         let p = ChatPending(text: text, status: status)
         pending.append(p)
         return p.id
+    }
+
+    /// The daemon's receipt for a pending message (shown under it until the transcript has it).
+    func setPending(_ id: UUID, status: ChatPending.Status, receipt: Receipt) {
+        guard let i = pending.firstIndex(where: { $0.id == id }) else { return }
+        pending[i].status = status
+        pending[i].receipt = receipt
     }
 
     func setPending(_ id: UUID, status: ChatPending.Status) {

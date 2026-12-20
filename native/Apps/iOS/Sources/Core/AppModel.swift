@@ -1,3 +1,4 @@
+import DroverKit
 import Foundation
 import Observation
 
@@ -53,6 +54,19 @@ final class AppModel {
     /// until dismissed or replaced.
     private(set) var dialogNotices: [String: ApprovalNotice] = [:]
 
+    // One session (CONTRACT "One session")
+    /// Requests answered here or gone (request id -> what happened), until the session list stops showing them.
+    private(set) var settledRequests: [String: String] = [:]
+    /// Session key -> the request a send ran into (`refused: "request"`), before the list or an `activity` event carries it.
+    private(set) var refusedRequests: [String: SessionRequest] = [:]
+    /// Session key -> the request being answered.
+    private(set) var answeringRequests: [String: String] = [:]
+    /// Session keys being stopped.
+    private(set) var stopping: Set<String> = []
+    /// Sessions whose turn finished since the owner last opened them ("done", per client).
+    private(set) var doneKeys: Set<String> = []
+    @ObservationIgnored private var doneTracker = DoneTracker()
+
     /// The Prompts tab.
     let prompts = PromptsStore()
 
@@ -83,6 +97,10 @@ final class AppModel {
         self.summary = isMock ? nil : SummaryCache.load()
         self.connection = isMock || AppModel.makeAPI(vault: vault, settings: settings) != nil ? .connecting : .unconfigured
         prompts.app = self
+        if !isMock {
+            doneTracker = DoneTracker.load(UserDefaults(suiteName: DroverIdentifiers.appGroup), key: Self.doneKey)
+            doneKeys = Set(doneTracker.done)
+        }
     }
 
     /// The tab bar's selection: Lanes and List are one Agents tab (it reopens the one shown last).
@@ -232,6 +250,120 @@ final class AppModel {
         }
         sessions = merged.sorted { ($0.isLive ? 0 : 1, $0.title.lowercased()) < ($1.isLive ? 0 : 1, $1.title.lowercased()) }
         sessionsError = errors.isEmpty ? nil : errors.sorted().joined(separator: "\n")
+        observeDone(sessions)
+        // Settled and refused requests the list no longer shows go.
+        let shown = Set(sessions.compactMap { $0.activity?.request?.id } + (summary?.waiting.compactMap { $0.request?.id } ?? []))
+        settledRequests = settledRequests.filter { shown.contains($0.key) }
+        let waiting = Set(sessions.filter { $0.state == .needsYou }.map(\.ref.key) + (summary?.waiting.map(\.ref.key) ?? []))
+        refusedRequests = refusedRequests.filter { waiting.contains($0.key) }
+    }
+
+    // MARK: one session: requests, Stop, live activity, done
+
+    /// The request card for `ref`: the one its `activity` carries (whole), else the summary's one-line request, else the one a
+    /// send ran into; none once answered here.
+    func requestCard(for ref: SessionRef) -> RequestCard? {
+        let host = ref.displayHost
+        let card = session(for: ref)?.requestCard.map { var c = $0; c.host = host; return c }
+            ?? waitingItem(for: ref).flatMap { ActivityModel.requestModel(ActivityRow(host: host, id: $0.id, request: $0.request)) }
+            ?? refusedRequests[ref.key].flatMap { ActivityModel.requestModel(ActivityRow(host: host, id: ref.id, request: $0)) }
+        guard let card, settledRequests[card.id] == nil else { return nil }
+        return card
+    }
+
+    /// A send ran into a request: show its card until it is answered or gone.
+    func noteRefusal(_ request: SessionRequest?, for ref: SessionRef) {
+        guard let request, request.isCard else { return }
+        refusedRequests[ref.key] = request
+    }
+
+    /// Answers `card` with `choice` by its id (`sessions.answer { request, decision | answers }`): the card goes at once; a
+    /// refusal (answered already, elsewhere or in the pane) says so and drops it too.
+    func answerRequest(_ ref: SessionRef, _ card: RequestCard, _ choice: RequestChoice, message: String? = nil) async {
+        let key = ref.key
+        guard answeringRequests[key] == nil, settledRequests[card.id] == nil else { return }
+        let args: RequestAnswer
+        do { args = try ActivityModel.requestAnswer(card, choice, message: message) }
+        catch { dialogNotices[key] = ApprovalNotice(text: error.localizedDescription, isError: true, isWarning: false); return }
+        answeringRequests[key] = card.id
+        let title = session(for: ref)?.title ?? String(ref.id.prefix(8))
+        let notice: ApprovalNotice
+        do {
+            let r = try await api.answerRequest(args)
+            if r.wasRefused {
+                settledRequests[card.id] = r.reason ?? "That request is gone."
+                notice = ApprovalNotice(text: "\(title): \(r.reason ?? "that request is gone")", isError: false, isWarning: true)
+            } else {
+                settledRequests[card.id] = RequestText.answered(args)
+                notice = ApprovalNotice(text: "\(title): \(RequestText.answered(args))", isError: false, isWarning: false)
+            }
+            refusedRequests[key] = nil
+        } catch {
+            notice = ApprovalNotice(text: "\(title): not answered. \(error.localizedDescription)", isError: true, isWarning: false)
+        }
+        answeringRequests[key] = nil
+        dialogNotices[key] = notice
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(12))
+            if self?.dialogNotices[key]?.id == notice.id { self?.dialogNotices[key] = nil }
+        }
+        await refreshAll()
+    }
+
+    /// Stop: end the running turn (`sessions.interrupt`; Escape in the pane on an older daemon).
+    func interrupt(_ ref: SessionRef) async -> String? {
+        let key = ref.key
+        guard !stopping.contains(key) else { return nil }
+        stopping.insert(key)
+        defer { stopping.remove(key) }
+        do {
+            _ = try await api.interrupt(ref, tmux: session(for: ref)?.tmux)
+            await refreshSessions()
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    /// An SSE `activity` event: the session's new state at once, before the next list read.
+    func apply(activity e: ActivityEvent) {
+        let host = (e.host?.isEmpty == false ? e.host : nil) ?? localHostName
+        guard let i = sessions.firstIndex(where: { $0.id == e.id && ($0.host ?? localHostName) == host }) else { return }
+        var s = sessions[i]
+        s.activity = e.activity
+        guard s != sessions[i] else { return }
+        sessions[i] = s
+        if s.state != .needsYou { refusedRequests[s.ref.key] = nil }
+        observeDone([s])
+    }
+
+    /// What `ref` shows: its state, or done (its turn finished since the owner last opened it).
+    func shownState(_ ref: SessionRef) -> SessionState {
+        let st = session(for: ref)?.state ?? (waitingItem(for: ref) != nil ? .needsYou : .unknown)
+        return st == .idle && doneKeys.contains(ref.key) ? .done : st
+    }
+
+    /// The owner opened `ref`: no longer done.
+    func markSeen(_ ref: SessionRef) {
+        guard doneKeys.contains(ref.key) else { return }
+        doneTracker.seen(ref.key)
+        doneKeys.remove(ref.key)
+        doneTracker.save(doneDefaults, key: Self.doneKey)
+    }
+
+    /// This app's App Group defaults key for "done" (each client keeps its own).
+    static let doneKey = "drover.done.ios"
+    /// The previews and the logic tests (a mock) keep "done" in memory only.
+    private var doneDefaults: UserDefaults? { isMock ? nil : UserDefaults(suiteName: DroverIdentifiers.appGroup) }
+
+    private func observeDone(_ list: [SessionInfo]) {
+        let open = [boardSelection, sessionsSelection].compactMap { $0?.key }
+        for s in list where s.engine != .openclaw { doneTracker.observe(s.ref.key, s.state, focused: open.contains(s.ref.key)) }
+        let now = Set(doneTracker.done)
+        if now != doneKeys {
+            doneKeys = now
+            doneTracker.save(doneDefaults, key: Self.doneKey)
+        }
     }
 
     /// The session on `ref`'s host. An id alone names a session only when no other host lists the same id.
@@ -328,6 +460,7 @@ final class AppModel {
     /// Opens a session from a deep link, a notification or a board card.
     func open(_ ref: SessionRef, in tab: Tab = .sessions) {
         if ref.id == SessionRef.manager.id { selectedTab = .manager; return }
+        markSeen(ref)
         selectedTab = tab
         switch tab {
         case .board: boardSelection = ref
@@ -391,6 +524,11 @@ final class AppModel {
                         }
                         let kind = LiveEventKind(name: ev.name)
                         if kind == .ignore { continue }
+                        if kind == .activity, let data = ev.data.data(using: .utf8),
+                           let e = try? JSONDecoder().decode(ActivityEvent.self, from: data) {
+                            // Applied as it is: the session's state and request change before the next read.
+                            self?.apply(activity: e)
+                        }
                         let now = ContinuousClock.now
                         if throttle.claim(.summary, at: now, window: .milliseconds(800)) {
                             Task { [weak self] in
@@ -474,10 +612,13 @@ enum LiveEventKind: Equatable {
     /// The board's summary was recomputed (`summary` events carry `native.summary`'s result): refresh the summary. It is
     /// read again, not applied from the event, so the answer fields it needs are exactly what the op sends this client.
     case summary
+    /// A session's activity changed (`{host, id, activity}`): applied at once, and the summary follows.
+    case activity
     case alerts, ignore
     init(name: String) {
         switch name {
         case "mutation", "snapshot", "fleet", "turn", "headless", "codex", "board": self = .board
+        case "activity": self = .activity
         case "summary": self = .summary
         case "notify", "alerts": self = .alerts
         default: self = .ignore

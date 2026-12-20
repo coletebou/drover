@@ -1,0 +1,2 @@
+# Foundation-only files of the one-session slice (request cards, Stop, receipts), relative to Apps/iOS/Sources
+Core/RequestText.swift
