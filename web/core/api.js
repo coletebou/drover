@@ -1188,11 +1188,21 @@ export const front = {
     const { targets, known } = await fleetTargets(names);
     const lim = Math.max(1, Math.min(200, Number(limit) || 50));
     const t0 = Date.now();
+    // A host on Drover from before live and tmux ignores them and answers with every transcript's hits (and no scope):
+    // those would pass for running agents' hits, so they are left out and the host is named.
+    const narrowed = [rest.live, rest.tmux].some((v) => v === true || v === 'true');
     const perHost = await askHosts(targets, 'search.grep', { ...rest, pattern, limit: lim },
-      (r, { host, route }) => ({ results: (r.results ?? []).map((x) => ({ ...x, host, route })), matched: r.matched ?? 0, skipped: r.skipped ?? null, truncated: Boolean(r.truncated), notes: r.notes ?? [], searchMs: r.ms ?? null }));
+      (r, { host, route }) => {
+        const unfiltered = narrowed && !r.scope;
+        return { results: unfiltered ? [] : (r.results ?? []).map((x) => ({ ...x, host, route })), matched: r.matched ?? 0, skipped: r.skipped ?? null, truncated: !unfiltered && Boolean(r.truncated), searchMs: r.ms ?? null,
+          ...(r.scope ? { scope: r.scope, liveAgents: r.liveAgents ?? null } : {}), ...(unfiltered ? { unfiltered: true } : {}),
+          notes: [...(r.notes ?? []), ...(unfiltered ? ['this host runs Drover from before live and tmux: its hits were left out'] : [])] };
+      });
     const results = perHost.flatMap((p) => p.results).sort((a, b) => String(b.ts ?? '').localeCompare(String(a.ts ?? ''))).slice(0, lim);
     const coverage = fleetCoverage({ known, targets, perHost, probes: lastProbe, chosen: Boolean(names?.length), vectors: false });
-    return { pattern, ms: Date.now() - t0, results, perHost: perHost.map(({ results: r, ...h }) => ({ ...h, hits: r.length })), coverage };
+    const stale = perHost.filter((p) => p.unfiltered).map((p) => p.host);
+    return { pattern, ms: Date.now() - t0, results, perHost: perHost.map(({ results: r, ...h }) => ({ ...h, hits: r.length })), coverage,
+      ...(stale.length ? { notes: [`not searched for running agents (Drover there predates live and tmux; update it): ${stale.join(', ')}`] } : {}) };
   },
   /**
    * prompts.local on several hosts in parallel (the host choice of search.fleet; host or hosts names them), merged by id,

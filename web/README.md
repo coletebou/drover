@@ -1176,6 +1176,7 @@ drover embed setup [--from HOST]      # once per host: build llama-server, insta
 drover search why does the breaker trip
 drover search '!4469' --here
 drover grep turbo.json --roles tool_result   # raw transcripts on every machine, tool output included
+drover grep 'breaker timeout' --tmux          # only agents running in a tmux pane now, each hit naming its pane
 drover embed status
 ```
 
@@ -1193,6 +1194,20 @@ index never holds the event loop that serves every other op (`DROVER_SEARCH_WORK
 as before). In `~/.local/state/drover/env`: `DROVER_SEARCH=off` turns indexing off on a host;
 `DROVER_SEARCH_DAYS=N` limits it; `DROVER_SEARCH_KINDS=claude,subagent` indexes only those kinds (an archive
 host); `DROVER_SEARCH_DOCS` replaces the document patterns (`|`-separated, `off` for none).
+
+`drover grep` (`search.grep`, `search.grepFleet`) reads Claude Code, Codex and Antigravity CLI (agy) transcripts,
+including the rollouts Codex 0.17x compresses in place (`rollout-*.jsonl.zst`, read through ripgrep's `--search-zip`
+where `zstd` is installed), one ripgrep per transcript root at once. A hit whose agent runs on its host right now
+carries `live` (`engine`, `status`, `name`, `tmux` as `session:@window.%pane`, `pid`, `via`), and the CLI prints
+`● running` with the pane instead of a resume command; a hit without it comes from a session that has ended, even when
+its words still show in a pane's scrollback or in another session's transcript. Running means: a Claude Code session
+whose registry process is alive (`via: registry`; background agents only `claude agents` knows are left out, that
+listing can take 15 s), an agy conversation holding its presence lock (`lock`), or a Codex TUI in a tmux pane, tied to
+its thread by the `resume <id>` on its command line (`args`) or else by the newest thread Codex's state database has
+for the pane's directory (`cwd`, a guess). `live: true` (`--live`) reads only those agents' transcripts and `tmux: true`
+(`--tmux`) only those in a pane; the answer's `scope` says which was applied and `liveAgents` how many agents it
+covered (`core/search/live.js`). A host on Drover from before these answers with no `scope`: `search.grepFleet` leaves
+its hits out and names it in `notes`, since they would pass for running agents' hits.
 
 The local embedder is one loopback `llama-server` started with `--parallel 2` (`core/search/embed.js`). A
 backfill request on Linux sends a single input, so the second slot stays free for `search.semantic` or

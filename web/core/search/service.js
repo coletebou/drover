@@ -30,7 +30,8 @@ import { envvar } from '../envvars.js';
 import { readEndpoint, callDaemon } from '../daemon-client.js';
 
 const log = (m) => console.log(`[search] ${m}`);
-export const _deps = { fetch: (...a) => fetch(...a), env: process.env };
+// liveAgents: the agents running on this host (core/search/live.js), loaded on first use so the index worker never reads them.
+export const _deps = { fetch: (...a) => fetch(...a), env: process.env, liveAgents: async () => (await import('./live.js')).liveAgents() };
 
 let daemon = false;
 let svc = null;           // { store, embedder, indexer, timer }
@@ -236,9 +237,12 @@ async function embedHere({ texts, kind = 'query' } = {}) {
 }
 embedHere.op = 'search.embed';
 
-/** Raw transcript grep on this host. It needs no index, so it runs in whichever process got the op (no daemon hop). */
+/**
+ * Raw transcript grep on this host. It needs no index, so it runs in whichever process got the op (no daemon hop). The
+ * agents running here label its hits, and narrow it to their transcripts with live or tmux (core/search/live.js).
+ */
 async function grepHere(args = {}) {
-  return { host: localShortName(), ...(await grepTranscripts(args, { env: _deps.env })) };
+  return { host: localShortName(), ...(await grepTranscripts(args, { env: _deps.env, agents: _deps.liveAgents })) };
 }
 
 export const ops = {

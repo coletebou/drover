@@ -1,7 +1,7 @@
 // Plain-text rendering of search results for `drover search`. Pure; tests in test/search-index.test.js.
 import { hostTime } from '../../ui/fleet-time.js';
 
-const C = { dim: '\x1b[2m', bold: '\x1b[1m', cyan: '\x1b[36m', yellow: '\x1b[33m', off: '\x1b[0m' };
+const C = { dim: '\x1b[2m', bold: '\x1b[1m', cyan: '\x1b[36m', yellow: '\x1b[33m', green: '\x1b[32m', off: '\x1b[0m' };
 
 const when = (ts) => (ts ? String(ts).replace('T', ' ').slice(0, 16) : '-');
 
@@ -15,6 +15,16 @@ export function resumeHint(r) {
   // An OpenClaw window is read, not resumed: its sessionId is openclaw:<window id>.
   if (r.kind === 'openclaw') return `drover transcript ${r.sessionId}${r.host && r.host !== 'brain' ? ` --host ${r.host}` : ''}`;
   return null;
+}
+
+/**
+ * Where a grep hit's agent runs (its live label, core/search/grep.js), one line: its pane (on the hit's host), status
+ * and name, and how sure the match is. A running session is reached in its pane, never resumed a second time.
+ */
+export function liveLine(l) {
+  const where = l.tmux ? `running in tmux ${l.tmux}` : `running outside tmux${l.pid ? ` (pid ${l.pid})` : ''}`;
+  const sure = l.via === 'cwd' ? ' (matched by its working directory only)' : '';
+  return [where + sure, l.status, l.name ? `"${l.name}"` : null].filter(Boolean).join('  ·  ');
 }
 
 /** Hosts a fleet search could not see, one line, or null when it saw them all. */
@@ -37,16 +47,22 @@ export function formatGrep(res, { color = false } = {}) {
   const results = res?.results ?? [];
   const lines = [];
   const per = res?.perHost;
-  if (per) lines.push(c('dim', `${results.length} hits from ${per.length} host${per.length === 1 ? '' : 's'} in ${res.ms} ms: ${per.map((h) => `${h.host} ${h.ok ? `${h.hits}${h.truncated ? '+' : ''}${hostTime(h) ? ` in ${hostTime(h)}` : ''}` : `error: ${String(h.error ?? '').slice(0, 80)}`}`).join(' · ')}`));
-  else if (res) lines.push(c('dim', `${results.length} hits on ${res.host} in ${res.ms} ms${res.truncated ? ' (more matched)' : ''}`));
+  // Which transcripts were read: every one, or only those of agents running now (in a tmux pane). A host on older code
+  // reports no scope.
+  const scope = res?.scope ?? per?.find((h) => h.scope)?.scope ?? null;
+  const among = scope === 'tmux' ? ' among agents running in tmux' : scope === 'live' ? ' among running agents' : '';
+  const agentsOf = (h) => (h.liveAgents != null ? `, ${h.liveAgents} running` : '');
+  if (per) lines.push(c('dim', `${results.length} hits${among} from ${per.length} host${per.length === 1 ? '' : 's'} in ${res.ms} ms: ${per.map((h) => `${h.host} ${h.ok ? `${h.hits}${h.truncated ? '+' : ''}${among ? agentsOf(h) : ''}${hostTime(h) ? ` in ${hostTime(h)}` : ''}${h.unfiltered ? ' (old Drover: left out)' : ''}` : `error: ${String(h.error ?? '').slice(0, 80)}`}`).join(' · ')}`));
+  else if (res) lines.push(c('dim', `${results.length} hits${among} on ${res.host}${among ? agentsOf(res) : ''} in ${res.ms} ms${res.truncated ? ' (more matched)' : ''}`));
   const cov = coverageLine(res?.coverage);
   if (cov) lines.push(c('yellow', cov));
   for (const n of res?.notes ?? []) lines.push(c('yellow', `note: ${n}`));
   results.forEach((r, i) => {
-    const head = [`${String(i + 1).padStart(2)}.`, c('cyan', r.host ?? res?.host ?? ''), r.kind, when(r.ts), r.project ? `${r.project} ·` : '', c('bold', `[${r.role}${r.tool ? ` ${r.tool}` : ''}]`)].filter(Boolean).join('  ');
+    const head = [`${String(i + 1).padStart(2)}.`, c('cyan', r.host ?? res?.host ?? ''), r.kind, when(r.ts), r.project ? `${r.project} ·` : '', c('bold', `[${r.role}${r.tool ? ` ${r.tool}` : ''}]`), r.live ? c('green', '● running') : ''].filter(Boolean).join('  ');
     lines.push('', head, `    ${r.snippet ?? ''}`);
-    const hint = resumeHint(r);
+    const hint = r.live ? null : resumeHint(r);
     lines.push(c('dim', `    ${r.sessionId ? `session ${r.sessionId}` : r.path ?? ''}${r.line ? ` line ${r.line}` : ''}${hint ? `  ·  ${hint}` : ''}`));
+    if (r.live) lines.push(c('green', `    ${liveLine(r.live)}`));
   });
   if (!results.length) lines.push('', 'No matches.');
   return lines.join('\n') + '\n';
