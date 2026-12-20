@@ -65,11 +65,17 @@ export function activityFresh(a) {
   const ms = (v) => (v == null ? 0 : typeof v === 'number' ? (v < 1e11 ? v * 1000 : v) : Date.parse(v) || 0);
   return a ? Math.max(ms(a.since), ms(a.turn?.startedAt), ms(a.tool?.startedAt), ms(a.request?.askedAt)) : 0;
 }
-/** The activity to show: the newer of two (this drawer's own, from an event or sessions.get, and the board's). */
+const RANK = { 'needs-you': 5, error: 4, working: 3, idle: 1 };
+/**
+ * The activity to show: the newer of two (this drawer's own, from an event or sessions.get, and the board's). As new
+ * as each other, the stronger state: a dialog the board read off the screen is not hidden by a registry's "idle".
+ */
 export function newerActivity(mine, board) {
   if (!mine) return board ?? null;
   if (!board) return mine;
-  return activityFresh(board) > activityFresh(mine) ? board : mine;
+  const a = activityFresh(board), b = activityFresh(mine);
+  if (a !== b) return a > b ? board : mine;
+  return (RANK[board.state] ?? 0) > (RANK[mine.state] ?? 0) ? board : mine;
 }
 /** A tab name from a caller: the old Screen tab is the Terminal now. */
 const tabOf = (t) => (t === 'screen' ? 'term' : TABS.some(([id]) => id === t) ? t : null);
@@ -217,6 +223,15 @@ export class Drawer {
     const { request: _gone, ...rest } = a;
     return { ...rest, state: a.state === 'needs-you' ? 'working' : a.state };
   }
+  /**
+   * Whether the daemon itself says what the session waits on: its activity holds a request, or the session needs
+   * nothing. A session that needs you with no request (a dialog only its screen shows: the strip keeps its keys) is
+   * read as before, from the pane.
+   */
+  knowsWhatItWaitsOn() {
+    const a = this.currentActivity();
+    return Boolean(a) && (Boolean(a.request) || stateOf({ activity: a }) !== 'needs-you');
+  }
   /** The row activity-model.js reads (stateOf, activityText, requestModel): the strip, the session, the live activity. */
   #row() {
     const t = this.target ?? {}; const s = this.strip();
@@ -259,7 +274,7 @@ export class Drawer {
     if (this.tab === 'chat') {
       // While a dialog is (or may be) up, or just after a press (the next question may follow), the card's reading
       // stays a few seconds fresh (only on a daemon without activity: one with it says what the session waits on).
-      if (!this.currentActivity() && (this.card.model || this.strip()?.lane === 'wait' || Date.now() - this.pressedAt < BOARD_LAG_MS) && Date.now() - (this.screenRead?.at ?? 0) > 4000) this.#readDialogSoon(0);
+      if (!this.knowsWhatItWaitsOn() && (this.card.model || this.strip()?.lane === 'wait' || Date.now() - this.pressedAt < BOARD_LAG_MS) && Date.now() - (this.screenRead?.at ?? 0) > 4000) this.#readDialogSoon(0);
       // Live turns come as events; read only when none covers this session, or now and then as a safety net.
       const every = this.pushed ? FOLLOWED_POLL_MS : POLL_TICK_MS;
       if (Date.now() - Math.max(this.lastTurnAt, this.lastReadAt) < every - 250) return;
@@ -452,7 +467,7 @@ export class Drawer {
   #readDialogSoon(ms = 500) {
     clearTimeout(this.dialogTimer);
     const win = this.windowTarget();
-    if (!win || this.tab === 'term' || this.currentActivity()) { this.#paintCard(); return; }
+    if (!win || this.tab === 'term' || this.knowsWhatItWaitsOn()) { this.#paintCard(); return; }
     this.dialogTimer = setTimeout(async () => {
       const at = Date.now();
       try { const r = await this.#quiet('tmux.capture', { target: win, lines: 60 }); if (this.alive && this.windowTarget() === win) { this.screenState = r.screen?.state ?? this.screenState; await this.#takeScreen(r.text, at); } }
@@ -470,10 +485,9 @@ export class Drawer {
     // A Grok bot's approval request is not a session request: its own card, from the strip.
     if (s?.lane === 'wait' && (s.approval || s.answer === 'approval')) return answerModel({ ...s, host: t.host ?? 'local' });
     const a = this.currentActivity();
-    if (a) {
-      if (a.request) return requestModel(this.#row());
-      return s?.lane === 'wait' && s.answer === 'reply' && stateOf({ activity: a }) === 'needs-you' ? answerModel(s) : null;
-    }
+    if (a?.request) return requestModel(this.#row());
+    if (a && stateOf({ activity: a }) !== 'needs-you') return null;
+    // Needs you with no request the daemon holds (a dialog only the screen shows, an ask in text): as before, below.
     const win = this.windowTarget();
     // A prompt the session reports itself (a Hermes approval or question) is not drawn in the pane, so no screen read says otherwise.
     if (s?.reported && s.lane === 'wait') return answerModel({ ...s, kind: t.kind, id: this.sessionIdForChat() ?? t.id, host: t.host ?? 'local', sessionId: this.sessionIdForChat() });
@@ -991,7 +1005,7 @@ export class Drawer {
       if (sess && this.target.session) Object.assign(this.target.session, { status: sess.status, statusStale: sess.statusStale, statusReconciled: sess.statusReconciled });
       this.#paintStatus();
       const sig = s ? `${s.lane}|${s.hash ?? ''}|${s.screen ?? ''}|${s.activity?.state ?? ''}|${s.activity?.request?.id ?? ''}` : '';
-      if (sig !== this.stripSig) { this.stripSig = sig; if (!this.currentActivity() && (s?.lane === 'wait' || this.card.model)) this.#readDialogSoon(300); else this.#paintCard(); }
+      if (sig !== this.stripSig) { this.stripSig = sig; if (!this.knowsWhatItWaitsOn() && (s?.lane === 'wait' || this.card.model)) this.#readDialogSoon(300); else this.#paintCard(); }
       if (this.tab === 'chat') this.#updateChat();
     }
   }

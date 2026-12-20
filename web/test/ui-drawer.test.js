@@ -1,6 +1,6 @@
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { Drawer } from '../ui/drawer.js';
+import { Drawer, newerActivity } from '../ui/drawer.js';
 import { Notifier } from '../ui/notifier.js';
 import { Palette } from '../ui/palette.js';
 import { mountWaiting } from '../ui/pip.js';
@@ -716,4 +716,26 @@ test('Lanes shows each strip\'s state as a glyph, a request\'s summary as its he
   await settle();
   assert.deepEqual(r.calls.filter((c) => c.op === 'sessions.answer').map((c) => c.args), [{ id: 'ask', request: 'rq_9', decision: 'allow' }]);
   assert.match(r.toasts.at(-1)[0], /ask: Allowed Bash \(through the hook\)/);
+});
+
+test('drawer: a session that needs you with no request (a dialog only its screen shows) gets the keys card', async (t) => {
+  const strip = { key: 'local|s1', id: 's1', sessionId: 's1', host: 'local', kind: 'session', engine: 'claude', lane: 'wait', answer: 'keys', screen: 'dialog', dialog: { question: 'Do you want to proceed?', options: [{ n: 1, label: 'Yes' }, { n: 2, label: 'No' }] }, hash: 'abc', keys: ['1', '2', 'Enter', 'Escape'], tmux: 'work:1', activity: { state: 'needs-you', since: new Date().toISOString(), source: 'screen' } };
+  const r = drawerRig(t, {
+    'sessions.get': { engine: 'claude', sessionId: 's1', status: 'idle', tmux: 'work:1.0', activity: strip.activity },
+    'tmux.capture': { text: 'Do you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel', screen: { state: 'dialog' } },
+  }, { stripFor: () => strip });
+  await r.drawer.open({ kind: 'session', id: 's1', host: 'local' });
+  await new Promise((res) => setTimeout(res, 20));
+  assert.equal(r.drawer.card.model?.mode, 'keys');
+  assert.ok(r.panel.querySelector('.drawer-foot .answer-card'));
+  assert.match(r.panel.querySelector('.status-line').textContent, /needs you/);
+});
+
+test('the drawer shows the newer activity, and of two as new the stronger state', () => {
+  const at = (s) => new Date(Date.parse('2026-12-20T06:00:00Z') + s * 1000).toISOString();
+  const idle = { state: 'idle', since: at(0), source: 'registry' };
+  assert.equal(newerActivity(idle, { state: 'needs-you', since: at(0), source: 'screen' }).state, 'needs-you');
+  assert.equal(newerActivity({ state: 'idle', since: at(5) }, { state: 'working', since: at(1) }).state, 'idle');
+  assert.equal(newerActivity({ state: 'working', since: at(1), tool: { name: 'Bash', startedAt: at(9) } }, { state: 'idle', since: at(5) }).state, 'working');
+  assert.equal(newerActivity(null, idle), idle);
 });
