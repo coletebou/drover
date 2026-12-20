@@ -60,7 +60,10 @@ describe('real tmux: agents.* reach an agent by one rule set, whatever names it 
     assert.equal(tmuxCmd(['new-window', '-d', '-t', SESSION, '-n', name, process.execPath, script]).status, 0);
     const [winId, paneId, panePid, index] = tmuxCmd(['display-message', '-p', '-t', `${SESSION}:${name}`, '#{window_id} #{pane_id} #{pane_pid} #{window_index}']).stdout.trim().split(' ');
     const want = marker ?? screen.trim().split('\n').at(-1).trim();
-    for (let i = 0; i < 100 && !(await capture(`${SESSION}:${name}`, { lines: 60 })).includes(want); i++) await sleep(50);
+    let drawn = false;
+    for (let i = 0; i < 200 && !(drawn = (await capture(`${SESSION}:${name}`, { lines: 60 })).includes(want)); i++) await sleep(50);
+    // A test that went on before its screen was drawn would read another screen than it means to (a busy box).
+    assert.ok(drawn, `${name}'s screen was not drawn within 10 s`);
     const got = [];
     let sock = null;
     if (sid && inbox !== null) {
@@ -228,7 +231,7 @@ describe('real tmux: agents.* reach an agent by one rule set, whatever names it 
 
   test('the delegate hold covers raw keys, a forced paste and a forced interrupt: an agent\'s are refused on the dialog it holds; the owner\'s are not', async () => {
     const items = await import('../core/delegate-items.js');
-    const dlg = await agent({ sid: uuid('c'), status: 'busy', screen: PERMISSION });
+    const dlg = await agent({ sid: uuid('c').replace(/^c/, 'a'), status: 'busy', screen: PERMISSION });   // ids unique in this file: two rows with one session id are either session
     const at = new Date().toISOString(), until = new Date(Date.now() + 600_000).toISOString();
     const hold = (over = {}) => ({ id: 'dn_keys1', target: dlg.window, host: null, state: 'open', createdAt: at, holdUntil: until, ...over });
     try {
@@ -253,11 +256,45 @@ describe('real tmux: agents.* reach an agent by one rule set, whatever names it 
       assert.equal((await dispatch('tmux.keys', { target: dlg.window, keys: ['Escape'], actor: 'web' })).ok, true);
       assert.equal(await dlg.typed(), '23\x1b');
       // A pane with no dialog holds nothing: an agent's Escape stops a running turn there.
-      const busy = await agent({ sid: uuid('d'), status: 'busy', screen: BUSY });
+      const busy = await agent({ sid: uuid('d').replace(/^d/, 'a'), status: 'busy', screen: BUSY });
       items._reset([hold({ target: busy.window })]);
       const stop = await dispatch('agents.keys', { id: busy.sid, keys: ['Escape'], actor: 'mcp' });
       assert.equal(stop.ok, true, JSON.stringify(stop));
       assert.match(await busy.typed(), /\x1b$/);
+    } finally { items._reset(); }
+  });
+
+  test('a hold filed under the session in the pane is found whatever route a key takes; a notice holds nothing; a pane that cannot be read is held', async () => {
+    const items = await import('../core/delegate-items.js');
+    const dlg = await agent({ sid: uuid('e').replace(/^e/, 'a'), status: 'busy', screen: PERMISSION });
+    const at = new Date().toISOString(), until = new Date(Date.now() + 600_000).toISOString();
+    // A prompt the session reported is filed under the session and names no pane (core/notify.js).
+    const bySession = { id: 'dn_sess1', kind: 'dialog', target: null, sessionId: dlg.sid, host: null, state: 'open', createdAt: at, holdUntil: until };
+    try {
+      items._reset([bySession]);
+      const hash = screenHash(await capture(dlg.window, { lines: tmuxMod.SCREEN_LINES }));
+      for (const [op, args] of [['tmux.answer', { target: dlg.target, key: '1', expect: hash }], ['sessions.answer', { id: dlg.sid, key: '1', expect: hash }],
+        ['agents.answer', { id: dlg.sid, key: '1', expect: hash }], ['tmux.keys', { target: dlg.pane, keys: ['1'] }], ['tmux.send', { target: dlg.window, text: '', force: true }]]) {
+        const r = await dispatch(op, { ...args, actor: 'mcp' });
+        assert.equal(r.ok, false, `${op}: ${JSON.stringify(r)}`);
+        assert.match(r.reason ?? '', /with the owner's delegate/, op);
+      }
+      assert.equal(await dlg.typed(), '', 'nothing reached the dialog');
+      // A notice about the session (an agent's report) holds nothing.
+      items._reset([{ ...bySession, kind: 'agent' }]);
+      assert.equal((await dispatch('tmux.keys', { target: dlg.target, keys: ['2'], actor: 'mcp' })).ok ?? true, true);
+      assert.equal(await dlg.typed(), '2');
+      // Filed under the window with its pane, by id or by index, the hold is found by a key aimed at the window
+      // either way: a window target types into its active pane.
+      for (const [filed, aimed] of [[`${dlg.window}.${dlg.pane}`, dlg.target], [`${dlg.target}.${dlg.pane}`, dlg.window]]) {
+        items._reset([{ ...bySession, sessionId: null, target: filed }]);
+        assert.match((await dispatch('tmux.keys', { target: aimed, keys: ['3'], actor: 'mcp' })).reason ?? '', /with the owner's delegate/, `${filed} <- ${aimed}`);
+      }
+      // A pane that cannot be read may show the held dialog: held as if it did.
+      items._reset([{ ...bySession, sessionId: null, target: `${SESSION}:998` }]);
+      const gone = await dispatch('tmux.keys', { target: `${SESSION}:998`, keys: ['1'], actor: 'mcp' });
+      assert.match(gone.reason ?? '', /with the owner's delegate/, JSON.stringify(gone));
+      assert.equal(await dlg.typed(), '2', 'and nothing more reached the dialog');
     } finally { items._reset(); }
   });
 

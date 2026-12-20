@@ -153,18 +153,31 @@ describe('the hook and the route', () => {
 
   test('by id, an agent is held where Drover cannot look: a session with no pane it can find, and a hold filed under the session', async () => {
     await setAnswers(true);
-    // SID runs in no pane Drover can find, so whether the delegate holds its dialog cannot be checked.
+    const items = await import('../core/delegate-items.js');
+    const fixture = Object.values(JSON.parse(await readFile(path.join(STATE, 'delegate-items.json'), 'utf8')).items);
+    // SID runs in no pane Drover can find. The hold on work:@11 names no session, so it may be SID's dialog.
     const a = hook('permission', perm(SID, 'Bash', { command: 'touch paneless.txt' }));
     try {
       const req = await heldFor(SID);
       const byAgent = await dispatch('agents.answer', { id: SID, request: req.id, decision: 'allow', actor: 'mcp' });
       assert.equal(byAgent.ok, false, JSON.stringify(byAgent));
-      assert.match(byAgent.reason, /pane this session runs in cannot be found/);
+      assert.match(byAgent.reason, /only the owner answers it.*pane cannot be found/);
       assert.equal((await heldFor(SID))?.id, req.id, 'the request is still open');
-      const byOwner = await dispatch('sessions.answer', { id: SID, request: req.id, decision: 'deny', actor: 'owner' });
-      assert.equal(byOwner.ok, true, JSON.stringify(byOwner));
+      // Once that hold names the session in its pane, no hold can be SID's: an agent (the manager here) answers it.
+      items._reset(fixture.map((it) => (it.id === 'dl_test' ? { ...it, sessionId: HELD } : it)));
+      const byManager = await dispatch('sessions.answer', { id: SID, request: req.id, decision: 'deny', actor: 'manager' });
+      assert.equal(byManager.ok, true, JSON.stringify(byManager));
       assert.match((await a.done).out, /"deny"/);
-    } finally { requests.settle(SID, 'test over'); await a.done; }
+    } finally { items._reset(fixture); requests.settle(SID, 'test over'); await a.done; }
+    // With no delegate item at all (no delegate set up), a session with no pane is answered by id like any other.
+    const c = hook('permission', perm(SID, 'Bash', { command: 'touch paneless-2.txt' }));
+    try {
+      items._reset([]);
+      const req = await heldFor(SID);
+      const byAgent = await dispatch('agents.answer', { id: SID, request: req.id, decision: 'allow', actor: 'mcp' });
+      assert.equal(byAgent.ok, true, JSON.stringify(byAgent));
+      assert.match((await c.done).out, /"allow"/);
+    } finally { items._reset(fixture); requests.settle(SID, 'test over'); await c.done; }
     // PANED runs in a pane, but its hold names the session: found all the same.
     requests.noteRow({ sessionId: PANED, status: 'waiting', alive: true, statusUpdatedAt: Date.now(), tmux: 'work:@12.%41' });
     const b = hook('permission', perm(PANED, 'Bash', { command: 'git push --force' }));

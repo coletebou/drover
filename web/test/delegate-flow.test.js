@@ -451,6 +451,55 @@ describe('dialogs in a session\'s pane (permission prompts, questions, plan appr
     const r = await dispatch('tmux.answer', { target: 'work:@11', key: '1', expect: 'h-m', actor: 'manager' });
     assert.equal(r.refused, true); assert.match(r.reason, /only the owner/);
   });
+  test('the hold: only an item about a dialog holds, found under the pane or the session, and a pane no session was tied to may be any session\'s', () => {
+    const at = new Date().toISOString(), until = new Date(Date.now() + 600_000).toISOString();
+    const item = (over) => ({ id: 'dn_h1', host: null, state: 'open', createdAt: at, holdUntil: until, target: 'work:@30', sessionId: null, kind: 'dialog', ...over });
+    try {
+      // A notice (an agent's report, a session that died, the manager's reply) holds nothing, under the pane or the session.
+      for (const kind of ['agent', 'notice', 'died', 'reply']) {
+        items._reset([item({ kind, sessionId: 's-1' })]);
+        assert.equal(items.holding(), false, kind);
+        assert.equal(items.answerBlock('work:@30', 'manager', 'h'), null, kind);
+        assert.equal(items.answerBlock(null, 'manager', undefined, { sessionIds: ['s-1'] }), null, kind);
+      }
+      for (const kind of ['dialog', 'question', 'status', 'held-message', undefined]) {
+        items._reset([item({ kind })]);
+        assert.equal(items.holding(), true, String(kind));
+        assert.match(items.answerBlock(null, 'manager', 'h', { targets: ['work:3', 'work:@30'] }) ?? '', /with the owner's delegate/, String(kind));
+      }
+      // Filed under the session (a prompt it reported names no pane): found by the session in the pane a key goes to.
+      items._reset([item({ target: null, sessionId: 's-2' })]);
+      assert.match(items.answerBlock(null, 'mcp', 'h', { targets: ['work:@31.%9'], sessionIds: ['s-2'] }), /with the owner's delegate/);
+      assert.equal(items.answerBlock(null, 'mcp', 'h', { targets: ['work:@31.%9'], sessionIds: ['s-3'] }), null, 'another session\'s');
+      // The session's pane cannot be found: a hold on a pane no session was tied to may be its dialog; one tied to
+      // another session is not.
+      items._reset([item({})]);
+      assert.match(items.answerBlock(null, 'mcp', undefined, { sessionIds: ['s-4'], unplaced: true }), /with the owner's delegate/);
+      assert.equal(items.answerBlock(null, 'mcp', undefined, { sessionIds: ['s-4'] }), null, 'only when the pane is unknown');
+      items._reset([item({ sessionId: 's-5' })]);
+      assert.equal(items.answerBlock(null, 'mcp', undefined, { sessionIds: ['s-4'], unplaced: true }), null);
+      assert.equal(items.holding(), true);
+      items._reset([]);
+      assert.equal(items.holding(), false, 'no item: nothing is held');
+    } finally { items._reset(); }
+  });
+  test('sent on to the owner, the dialog stays held when it is drawn again at another width, and while a reported prompt is still asked', () => {
+    const at = new Date().toISOString();
+    const RESIZED = PERMISSION.replace(/\n {2}/g, '\n      ').replace('Do you want to proceed?', '   Do you want to   proceed?');
+    const item = (over) => ({ id: 'dn_e1', host: null, state: 'escalated', createdAt: at, closedAt: at, target: 'work:@32', sessionId: null, kind: 'dialog', hash: 'h-then', screen: PERMISSION, ...over });
+    try {
+      items._reset([item({})]);
+      assert.match(items.answerBlock('work:@32', 'mcp', 'h-then'), /only the owner answers it/, 'the screen it was sent on');
+      assert.match(items.answerBlock('work:@32', 'mcp', 'h-resized', { dialog: items.sig(RESIZED) }), /only the owner answers it/, 'the same dialog, drawn again');
+      assert.equal(items.answerBlock('work:@32', 'mcp', 'h-next', { dialog: items.sig(PLAN) }), null, 'another dialog on that pane is fair game');
+      assert.match(items.answerBlock('work:@32', 'mcp', undefined), /only the owner answers it/, 'no screen to compare: it may be');
+      // A reported prompt (no pane, its hash the prompt's id) is that prompt while the prompt is asked.
+      items._reset([item({ target: null, sessionId: 's-6', hash: 'rq_00000001', screen: undefined })]);
+      const keyOn = (asked) => items.answerBlock(null, 'mcp', 'h-screen', { targets: ['work:@33.%2'], sessionIds: ['s-6'], dialog: items.sig(PERMISSION), asked });
+      assert.match(keyOn(() => true), /only the owner answers it/);
+      assert.equal(keyOn(() => false), null, 'answered since: the pane\'s next dialog is fair game');
+    } finally { items._reset(); }
+  });
   test('a prompt a session reports itself (no pane) is held to the same rules', async () => {
     const calls = [], pages = [];
     items._deps.dispatch = async (op, args) => { calls.push({ op, args }); return { ok: true }; };

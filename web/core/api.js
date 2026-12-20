@@ -539,43 +539,72 @@ const WINDOW_TARGET = /^(?:[A-Za-z0-9_.-]+:@?\d+|%\d+)$/;
 const windowOf = (t) => String(t).replace(/\.%\d+$/, '');
 
 /**
- * Every way a tmux target names its window on this host: as given, without its pane, by window index ("work:3") and by
- * window id ("work:@12"). A target tmux does not know keeps the spellings that need no lookup.
+ * Every way a tmux target names its pane on this host: as given, its window without the pane, by window index
+ * ("work:3") and by window id ("work:@12"), each with the pane ("work:@12.%40"), and the pane alone ("%40"). The pane
+ * is the one keys sent to the target land in: the one it names, else its window's active pane. A target tmux does not
+ * know keeps the spellings that need no lookup.
  */
 export async function targetSpellings(target) {
   const given = String(target ?? '');
   const out = new Set([given, windowOf(given)]);
-  const pane = given.match(/(%\d+)$/)?.[1] ?? null;
+  let pane = given.match(/(%\d+)$/)?.[1] ?? null;
   const wins = await tmux.listWindows().catch(() => []);
-  const w = wins.find((x) => x.target === windowOf(given) || `${x.session}:${x.windowId}` === windowOf(given)) ?? (pane && /^%\d+$/.test(given) ? wins.find((x) => x.paneId === pane) : null);
-  if (w) { out.add(w.target); out.add(`${w.session}:${w.windowId}`); }
+  let w = wins.find((x) => x.target === windowOf(given) || `${x.session}:${x.windowId}` === windowOf(given)) ?? null;
+  if (!w && pane) {
+    // A pane alone: its window, whichever of its panes it is (a window lists only its active one).
+    const p = (await tmux.paneTtys().catch(() => [])).find((x) => x.paneId === pane);
+    w = (p && wins.find((x) => `${x.session}:${x.windowId}` === p.window)) ?? wins.find((x) => x.paneId === pane) ?? null;
+  }
+  if (w) {
+    pane ??= w.paneId || null;
+    for (const win of [w.target, `${w.session}:${w.windowId}`]) { out.add(win); if (pane) out.add(`${win}.${pane}`); }
+  }
+  if (pane) out.add(pane);
   return [...out].filter(Boolean);
+}
+
+/** The live Claude sessions whose registry row names one of these spellings of a pane (targetSpellings). */
+async function sessionsOnPane(spellings) {
+  const panes = new Set(spellings.filter((t) => /%\d+$/.test(t)));
+  if (!panes.size) return [];
+  const rows = await claude.listRegistry().catch(() => []);
+  return rows.filter((x) => x.alive !== false && x.sessionId && x.tmux && (panes.has(x.tmux) || panes.has(x.tmux.match(/(%\d+)$/)?.[1] ?? ''))).map((x) => x.sessionId);
+}
+
+/** Whether the prompt a hold names is still asked: a request the hooks handed over until it is settled; any other prompt, or a request this daemon does not know (it restarted), cannot be ruled out. */
+function promptAsked(hash) {
+  if (!requests.REQUEST_ID.test(String(hash ?? ''))) return true;
+  const found = requests.requestById(hash);
+  return found ? !found.request.resolved : true;
 }
 
 /**
  * Why actor may not act on the dialog a pane shows, or null: the owner's delegate holds it, or sent it on to the owner
- * (core/delegate-items.js answerBlock). The hold is filed under the window as its alert named it ("work:3"), or under
- * the session; it is looked up under every spelling of the pane ("work:@12", "work:@12.%40", "%40") and the session.
- * expect is the screen the caller acts on; since leaves out holds filed before a request's dialog came up.
+ * (core/delegate-items.js answerBlock). The hold is filed under the pane as its alert named it ("work:3"), or under the
+ * session (a prompt a session reported names no pane); it is looked up under every spelling of the pane
+ * (targetSpellings) and under the session: the one given, else every live session the registry places in that pane.
+ * expect and dialog are the screen the caller acts on; since leaves out holds filed before a request's dialog came
+ * up; unplaced: the session's pane cannot be found. When no dialog is held anywhere, nothing is looked up.
  */
-async function delegateHold(target, actor, { expect, since, sessionId } = {}) {
-  if (isReservedActor(actor)) return null;
-  for (const t of target ? await targetSpellings(target) : [null]) {
-    const blocked = delegateItems.answerBlock(t, actor, expect, { since, sessionId });
-    if (blocked) return blocked;
-  }
-  return null;
+async function delegateHold(target, actor, { expect, dialog, since, sessionId, unplaced = false } = {}) {
+  if (isReservedActor(actor) || !delegateItems.holding()) return null;
+  const targets = target ? await targetSpellings(target) : [];
+  const sessionIds = sessionId ? [sessionId] : await sessionsOnPane(targets);
+  return delegateItems.answerBlock(null, actor, expect, { targets, sessionIds, dialog, since, unplaced, asked: promptAsked });
 }
 
 /**
- * The hold, for what does not name a dialog (raw keys, a forced paste): it applies while a dialog is on the pane,
- * checked against the screen that shows now. A pane with no dialog holds nothing, and Escape to stop a turn is not held.
+ * The hold, for a key pressed on a pane (raw keys, a forced paste, a key on its dialog): it applies while a dialog is
+ * on the pane, checked against the screen that shows now, so a dialog drawn again (a resize) is still the one held.
+ * A pane with no dialog holds nothing (Escape to stop a turn is not held); a pane that cannot be read is held as if
+ * it showed the dialog.
  */
 async function delegateHoldOnScreen(target, actor) {
-  if (isReservedActor(actor)) return null;
+  if (isReservedActor(actor) || !delegateItems.holding()) return null;
   const text = await tmux.capture(target, { lines: tmux.SCREEN_LINES }).catch(() => null);
-  if (text == null || (tmux.classifyScreen(text).state !== 'dialog' && !tmux.heldMessage(text))) return null;
-  return delegateHold(target, actor, { expect: tmux.screenHash(text) });
+  if (text == null) return delegateHold(target, actor);
+  if (tmux.classifyScreen(text).state !== 'dialog' && !tmux.heldMessage(text)) return null;
+  return delegateHold(target, actor, { expect: tmux.screenHash(text), dialog: delegateItems.sig(text) });
 }
 
 const NO_PANE = 'this session has no tmux pane; reply with a message instead';
@@ -608,12 +637,11 @@ async function answerRequest(sid, { key, expect, request, decision, message, ans
   if (!r) return requests.answer(sessionId, byId, {});   // the refusal that says why (settled, unknown, several open)
   // Its pane: the one its registry row named (the registry watch), else looked up.
   const target = requests.paneOf(sessionId) ?? await answerTarget(sessionId).catch(() => null);
-  // By id no screen is needed, so the hold is what stops another agent: a pane that cannot be found is a hold that
-  // cannot be checked, and only the owner (or the delegate) answers then.
-  if (!target && !isReservedActor(actor)) return { ok: false, refused: true, request: r.id, reason: 'the pane this session runs in cannot be found, so a hold on this dialog by the owner\'s delegate cannot be ruled out: only the owner answers it' };
-  // Holds filed since this dialog came up (one from before was about another dialog).
-  const blocked = await delegateHold(target, actor, { since: r.askedAt - 5000, sessionId });
-  if (blocked) return { ok: false, refused: true, reason: blocked, request: r.id };
+  // By id no screen is needed, so the hold is what stops another agent: holds filed since this dialog came up (one
+  // from before was about another dialog), under its pane or the session. When its pane cannot be found, a hold
+  // filed under a pane no session was tied to may be this one: only the owner (or the delegate) answers then.
+  const blocked = await delegateHold(target, actor, { since: r.askedAt - 5000, sessionId, unplaced: !target });
+  if (blocked) return { ok: false, refused: true, request: r.id, reason: target ? blocked : `${blocked} (this session's pane cannot be found, so a dialog the delegate holds on a pane no session was tied to may be this one)` };
   const d = decision || answers != null ? { decision, message, answers, interrupt } : requests.decisionForKey(r, String(key ?? ''));
   if (!d) return { ok: false, refused: true, request: r.id, reason: `${key} does not answer this request: ${r.kind === 'question' ? 'a digit picks an option, Escape dismisses it' : '1, y or Enter allows; 2, n or Escape denies'}` };
   const res = requests.answer(sessionId, r.id, { ...d, by: actor });
@@ -889,8 +917,9 @@ export const local = {
     return tmux.sendKeys(target, keys);
   },
   async 'tmux.answer'({ target, key, expect, actor = OWNER }) {
-    // A dialog the owner's delegate holds, or sent on to the owner, is not another agent's to answer (core/delegate-items.js).
-    const blocked = await delegateHold(target, actor, { expect });
+    // A dialog the owner's delegate holds, or sent on to the owner, is not another agent's to answer (core/delegate-items.js),
+    // checked on the dialog the pane shows now, under the pane and the session in it.
+    const blocked = await delegateHoldOnScreen(target, actor);
     if (blocked) return { ok: false, refused: true, reason: blocked };
     const r = await tmux.answer(target, str(key, 'key', { max: 20 }), { expect });
     if (r.ok) await events.append({ type: 'message', to: { kind: 'tmux', host: hosts.localShortName(), id: target }, text: `[key ${key}]`, delivery: { ok: true, via: 'tmux answer', question: r.dialog?.question ?? null } }, { actor });

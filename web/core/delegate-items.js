@@ -152,10 +152,12 @@ export async function fromAlert(alert) {
 
 const clean = (t) => String(t ?? '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').slice(-8000);
 const isDialog = (c) => (c?.screen?.state ?? c?.screen) === 'dialog';
-/** What makes two screens the same dialog: its question and options, not the lines around them. */
+/** Text compared without its spacing: a dialog drawn at another width (a resize) wraps and pads it otherwise. */
+const squash = (t) => (t == null ? null : String(t).replace(/\s+/g, ''));
+/** What makes two screens the same dialog: its question and options, not the lines around them or the width. */
 export function sig(screen) {
   const d = dialogSummary(screen);
-  return JSON.stringify([d?.question ?? null, (d?.options ?? []).map((o) => (typeof o === 'string' ? o : o?.label ?? o?.text ?? JSON.stringify(o)))]);
+  return JSON.stringify([squash(d?.question ?? null), (d?.options ?? []).map((o) => squash(typeof o === 'string' ? o : o?.label ?? o?.text ?? JSON.stringify(o)))]);
 }
 
 /**
@@ -191,22 +193,57 @@ async function refresh(it) {
 
 export const get = (id) => loadItems().get(String(id ?? '')) ?? null;
 
+// The items that hold a pane's dialog: the ones about a dialog (on screen, a prompt a session reported, a held peer
+// message, a session waiting on an answer). A notice (an agent's report, a session that died, the manager's reply)
+// holds nothing. An item with no kind at all is taken for a dialog.
+const HOLDS = new Set(['dialog', 'question', 'status', 'held-message']);
+const ESCALATED_HOLD_MS = 6 * 3_600_000;
+const holdsDialog = (it) => it.kind == null || HOLDS.has(it.kind);
+const escalatedLately = (it, now) => it.state === 'escalated' && now - Date.parse(it.closedAt ?? it.createdAt) < ESCALATED_HOLD_MS;
+
+/** Whether any dialog on this host is held now: when none is, no key needs a lookup to be let through. */
+export function holding() {
+  const now = _deps.now();
+  for (const it of loadItems().values()) if (isLocal(it.host) && holdsDialog(it) && (it.state === 'open' || escalatedLately(it, now))) return true;
+  return false;
+}
+
+/**
+ * Whether the dialog an escalated item was about is the one this answer acts on. With no screen to compare (an answer
+ * by request id, or a pane that could not be read) it may be. An item about a prompt the session reported names no
+ * pane and has no screen of its own (its hash is the prompt's id): it is that prompt while the prompt is still asked
+ * (asked). Else the same screen (expect), or the same dialog drawn again (dialog: sig of the screen shown now; a
+ * resize changes the hash, not the dialog).
+ */
+function sameDialog(it, { expect, dialog, asked }) {
+  if (!expect && !dialog) return true;
+  if (!it.target) return asked ? asked(it.hash) !== false : true;
+  if (expect && expect === it.hash) return true;
+  return Boolean(dialog && it.screen) && sig(it.screen) === dialog;
+}
+
 /**
  * Why another agent may not press a key on this pane now, or null. While the delegate holds a dialog it answers
- * first; once it sent the dialog to the owner, only the owner answers that screen (a manager or an agent that answers
- * it anyway would undo the escalation). The owner and the delegate itself are never stopped here. sessionId also
- * finds a hold filed under the session rather than the pane (its alert named the session; the window was renumbered).
+ * first; once it sent the dialog to the owner, only the owner answers that dialog (a manager or an agent that answers
+ * it anyway would undo the escalation). The owner and the delegate itself are never stopped here.
+ *
+ * A hold is found under the pane (target, or any spelling of it in targets) or the session (sessionId, or any in
+ * sessionIds: a prompt a session reports itself names no pane). unplaced: the session's pane cannot be found, so a hold
+ * filed under a pane no session was tied to may be this one. since leaves out holds filed before a request's dialog
+ * came up; expect and dialog are the screen the answer acts on (sameDialog).
  */
-export function answerBlock(target, actor, expect, { since, sessionId } = {}) {
-  if ((!target && !sessionId) || isReservedActor(actor)) return null;
+export function answerBlock(target, actor, expect, { since, sessionId, targets = [], sessionIds = [], dialog, unplaced = false, asked } = {}) {
+  if (isReservedActor(actor)) return null;
+  const panes = new Set([target, ...targets].filter(Boolean)), sessions = new Set([sessionId, ...sessionIds].filter(Boolean));
+  if (!panes.size && !sessions.size) return null;
   const now = _deps.now();
   for (const it of loadItems().values()) {
-    if (!isLocal(it.host) || !((target && it.target === target) || (sessionId && it.sessionId === sessionId))) continue;
-    // since: an answer by request id names no screen hash; a hold filed before its dialog came up was about another one.
+    if (!isLocal(it.host) || !holdsDialog(it)) continue;
+    const ours = (it.target && panes.has(it.target)) || (it.sessionId && sessions.has(it.sessionId)) || (unplaced && it.target && !it.sessionId);
+    if (!ours) continue;
     if (Number.isFinite(since) && Date.parse(it.createdAt) < since) continue;
     if (it.state === 'open') return `refused: this dialog is with the owner's delegate (${it.id}), which answers it first`;
-    const recent = now - Date.parse(it.closedAt ?? it.createdAt) < 6 * 3_600_000;
-    if (it.state === 'escalated' && recent && (!expect || expect === it.hash)) return `refused: the owner's delegate sent this dialog to the owner (${it.id}); only the owner answers it`;
+    if (escalatedLately(it, now) && sameDialog(it, { expect, dialog, asked })) return `refused: the owner's delegate sent this dialog to the owner (${it.id}); only the owner answers it`;
   }
   return null;
 }
