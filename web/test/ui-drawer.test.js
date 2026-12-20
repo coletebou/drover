@@ -690,3 +690,30 @@ test('drawer follows activity events for its own session only, and a daemon with
   assert.equal(r.drawer.activity.state, 'working');
   assert.equal(r.drawer.card.model, null, 'a daemon that reports activity says what the session waits on');
 });
+
+test('Lanes shows each strip\'s state as a glyph, a request\'s summary as its headline, and answers a one-tap request by its id', async (t) => {
+  const now = new Date().toISOString();
+  const strips = [
+    { ...live('ask'), kind: 'session', key: 'local|ask', host: 'local', lane: 'wait', tail: ['old pane line'], activity: { state: 'needs-you', since: now, request: { id: 'rq_9', kind: 'approval', tool: 'Bash', title: 'Bash command', summary: 'npm test', choices: [{ id: 'allow', label: 'Allow' }, { id: 'deny', label: 'Deny' }], via: 'hook', answer: 'hook' } } },
+    { ...live('long'), kind: 'session', key: 'local|long', host: 'local', lane: 'wait', tail: [], activity: { state: 'needs-you', since: now, request: { id: 'rq_10', kind: 'approval', tool: 'Bash', summary: 'deploy', detail: 'set -e\nnpm run build\nnpm run deploy', via: 'hook', answer: 'hook' } } },
+    { ...live('busy', { status: 'busy' }), kind: 'session', key: 'local|busy', host: 'local', lane: 'work', tail: [], activity: { state: 'working', since: now, tool: { name: 'Bash', summary: 'npm run build', startedAt: now } } },
+    { ...live('quiet'), kind: 'session', key: 'local|quiet', host: 'local', lane: 'idle', tail: [], activity: { state: 'idle', since: now } },
+  ];
+  const r = rig(t, { 'native.board': {}, 'events.state': {}, 'events.tail': [], 'sessions.answer': { ok: true, via: 'hook' } },
+    { strips: () => strips, state: { frontHost: 'studio', board: { hosts: [], strips } }, shownState: (s) => (s.id === 'quiet' ? 'done' : undefined) ?? (s.activity?.state ?? 'idle') });
+  r.mount(board);
+  await settle();
+  const el = (id) => r.root.querySelector(`.strip[data-key="local|${id}"]`);
+  assert.deepEqual(['ask', 'busy', 'quiet'].map((id) => el(id).querySelector('.glyph').textContent), ['◉', '●', '✓']);
+  assert.equal(el('ask').querySelector('.glyph').getAttribute('aria-label'), 'needs you');
+  assert.match(el('ask').querySelector('.tail').textContent, /asks to run Bash: npm test/);
+  assert.match(el('busy').querySelector('.work-line').textContent, /Bash npm run build/);
+  assert.match(el('quiet').textContent, /done since you looked/);
+  // A command with more to it than its summary is reviewed on its card.
+  await button(el('long'), 'Review and answer').click();
+  assert.equal(r.opened.at(-1).id, 'long');
+  await button(el('ask'), 'Allow').click();
+  await settle();
+  assert.deepEqual(r.calls.filter((c) => c.op === 'sessions.answer').map((c) => c.args), [{ id: 'ask', request: 'rq_9', decision: 'allow' }]);
+  assert.match(r.toasts.at(-1)[0], /ask: Allowed Bash \(through the hook\)/);
+});

@@ -234,7 +234,7 @@ export async function follow(id, on = true) {
 // page reacts only to what app.js and its views handle. headless, codex and snapshot-error have no reader in the UI
 // (a headless chat is read by the drawer's poll), so app.js's topics leave them out; a view that starts using one
 // names it in its `topics`.
-const SSE_TYPES = ['hello', 'snapshot', 'snapshot-error', 'fleet', 'board', 'summary', 'probe', 'turn', 'manager', 'headless', 'codex', 'mutation', 'notify', 'alerts', 'settings', 'pair', 'botauth', 'focus'];
+const SSE_TYPES = ['hello', 'snapshot', 'snapshot-error', 'fleet', 'board', 'summary', 'probe', 'turn', 'activity', 'manager', 'headless', 'codex', 'mutation', 'notify', 'alerts', 'settings', 'pair', 'botauth', 'focus'];
 /** Bytes and counts per event type since the page loaded (window.drover.perf.stream). */
 export const streamStats = { since: Date.now(), total: 0, events: {} };
 

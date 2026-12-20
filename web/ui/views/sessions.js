@@ -4,6 +4,7 @@
 // (ctx.selected(), shared with Lanes, Windows, Wall and Space) is marked when it is a session on this host.
 import { h, clear, engine, dot, statusNote, ago, chip, seg, matchQ, empty, loading, shortPath, toMs, plural } from '../dom.js';
 import survey from './survey.js';
+import { glyphOf, STATE_TOKEN, STATE_WORDS, activityText, stateOf } from '../activity-model.js';
 
 const SURVEY_KEY = 'drover.list.survey';
 
@@ -51,6 +52,15 @@ export default {
         .filter((s) => (filt.scope === 'all' || s.live) && (!filt.engine || (s.kind === 'headless' ? 'headless' : s.engine) === filt.engine) && matchQ(s, q))
         .sort((a, b) => (Number(Boolean(b.live)) - Number(Boolean(a.live))) || (Number(b.status === 'busy') - Number(a.status === 'busy')) || (toMs(updatedOf(b)) - toMs(updatedOf(a))));
     }
+    /** A live session's state: its glyph (a shape per state) and what it does now; a transcript on disk is faint. */
+    function stateCell(s) {
+      if (!s.live) return h('span', { class: 'mark' }, dot(''), h('span', { class: 'faint' }, s.status === 'transcript' || s.status === 'rollout' ? 'on disk' : s.status));
+      if (!s.activity) return [h('span', { class: 'mark' }, dot(s.status), s.status), statusNote(s)];
+      const strip = ctx.stripFor({ kind: 'session', id: s.id, host: ctx.host() });
+      const st = strip ? ctx.shownState?.({ ...strip, activity: s.activity }) ?? stateOf(s) : stateOf(s);
+      const what = activityText(s, Date.now(), { width: 60 });
+      return h('span', { class: `mark state-${STATE_TOKEN[st] ?? 'muted'}`, title: `${STATE_WORDS[st] ?? st}${s.activity.source ? ` (from ${s.activity.source})` : ''}` }, h('span', { class: 'glyph', 'aria-hidden': 'true' }, glyphOf(st)), STATE_WORDS[st] ?? st, what && st !== 'working' ? h('span', { class: 'muted small' }, ` · ${what.replace(/^(idle|working) · /, '')}`) : st === 'working' && s.activity.tool ? h('span', { class: 'muted small' }, ` · ${s.activity.tool.name}`) : null);
+    }
     function render() {
       if (!alive) return;
       drawBar();
@@ -68,7 +78,7 @@ export default {
         tb.append(h('tr', { tabindex: 0, 'data-id': s.id, 'aria-selected': s.id === selectedId || (selectedId && s.sessionId === selectedId) ? 'true' : 'false', 'data-peek': [nameOf(s), last ?? (s.cwd ? shortPath(s.cwd, 80) : null)].filter(Boolean).join(': '), onclick: open, onkeydown: (e) => { if (e.key === 'Enter') open(); } },
           h('td', null, engine(eng)),
           h('td', null, h('span', { title: s.id }, nameOf(s)), s.model ? h('span', { class: 'muted small' }, '  ', s.model) : null),
-          h('td', null, h('span', { class: 'mark' }, dot(s.live ? s.status : ''), s.live ? s.status : h('span', { class: 'faint' }, s.status === 'transcript' || s.status === 'rollout' ? 'on disk' : s.status)), statusNote(s)),
+          h('td', null, stateCell(s)),
           h('td', { class: 'opt path', title: s.cwd ?? '' }, shortPath(s.cwd)),
           h('td', { class: 'opt target' }, s.tmux ?? ''),
           h('td', { class: 'num opt' }, updatedOf(s) ? ago(updatedOf(s)) : '')));
@@ -100,6 +110,14 @@ export default {
       },
       sse(type, data) {
         try { surveyCtrl?.sse?.(type, data); } catch (e) { console.error('survey sse failed', e); }
+        // A session's live state: the row changes at once.
+        if (type === 'activity' && data?.id && data.activity) {
+          const host = !data.host || data.host === ctx.frontHost?.() ? 'local' : data.host;
+          if (host !== ctx.host()) return;
+          const row = sessions.find((x) => x.id === data.id || x.sessionId === data.id);
+          if (row) { row.activity = data.activity; render(); }
+          return;
+        }
         if (type !== 'snapshot' || ctx.host() !== 'local' || !data?.sessions) return;
         const byId = new Map(data.sessions.map((s) => [s.id, s]));
         let changed = false;

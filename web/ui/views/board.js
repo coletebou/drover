@@ -6,7 +6,7 @@
 // place too (one button per option). Click a strip for the drawer; j/k move, Enter opens, m talks to the manager.
 // This is Agents › Lanes: the selected strip is the one Agents › List, Windows, Wall and Space share (ctx.selected());
 // one carried in from them is marked, never answered: the keys row acts only on a click on its own buttons.
-import { h, clear, engine, ago, dot, empty, loading, fmtTime, fmtAgo, plural } from '../dom.js';
+import { h, clear, engine, ago, empty, loading, fmtTime, fmtAgo, plural } from '../dom.js';
 import { mountManagerChat } from '../manager-chat.js';
 import { answerModel, pressKey, pressedLabel, pressApproval, oneTap, approvalToast } from '../answer-model.js';
 import { mdText } from '../markdown.js';
@@ -14,6 +14,8 @@ import { receiptText, approvalText } from '../chat-model.js';
 import { splitText, attentionRows } from '../attention.js';
 import { staleHosts, viewMeta } from '../freshness.js';
 import { identityOf } from '../identity.js';
+import { glyphOf, STATE_TOKEN, STATE_WORDS, activityText, requestModel, pressRequest, stateOf } from '../activity-model.js';
+import { requestToast } from '../answer.js';
 
 const LANES = [
   { id: 'wait', title: 'Waiting on you', hint: 'a dialog is open or the agent stopped and asked', none: 'Nothing needs you.' },
@@ -24,8 +26,25 @@ const DOCK_KEY = 'drover.dock';   // { wide: 'open'|'closed', narrow: ... }: the
 const ms = (v) => (v == null ? 0 : typeof v === 'number' ? (v < 1e11 ? v * 1000 : v) : Date.parse(v) || 0);
 
 /** What a strip shows, as one string: an unchanged signature keeps its element. */
-function stripSig(s) {
-  return JSON.stringify([s.lane, s.faded, s.stale, s.identity, s.name, s.engine, s.status, ms(s.since), s.host, s.tmux, s.windowName, s.ask?.label, s.ask?.text, s.finished?.ts, s.tail, s.hash, s.keys, s.dialog?.options?.map((o) => [o.n, o.label, o.selected]), s.unread, s.approval?.id, s.moreApprovals]);
+function stripSig(s, shown) {
+  const a = s.activity;
+  return JSON.stringify([shown, s.lane, s.faded, s.stale, s.identity, s.name, s.engine, s.status, ms(s.since), s.host, s.tmux, s.windowName, s.ask?.label, s.ask?.text, s.finished?.ts, s.tail, s.hash, s.keys, s.dialog?.options?.map((o) => [o.n, o.label, o.selected]), s.unread, s.approval?.id, s.moreApprovals,
+    a ? [a.state, a.source, a.tool?.name, a.tool?.summary, a.turn?.prompt, a.background, a.error?.text, a.request?.id, a.request?.summary] : null]);
+}
+/** The strip's border colour class per shown state (the glyph carries the state too: never colour alone). */
+const COLOR = { 'needs-you': 'amber', working: 'steel', error: 'brick', done: 'lilac', idle: 'moss', ended: 'brick', unknown: 'moss' };
+/** One line of what a working strip is doing (no elapsed: the strip's age counts that), from its activity. */
+function workLine(s) {
+  const a = s.activity; if (!a || stateOf(s) !== 'working') return null;
+  if (a.tool) return `${a.tool.name}${a.tool.summary ? ` ${a.tool.summary}` : ''}`;
+  return a.turn?.prompt ? `on: ${a.turn.prompt}` : null;
+}
+/** Whether a request can be answered from a strip in one tap: an approval whose summary is all there is, a short single question. */
+export function oneTapRequest(m) {
+  if (m?.mode !== 'request') return false;
+  if (m.kind === 'approval') { const d = String(m.detail ?? '').trim(); return !d || d === String(m.summary ?? '').trim() || (!d.includes('\n') && d.length <= 120); }
+  const q = m.questions[0];
+  return m.questions.length === 1 && Boolean(q) && !q.multiSelect && q.options.length >= 1 && q.options.length <= 4 && q.options.every((o) => o.label.length <= 40);
 }
 
 /** One line of the board's recent-events feed. */
@@ -63,7 +82,7 @@ export default {
     // scrollback as a dialog still on screen (with another hash), and that copy is not one to answer.
     const dialogWords = (s) => JSON.stringify([s.dialog?.question ?? s.ask?.text ?? null, (s.dialog?.options ?? []).map((o) => o.label)]);
     // An approval request answered from here is Sent while the board still shows that request (it goes on the next read).
-    const sentFor = (s) => { const x = sent.get(s.key); return Boolean(x && Date.now() - x.at < SENT_MS && (x.approval ? x.approval === s.approval?.id : (x.hash && x.hash === s.hash) || x.words === dialogWords(s))); };
+    const sentFor = (s) => { const x = sent.get(s.key); return Boolean(x && Date.now() - x.at < SENT_MS && (x.request ? x.request === s.activity?.request?.id : x.approval ? x.approval === s.approval?.id : (x.hash && x.hash === s.hash) || x.words === dialogWords(s))); };
     const meta = h('span', { class: 'muted small', id: 'board-meta' }, 'loading');
     const attnBtn = h('button', { class: 'chip attn-chip', type: 'button', hidden: true, 'aria-expanded': 'false', title: 'Everything that needs you: waiting on a dialog or question, and stalled work', onclick: () => { attnEl.open = !attnEl.open; } });
     const attnEl = h('details', { class: 'attn card', hidden: true });
@@ -115,7 +134,7 @@ export default {
       const keep = new Set(); let prev = null; let built = 0;
       for (const s of items) {
         keep.add(s.key);
-        const sig = stripSig(s) + (busy.has(s.key) ? '|busy' : '') + (sentFor(s) ? '|sent' : '');
+        const sig = stripSig(s, ctx.shownState?.(s) ?? stateOf(s)) + (busy.has(s.key) ? '|busy' : '') + (sentFor(s) ? '|sent' : '');
         let n = map.get(s.key);
         if (!n || n.sig !== sig) { const el = strip(s, !n && !firstPaint && !known.has(s.key)); built++; if (n) n.el.replaceWith(el); n = { el, sig }; map.set(s.key, n); }
         known.add(s.key);
@@ -171,10 +190,14 @@ export default {
       ctx.open({ kind: 'session', id: r.id, host: r.host ?? 'local', engine: r.engine, name: r.identity?.title ?? r.name });
     }
     function strip(s, isNew) {
-      const color = s.lane === 'wait' ? 'amber' : s.lane === 'work' ? 'steel' : s.status === 'dead' ? 'brick' : 'moss';
+      const state = ctx.shownState?.(s) ?? stateOf(s);
+      const color = s.activity ? COLOR[state] ?? 'moss' : s.lane === 'wait' ? 'amber' : s.lane === 'work' ? 'steel' : s.status === 'dead' ? 'brick' : state === 'done' ? 'lilac' : 'moss';
       // A dialog answered from here shows its question; the pane's footer ("Esc to cancel") is the buttons now.
       const keys = s.lane === 'wait' ? keysRow(s) : null;
-      const tail = keys ? [s.ask?.text ?? s.dialog?.question].filter(Boolean) : (s.tail?.length ? s.tail : s.aiGist ? [s.aiGist] : s.tail);
+      // A request's headline is its summary ("asks to run Bash: npm test"); a working strip says what it runs now.
+      const req = s.activity?.request ? activityText(s, Date.now(), { width: 200 }) : null;
+      const work = workLine(s);
+      const tail = req ? [req] : keys ? [s.ask?.text ?? s.dialog?.question].filter(Boolean) : (s.tail?.length ? s.tail : s.aiGist ? [s.aiGist] : s.tail);
       const idn = identityOf(s, { frontHost: ctx.frontHost?.(), window: true });
       const el = h('article', {
         class: `strip ${color}${s.faded ? ' faded' : ''}${s.stale ? ' stale' : ''}${isNew && s.lane === 'wait' ? ' new' : ''}${busy.has(s.key) ? ' sending' : ''}`, tabindex: 0, 'data-key': s.key,
@@ -182,19 +205,42 @@ export default {
         'data-peek': `${idn.primary}: ${(s.ask?.text ?? s.aiGist ?? s.tail?.filter(Boolean).at(-1) ?? s.status ?? '').toString().split('\n').filter(Boolean).at(-1) ?? ''}`,
         onclick: () => open(s), onkeydown: (e) => { if (e.key === 'Enter' && e.target === el) open(s); },
       },
-      h('div', { class: 'title' }, engine(s.engine), h('span', { class: 'name', title: idn.tooltip }, idn.primary), s.status === 'busy' || s.lane === 'work' ? dot('busy', { pulse: true }) : null,
+      h('div', { class: 'title' }, h('span', { class: `glyph state-${STATE_TOKEN[state] ?? 'muted'}${state === 'working' ? ' pulse' : ''}`, role: 'img', 'aria-label': STATE_WORDS[state] ?? state, title: `${STATE_WORDS[state] ?? state}${s.activity?.source ? ` (from ${s.activity.source})` : ''}` }, glyphOf(state)), engine(s.engine), h('span', { class: 'name', title: idn.tooltip }, idn.primary),
         // A Grok bot's replies the owner has not read yet (read receipts): opening its chat reads them.
         s.unread ? h('span', { class: 'unread', title: `${plural(s.unread, 'reply', 'replies')} you have not read; open the chat to read them` }, `${s.unread} unread`) : null),
       h('span', { class: 'age', title: s.since ? new Date(ms(s.since)).toLocaleString() : '' }, s.since ? ago(s.since) : ''),
       h('div', { class: 'where' }, [idn.secondary, s.windowName && s.windowName !== s.name && s.windowName !== idn.primary ? s.windowName : null, s.stale ? 'last known' : null].filter(Boolean).join('  ')),
-      s.ask ? h('div', { class: 'ask-label' }, s.ask.label) : s.finished ? h('div', { class: 'ask-label quiet' }, 'finished') : null,
+      s.ask && !req ? h('div', { class: 'ask-label' }, s.ask.label) : req ? h('div', { class: 'ask-label' }, s.activity.request.kind === 'question' ? 'question' : 'approval') : state === 'done' ? h('div', { class: 'ask-label quiet state-info' }, 'done since you looked') : state === 'error' ? h('div', { class: 'ask-label state-error' }, activityText(s, Date.now(), { width: 160 })) : s.finished ? h('div', { class: 'ask-label quiet' }, 'finished') : null,
+      work ? h('div', { class: 'work-line trunc', title: work }, work) : null,
       // An approval's question is read whole (its buttons answer all of it): never clipped like a pane's tail.
       tail?.length ? h('div', { class: s.answer === 'approval' ? 'tail whole' : 'tail' }, tail.join('\n')) : null,
       keys);
       return el;
     }
+    /** A request the daemon holds, answered from the board: Allow / Deny or the options, by the request's id. */
+    function requestRow(s, m) {
+      if (sentFor(s)) return h('div', { class: 'strip-keys sent', role: 'status' }, h('span', { class: 'muted small' }, 'Answered; waiting for it to go on'));
+      const row = h('div', { class: 'strip-keys request', role: 'group', 'aria-label': `Answer ${s.name}` });
+      // A command with more to it than its summary, a long or multi-part question: answered where it is read whole.
+      if (!oneTapRequest(m)) { row.append(h('button', { class: 'btn sm', type: 'button', title: 'Read it whole on its card, and answer there', onclick: (e) => { e.stopPropagation(); open(s); } }, 'Review and answer')); return row; }
+      const opts = m.kind === 'approval' ? m.choices.map((c) => [c.id, c.label, c.id === 'allow' ? ' primary' : c.id === 'deny' ? ' danger' : '']) : m.questions[0].options.map((o) => [{ n: o.n }, o.label, '']);
+      for (const [choice, label, cls] of opts) row.append(h('button', { class: `btn sm${cls}`, type: 'button', disabled: busy.has(s.key) ? true : null, title: m.kind === 'approval' ? `${label}: ${m.tool ?? 'the tool'} ${m.summary ?? ''}` : `Answer ${label}`, onclick: (e) => { e.stopPropagation(); answerRequest(s, m, choice); } }, h('span', { class: 'trunc' }, label)));
+      return row;
+    }
+    async function answerRequest(s, m, choice) {
+      if (busy.has(s.key)) return;
+      busy.add(s.key); render();
+      try {
+        const r = await pressRequest((op, args, opts) => ctx.callQuiet(op, args, opts), m, choice);
+        if (r?.ok === false || r?.refused) ctx.toast(`${s.name}: not answered, ${r.reason ?? 'refused'}`, 'error', 7000);
+        else { const [text, kind] = requestToast(m, choice, r); ctx.toast(`${s.name}: ${text}`, kind); sent.set(s.key, { request: m.id, at: Date.now() }); setTimeout(() => render(), SENT_MS + 100); }
+      } catch (e) { ctx.toast(`${s.name}: ${e.message}`, 'error'); }
+      busy.delete(s.key); render();
+      refreshSoon(600);
+    }
     /** A waiting strip's dialog, answered from the board: its own keys, only on the dialog the strip shows. */
     function keysRow(s) {
+      if (s.activity?.request) { const rm = requestModel(s); if (rm?.mode === 'request') return requestRow(s, rm); }
       const m = answerModel(s);
       if (m?.mode === 'approval') return approvalRow(s, m);
       if (!m || m.mode !== 'keys' || !m.hash) return null;
@@ -326,6 +372,11 @@ export default {
     // through are announced: answer-model.js announceAnswered.)
     const onAnswered = (e) => {
       const a = e.detail ?? {}; const host = a.host ?? 'local';
+      if (a.request) {
+        const st = ctx.strips().find((x) => x.host === host && x.activity?.request?.id === a.request);
+        if (st && !sentFor(st)) { sent.set(st.key, { request: a.request, at: Date.now() }); render(); setTimeout(() => render(), SENT_MS + 100); }
+        return;
+      }
       if (a.approval) {
         const st = ctx.strips().find((x) => x.host === host && x.approval?.id === a.approval);
         if (st && !sentFor(st)) { sent.set(st.key, { approval: a.approval, at: Date.now() }); render(); setTimeout(() => render(), SENT_MS + 100); }
@@ -349,6 +400,7 @@ export default {
       search(v) { q = v; render(); },
       sse(type, data) {
         if (type === 'board' || (type === 'fleet' && data?.hosts && !ctx.state.board)) render({ age: 0 });
+        if (type === 'activity') render();   // app.js applied it to the strip already: its lane, glyph and request
         if ((type === 'alerts' || type === 'notify') && !ctx.state.board) setTimeout(() => render({ age: 0 }), 0);
         if (type === 'mutation') { clearTimeout(footTimer); footTimer = setTimeout(() => { renderEvents(); if (data?.op === 'launch.start') renderLaunches(); }, 800); }
 

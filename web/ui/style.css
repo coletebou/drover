@@ -225,6 +225,9 @@ select { padding-right: 24px; }
 .strip.steel { border-left-color: var(--steel); }
 .strip.moss { border-left-color: var(--moss); }
 .strip.brick { border-left-color: var(--brick); }
+.strip.lilac { border-left-color: var(--lilac); }
+.strip .title .glyph { flex: none; font-size: var(--fs-1); }
+.strip .work-line { grid-column: 1 / -1; font-family: var(--mono); font-size: var(--fs-0); color: var(--steel); }
 .strip.faded { opacity: .62; }
 .strip.new { animation: arrive 1.4s ease-out 1; }
 @keyframes arrive { 0% { background: var(--amber-bg); } 100% { background: var(--bg-2); } }
@@ -1010,3 +1013,4 @@ iframe.drawer-term { height: calc(100% - 44px); min-height: 360px; }
   .paste-row .paste-box { flex-basis: 100%; }
   .answer-card.request .ac-keys .btn { min-height: 40px; }
 }
+.session-link { color: var(--steel); white-space: nowrap; }

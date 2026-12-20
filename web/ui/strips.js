@@ -46,3 +46,21 @@ export function liveCount(state, host) {
   const f = state?.fleet?.hosts?.find((x) => x.host === host);
   return f ? f.sessions.filter((s) => s.live).length : null;
 }
+
+/** The lane a state belongs in: needs you waits, working works, everything else (idle, done, error, ended) is idle. */
+export const laneOfState = (state) => (state === 'needs-you' ? 'wait' : state === 'working' ? 'work' : 'idle');
+
+/**
+ * An `activity` event ({ host, id, activity }, host named as the daemon names it) applied to the board on screen: the
+ * strip of that session (by its session id, its id, or its window) takes the activity and the lane it means, so the
+ * board moves at once instead of on the next read. Returns the strip it changed, or null.
+ */
+export function applyActivity(board, ev, frontHost) {
+  if (!board || !Array.isArray(board.strips) || !ev?.id || !ev.activity || typeof ev.activity.state !== 'string') return null;
+  const host = !ev.host || ev.host === frontHost ? 'local' : ev.host;
+  const s = board.strips.find((x) => (x.host ?? 'local') === host && (x.sessionId === ev.id || x.id === ev.id || x.tmux === ev.id));
+  if (!s) return null;
+  s.activity = ev.activity;
+  if (s.engine !== 'openclaw') s.lane = laneOfState(ev.activity.state === 'done' ? 'idle' : ev.activity.state);
+  return s;
+}

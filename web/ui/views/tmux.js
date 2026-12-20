@@ -5,6 +5,7 @@
 import { h, clear, engine, dot, ago, empty, loading, matchQ, plural, btn, field, tildePath } from '../dom.js';
 import { isWindow } from '../transcript.js';
 import { mountTerminals } from './terminals.js';
+import { glyphOf, STATE_TOKEN, STATE_WORDS, stateOf } from '../activity-model.js';
 
 export default {
   id: 'tmux', label: 'Windows', key: 't', topics: ['snapshot'],   // the local windows, live (app.js asks the stream for them)
@@ -50,14 +51,21 @@ export default {
         const g = h('section', { class: 'group' }, h('div', { class: 'group-head' }, h('h2', null, session), h('span', { class: 'meta' }, metaBits)));
         for (const w of wins) {
           const st = w.screen?.state ?? w.agent?.status ?? (w.aiState && w.aiState !== 'idle' ? w.aiState : null);
-          const open = () => { selected = w.target; render(); ctx.open({ kind: 'window', id: w.target, host: ctx.host(), name: w.agent?.name ?? w.name, engine: w.agent?.engine, sessionId: w.agent?.sessionId, tmux: w.target }); };
+          // A window that runs a session is that session (one identity): it opens as the session, not a second agent.
+          const sid = w.agent?.sessionId ?? null;
+          const open = () => { selected = w.target; render(); ctx.open(sid ? { kind: 'session', id: sid, host: ctx.host(), name: w.agent?.name ?? w.name, engine: w.agent?.engine, tmux: w.target } : { kind: 'window', id: w.target, host: ctx.host(), name: w.agent?.name ?? w.name, engine: w.agent?.engine, tmux: w.target }); };
+          const act = w.agent?.activity ?? w.activity ?? null;
+          const state = act ? stateOf({ activity: act }) : null;
           const peekText = w.aiGist || w.tail?.filter(Boolean).at(-1) || '';
           g.append(h('div', { class: 'row', tabindex: 0, 'data-target': w.target, 'aria-selected': isWindow(w, selected) ? 'true' : 'false', 'data-peek': peekText ? `${w.target}: ${peekText}` : null, onclick: open, onkeydown: (e) => { if (e.key === 'Enter' && e.target === e.currentTarget) open(); } },
             w.agent ? engine(w.agent.engine) : h('span', { class: 'engine shell' }, w.cmd.slice(0, 4)),
             h('div', { class: 'main-col' },
-              h('div', { class: 'l1' }, h('span', { class: 'target' }, w.target), h('span', { class: 'trunc' }, w.name), w.agent?.name && w.agent.name !== w.name ? h('span', { class: 'muted small trunc' }, w.agent.name) : null),
+              h('div', { class: 'l1' }, h('span', { class: 'target' }, w.target), h('span', { class: 'trunc' }, w.name), w.agent?.name && w.agent.name !== w.name ? h('span', { class: 'muted small trunc' }, w.agent.name) : null,
+                sid ? h('a', { class: 'small session-link', href: '#', title: `This window runs the session ${sid}: open it`, onclick: (e) => { e.preventDefault(); e.stopPropagation(); open(); } }, `session ${w.agent?.name && w.agent.name !== w.name ? w.agent.name : sid.slice(0, 8)} →`) : null),
               h('div', { class: 'l2' }, [w.aiGist || null, w.panes > 1 ? plural(w.panes, 'pane') : null, w.cwd ? tildePath(w.cwd) : null, !w.aiGist ? w.tail?.at(-1) : null].filter(Boolean).join('   '))),
-            h('span', { class: 'row-acts' }, h('span', { class: 'mark' }, st ? dot(st, { pulse: st === 'busy' || st === 'working' }) : null, st ?? '', w.activityTs ? h('span', { class: 'muted small' }, ' ', ago(w.activityTs)) : null),
+            h('span', { class: 'row-acts' }, state
+              ? h('span', { class: `mark state-${STATE_TOKEN[state] ?? 'muted'}`, title: `${STATE_WORDS[state]}${act.source ? ` (from ${act.source})` : ''}` }, h('span', { class: 'glyph', 'aria-hidden': 'true' }, glyphOf(state)), STATE_WORDS[state], w.activityTs ? h('span', { class: 'muted small' }, ' ', ago(w.activityTs)) : null)
+              : h('span', { class: 'mark' }, st ? dot(st, { pulse: st === 'busy' || st === 'working' }) : null, st ?? '', w.activityTs ? h('span', { class: 'muted small' }, ' ', ago(w.activityTs)) : null),
               ctx.isLocal() && term.available() !== null ? h('button', { class: 'btn sm quiet row-term', type: 'button', title: `Open a terminal attached to ${w.target}`, onclick: (e) => { e.stopPropagation(); openTerminal(w); } }, 'Terminal') : null)));
         }
         wrap.append(g);

@@ -15,7 +15,8 @@ import { Notifier } from './notifier.js';
 import * as badge from './badge.js';
 import { openWaitingWindow, mountWaiting } from './pip.js';
 import { openMenu } from './menu.js';
-import { normalizeBoard, currentStrips, waitingStrips, stripFor, liveCount } from './strips.js';
+import { normalizeBoard, currentStrips, waitingStrips, stripFor, liveCount, applyActivity } from './strips.js';
+import { DoneTracker, stateOf } from './activity-model.js';
 import { attentionOf, splitText } from './attention.js';
 import { liveStatus, staleHosts } from './freshness.js';
 import { focusArgs, focusOffer, focusUnsupported } from './focus.js';
@@ -136,6 +137,19 @@ const SELECT_KEY = 'drover.selected';
 state.selected = sessionStorage.getItem(SELECT_KEY) || null;
 const boardSubs = new Set(); const selectSubs = new Set();
 const fire = (subs, ...a) => { for (const fn of [...subs]) { try { fn(...a); } catch (e) { console.error('board listener failed', e); } } };
+// "Done": a session whose turn finished since the owner last looked, kept per browser (activity-model.js DoneTracker).
+// Every strip that arrives is observed; opening a session marks it seen.
+const DONE_KEY = 'drover.done';
+state.done = (() => { try { return new DoneTracker(JSON.parse(localStorage.getItem(DONE_KEY) || 'null')); } catch { return new DoneTracker(); } })();
+let doneSaveTimer = null;
+const saveDone = () => { clearTimeout(doneSaveTimer); doneSaveTimer = setTimeout(() => { try { localStorage.setItem(DONE_KEY, JSON.stringify(state.done.toJSON())); } catch { /* full or private */ } }, 500); };
+const stripKeyOf = (s) => s?.key ?? `${s?.host ?? 'local'}|${s?.id}`;
+function observeDone(strips) {
+  const open = drawer?.target ? stripFor(state, drawer.target)?.key ?? null : null;
+  const before = state.done.count;
+  for (const s of strips) if (s && s.engine !== 'openclaw') state.done.observe(stripKeyOf(s), stateOf(s), { focused: stripKeyOf(s) === open });
+  if (state.done.count !== before) saveDone();
+}
 /**
  * What every view gets (mount(root, ctx, params)). Besides calls, toasts and navigation:
  *
@@ -181,7 +195,7 @@ const ctx = {
   /** Open the details drawer for a session or tmux window: {kind:'session'|'window', id, host, ...}. The manager opens as the manager. */
   open: (target) => {
     if (isManagerTarget(target)) return ctx.manager.show({ host: target.host });
-    const s = stripFor(state, target); if (s) ctx.select(s.key);
+    const s = stripFor(state, target); if (s) { ctx.select(s.key); if (state.done.shown(stripKeyOf(s), 'idle') === 'done') { state.done.seen(stripKeyOf(s)); saveDone(); fire(boardSubs, currentStrips(state)); } }
     announceFocus(target);
     return drawer.open(target);
   },
@@ -211,6 +225,8 @@ const ctx = {
   onSelect: (fn) => { selectSubs.add(fn); return () => selectSubs.delete(fn); },
   stripKey: (s) => (s ? s.key ?? `${s.host ?? 'local'}|${s.id}` : null),
   stripFor: (t) => stripFor(state, t),
+  /** The state a strip shows (activity-model.js stateOf), with "done" for a turn that finished since it was last opened here. */
+  shownState: (s) => state.done.shown(stripKeyOf(s), stateOf(s)),
   /** Palette entries: every workspace and sub-view ("Agents › Wall"). */
   navEntries: () => navEntries(WS),
   perf: perfMark,
@@ -389,6 +405,7 @@ function setBoard(raw, meta) {
   const b = normalizeBoard(raw, frontName());
   if (!b) return;
   state.board = b; state.boardAt = Date.now() - Math.max(0, Number(meta?.age) || 0);
+  observeDone(b.strips);
   if (b.manager) managerStore.onBoard(b.manager);
   drawHosts(); updateBadge();
 }
@@ -499,7 +516,7 @@ setInterval(() => { if (botAuthEl.childElementCount) drawBotAuth(); }, 10_000);
 // ---------------------------------------------------------------- SSE
 // The stream carries only what this page uses (?topics=, older daemons ignore it and send everything): the compact
 // `board` instead of the full `fleet` when the daemon has it, `snapshot` only for a view that asks (Tmux, Sessions).
-const BASE_TOPICS = ['probe', 'turn', 'manager', 'mutation', 'notify', 'alerts', 'settings', 'pair', 'botauth', 'focus'];
+const BASE_TOPICS = ['probe', 'turn', 'activity', 'manager', 'mutation', 'notify', 'alerts', 'settings', 'pair', 'botauth', 'focus'];
 function topicsFor(view) {
   const t = new Set(BASE_TOPICS);
   if (state.boardOp !== false) t.add('board');
@@ -529,6 +546,8 @@ function handle(type, data) {
   if (type === 'snapshot') { state.snapshot = data; if (!state.board) updateBadge(); }
   if (type === 'fleet') { state.fleet = data; if (!state.board) state.boardAt = Date.now(); drawHosts(); if (!state.board) updateBadge(); }
   if (type === 'board') { setBoard(data); paintLive(); }
+  // A session's live state, pushed the moment it changes: its strip moves now, not on the next board read.
+  if (type === 'activity') { const s = applyActivity(state.board, data, state.frontHost); if (s) { observeDone([s]); updateBadge(); } }
   if (type === 'focus') offerFocus(data);
   if (type === 'probe' && Array.isArray(data)) { for (const p of data) state.probe.set(p.host, p); drawHosts(); }
   if (type === 'notify' && data?.sessionId) { state.notifies[data.sessionId] = data; updateBadge(); }
