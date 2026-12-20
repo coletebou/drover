@@ -126,11 +126,14 @@ drover agent release                                          # it exited
 ```
 
 Inside tmux, `$TMUX_PANE` names the agent; outside, pass `--session <id>` (or `--pane %N`). `--event`, `--message` and
-`--agent` are optional, and the message is cut at 200 characters. For Codex, a notify line in `~/.codex/config.toml`:
+`--agent` are optional, and the message is cut at 200 characters. Codex runs one notify program when a turn ends; when
+that slot is free, a line in `~/.codex/config.toml` reports the end of each turn (the payload Codex appends is ignored):
 
 ```
 notify = ["drover", "agent", "report", "--state", "idle", "--event", "stop", "--agent", "codex"]
 ```
+
+When another program already holds the slot, run the same command from that program.
 
 `drover integration help` prints these. The `agents.report` and `agents.release` ops do the same over the daemon's API.
 

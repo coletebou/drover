@@ -99,5 +99,9 @@ export const GENERIC = `Any agent can report its state. From its hook, plugin or
   drover agent release                           it exited
 
 Inside tmux the agent is named by its pane ($TMUX_PANE) on its own; outside, pass --session <id>.
-Codex: set notify = ["drover", "agent", "report", "--state", "idle", "--event", "stop", "--agent", "codex"] in ~/.codex/config.toml.
+An argument the caller appends (a notify payload) is ignored.
+
+Codex runs one notify program when a turn ends. If yours is free, in ~/.codex/config.toml:
+  notify = ["drover", "agent", "report", "--state", "idle", "--event", "stop", "--agent", "codex"]
+If it is taken, run that same command from the program you already have.
 `;
