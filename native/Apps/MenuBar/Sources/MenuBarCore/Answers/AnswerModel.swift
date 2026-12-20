@@ -1,3 +1,4 @@
+import DroverKit
 import Foundation
 
 /// A key the menu bar can press on a dialog, as one button.
@@ -51,7 +52,27 @@ enum AnswerModel {
     }
 
     static func plan(for item: WaitingItem, maxLabel: Int = 26) -> AnswerPlan {
-        plan(dialog: item.dialog, keys: item.keys, answer: item.answer, hash: item.hash, maxLabel: maxLabel)
+        if let r = item.answerableRequest { return requestPlan(item, r, maxLabel: maxLabel) }
+        return plan(dialog: item.dialog, keys: item.keys, answer: item.answer, hash: item.hash, maxLabel: maxLabel)
+    }
+
+    /// A request the session's hook holds (CONTRACT "One session"), answered by its id: Allow and Deny (keys `allow` and
+    /// `deny`, sent as a decision), or a question's options by number (sent as that option of the request). No hash is
+    /// needed: the request id says what is answered.
+    static func requestPlan(_ item: WaitingItem, _ r: SessionRequest, maxLabel: Int = 26) -> AnswerPlan {
+        if r.kind == .approval {
+            let tool = r.tool ?? "this tool call"
+            let line = [r.tool, r.summary].compactMap { $0 }.joined(separator: ": ")
+            return .keys(question: line.isEmpty ? item.displayQuestion : line, buttons: [
+                AnswerButton(key: "allow", title: "Allow", help: "Allow \(tool)\(r.summary.map { ": \($0)" } ?? "")",
+                             accessibilityLabel: "Allow \(tool)", selected: true, role: .enter),
+                AnswerButton(key: "deny", title: "Deny", help: "Deny it", accessibilityLabel: "Deny \(tool)", selected: false, role: .escape),
+            ])
+        }
+        let options = (item.dialog?.options ?? []).filter { (1...9).contains($0.n) }
+        guard !options.isEmpty else { return .none }
+        return .keys(question: r.summary ?? item.displayQuestion,
+                     buttons: options.map { button(for: String($0.n), dialog: item.dialog, maxLabel: maxLabel) })
     }
 
     static func button(for key: String, dialog: DialogInfo?, maxLabel: Int = 26) -> AnswerButton {
@@ -156,7 +177,7 @@ enum AnswerOutcome: Sendable, Equatable {
 
     var message: String {
         switch self {
-        case .sent(let key): "Sent \(AnswerOutcome.keyName(key))."
+        case .sent(let key): key == "allow" ? "Allowed." : key == "deny" ? "Denied." : "Sent \(AnswerOutcome.keyName(key))."
         case .refused(let reason): "Not sent: \(reason)."
         case .unsupported: "This Drover cannot answer dialogs yet. Open the session to answer."
         }

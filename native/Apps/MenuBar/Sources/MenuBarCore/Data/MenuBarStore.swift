@@ -468,7 +468,13 @@ final class MenuBarStore {
         guard answerPlan(for: item).buttons.contains(where: { $0.key == key }) else { return }
         answerStates[k] = RowAnswerState(pressing: key, at: Date())
         do {
-            let outcome = try await answer(id: item.id, host: item.host, key: key, expect: item.hash)
+            // A request the hook holds goes by its id; a screen dialog by its key and hash.
+            let outcome: AnswerOutcome
+            if let request = item.answerableRequest?.id {
+                outcome = try await answerRequest(id: item.id, host: item.host, request: request, choice: key)
+            } else {
+                outcome = try await answer(id: item.id, host: item.host, key: key, expect: item.hash)
+            }
             finishAnswer(k, message: outcome.message, isError: !outcome.isSent, answeredHash: outcome.isSent ? item.hash : nil)
         } catch is CancellationError {
             answerStates[k] = nil
@@ -495,6 +501,17 @@ final class MenuBarStore {
             if gen == generation { answersSupported = false }
             return .unsupported
         }
+    }
+
+    /// A request by its id (a row's Allow, Deny or option). Sent: the summary refreshes shortly; refused (answered already,
+    /// elsewhere or in the pane): shown as is, and the summary refreshes now.
+    func answerRequest(id: String, host: String, request: String, choice: String) async throws -> AnswerOutcome {
+        let client = try mainClient()
+        let gen = generation
+        let outcome = AnswerOutcome(try await client.answerRequest(id: id, host: host, request: request, choice: choice), key: choice)
+        guard gen == generation else { return outcome }
+        if outcome.isSent { scheduleDebouncedRefresh(after: .milliseconds(1500)) } else { await refresh() }
+        return outcome
     }
 
     // MARK: Approvals

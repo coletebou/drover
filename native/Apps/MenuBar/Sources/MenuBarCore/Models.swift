@@ -191,10 +191,15 @@ struct WaitingItem: Codable, Sendable, Hashable, Identifiable {
     var reported: Bool? = nil
     /// Title, folder, host and window as the daemon names them; nil on an older daemon (CONTRACT "identity").
     var identity: SessionIdentity? = nil
+    /// The request the session's hook holds (CONTRACT "One session"), widget-sized: `{ id, kind, tool, summary }`.
+    /// Answered by its id; the dialog fields stay for older clients.
+    var request: SessionRequest? = nil
 
     /// The two lines every surface shows for a session: its title (else its name), then `folder · host`.
     var label: SessionLabel { SessionLabel.session(name: name, identity: identity, host: host) }
     var sinceDate: Date? { since.flatMap(ISODate.parse) }
+    /// The request, when it is one the menu bar answers by id (an approval or a question).
+    var answerableRequest: SessionRequest? { request?.isCard == true ? request : nil }
     /// "Claude", "Hermes": the engine as a person reads it.
     var engineLabel: String { EngineLabel.human(engine) }
     /// What the row asks, in full: the dialog's own question when the daemon sent one (the headline is at most 140
@@ -226,6 +231,7 @@ extension WaitingItem {
         moreApprovals = try? c.decodeIfPresent(Int.self, forKey: .moreApprovals)
         reported = try? c.decodeIfPresent(Bool.self, forKey: .reported)
         identity = try? c.decodeIfPresent(SessionIdentity.self, forKey: .identity)
+        request = try? c.decodeIfPresent(SessionRequest.self, forKey: .request)
     }
 }
 

@@ -187,7 +187,8 @@ final class MockDroverService: DroverService, @unchecked Sendable {
         id: "rq_demo_0001", kind: .approval, tool: "Bash", title: "Bash command", summary: "rm -rf dist && npm run build",
         detail: "rm -rf dist && npm run build\n# clean the demo build output, then build it again",
         choices: [.init(id: "allow", label: "Allow"), .init(id: "deny", label: "Deny")],
-        askedAt: DroverTimestamp(Date(timeIntervalSinceNow: -45)), via: "hook", answer: "hook", hash: "rq_demo_0001", keys: ["1", "2", "3"])
+        askedAt: DroverTimestamp(Date(timeIntervalSinceNow: -45)), via: "hook", answer: "hook", hash: "rq_demo_0001", keys: ["1", "2", "Enter", "Escape"],
+        dialog: DroverKit.DialogInfo(question: "Bash command: rm -rf dist && npm run build", options: [.init(n: 1, label: "Allow"), .init(n: 2, label: "Deny")]))
     static let questionRequest = SessionRequest(
         id: "rq_demo_0002", kind: .question, tool: "AskUserQuestion", title: "Question", summary: "Which color should the demo badge be?",
         questions: [.init(question: "Which color should the demo badge be?", header: "Color", multiSelect: false,
@@ -198,14 +199,18 @@ final class MockDroverService: DroverService, @unchecked Sendable {
     static let requestSession = SessionItem(
         id: "66666666-demo-clean", name: "demo-clean", host: "studio", engine: "claude", status: "waiting", cwd: "~/code/demo",
         tmuxTarget: "work:6", live: true, updatedAt: Date(timeIntervalSinceNow: -45), lane: .waiting, waitKind: .decision,
-        headline: "asks to run Bash: rm -rf dist && npm run build", hash: "rq_demo_0001", keys: ["1", "2", "3"], answerMode: .keys,
+        headline: "asks to run Bash: rm -rf dist && npm run build",
+        dialog: DialogInfo(question: "Bash command: rm -rf dist && npm run build", options: [DialogOption(n: 1, label: "Allow"), DialogOption(n: 2, label: "Deny")]),
+        hash: "rq_demo_0001", keys: ["1", "2", "Enter", "Escape"], answerMode: .keys,
         reported: true, activity: SessionActivity(state: .needsYou, since: DroverTimestamp(Date(timeIntervalSinceNow: -45)), source: .hook,
                                   request: approvalRequest, hooks: true))
     /// A Claude session asking a question (AskUserQuestion) through its hook.
     static let questionSession = SessionItem(
         id: "77777777-demo-badge", name: "demo-badge", host: "devbox", engine: "claude", status: "waiting", cwd: "~/code/badge",
         tmuxTarget: "badge:0", live: true, updatedAt: Date(timeIntervalSinceNow: -30), lane: .waiting, waitKind: .question,
-        headline: "asks: Which color should the demo badge be?", hash: "rq_demo_0002", keys: ["1", "2", "3"], answerMode: .keys,
+        headline: "asks: Which color should the demo badge be?",
+        dialog: DialogInfo(question: "Which color should the demo badge be?", options: [DialogOption(n: 1, label: "Amber"), DialogOption(n: 2, label: "Steel")]),
+        hash: "rq_demo_0002", keys: ["1", "2", "Escape"], answerMode: .keys,
         reported: true, activity: SessionActivity(state: .needsYou, since: DroverTimestamp(Date(timeIntervalSinceNow: -30)), source: .hook,
                                   request: questionRequest, hooks: true))
     /// A Claude session in a turn, with a tool in flight.

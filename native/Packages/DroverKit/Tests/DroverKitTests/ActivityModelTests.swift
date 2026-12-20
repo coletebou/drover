@@ -234,7 +234,7 @@ private func act(_ state: ActivityState, request: SessionRequest? = nil) -> Sess
         let byName = Dictionary(uniqueKeysWithValues: b.strips.map { ($0.name, $0) })
         // A request strip keeps the dialog's keys for older clients; new code reads activity.request first.
         #expect(byName["demo-approve"]?.state == .needsYou && byName["demo-approve"]?.answer == .keys && byName["demo-approve"]?.isReported == true)
-        #expect(byName["demo-approve"]?.keys == ["1", "2", "3"] && byName["demo-approve"]?.requestCard?.id == "rq_demo_0001")
+        #expect(byName["demo-approve"]?.keys == ["1", "2", "Enter", "Escape"] && byName["demo-approve"]?.dialog?.options.map(\.label) == ["Allow", "Deny"] && byName["demo-approve"]?.requestCard?.id == "rq_demo_0001")
         #expect(byName["demo-ask"]?.state == .needsYou)
         #expect(byName["demo-work"]?.state == .working)
         #expect(byName["demo-shell"]?.state == .idle && byName["demo-shell"]?.activity?.background == 1)

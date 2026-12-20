@@ -24,7 +24,7 @@ struct MockDroverAPI: DroverAPI {
         id: "rq_demo_0001", kind: .approval, tool: "Bash", title: "Bash command", summary: "rm -rf dist && npm run build",
         detail: "rm -rf dist && npm run build\n# clean the demo build output, then build it again",
         choices: [.init(id: "allow", label: "Allow"), .init(id: "deny", label: "Deny")],
-        askedAt: DroverTimestamp(now.addingTimeInterval(-45)), via: "hook", answer: "hook", hash: "rq_demo_0001", keys: ["1", "2", "3"])
+        askedAt: DroverTimestamp(now.addingTimeInterval(-45)), via: "hook", answer: "hook", hash: "rq_demo_0001", keys: ["1", "2", "Enter", "Escape"])
     static let questionRequestFixture = SessionRequest(
         id: "rq_demo_0002", kind: .question, tool: "AskUserQuestion", title: "Question", summary: "Which color should the demo badge be?",
         questions: [.init(question: "Which color should the demo badge be?", header: "Color", multiSelect: false,

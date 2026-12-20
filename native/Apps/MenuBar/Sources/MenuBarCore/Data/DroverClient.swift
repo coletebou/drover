@@ -162,6 +162,20 @@ struct DroverClient: Sendable {
         return try await call("sessions.answer", args: args, token: .main, as: AnswerResult.self)
     }
 
+    /// `sessions.answer {id, host, request, decision | key, actor}`: a request the session's hook holds, answered by its id
+    /// (`allow` and `deny` are decisions; a digit is that option of a question). A refusal is a result.
+    func answerRequest(id: String, host: String, request: String, choice: String) async throws -> AnswerResult {
+        try await call("sessions.answer", args: Self.answerRequestArgs(id: id, host: host, request: request, choice: choice),
+                       token: .main, as: AnswerResult.self)
+    }
+
+    static func answerRequestArgs(id: String, host: String, request: String, choice: String) -> [String: JSONValue] {
+        var args: [String: JSONValue] = ["id": .string(id), "request": .string(request), "actor": .string(AppIdentifiers.actor)]
+        if !host.isEmpty { args["host"] = .string(host) }
+        if choice == "allow" || choice == "deny" { args["decision"] = .string(choice) } else { args["key"] = .string(choice) }
+        return args
+    }
+
     /// `via` of every approval this app answers (its rows and its notification actions).
     static let approvalVia = "menubar"
 
