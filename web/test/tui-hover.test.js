@@ -8,7 +8,7 @@ import { TableView } from '../tui/views/table.js';
 import { BoardView } from '../tui/views/board.js';
 import { Palette } from '../tui/views/overlays.js';
 import { App } from '../tui/app.js';
-import { rowText, renderRow } from '../tui/screen.js';
+import { rowText, renderRow, segsOf } from '../tui/screen.js';
 import { resolve, sgr, hoverOf } from '../tui/style.js';
 import { Terminal, MOUSE_ON, MOUSE_OFF, osc52 } from '../tui/term.js';
 
@@ -134,11 +134,11 @@ test('app: tabs, sub-tabs and key hints under the pointer are drawn in their hov
     f.app.mouse(move(tab + 2, 0)); f.app.mouse(move(tab + 3, 0));
     assert.equal(f.count(), before + 1, 'along the same tab: none');
     fr = f.frame();
-    assert.ok(fr[0].segs.some(([t, st]) => t === ' 3 Prompts ' && st === 'tabHover'));
+    assert.ok(segsOf(fr[0]).some(([t, st]) => t === ' 3 Prompts ' && st === 'tabHover'));
     assert.equal(f.app.where(), 'agents/lanes', 'hovering a tab goes nowhere');
     f.app.mouse(move(rowText(fr[1]).indexOf('Wall') + 1, 1));
     fr = f.frame();
-    assert.ok(fr[1].some(([t, st]) => t === ' Wall ' && st === 'subHover'));
+    assert.ok(segsOf(fr[1]).some(([t, st]) => t === ' Wall ' && st === 'subHover'));
     const foot = rowText(fr.at(-1)); const slash = foot.indexOf('/ filter');
     f.app.mouse(move(slash, 44));
     fr = f.frame();
@@ -164,9 +164,11 @@ test('app: a hovered row\'s preview sits on the right of the bottom bar while no
     f.app.mouse(move(at.x, at.y));
     fr = f.frame();
     assert.match(rowText(fr.at(-1)), /demo: a synthetic note\s*$/);
+    // The intended behaviour changed: toasts are drawn top right of the main pane (herder §5.4), so the preview stays.
     f.app.toast('something happened', 'ok');
     fr = f.frame();
-    assert.match(rowText(fr.at(-1)), /something happened/, 'a toast wins');
+    assert.match(rowText(fr.at(-1)), /demo: a synthetic note\s*$/, 'the preview stays in the mode bar');
+    assert.match(rowText(fr[2]), /┃ something happened\s*│/, 'the toast sits top right of the main pane');
   } finally { f.stop(); }
 });
 

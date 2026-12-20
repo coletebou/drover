@@ -146,9 +146,11 @@ test('tables: a click selects a row, a second click is Enter; the wheel scrolls 
   v.mouse(click(r20.x, 2)); assert.equal(v.sel, 20, 'the column header is not a row');
 });
 
-test('session view: a click on Screen or Info switches tabs; a click on a chat item selects it, again expands it', () => {
+// The intended behaviour changed with the one-session view: the tabs are chat, term and info, and each tool call is
+// its own line (not a group "Ran 1 command") that a second click expands into a block.
+test('session view: a click on a tab switches to it; a click on a chat item selects it, again expands it', () => {
   const app = stubApp([]);
-  const v = new SessionView(app, { kind: 'session', id: 's1', host: 'local', name: 'demo' });
+  const v = new SessionView(app, { kind: 'session', id: 's1', host: 'local', name: 'demo', tmux: 'work:@1.%1' });
   v.chatLoaded = true;
   v.turns = [
     { id: 'u1', role: 'user', text: 'run the tests', ts: '2026-10-20T12:00:00Z' },
@@ -156,18 +158,23 @@ test('session view: a click on Screen or Info switches tabs; a click on a chat i
     { id: 'r1', role: 'tool_result', ts: '2026-10-20T12:00:02Z', results: [{ toolUseId: 'c1', isError: false, text: 'ok 1 passes' }] },
   ];
   let rows = v.render(120, 30);
-  const tool = find(rows, 'Ran 1 command');
+  assert.match(rowText(rows[0]), /^\s+chat\s+term\s+info\s/, 'the tab row');
+  const tool = find(rows, '$ npm test');
   v.mouse(click(tool.x, tool.y));
-  assert.equal(v.items[v.sel]?.kind, 'tools');
+  assert.equal(v.items[v.sel]?.kind, 'tool');
+  assert.equal(v.mode, 'navigate', 'a click in the chat leaves the prompt');
   rows = v.render(120, 30);
   v.mouse(click(tool.x, tool.y));
-  assert.equal(v.expanded.get(v.items[v.sel].key), 1, 'the second click expands the group');
+  assert.equal(v.expanded.get(v.items[v.sel].key), 1, 'the second click expands the call');
   rows = v.render(120, 30);
+  assert.ok(text(rows).some((r) => r.includes('┃ ok 1 passes')), 'its output in a block');
   v.timers.push = () => 0;   // no capture loop in a unit test
-  v.mouse(click(find(rows, 'Info').x, 1));
+  v.mouse(click(find(rows, 'info').x, 0));
   assert.equal(v.tab, 'info');
-  v.mouse(click(find(v.render(120, 30), 'Chat').x, 1));
+  v.mouse(click(find(v.render(120, 30), 'chat').x, 0));
   assert.equal(v.tab, 'chat');
+  v.mouse(click(find(v.render(120, 30), 'term').x, 0));
+  assert.equal(v.tab, 'term'); assert.equal(v.mode, 'term', 'the terminal takes the keys');
   v.hide();
 });
 

@@ -123,15 +123,24 @@ test('session view: its strip is on its own host, by session first, by window on
   assert.equal(new SessionView(stubApp([W, S]), { kind: 'session', id: 'S', host: 'local', tmux: 'work:1' }).strip(), S, 'the session itself before a window match');
 });
 
-test('session view: the answer card presses what was drawn', () => {
+// The intended behaviour changed with the one-session view: a waiting session opens on its request panel (REQUEST),
+// with no `a` to reach an answer card first; the guarantee stays: a key presses exactly what the last frame drew.
+test('session view: the request panel presses what was drawn', () => {
   const R = wait('devbox|R', 'remote-one', 'hash-r', { id: 'R', sessionId: 'R', host: 'devbox', tmux: 'work:1' });
   const app = stubApp([R]);
+  const calls = []; app.client = { call: async (op, args) => { calls.push([op, args]); return { ok: true }; }, follow: async () => true };
   const v = new SessionView(app, { kind: 'session', id: 'R', host: 'devbox' });
   v.render(120, 30);
-  v.key(ch('a')); v.render(120, 30);
-  app.board.strips = [{ ...R, hash: 'hash-r2' }];
+  assert.equal(v.mode, 'request', 'a waiting session takes the keys on its request');
+  app.board.strips = [{ ...R, hash: 'hash-r2' }];   // the screen moved on after the frame
   v.key(ch('2'));
-  assert.deepEqual(app.answers, [{ id: 'R', name: 'remote-one', key: '2', hash: 'hash-r' }]);
+  assert.deepEqual(calls.filter(([op]) => op === 'sessions.answer'), [['sessions.answer', { id: 'R', key: '2', expect: 'hash-r', host: 'devbox' }]], 'the hash the panel showed: the daemon refuses a changed screen');
+  v.render(120, 30);
+  calls.length = 0;
+  app.board.strips = [{ ...R, hash: 'hash-r3', dialog: { question: 'another dialog', options: [{ n: 1, label: 'Yes', selected: true }, { n: 2, label: 'No' }] } }];
+  v.key(ch('1'));
+  assert.equal(calls.length, 1, 'the press goes with the drawn card');
+  assert.equal(calls[0][1].expect, 'hash-r2');
 });
 
 test('session view: tool-only turns with no id and no time (Codex thread/read) stay one per call', () => {

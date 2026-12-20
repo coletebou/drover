@@ -7,14 +7,38 @@ import { clusters, clusterWidth } from './width.js';
 const seg = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 const CONTROL = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
 
+/** A paste this long (3 lines or more, or over 150 characters) shows as "[pasted ~N lines]" when collapse is on. */
+export const COLLAPSE = Object.freeze({ lines: 3, chars: 150 });
+export const pasteLabel = (text) => `[pasted ~${String(text).split('\n').length} lines]`;
+
 export class Composer {
-  constructor({ history = [], maxHistory = 200 } = {}) {
+  /** collapse: long pastes show as "[pasted ~N lines]" and are sent whole (herder §4.4); the session composer. */
+  constructor({ history = [], maxHistory = 200, collapse = false } = {}) {
     this.text = ''; this.cur = 0; this.history = history; this.hi = -1; this.draft = ''; this.maxHistory = maxHistory; this.width = 80;
+    this.collapse = collapse; this.pastes = [];
   }
   get value() { return this.text; }
   get empty() { return !this.text; }
+  /** The text with every collapsed paste put back (what is sent): a label edited away is sent as it reads now. */
+  get expanded() {
+    let t = this.text;
+    for (const p of this.pastes) { const i = t.indexOf(p.label); if (i >= 0) t = t.slice(0, i) + p.text + t.slice(i + p.label.length); }
+    return t;
+  }
   set(text, cur) { this.text = String(text ?? ''); this.cur = Math.max(0, Math.min(this.text.length, cur ?? this.text.length)); }
-  clear() { this.set(''); this.hi = -1; }
+  clear() { this.set(''); this.hi = -1; this.pastes = []; }
+  /** A paste: inserted as it is, or collapsed to its label when long (the text it stands for is kept for the send). */
+  paste(text) {
+    const t = String(text ?? '').replace(/\r\n?/g, '\n');
+    if (this.collapse && (t.split('\n').length >= COLLAPSE.lines || t.length > COLLAPSE.chars)) {
+      let label = pasteLabel(t);
+      for (let n = 2; this.text.includes(label) || this.pastes.some((p) => p.label === label); n++) label = `${pasteLabel(t).slice(0, -1)} #${n}]`;
+      this.pastes.push({ label, text: t });
+      this.insert(label);
+      return;
+    }
+    this.insert(t);
+  }
 
   #prev(i) { if (i <= 0) return 0; const ls = this.text.lastIndexOf('\n', i - 1) + 1; if (ls === i) return i - 1; let b = ls; for (const { index } of seg.segment(this.text.slice(ls, i))) b = ls + index; return b; }
   #next(i) { if (i >= this.text.length) return this.text.length; if (this.text[i] === '\n') return i + 1; const le = this.text.indexOf('\n', i); const end = le < 0 ? this.text.length : le; const first = seg.segment(this.text.slice(i, end))[Symbol.iterator]().next().value; return i + (first ? first.segment.length : 1); }
@@ -69,7 +93,7 @@ export class Composer {
   }
   /** The text to send; it goes to the front of the history and the composer empties. */
   commit() {
-    const v = this.text;
+    const v = this.expanded;
     if (v.trim()) { this.history = [v, ...this.history.filter((x) => x !== v)].slice(0, this.maxHistory); }
     this.clear(); this.draft = '';
     return v;
@@ -84,7 +108,7 @@ export class Composer {
     switch (ev.id) {
       case 'enter': return 'submit';
       case 'C-j': case 'M-enter': case 'S-enter': this.insert('\n'); return true;
-      case 'paste': this.insert(ev.text); return true;
+      case 'paste': this.paste(ev.text); return true;
       case 'backspace': case 'C-h': this.backspace(); return true;
       case 'delete': case 'C-d': if (ev.id === 'C-d' && !this.text) return false; this.del(); return true;
       case 'left': case 'C-b': this.left(); return true;

@@ -24,6 +24,10 @@ const C = {
   // Hover: a quieter band than the selection (darker, no blue), with its own light foreground so it reads on a light
   // terminal too; on the bars a step lighter than the bar.
   hoverBg: '#262c34', hoverFg: '#e6e9ee', barHoverBg: '#454d5a', subOnBg: '#3a4250',
+  // The one-session frame (herder's tokens, mapped onto this palette): a state per activity-model STATE_TOKEN, the
+  // panel a tool block sits on, the diff, the mode badges and the toasts.
+  info: '#6fc3df', panelBg: '#1d2128', addFg: '#7fb069', delFg: '#e05d5d', addBg: '#1d2f24', delBg: '#3a1f26',
+  badgeFg: '#111216', promptBg: '#5fa8d3', navBg: '#8a8f98', requestBg: '#e0a030', leaderBg: '#b48ead', termBg: '#7fb069',
 };
 
 export const THEME = {
@@ -50,9 +54,29 @@ export const THEME = {
   tabHover: { fg: C.selFg, bg: C.barHoverBg }, tabOnHover: { fg: C.tabOn, bg: C.tabOnBg, bold: true, underline: true },
   sub: { fg: C.faint }, subOn: { fg: C.tabOn, bg: C.subOnBg, bold: true }, subHover: { fg: C.hoverFg, bg: C.hoverBg }, subOnHover: { fg: C.tabOn, bg: C.subOnBg, bold: true, underline: true },
   cursor: { reverse: true },
+  rule: { fg: C.faint },
+  // Activity states (web/ui/activity-model.js STATE_TOKEN -> stateStyle): a glyph in one of these, never colour alone.
+  stateAttention: { fg: C.wait, bold: true }, stateError: { fg: C.err, bold: true }, stateInfo: { fg: C.info, bold: true },
+  stateWorking: { fg: C.work }, stateIdle: { fg: C.idle }, stateMuted: { fg: C.faint },
+  // The transcript (OpenCode's look): the owner's bar, a tool block's panel, a diff.
+  userBar: { fg: C.you, bold: true }, toolBar: { fg: C.faint, bg: C.panelBg }, panel: { bg: C.panelBg }, panelDim: { fg: C.faint, bg: C.panelBg },
+  panelErr: { fg: C.err, bg: C.panelBg }, diffAdd: { fg: C.addFg, bg: C.addBg }, diffDel: { fg: C.delFg, bg: C.delBg },
+  badge: { fg: C.badgeFg, bg: C.navBg, bold: true }, badgePrompt: { fg: C.badgeFg, bg: C.promptBg, bold: true }, badgeNavigate: { fg: C.badgeFg, bg: C.navBg, bold: true },
+  badgeRequest: { fg: C.badgeFg, bg: C.requestBg, bold: true }, badgeLeader: { fg: C.badgeFg, bg: C.leaderBg, bold: true }, badgeTerm: { fg: C.badgeFg, bg: C.termBg, bold: true },
+  open: { bold: true }, openBar: { fg: C.accent, bold: true },
+  toastBar: { fg: C.accent, bold: true }, toastOk: { fg: C.okFg, bold: true }, toastWarn: { fg: C.wait, bold: true }, toastErr: { fg: C.err, bold: true },
+  toastText: { fg: C.hoverFg, bg: C.barBg }, button: { fg: C.barFg, bg: C.barBg }, buttonOn: { fg: C.tabOn, bg: C.tabOnBg, bold: true },
 };
+
+/** The style name for an activity state (needs-you, error, done, working, idle, ended, unknown): the STATE_TOKEN's. */
+const STATE_STYLE = { 'needs-you': 'stateAttention', error: 'stateError', done: 'stateInfo', working: 'stateWorking', idle: 'stateIdle', ended: 'stateMuted', unknown: 'stateMuted' };
+export const stateStyle = (state) => STATE_STYLE[state] ?? 'stateMuted';
 // What a style becomes with no color: emphasis through attributes alone.
-const MONO = { hover: { underline: true }, barHover: { underline: true }, barKeyHover: { bold: true, underline: true }, barDimHover: { underline: true }, tabHover: { underline: true }, tabOnHover: { reverse: true, bold: true, underline: true }, sub: { dim: true }, subOn: { reverse: true }, subHover: { underline: true }, subOnHover: { reverse: true, underline: true }, sel: { reverse: true }, tabOn: { reverse: true, bold: true }, bar: {}, barDim: { dim: true }, barKey: { bold: true }, barOk: {}, barWait: { bold: true }, barErr: { bold: true }, tab: {}, tabNum: { dim: true }, dim: { dim: true }, wait: { bold: true }, waitBold: { bold: true }, err: { bold: true }, errBold: { bold: true }, you: { bold: true }, mgr: { bold: true }, other: { bold: true }, link: { underline: true }, key: { bold: true } };
+const MONO = { hover: { underline: true }, barHover: { underline: true }, barKeyHover: { bold: true, underline: true }, barDimHover: { underline: true }, tabHover: { underline: true }, tabOnHover: { reverse: true, bold: true, underline: true }, sub: { dim: true }, subOn: { reverse: true }, subHover: { underline: true }, subOnHover: { reverse: true, underline: true }, sel: { reverse: true }, tabOn: { reverse: true, bold: true }, bar: {}, barDim: { dim: true }, barKey: { bold: true }, barOk: {}, barWait: { bold: true }, barErr: { bold: true }, tab: {}, tabNum: { dim: true }, dim: { dim: true }, wait: { bold: true }, waitBold: { bold: true }, err: { bold: true }, errBold: { bold: true }, you: { bold: true }, mgr: { bold: true }, other: { bold: true }, link: { underline: true }, key: { bold: true },
+  stateAttention: { bold: true, reverse: true }, stateError: { bold: true }, stateInfo: { bold: true }, stateWorking: {}, stateIdle: { dim: true }, stateMuted: { dim: true }, rule: { dim: true },
+  userBar: { bold: true }, toolBar: { dim: true }, panel: {}, panelDim: { dim: true }, panelErr: { bold: true }, diffAdd: { bold: true }, diffDel: { dim: true },
+  badge: { reverse: true, bold: true }, badgePrompt: { reverse: true, bold: true }, badgeNavigate: { reverse: true }, badgeRequest: { reverse: true, bold: true }, badgeLeader: { reverse: true, bold: true }, badgeTerm: { reverse: true, bold: true },
+  toastBar: { bold: true }, toastOk: { bold: true }, toastWarn: { bold: true }, toastErr: { bold: true }, toastText: { reverse: true }, button: {}, buttonOn: { reverse: true, bold: true }, openBar: { bold: true } };
 
 const hex = (c) => { const n = parseInt(c.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; };
 const CUBE = [0, 95, 135, 175, 215, 255];

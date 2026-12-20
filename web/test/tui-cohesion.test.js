@@ -303,8 +303,9 @@ describe('the real TUI: the daemon\'s attention number, stale hosts, a focus fro
     daemon.world.hosts = [{ name: 'local', up: true, waiting: 1, working: 1, idle: 1, asOf: new Date().toISOString() }, { name: 'box-a', up: false, stale: true, waiting: 0, working: 1, idle: 3, asOf, error: 'box-a: sessions.list timed out' }];
     tmux.keys('t', 'C-r');   // not bound in the manager: the next board event comes from the daemon
     daemon.emit('board', { generatedAt: new Date().toISOString(), hosts: daemon.world.hosts, strips: [], totals: { waiting: 1, working: 1, idle: 1, hosts: 2 }, attention: daemon.world.attention, manager: { up: true, host: 'local' } });
-    const x = await until((y) => y.split('\n')[0].includes('3 need you · 1 waiting · 2 stalled'), 'the attention number in the tab bar');
-    assert.ok(!/ 1 waiting \s*$/.test(x.split('\n')[0]));
+    // The number moved from the tab bar to the sidebar's header (the one-session frame); its split is in the Lanes header.
+    const x = await until((y) => /^ drover\s+3 need you│/.test(y.split('\n')[0]), 'the attention number in the sidebar header');
+    assert.ok(!/1 waiting/.test(x.split('\n')[0]), 'the daemon\'s number, not the waiting lane counted here');
     // The manager view says what the number includes that its strip cannot show.
     await until((y) => y.includes('2 stalled (Agents'), 'the stalled count under the waiting strip');
   });

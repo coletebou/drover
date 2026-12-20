@@ -67,7 +67,9 @@ test('plugin tables: workspace wins, then the alias of their id, then the worksp
   assert.deepEqual(namesOf(work, work.subs.find((s) => s.id === 'pulls')), ['prs', 'pr'], 'what the palette lists beside a sub-view');
 });
 
-test('app: digits pick a workspace, < > and Shift-arrows its sub-views, Tab the workspaces; old ids work in go() and --view', () => {
+// The intended behaviour changed with the one-session frame: Tab now moves the focus between the sidebar, the main pane
+// and the details panel (herder's region cycling); the workspaces are digits, the go-to dialog and the palette.
+test('app: digits pick a workspace, < > and Shift-arrows its sub-views, Tab the focus; old ids work in go() and --view', () => {
   const f = fakeApp();
   try {
     assert.equal(f.app.where(), 'manager/manager');
@@ -79,8 +81,13 @@ test('app: digits pick a workspace, < > and Shift-arrows its sub-views, Tab the 
     f.app.key(key('>')); assert.equal(f.app.where(), 'agents/lanes', 'it wraps');
     f.app.key({ name: 'left', id: 'S-left', shift: true }); assert.equal(f.app.where(), 'agents/space');
     f.app.key(key('<')); assert.equal(f.app.where(), 'agents/wall');
-    f.app.key({ name: 'tab', id: 'tab' }); assert.equal(f.app.where(), 'prompts/mine');
-    f.app.key({ name: 'tab', id: 'S-tab', shift: true }); assert.equal(f.app.where(), 'agents/wall', 'back: the sub-view it showed last');
+    f.app.draw();
+    f.app.key({ name: 'tab', id: 'tab' }); assert.equal(f.app.focus, 'details', 'Tab: main -> details (160 columns)');
+    f.app.key({ name: 'tab', id: 'tab' }); assert.equal(f.app.focus, 'sidebar', 'and round to the sidebar');
+    f.app.key({ name: 'tab', id: 'S-tab', shift: true }); assert.equal(f.app.focus, 'details', 'Shift-Tab goes back');
+    assert.equal(f.app.where(), 'agents/wall', 'the view stays where it was');
+    f.app.key(key('3')); assert.equal(f.app.where(), 'prompts/mine'); assert.equal(f.app.focus, 'main', 'a view switch gives the main pane the keys');
+    f.app.key({ id: 'escape', name: 'escape' }); f.app.key(key('2')); assert.equal(f.app.where(), 'agents/wall', 'back: the sub-view it showed last');
     f.app.key(key('7')); assert.equal(f.app.where(), 'settings/settings');
     f.app.key(key('8')); assert.equal(f.app.where(), 'settings/settings', 'no eighth workspace');
     for (const [old, where] of [['tmux', 'agents/windows'], ['docker', 'fleet/stacks'], ['reflections', 'find/memory'], ['board', 'agents/lanes'], ['events', 'find/events']]) { assert.equal(f.app.go(old), true); assert.equal(f.app.where(), where, old); }
@@ -223,6 +230,7 @@ test('Agents › Space: the 3D view sits under the tab bar and the sub-tab row w
     assert.equal(v.key({ id: 'x' }), false); assert.equal(v.mouse({ kind: 'move', x: 0, y: 1 }), false, 'the sky is not an object');
     assert.equal(v.key({ id: '1' }), false, 'digits stay the workspaces');
     assert.ok(Array.isArray(v.hints()));
-    assert.match(rowText(f.frame()[2]), /^ Space /, 'drawn under the tab bar and the sub-tab row');
+    // The main pane starts right of the sidebar and its rule (the frame changed: one-session sidebar).
+    assert.match(rowText(f.frame()[2]).slice(f.app.L.main.x), /^ Space /, 'drawn under the tab bar and the sub-tab row');
   } finally { f.stop(); }
 });

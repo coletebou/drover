@@ -6,6 +6,7 @@
 import { Composer } from '../composer.js';
 import { fit, truncate, strWidth } from '../width.js';
 import { hints } from '../ui.js';
+import { spliceRow } from '../frame.js';
 
 /** Draw rows in a centered box over the frame (rows 1 .. n-2, the bars stay). */
 function boxOver(frame, cols, rows, { title, body, width, top }) {
@@ -14,18 +15,18 @@ function boxOver(frame, cols, rows, { title, body, width, top }) {
   const h = Math.min(body.length + 2, rows - 4);
   const left = Math.floor((cols - w) / 2);
   const y0 = top ?? Math.max(1, Math.floor((rows - h) / 2));
-  const pad = ' '.repeat(left);
-  const frameRow = (segs) => [[pad, null], ...segs];
+  // The box is drawn into the rows as they are (the sidebar and the rest of the main pane stay visible around it).
+  const frameRow = (segs, y) => spliceRow(frame[y] ?? [], left, segs, w, cols);
   const t = title ? ` ${title} ` : '';
-  frame[y0] = frameRow([[`╭─${t}${'─'.repeat(Math.max(0, w - 3 - strWidth(t)))}╮`, 'accent']]);
+  frame[y0] = frameRow([[`╭─${t}${'─'.repeat(Math.max(0, w - 3 - strWidth(t)))}╮`, 'accent']], y0);
   for (let i = 0; i < h - 2; i++) {
     const r = body[i] ?? [];
     const segs = Array.isArray(r) ? r : r.segs;
     let used = 0; const cut = [];
     for (const [tx, st] of segs) { if (used >= inner) break; const s = truncate(String(tx ?? ''), inner - used); cut.push([s, st, Array.isArray(r) ? null : r.bg]); used += strWidth(s); }
-    frame[y0 + 1 + i] = frameRow([['│ ', 'accent'], ...cut, [' '.repeat(Math.max(0, inner - used)), null, Array.isArray(r) ? null : r.bg], [' │', 'accent']]);
+    frame[y0 + 1 + i] = frameRow([['│ ', 'accent'], ...cut, [' '.repeat(Math.max(0, inner - used)), null, Array.isArray(r) ? null : r.bg], [' │', 'accent']], y0 + 1 + i);
   }
-  frame[y0 + h - 1] = frameRow([[`╰${'─'.repeat(w - 2)}╯`, 'accent']]);
+  frame[y0 + h - 1] = frameRow([[`╰${'─'.repeat(w - 2)}╯`, 'accent']], y0 + h - 1);
   return { y0, left, inner, w, h };
 }
 const inside = (box, ev) => Boolean(box) && ev.x >= box.left && ev.x < box.left + box.w && ev.y >= box.y0 && ev.y < box.y0 + box.h;
@@ -69,8 +70,13 @@ export function score(q, text) {
 }
 
 export class Palette {
-  constructor(app, items) { this.app = app; this.items = items; this.input = new Composer(); this.sel = 0; this.hoverIdx = -1; }
-  matches() { const q = this.input.value.trim(); return this.items.map((it) => ({ it, s: score(q, `${it.label} ${it.hint ?? ''}`) })).filter((x) => x.s > 0).sort((a, b) => b.s - a.s).map((x) => x.it).slice(0, 200); }
+  /** title: the box's; full: the whole screen (the phone's switcher); sections: entries keep their order and their `section` headings while nothing is typed. */
+  constructor(app, items, { title = 'Commands', width = 80, full = false, sections = false } = {}) { this.app = app; this.items = items; this.input = new Composer(); this.sel = 0; this.hoverIdx = -1; this.title = title; this.width = width; this.full = full; this.sections = sections; }
+  matches() {
+    const q = this.input.value.trim();
+    if (!q && this.sections) return this.items.slice(0, 400);
+    return this.items.map((it) => ({ it, s: score(q, `${it.label} ${it.hint ?? ''} ${it.section ?? ''}`) })).filter((x) => x.s > 0).sort((a, b) => b.s - a.s).map((x) => x.it).slice(0, 200);
+  }
   key(ev) {
     const m = this.matches();
     if (ev.id === 'escape' || ev.id === 'C-c') { this.app.closeModal(); return; }
@@ -102,16 +108,18 @@ export class Palette {
   }
   overlay(frame, cols, rows) {
     const m = this.matches();
-    const h = Math.max(3, Math.min(16, rows - 8));
+    const h = this.full ? Math.max(3, rows - 5) : Math.max(3, Math.min(16, rows - 8));
     const top = Math.max(0, Math.min(this.sel - h + 1, m.length - h)); this.top = top;
-    const body = [[['› ', 'accent'], [this.input.value, null]], []];
+    const body = [[['› ', 'accent'], [this.input.value || (this.sections ? 'type to search' : ''), this.input.value ? null : 'dim']], []];
+    const q = this.input.value.trim();
     m.slice(top, top + h).forEach((it, i) => {
       const on = top + i === this.sel;
-      const segs = [[on ? '▸ ' : '  ', 'accent'], [it.label, on ? 'bold' : null], ...(it.hint ? [[`  ${it.hint}`, 'dim']] : [])];
+      const head = this.sections && !q && it.section && (top + i === 0 || m[top + i - 1]?.section !== it.section);
+      const segs = [[on ? '▸ ' : '  ', 'accent'], ...(it.glyph ? [[it.glyph, it.glyphStyle ?? null], [' ', null]] : []), [it.label, on ? 'bold' : null], ...(it.hint ? [[`  ${it.hint}`, 'dim']] : []), ...(head ? [[`  ${it.section}`, 'dim']] : [])];
       body.push(on ? { segs, bg: 'sel' } : top + i === this.hoverIdx ? { segs, bg: 'hover' } : segs);
     });
     if (!m.length) body.push([['  nothing matches', 'dim']]);
-    const r = boxOver(frame, cols, rows, { title: 'Commands', body, width: 80, top: 2 }); this.box = r;
+    const r = boxOver(frame, cols, rows, { title: this.title, body, width: this.full ? cols : this.width, top: this.full ? 0 : 2 }); this.box = r;
     this.cur = { row: r.y0 + 1, col: r.left + 4 + this.input.layout(1000).cursorCol };
   }
   cursor() { return this.cur ?? null; }
