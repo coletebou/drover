@@ -36,6 +36,7 @@ this file is what an agent needs on top of it. `CLAUDE.md` only imports this fil
 |---|---|---|
 | `web/core/api.js`, `core/ops-meta.js` | the op table every client calls, and its MCP/schema metadata | web UI, TUI, MCP server, every native client (`native/CONTRACT.md`) |
 | `web/core/` adapters (`tmux`, `claude`, `codex`, `cursor`, `antigravity`, `hermes`, `hosts`, `events`, `memory`, `skills`, `launch`, `effort`, `trust`, `remote`, `terminals`, `filewait`, `session-filter`, `lineage`, `owner`, `env`) | per-engine and per-feature logic | the op(s) each adapter backs |
+| `web/ui/agents.js`, `web/core/agents.js`, `web/core/agent-reports.js`, `web/core/agent-cli.js`, `web/core/integration.js` | the agent model (states, who decides, channels, the send plan), the `agents.*` ops, agent self-reports and seen marks, `drover agent` / `drover agents` / `drover integration` / `drover tmux status` | every surface's state word and send: board strips (`native.board`, `fleet.summary`), the web UI, the TUI, MCP `drover_agents` / `drover_send`, native clients. `ui/agents.js` is pure and also runs in the browser: no node imports |
 | `web/core/search/` | the sqlite + llama-server embedding search index | `drover search`/`drover grep`, the Search view |
 | `web/core/bots/` | the Grok bot gateway: OAuth, tools, tenant access, policy (what leaves for a bot, redacted) | `web/server/botgate.js`, bot-facing data exposure |
 | `web/core/docker.js`, `docker-format.js` | docker stacks discovery/formatting | `drover stacks`, the Stacks view |
@@ -46,6 +47,7 @@ this file is what an agent needs on top of it. `CLAUDE.md` only imports this fil
 | `web/openclaw-manager/` | the fleet-manager agent's config, roles, profiles | `drover manager setup`, the manager popup |
 | `native/` | macOS/iOS/watchOS apps, menu bar, widgets, Chrome/Safari extensions — all speak `native/CONTRACT.md`'s API | native clients only; server-side contract changes break all of them at once |
 | `skills/`, `integrations/` | agent-facing skills (`drover`, `drover-manager`) and the Grok-bot skill | how agents are told to use Drover |
+| `integrations/claude-code/drover-hooks/` | Claude Code plugin: `hooks/report.sh` writes one state file per session (`reports/<session id>.json`) | a session's reported state; without it Drover reads that session's pane more often, and a changed file format must still parse in `core/agent-reports.js` |
 | `integrations/claude-code/drover-deck/` | Drover Deck, a Claude Code mod: a client of `native/CONTRACT.md` drawn inside Claude Code (pane, band, `/fleet`, `/tell`, `/peek`) | the mod only; a server-side change to an op it calls breaks it too (its README lists them) |
 
 ## Checks: run what your diff can break, and let CI run the rest
@@ -57,6 +59,8 @@ cd native/Extensions/chrome && node --test test/*.test.js   # Chrome extension
 cd native/Extensions/safari && node --test test/*.test.mjs  # Safari extension
 cd native/Packages/DroverKit && swift test --skip ClientTests --skip GlueTests   # portable native logic (needs Swift 6.4)
 native/script/typecheck.sh <macos|ios|watchos> <paths>      # native typecheck without an Xcode license
+cd web && node --test test/agents-model.test.js test/agents-ops.test.js test/agents-reports.test.js test/agents-cli.test.js test/ui-agents-*.test.js   # the agent model, ops, reports, CLI, views
+claude plugin validate integrations/claude-code/drover-hooks   # the hooks plugin
 claude plugin validate integrations/claude-code/drover-deck   # the Claude Code mod: what loads, and its type errors
 claude plugin test integrations/claude-code/drover-deck       # its suite (needs the claude CLI; CI runs it in the web job)
 ```
@@ -88,6 +92,9 @@ are made from it).
 
 ## Known traps
 
+- The board strip is the agent row, and `web/ui/agents.js` is shared by core, the browser, the TUI and the MCP server,
+  so a change there is cross-cutting: run the full web suite, not just the `agents-*` tests. Its states, glyphs and the
+  send plan are what every client shows and every `drover_send` obeys (`docs/specs/2026-12-20-one-agent.md`).
 - The Claude Code message-injection path (`~/.claude/sessions/<pid>.json`, `/tmp/cc-socks/<pid>.sock`) is
   version-pinned behavior verified on Claude Code 2.1.296 (`web/README.md`, "How it talks to agents") — a
   Claude Code update can silently change the socket protocol.

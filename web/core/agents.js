@@ -317,7 +317,8 @@ export function agentOps(deps) {
         const reply = h.kind === 'session' ? await local['sessions.lastReply']({ id: h.id }).catch(() => null) : null;
         const said = reply?.text ? toMs(reply.ts) : 0;
         const settled = state === 'idle' || state === 'done' || state === 'unknown';
-        const fresh = h.kind === 'session' ? said > after : true;
+        // An agent with no transcript has no reply to date: its screen must have had two seconds to show the turn starting.
+        const fresh = h.kind === 'session' ? said > after : now() - Math.max(after, t0 - 60_000) >= 2000;
         const waitedMs = now() - t0;
         // replied: it has said something since `since` (a blocked agent may have answered first and then stopped on a dialog).
         const answer = () => ({ state, waitedMs, agent: brief(d.row), ...(state === 'blocked' ? blockedFields(d.row) : {}), reply: reply?.text ? { text: reply.text, line: reply.line ?? null, ts: reply.ts ?? null } : null, ...(h.kind === 'session' && said > after ? { replied: true } : {}), ...(h.kind !== 'session' && d.scr?.tail?.length ? { tail: d.scr.tail } : {}) });

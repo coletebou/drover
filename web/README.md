@@ -23,6 +23,10 @@ drover op sessions.list '{"host":"box-a","cwd":"~/code/webapp","engine":"claude"
 drover op files.wait '{"host":"box-a","path":"~/runs/status","glob":"WS-*.md"}'   # blocks until one changes (see Waiting on files)
 drover op tmux.capture '{"target":"agents:3","lines":40}'
 drover op sessions.message '{"id":"webapp-f8","text":"status?"}'
+drover agents                  # every agent on the fleet, one state word each, most urgent first (blocked, failed, done, working)
+drover agent send webapp-f8 "status?" --wait   # one send: inbox first, terminal otherwise; waits for its reply or its question
+drover agent answer webapp-f8 1 --expect <hash>   # one key for the dialog it shows, only if that is still its screen
+drover agent explain webapp-f8 # why it is in its state, who decided, how a send would travel (see Agents: one state, one send)
 drover op features.list '{"titlePrefix":"needs-owner:","state":"in-progress"}'   # features alone, filtered on the host (no jq)
 drover op features.upsert '{"fid":"feat-1","appendNotes":"step 2 done","addLinks":["#42"]}'   # adds to notes and links, no read first
 drover op tmux.windows '{"host":"box-a","agentOnly":true,"compact":true}'   # agent windows only, small rows
@@ -70,6 +74,9 @@ Drover was called apx-web (CLI `apxw`) until 2026-10-15. The compatibility shim 
 - MCP: server `drover`, tools `drover_*`, resources `drover://` (were `apx`, `apx_*`, `apx://`).
 
 ## How it talks to agents
+
+One agent, one state word and one send sit on top of the adapters below ([Agents: one state, one send](#agents-one-state-one-send)).
+This section is what each adapter does underneath.
 
 - Claude Code: `~/.claude/sessions/<pid>.json` is the live registry; messages go
   into `/tmp/cc-socks/<pid>.sock` as `{"type":"auth",...}` then
@@ -135,8 +142,9 @@ Drover was called apx-web (CLI `apxw`) until 2026-10-15. The compatibility shim 
   Installed and refreshed only by `drover manager setup --scope local|all` from `openclaw-manager/`
   (`core/openclaw-install.js`: pinned lockfile, one role with a scope per install, profiles as data, launchd
   or systemd, a manifest the console reads); see `openclaw-manager/README.md`.
-- tmux: paste-buffer with a dialog guard (never Enter into a selector unless
-  `force`). Launches hand tmux an argv, never a shell string; an argument that
+- tmux: the raw terminal (`tmux.*`), for any window, agent or not. Agents are reached through `agents.send`, which uses
+  this when an agent has no inbox, or when a slash command has to be typed. Text goes in through a tmux paste buffer with
+  a dialog guard (never Enter into a selector unless `force`). Launches hand tmux an argv, never a shell string; an argument that
   ends in ";" is escaped (`core/tmux.js` tmuxArg), because tmux would otherwise
   read it as the end of the command and run the next argument as a tmux command.
   A new window is opened at `=session:` (`core/tmux.js` `newWindow`). The `=` names that session exactly, and the
@@ -256,6 +264,167 @@ Drover was called apx-web (CLI `apxw`) until 2026-10-15. The compatibility shim 
   lines. It keeps an hour-long `files.wait` from looking idle, and when the write fails (the caller's ssh session is
   gone) the waits it left end at once instead of polling for nobody. Everything else in flight still runs to its end.
 
+## Agents: one state, one send
+
+Every surface used to show two things for one running agent: a session (an id, a transcript, an inbox) and a tmux
+pane (a target, a screen, a paste), with two sets of status words and two sends that behaved differently. Now there
+is one thing, the agent, with one state word and one send. The design and its reasons are in
+[docs/specs/2026-12-20-one-agent.md](../docs/specs/2026-12-20-one-agent.md); this section is the reference.
+
+The model is one pure file, `ui/agents.js`, shared by the daemon, the browser, the terminal UI and the MCP server. The
+ops are `core/agents.js`; the CLI over them is `core/agent-cli.js`. `sessions.*` and `tmux.*` stay as the engine-level
+and terminal-level ops the agent ops are built from, and every older client keeps working against them.
+
+An agent is named by its id, an id prefix (4 or more characters), its name, or the tmux window or pane it runs in
+(`work:3`, `work:@12`, `%40`): every agent op takes any of them as `id`. A host that holds the agent is found for you:
+with no `host`, an agent that is not on this machine is reached on the one host whose board shows it (`routedTo`).
+
+### The state word
+
+| State | Glyph (ASCII) | Meaning |
+|---|---|---|
+| `blocked` | `◉` (`!`) | It needs its owner: a dialog, a question, a plan to approve, an approval |
+| `error` | `✗` (`x`) | Its last turn failed |
+| `done` | `✓` (`v`) | It finished and nobody has looked since |
+| `working` | `●` (`*`) | A turn is running |
+| `idle` | `○` (`o`) | At its prompt, nothing new to see |
+| `unknown` | `·` (`.`) | Nothing says |
+| `ended` | `▪` (`_`) | A session that no longer runs |
+
+The same word and glyph on every surface; a group (a workspace, a host) shows the most urgent state of its agents, in
+the order above. `native.board` and `fleet.summary` strips carry `state`, `stateSource`, `stateWhy`, `channels`, `pane`
+and `project` beside the fields they had. The old `lane` follows from the state (blocked is `wait`, working is `work`,
+the rest `idle`), so a client that only knows lanes shows what it always did.
+
+### Who decides the state
+
+Structured evidence first, the screen last (`ui/agents.js` `resolveState`). `stateSource` on a row says which row of
+this table decided:
+
+| Evidence | Says | `stateSource` |
+|---|---|---|
+| A prompt the engine holds (a Hermes approval), a bot's approval request | blocked | `engine` |
+| The engine says what it waits for (a Claude Code session's own `waitingFor`, such as "permission prompt") | blocked | `engine` |
+| A question or plan in the transcript nobody answered (`AskUserQuestion`, `ExitPlanMode` with no result) | blocked | `transcript` |
+| The agent's own report (its hooks) | blocked, working, idle or error, while it is not older than the engine's last status change | `report` |
+| A window option with no time (`@drover_state`, or another tool's `@ai_state`) | a hint only: the engine's status outranks it | `report` |
+| The engine's status (busy, idle, active ...) | working, or at rest | `engine` |
+| The pane | a dialog or a held message is a block whoever else saw it (`verified: true`); a reported block whose pane shows no dialog was answered; working or idle only when nothing above says | `screen` |
+
+`agents.explain <id>` prints every row of that table for one agent, which one decided, and how a send would travel. It
+is the first thing to read when a state looks wrong.
+
+### The ops
+
+All by the same `id`. Writes (marked) are recorded in the truth file with the caller as actor.
+
+| Op | What it does | Key arguments | Result |
+|---|---|---|---|
+| `agents.list` | The fleet, most urgent first | `host`, `state` (comma list), `engine`, `project`, `q` (words), `limit`, `fresh`, `full` | `{ generatedAt, summary, counts, total, matched, agents[], hosts[{ name, up }], truncated? }`; a row has `id, name, host, engine, state, stateSource, kind, headline, project, tmux, pane, channels, ask, answer, keys, hash` |
+| `agents.get` | One agent, read now | `id`, `read` (`true`, `auto`, `false`: whether its pane is read) | the row, plus `stateWhy`, `activity`, `cwd`, `ask { kind, text, options }`, `dialog`, `hash`, `keys` |
+| `agents.send` (write) | One message, by the best channel (below) | `id`, `text`, `via` (`auto`, `inbox`, `pane`), `queue`, `force`, `key`, `waitFor`, `enter` | `{ ok, via: "inbox" \| "pane", agent, queued?, command?, fallback?, routedTo?, waited? }`; refused: `{ ok: false, refused: true, blocked: true, ask, keys, hash, hint }` |
+| `agents.answer` (write) | One key for the dialog it shows | `id`, `key` (Enter, Escape, 1..9, y, n, Space, Tab, Up, Down), `expect` (the ask's `hash`) | `{ ok, agent }`; `{ ok: false, refused: true, reason }` when the screen is no longer the one `expect` names, or shows no dialog |
+| `agents.keys` (write) | Raw keys to its terminal (Escape interrupts a turn) | `id`, `keys` (tmux key names) | `{ ok, agent }` |
+| `agents.read` | What it last said, or what its terminal shows | `id`, `source` (`auto`, `chat`, `screen`), `limit` (its last turns), `lines`, `mark` | the row plus `source` and `reply { text, line, ts }`, `turns`, or `text` and `screen` |
+| `agents.wait` | Until it is idle, done, blocked or failed | `id`, `until` (states, default `idle,done,blocked,error`), `since`, `timeoutSec` (default 60, at most 600) | `{ done, state, reply, replied?, ask?, keys?, hash?, waitedMs }`; at the timeout `done: false`, `timeoutSec`, `since`, `note?` |
+| `agents.explain` | The evidence behind its state | `id` | `{ agent, decided { state, by, why }, evidence { engine, report, transcript, screen }, boardReadsItsScreen { yes, why }, reach { channels, aMessage, aCommand }, scrape }` |
+| `agents.seen` (write) | Mark its finished turn looked at | `id` | `{ ok, id, marked }` |
+| `agents.attach` | Where its terminal is | `id` | `{ ok, id, name, host, session, window, pane?, target }` |
+| `agents.report` (write) | An agent says what it is doing | `state` (blocked, working, idle, error), `session` or `pane`, `event`, `message`, `agent` | `{ ok, report }` |
+| `agents.release` (write) | Stop reporting for it | `session` or `pane` | `{ ok, removed }` |
+
+`agents.wait` returns at once for a block, which a wait for a reply alone sat through until the timeout. `idle` and
+`done` count only once the agent has said something after `since` (default: when the call began; pass `0` to take
+whatever it last said, or the time a message was sent). `waitFor` on `agents.send` is the same wait in one call and
+adds `waited`.
+
+### One send
+
+`agents.send` runs one plan for every channel (`ui/agents.js` `sendPlan`):
+
+| Case | What happens |
+|---|---|
+| A message | Through the inbox when the engine has one, else typed into its terminal. The inbox is a Claude Code session's messaging socket, a Codex thread, a Hermes gateway, a headless agent's stdin, a bot's inbox or the manager's gateway |
+| A slash command (`/compact`) | Typed into its terminal, the only place a command runs; the result says `command`. `//x` sends the words `/x`. `via: "inbox"` sends it as words on purpose |
+| A dialog on its screen | Refused on both channels: `{ ok: false, refused: true, blocked: true, ask, keys, hash }`, nothing delivered. `queue: true` delivers through the inbox anyway (read once the dialog is answered). `force: true` types anyway (Enter would answer the dialog) |
+| The inbox cannot be written to | When nothing was written and its terminal shows the agent at its prompt, the message is typed there and `fallback` says so. Never when the caller asked for the inbox by name, and never into a pane that does not look like an agent |
+| `key` | The same key within ten minutes is delivered once (`duplicate: true`): a retry after a timeout does not say it twice |
+| A host that cannot be reached | The message waits in the mailbox, as `sessions.message` does ([Mailbox](#mailbox)); the result is `queued: true` with a `mailbox` id |
+| A host that predates `agents.*` | The same act through `sessions.message`, `sessions.answer` or the `tmux.*` ops; the result carries `legacy` |
+
+`sessions.message` is unchanged: a slash command sent to a session's inbox still arrives as words, with a `warning`
+(see [Messages that miss](#messages-that-miss)). `agents.send` is the op that types it into the terminal. Over MCP,
+`drover_send` is `agents.send`, so a slash command now runs instead of arriving as words, and a send to a blocked agent
+is refused with what it asks instead of queueing unseen; `queue: true` is the old behaviour.
+
+### When a pane is read
+
+The board used to capture every agent pane on every pass and run regular expressions over the text. Now the pane is the
+fallback and the check on a block, and `tmux.windows` reads it only when something has to be learned from it
+(`ui/agents.js` `screenNeeded`). Each window row says what happened: `scrape: "read" | "memo" | "skip"`, and with the
+default mode `scrapeWhy` names the reason.
+
+| `scrapeWhy` | When | Read? |
+|---|---|---|
+| `verify` | Something structured says blocked (the engine, the transcript or a report). The pane gives the dialog's options and the hash an answer must match | read |
+| `unknown` | The engine reports no status | read |
+| `unreported` | A running turn that nothing reports on | read |
+| `quiet` | A running turn that reports, whose transcript has not been written for 8 s: it may sit on a dialog no hook covers | read |
+| `at-rest` | Not working. The screen is read once and remembered until the window's activity time moves (`tmux.readScreenOnce`) | `read`, then `memo` |
+| none | A running turn that reports and writes its transcript: most of a busy fleet, and exactly the panes that redraw every second | `skip` |
+
+A skipped window carries `screen: { state: "busy", inferred: true }`, so a client that only reads `screen.state` still
+sees a running agent. `classify: "all"` on `tmux.windows` reads every agent pane as before; `classify: false` reads
+none. A window's agent is read at its own pane, not the window's active one, and answered there (a split window has
+more than one). `agents.explain` shows `scrape` totals (read, memo, skip) since the daemon started.
+
+### Agents that report
+
+An agent that can tell Drover its state does, and its pane is then read only as above. A report is one small file per
+agent in `<state dir>/reports/` (`$DROVER_STATE`, default `~/.local/state/drover`), replaced on every change:
+
+```
+<session id>.json   {"v":1,"session":"<id>","state":"blocked","event":"permission","at":1766200000,"message":"Bash","pane":"%40","agent":"claude"}
+pane-<n>.json       the same, for an agent that names no session: filed under its tmux pane (%<n>)
+```
+
+`state` is `blocked`, `working`, `idle` or `error`; `at` is epoch seconds or milliseconds; `message` is at most 200
+characters; `source` (not written by the hook script) says how it got there (`hook`, `cli`, `op`). Nothing but a state
+word, an event name, a tool name and a pane id is kept: no prompt, no command, no path. A report nobody replaced for
+7 days is dropped and its file removed. `core/agent-reports.js` reads the directory (a file is parsed again only when
+it changed). A report is trusted only while it is not older than the engine's last status change.
+
+- **Claude Code**: the `drover-hooks` plugin ([integrations/claude-code/drover-hooks](../integrations/claude-code/drover-hooks/README.md))
+  runs one POSIX shell script on nine hooks, async and never blocking a turn. `/plugin install drover-hooks`, or
+  `drover integration install claude` to write the same hooks into a settings file (`--print` shows them,
+  `uninstall claude` removes them, `status` says what is installed and how many agents report).
+- **Anything else**: `drover agent report --state blocked --message "wants to push"` from its own hook or notify
+  program (inside tmux, `$TMUX_PANE` names the agent; outside, pass `--session <id>`), `drover agent release` when it
+  exits. It writes the report file directly, so it works with no daemon. `drover integration help` prints the
+  one-liners, including the Codex `notify` line for `~/.codex/config.toml`. The `agents.report` and `agents.release`
+  ops do the same.
+- **tmux**: the hooks also set the window option `@drover_state`, for a status line (`#{@drover_state}`). A window
+  option with no time is a hint only: the engine's status outranks it.
+
+### Seen marks
+
+`done` is a turn that ended and has not been looked at. Looking marks it seen: `agents.read` (unless `mark: false`),
+`agents.send`, `agents.answer` and `agents.attach`, `agents.seen` for a client that opens an agent, and having its
+tmux window in front of an attached client. Marks are kept in `<state dir>/agents-seen.json` (`{ "<agent id>": <ms> }`),
+per machine, not per client. `done` ages out after a day, and the first run on a machine counts everything before it as
+seen.
+
+### Compatibility
+
+- Every new field on a strip is an addition; `lane` keeps its meaning.
+- `tmux.windows` classifies by default as described above. A client that sets `classify: "all"` gets every agent pane
+  read, as before.
+- `sessions.answer` still answers by the session's window in its result; the key now goes to the session's own pane.
+- A host whose Drover predates `agents.*` gets the same act through the older ops (`legacy` in the result); `agents.wait`
+  there waits for a reply only and does not see a dialog.
+- Codex, Hermes and Antigravity report nothing yet beyond their engine status; `drover agent report` is the hook for
+  their notify programs.
+
 ## Mailbox
 
 Some machines take no inbound ssh (a work laptop whose policy forbids Remote Login). A `sessions.message`
@@ -313,7 +482,9 @@ yet visible. Three things now say or settle what happened:
   a cached "not found" for `sessions.get`: a cached `null` is read again.
 - **A slash command.** Text that starts with `/` sent to a Claude Code session through its inbox arrives as a user
   message, not as a command (`/goal`, `/compact` and `/model` are read as words). It is still delivered; the result's
-  `warning` says so, and that slash commands are typed into the pane with `tmux.send` (`drover_tmux_send`).
+  `warning` says so, and that slash commands are typed into the pane with `tmux.send` (`drover_tmux_send`). That is
+  still true of `sessions.message`. `agents.send` (`drover_send`, `drover agent send`) does it for you: it types a
+  slash command into the agent's terminal, and `//x` sends the words `/x`.
 
 ## Handoff successors
 
@@ -580,6 +751,10 @@ lines: 50 KB and more on a busy host. It takes `session` (exact, comma-separated
 `agent`, `screen: { state }`, `aiGist`, `aiState` and a dialog with its `hash`, a held message or typed input when
 there is one. The answer is a list either way; with none of them it is exactly what it was.
 
+The screen of each agent pane is read only when something has to be learned from it, not on every call. A row says
+`scrape: read | memo | skip` (and `scrapeWhy`), and a skipped one carries `screen: { state: "busy", inferred: true }`;
+`classify: "all"` reads every agent pane, `classify: false` none ([When a pane is read](#when-a-pane-is-read)).
+
 A window may carry a summary the session wrote on itself. `listWindows` (`core/tmux.js`) reads the tmux window options
 `@ai_gist` (one line; a value that contains the `<|>` field separator is joined back together) and `@ai_state`
 (whatever string is set). Absent options leave the fields off the row. `compact` keeps both and drops the pane tail.
@@ -612,8 +787,8 @@ the feature event, so every older event folds exactly as it did.
 
 ## Stalled work
 
-The board's wait lane holds what a screen shows as waiting (a dialog, a held peer message) and, for 20 minutes, a
-reply that ended on a question. Three other ways for work to wait on the owner showed no dialog at all, so nothing
+The board's wait lane (the agents whose state is `blocked`: a dialog or a held peer message on a screen, a question the
+engine or the transcript holds, an agent's own report) also holds, for 20 minutes, a reply that ended on a question. Three other ways for work to wait on the owner showed no dialog at all, so nothing
 flagged them: an instruction pasted into an agent's input box whose Enter never landed; a final reply that handed the
 owner a decision ("Decision for you", "say go") in a session that then sat idle for days; a launched worker that died
 (a lost credential, a reboot) with its task half done. `fleet.summary` now reports these per answering host as
@@ -777,6 +952,9 @@ the aliases and plugin placement are one pure module, `ui/routes.js` (tests: `te
   names, when given), else the one their `after` belongs to (an older plugin's `after: 'prs'` puts it in Work),
   else Work. A sub-view's view module exposes `{ id, label, topics?, mount(root, ctx, params) }`; `mount` returns a
   controller (`{ destroy, search, params, sse, key, probe }`, all optional) or an unmount function.
+- **One composer, one badge.** An agent's drawer has one composer (it sends through `agents.send`; there is no
+  "to session" or "to pane" pick) and the tabs Chat, Terminal and Info, and every list shows the same state badge
+  (glyph, colour and word).
 - **One selected agent** across Lanes, List, Windows, Wall and Space, held by its board strip key, so `j`/`k` in
   Lanes then `]` to Wall keeps it. A view reads it through `ctx`: `ctx.board()` (the normalized strips Lanes renders),
   `ctx.onBoard(fn)` (after every board change; returns unsubscribe), `ctx.selected()`, `ctx.select(key)`,
@@ -1985,7 +2163,8 @@ The list lives in the daemon's memory (`core/clients.js`). It keeps at most 64 c
   with tmux.answer's guards (no dialog, a changed screen, a key the dialog does not take: refused, nothing typed). Pass
   the `hash` as `expect`. On a host that predates the op the front looks the window up there and uses tmux.answer.
 - `native.board` (main token): every live agent as a strip with its window, short cwd, headline, tail and answer
-  fields, plus per-host counts. A few KB per host; `fleet.summary` carries every session record.
+  fields, plus per-host counts. A strip is the agent row: `state`, `stateSource`, `stateWhy`, `channels`, `pane` and
+  `project` come with it, and `lane` follows from `state` ([Agents: one state, one send](#agents-one-state-one-send)). A few KB per host; `fleet.summary` carries every session record.
 - `GET /api/stream?topics=board,alerts,turn,manager` sends only those events (no `topics`: all of them). `board` and
   `summary` events carry `native.board` and `native.summary`, computed only while a client subscribes and sent only when
   they changed, within about a second of an answer or a message.
@@ -2040,9 +2219,9 @@ ops, so no MCP tool and no ssh rpc can approve a pairing.
 ## Layout
 
 ```
-bin/drover      CLI: serve (alias up) | open | status | clients | widget-token | pair | bots | ask | rpc | mcp | op | ops | search | prompts | stacks | embed | import-survey | import-legacy
+bin/drover      CLI: serve (alias up) | open | status | clients | widget-token | pair | bots | ask | rpc | mcp | op | ops | agents | agent | integration | tmux | search | prompts | stacks | embed | import-survey | import-legacy
 bin/drover-embed-setup  builds llama-server (pinned) and installs EmbeddingGemma 2 for search
-core/           api.js (op table) and adapters: tmux, claude, codex, cursor (Cursor CLI, tmux only), hermes, antigravity (Antigravity CLI sessions and launch), hosts, events, memory (incl. the reflections CLI), launch, effort, trust (launch trust), credpool (credential routes), mailbox (messages for hosts with no inbound ssh), remote, terminals, filewait (files.wait), session-filter (sessions.list filters), lineage (handoff successors); plugins (the plugin loader), owner (DROVER_OWNER), env (settings and secrets files)
+core/           api.js (op table) and adapters: tmux, claude, codex, cursor (Cursor CLI, tmux only), hermes, antigravity (Antigravity CLI sessions and launch), hosts, events, memory (incl. the reflections CLI), launch, effort, trust (launch trust), credpool (credential routes), mailbox (messages for hosts with no inbound ssh), remote, terminals, filewait (files.wait), session-filter (sessions.list filters), lineage (handoff successors); agents (agents.* ops: one agent, one send), agent-reports (agent self-reports and seen marks), agent-cli (`drover agent`, `agents`, `tmux status`), integration (`drover integration`: wire an agent's hooks); plugins (the plugin loader), owner (DROVER_OWNER), env (settings and secrets files)
 core/search/    the search index: extract, chunk, store (node:sqlite), indexer, embed (llama-server), query
 core/prompts.js the prompt spool (collector, labels, prompts.* ops); core/prompt-sinks.js its git and command sinks
 core/ask/       asks (docs/ask.md): model (events, fold, codes, texts), parse (the reply grammar), policy (quiet hours, rate, pause), router (the hub), ops, caller (the asking session), channels/ (telegram, sms, imessage)
@@ -2050,7 +2229,7 @@ core/bots/      Grok bots: oauth (the gateway's OAuth server), tools (the bot to
 core/docker.js  docker stacks and the docker.* verbs (core/docker-format.js: drover stacks text; ui/stacks-text.js: summaries both use)
 server/http.js  HTTP + SSE front, bearer token, static ui/
 server/botgate.js  the bot gateway: OAuth endpoints, authorize page, routine setup page, MCP over Streamable HTTP for Grok bots; on the ask hub, the Telegram and Twilio webhooks (server/ask-hooks.js)
-ui/             single-page app, vanilla ES modules
+ui/             single-page app, vanilla ES modules; ui/agents.js is the agent model (states, who decides, channels, the send plan) shared by core, the browser, the TUI and the MCP server
 mcp/server.js   MCP over stdio, maps tools onto core/api.js
 profiles.json   default launch profiles (claude: budget (the default; subscriptions first, see Budget launch profile), default, plan, yolo; codex: default, read-only, workspace, yolo; hermes: default, classic, yolo; cursor: default, yolo), model aliases, tmux sessions; DROVER_PROFILES points at a fleet's own copy
 test/           node --test test/*.test.js
