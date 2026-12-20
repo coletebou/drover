@@ -516,6 +516,20 @@ function slashWarning(s, text) {
 const WINDOW_TARGET = /^(?:[A-Za-z0-9_.-]+:@?\d+|%\d+)$/;
 const windowOf = (t) => String(t).replace(/\.%\d+$/, '');
 
+/**
+ * Every way a tmux target names its window on this host: as given, without its pane, by window index ("work:3") and by
+ * window id ("work:@12"). A target tmux does not know keeps the spellings that need no lookup.
+ */
+export async function targetSpellings(target) {
+  const given = String(target ?? '');
+  const out = new Set([given, windowOf(given)]);
+  const pane = given.match(/(%\d+)$/)?.[1] ?? null;
+  const wins = await tmux.listWindows().catch(() => []);
+  const w = wins.find((x) => x.target === windowOf(given) || `${x.session}:${x.windowId}` === windowOf(given)) ?? (pane && /^%\d+$/.test(given) ? wins.find((x) => x.paneId === pane) : null);
+  if (w) { out.add(w.target); out.add(`${w.session}:${w.windowId}`); }
+  return [...out].filter(Boolean);
+}
+
 const NO_PANE = 'this session has no tmux pane; reply with a message instead';
 /**
  * The window a session's dialog is on: a window target as given, else a Claude session's registry tmux field. Only
@@ -731,7 +745,10 @@ export const local = {
   async 'tmux.keys'({ target, keys }) { return tmux.sendKeys(target, keys); },
   async 'tmux.answer'({ target, key, expect, actor = OWNER }) {
     // A dialog the owner's delegate holds, or sent on to the owner, is not another agent's to answer (core/delegate-items.js).
-    const blocked = delegateItems.answerBlock(target, actor, expect);
+    // The hold is recorded under the window as its alert named it ("work:3"); the key may be aimed at the same pane by
+    // another spelling ("work:@12", "work:@12.%40", "%40"), so every spelling of the target is checked.
+    let blocked = null;
+    for (const t of await targetSpellings(target)) if ((blocked = delegateItems.answerBlock(t, actor, expect))) break;
     if (blocked) return { ok: false, refused: true, reason: blocked };
     const r = await tmux.answer(target, str(key, 'key', { max: 20 }), { expect });
     if (r.ok) await events.append({ type: 'message', to: { kind: 'tmux', host: hosts.localShortName(), id: target }, text: `[key ${key}]`, delivery: { ok: true, via: 'tmux answer', question: r.dialog?.question ?? null } }, { actor });

@@ -70,7 +70,7 @@ describe('over MCP', () => {
       const r = await call(s, 'drover_send', args);
       assert.equal(r.result?.isError ?? false, false, JSON.stringify(r));
     }
-    assert.ok(calls.every((c) => c.op === 'sessions.message' && c.args.id === 'build-fix' && c.args.text === 'hello'), JSON.stringify(calls));
+    assert.ok(calls.every((c) => c.op === 'agents.send' && c.args.id === 'build-fix' && c.args.text === 'hello'), JSON.stringify(calls));
     assert.ok(calls.every((c) => !('target' in c.args) && !('message' in c.args) && !('prompt' in c.args) && !('session' in c.args)));
   });
 

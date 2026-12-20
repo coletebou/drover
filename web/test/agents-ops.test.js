@@ -26,7 +26,7 @@ await writeFile(path.join(bin, 'claude'), '#!/bin/sh\necho "[]"\n');
 await chmod(path.join(bin, 'claude'), 0o755);
 process.env.PATH = `${bin}:${process.env.PATH}`;
 
-const { dispatch } = await import('../core/api.js');
+const { dispatch, targetSpellings } = await import('../core/api.js');
 const tmuxMod = await import('../core/tmux.js');
 const claude = await import('../core/claude.js');
 const reports = await import('../core/agent-reports.js');
@@ -144,6 +144,16 @@ describe('real tmux: agents.* reach an agent by one rule set, whatever names it 
     const ok = await dispatch('agents.answer', { id: a.name, key: '2', expect: row.hash });
     assert.equal(ok.ok, true, ok.reason);
     assert.equal(await a.typed(), '2');
+  });
+
+  test('a hold on a dialog is found under every spelling of its window: by index, by id, with its pane, by pane alone', async () => {
+    const a = await agent({ sid: uuid('f'), screen: PERMISSION, status: 'busy' });
+    const both = [a.target, a.window].sort();
+    for (const spelled of [a.target, a.window, `${a.window}.${a.pane}`, a.pane]) {
+      const forms = await targetSpellings(spelled);
+      assert.deepEqual(forms.filter((f) => both.includes(f)).sort(), both, `${spelled} -> ${forms.join(', ')}`);
+    }
+    assert.deepEqual(await targetSpellings('nowhere:99'), ['nowhere:99'], 'a target tmux does not know keeps its own spelling');
   });
 
   test('an agent only known as a tmux window is reached through its terminal; keys go there too', async () => {
