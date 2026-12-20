@@ -21,6 +21,9 @@ function askOfNotify(n) {
 function reportedAsk(s) {
   if (s.status !== 'waiting') return null;
   if (s.engine === 'grok') return { kind: 'decision', label: s.state === 'blocked' ? 'is blocked' : 'needs you', text: s.summary ?? '', options: [] };
+  // Claude Code says "waiting" while a dialog is on screen (an approval, a question): it needs the owner even when the
+  // screen could not be read and no hook said what it asks.
+  if (s.engine === 'claude' && !s.dialog) return { kind: 'decision', label: 'needs you', text: 'a dialog is open in its pane', options: [] };
   // A Hermes session waiting on a prompt Drover does not answer (a secret, sudo or vault prompt): it is answered at its terminal.
   if (s.engine === 'hermes' && !s.dialog) return { kind: 'decision', label: 'needs you', text: 'waiting on a prompt in its terminal', options: [] };
   return null;
@@ -70,6 +73,9 @@ export function stripsFor(hostSummary, notifyMap = {}, now = Date.now(), finishe
     const waits = ask && ask.kind !== 'finished';
     const lane = waits ? 'wait' : (s.status === 'busy' || screen === 'busy') ? 'work' : s.engine === 'codex' && /active|running/i.test(s.status) ? 'work' : 'idle';
     const fin = lane === 'idle' ? finishedMap[s.sessionId ?? s.id] : null;
+    // The session's activity (core/activity.js), with what the screen adds when no hook or registry said it waits.
+    const activity = s.activity ? (waits && s.activity.state !== 'needs-you' ? { ...s.activity, state: 'needs-you', source: own ? s.activity.source : 'screen' } : s.activity)
+      : waits ? { state: 'needs-you', source: 'screen' } : lane === 'work' ? { state: 'working', source: 'screen' } : null;
     const finished = fin && now - Date.parse(fin.ts) < 2 * 3600_000 ? { text: fin.ask?.text ?? fin.body ?? '', ts: fin.ts } : null;
     out.push({
       key: `${host}|${s.id}`, host, lane, engine: s.engine ?? s.kind, name: s.name ?? s.preview ?? String(s.id).slice(0, 8), id: s.id, sessionId: s.sessionId ?? s.id, status: s.status, screen, entrypoint: s.entrypoint ?? null,
@@ -77,7 +83,7 @@ export function stripsFor(hostSummary, notifyMap = {}, now = Date.now(), finishe
       tmux: w?.target ?? tmuxWindowTarget(s.tmux), windowName: w?.name, held: Boolean(!own && w?.held), heldFrom: own ? null : w?.heldFrom ?? null, dialog: own?.dialog ?? w?.dialog ?? null, hash: own?.hash ?? w?.hash ?? null,
       ...(w?.aiGist ? { aiGist: w.aiGist } : {}), ...(w?.aiState ? { aiState: w.aiState } : {}),
       ...(own ? { reported: true, ...(Array.isArray(own.keys) ? { keys: own.keys } : {}), ...(own.answer === 'reply' ? { answer: 'reply' } : {}) } : {}),
-      ask: waits ? ask : null, finished,
+      ask: waits ? ask : null, finished, ...(activity ? { activity } : {}),
       tail: waits ? [ask.text, ...(w?.tail ?? []).slice(-1)].filter(Boolean) : finished?.text ? [finished.text] : (w?.tail ?? reportedTail(s)), question: waits ? ask.text : null,
       since: approval ? Date.parse(approval.createdAt) : asked && !w?.held && screen !== 'dialog' && !own ? Date.parse(n.ts) : (s.statusUpdatedAt ?? s.updatedAt ?? s.startedAt ?? w?.activityTs), cwd: s.cwd ?? w?.cwd, kind: 'session', asked: Boolean(waits),
       // A Grok bot's replies the owner has not read (read receipts, core/bots/grok.js).
@@ -92,7 +98,8 @@ export function stripsFor(hostSummary, notifyMap = {}, now = Date.now(), finishe
     if (seen.has(w.target) || !w.agent) continue;
     const lane = w.screen?.state === 'dialog' || w.held ? 'wait' : w.screen?.state === 'busy' ? 'work' : 'idle';
     const ask = lane === 'wait' ? classifyAsk({ screenState: w.screen?.state, dialog: w.dialog, held: w.held, heldFrom: w.heldFrom }) : null;
-    out.push({ key: `${host}|${w.target}`, host, lane, ask, engine: w.agent.engine ?? 'shell', name: w.agent.name ?? w.name, id: w.target, sessionId: w.agent.sessionId, status: w.agent.status ?? w.screen?.state, screen: w.screen?.state, tmux: w.target, windowName: w.name, held: Boolean(w.held), heldFrom: w.heldFrom ?? null, dialog: w.dialog ?? null, hash: w.hash ?? null, ...(w.aiGist ? { aiGist: w.aiGist } : {}), ...(w.aiState ? { aiState: w.aiState } : {}), tail: ask ? [ask.text, ...(w.tail ?? []).slice(-1)] : w.tail ?? [], question: ask?.text ?? null, since: w.activityTs, cwd: w.cwd, kind: 'window', faded: !w.agent.sessionId });
+    const wActivity = { state: lane === 'wait' ? 'needs-you' : lane === 'work' ? 'working' : w.screen?.state === 'idle' ? 'idle' : 'unknown', source: 'screen' };
+    out.push({ key: `${host}|${w.target}`, host, lane, ask, activity: wActivity, engine: w.agent.engine ?? 'shell', name: w.agent.name ?? w.name, id: w.target, sessionId: w.agent.sessionId, status: w.agent.status ?? w.screen?.state, screen: w.screen?.state, tmux: w.target, windowName: w.name, held: Boolean(w.held), heldFrom: w.heldFrom ?? null, dialog: w.dialog ?? null, hash: w.hash ?? null, ...(w.aiGist ? { aiGist: w.aiGist } : {}), ...(w.aiState ? { aiState: w.aiState } : {}), tail: ask ? [ask.text, ...(w.tail ?? []).slice(-1)] : w.tail ?? [], question: ask?.text ?? null, since: w.activityTs, cwd: w.cwd, kind: 'window', faded: !w.agent.sessionId });
   }
   return out;
 }
