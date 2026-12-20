@@ -1,6 +1,6 @@
 // "Waiting on you": a small always-on-top board of every session that needs
 // the owner, with the question, one button per key the dialog takes (sent only to the
-// dialog that was read: sessions.answer with its screen hash, tmux.answer on an
+// dialog that was read: agents.answer with its screen hash, the older ops on an
 // older daemon), one button per option of a Grok bot's approval request, a reply box
 // for agents that asked, and Open (back to the main window, drawer open).
 //
@@ -49,7 +49,7 @@ export function mountWaiting(root, ctx, { compact = true, onOpen } = {}) {
   async function reply(s, text) {
     if (!text.trim()) return;
     busy.add(s.key); paint();
-    try { await sendMessage(ctx, { id: s.sessionId, text, host: s.host, name: s.name }); drafts.delete(s.key); }
+    try { await sendMessage(ctx, { id: s.sessionId, text, host: s.host, name: s.name, target: s.tmux ?? null }); drafts.delete(s.key); }
     catch { /* the draft stays available after an error */ }
     busy.delete(s.key); paint();
   }

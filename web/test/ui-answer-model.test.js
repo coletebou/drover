@@ -51,19 +51,22 @@ describe('answerModel', () => {
     assert.deepEqual(m.buttons.find((b) => b.key === 'Space'), { key: 'Space', label: 'Space (tick)', kind: 'nav' });
     const calls = [];
     await pressKey(async (op, args) => { calls.push([op, args]); return { ok: true }; }, m, 'Space');
-    assert.deepEqual(calls, [['sessions.answer', { id: 's1', key: 'Space', expect: 'h1' }]]);
+    assert.deepEqual(calls, [['agents.answer', { id: 's1', key: 'Space', expect: 'h1' }]]);
   });
 });
 
 describe('pressing', () => {
-  test('sessions.answer with the hash; "unknown op" falls back to tmux.answer on the window', async () => {
+  test('agents.answer with the hash; "unknown op" falls back to sessions.answer, then tmux.answer on the window', async () => {
     const calls = [];
-    const fake = (fail) => async (op, args, opts) => { calls.push([op, args, opts.host]); if (op === 'sessions.answer' && fail) throw new Error('unknown op: sessions.answer'); return { ok: true, key: args.key }; };
+    // fail: the ops this daemon predates.
+    const fake = (fail = []) => async (op, args, opts) => { calls.push([op, args, opts.host]); if (fail.includes(op)) throw new Error(`unknown op: ${op}`); return { ok: true, key: args.key }; };
     const m = { ...answerModel(strip()), host: 'devbox' };
-    await pressKey(fake(false), m, '1');
-    assert.deepEqual(calls.at(-1), ['sessions.answer', { id: 's1', key: '1', expect: 'abc123' }, 'devbox']);
-    await pressKey(fake(true), m, 'Enter');
-    assert.deepEqual(calls.slice(-2), [['sessions.answer', { id: 's1', key: 'Enter', expect: 'abc123' }, 'devbox'], ['tmux.answer', { target: 'work:@3', key: 'Enter', expect: 'abc123' }, 'devbox']]);
+    await pressKey(fake(), m, '1');
+    assert.deepEqual(calls.at(-1), ['agents.answer', { id: 's1', key: '1', expect: 'abc123' }, 'devbox']);
+    await pressKey(fake(['agents.answer']), m, '2');
+    assert.deepEqual(calls.slice(-2), [['agents.answer', { id: 's1', key: '2', expect: 'abc123' }, 'devbox'], ['sessions.answer', { id: 's1', key: '2', expect: 'abc123' }, 'devbox']]);
+    await pressKey(fake(['agents.answer', 'sessions.answer']), m, 'Enter');
+    assert.deepEqual(calls.slice(-3), [['agents.answer', { id: 's1', key: 'Enter', expect: 'abc123' }, 'devbox'], ['sessions.answer', { id: 's1', key: 'Enter', expect: 'abc123' }, 'devbox'], ['tmux.answer', { target: 'work:@3', key: 'Enter', expect: 'abc123' }, 'devbox']]);
     await assert.rejects(pressKey(async () => { throw new Error('session not found'); }, m, '1'), /not found/);
     await assert.rejects(pressKey(fake(false), m, 'F5'), /not a key/);
     assert.ok(isUnknownOp(new Error('unknown op: x')) && !isUnknownOp(new Error('refused')));
@@ -77,10 +80,10 @@ describe('pressing', () => {
     assert.deepEqual([r.ok, r.refused, r.local, calls], [false, true, true, ['tmux.capture']], 'no key is sent to the prompt');
     calls.length = 0;
     const ok = await pressKey(fake(' Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel'), m, '1', { verify: true });
-    assert.deepEqual([ok.ok, calls], [true, ['tmux.capture', 'sessions.answer']]);
+    assert.deepEqual([ok.ok, calls], [true, ['tmux.capture', 'agents.answer']]);
     calls.length = 0;
     await pressKey(fake(idle), m, '1');
-    assert.deepEqual(calls, ['sessions.answer'], 'a card read from the pane itself presses at once');
+    assert.deepEqual(calls, ['agents.answer'], 'a card read from the pane itself presses at once');
   });
   test('a refusal: the new dialog with its own hash, or no card when the dialog is gone, or stale without buttons', () => {
     const m = answerModel(strip());
@@ -133,6 +136,9 @@ describe('reading a screen', () => {
       ' Review your answers\n\n  ● Fixtures: Yes, all of them\n\n Ready to submit your answers?\n\n ❯ 1. Submit answers\n   2. Cancel\n\n Enter to select · Esc to cancel',
       ' Review your answers\n ❯ 1. Submit answers\n   2. Cancel\n Enter to select',
       ' Pick a fixture set?\n ❯ 1. All\n   2. New\n ❯ 1. All\n   2. New\n Esc to cancel',
+      // A footer that only names keys under the options, and a question with no question mark.
+      '  Teach auto mode about your environment?\n  Auto mode works better when it knows your environment.\n  ❯ 1. Yes\n    2. Not now\n  enter to confirm · esc to cancel',
+      'Send usage data to improve the product\n ❯ 1. Yes\n   2. Ask me later?\n Enter to confirm',
     ];
     for (const s of screens) {
       const mine = readScreen(s);

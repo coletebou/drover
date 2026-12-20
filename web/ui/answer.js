@@ -1,6 +1,6 @@
 // The dialog answer card (drawer Chat and Screen tabs, the waiting window): the question, one button per option
 // with the selected one marked, Enter and Esc, built from answer-model.js. A press goes to the dialog the card shows
-// (sessions.answer with its hash, tmux.answer on an older daemon); a refusal shows why and the card refreshes.
+// (agents.answer with its hash, the older answer ops on an older daemon); a refusal shows why and the card refreshes.
 // A Grok bot's approval request gets the same card with one button per option, answered by the request's id.
 import { h } from './dom.js';
 import { pressKey, pressedLabel, afterRefusal, announceAnswered, pressApproval, standsFor, approvalToast } from './answer-model.js';

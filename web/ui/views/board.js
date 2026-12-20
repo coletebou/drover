@@ -6,7 +6,8 @@
 // place too (one button per option). Click a strip for the drawer; j/k move, Enter opens, m talks to the manager.
 // This is Agents › Lanes: the selected strip is the one Agents › List, Windows, Wall and Space share (ctx.selected());
 // one carried in from them is marked, never answered: the keys row acts only on a click on its own buttons.
-import { h, clear, engine, ago, dot, empty, loading, fmtTime, fmtAgo, plural } from '../dom.js';
+import { h, clear, engine, ago, empty, loading, fmtTime, fmtAgo, plural, stateMark } from '../dom.js';
+import { agentState, STRIP_TONE } from '../agent-view.js';
 import { mountManagerChat } from '../manager-chat.js';
 import { answerModel, pressKey, pressedLabel, pressApproval, oneTap, approvalToast } from '../answer-model.js';
 import { mdText } from '../markdown.js';
@@ -16,16 +17,16 @@ import { staleHosts, viewMeta } from '../freshness.js';
 import { identityOf } from '../identity.js';
 
 const LANES = [
-  { id: 'wait', title: 'Waiting on you', hint: 'a dialog is open or the agent stopped and asked', none: 'Nothing needs you.' },
+  { id: 'wait', title: 'Needs you', hint: 'a dialog is open or the agent stopped and asked', none: 'Nothing needs you.' },
   { id: 'work', title: 'Working', hint: 'busy right now', none: 'No one is working.' },
-  { id: 'idle', title: 'Idle', hint: 'finished, at the prompt', none: 'Nothing idle.' },
+  { id: 'idle', title: 'Idle', hint: 'done, failed, or at the prompt', none: 'Nothing idle.' },
 ];
 const DOCK_KEY = 'drover.dock';   // { wide: 'open'|'closed', narrow: ... }: the dock's state per layout, as the owner left it
 const ms = (v) => (v == null ? 0 : typeof v === 'number' ? (v < 1e11 ? v * 1000 : v) : Date.parse(v) || 0);
 
 /** What a strip shows, as one string: an unchanged signature keeps its element. */
 function stripSig(s) {
-  return JSON.stringify([s.lane, s.faded, s.stale, s.identity, s.name, s.engine, s.status, ms(s.since), s.host, s.tmux, s.windowName, s.ask?.label, s.ask?.text, s.finished?.ts, s.tail, s.hash, s.keys, s.dialog?.options?.map((o) => [o.n, o.label, o.selected]), s.unread, s.approval?.id, s.moreApprovals]);
+  return JSON.stringify([s.lane, s.state, s.stateWhy, s.faded, s.stale, s.identity, s.name, s.engine, s.status, ms(s.since), s.host, s.tmux, s.windowName, s.ask?.label, s.ask?.text, s.finished?.ts, s.tail, s.hash, s.keys, s.dialog?.options?.map((o) => [o.n, o.label, o.selected]), s.unread, s.approval?.id, s.moreApprovals]);
 }
 
 /** One line of the board's recent-events feed. */
@@ -171,7 +172,9 @@ export default {
       ctx.open({ kind: 'session', id: r.id, host: r.host ?? 'local', engine: r.engine, name: r.identity?.title ?? r.name });
     }
     function strip(s, isNew) {
-      const color = s.lane === 'wait' ? 'amber' : s.lane === 'work' ? 'steel' : s.status === 'dead' ? 'brick' : 'moss';
+      // The strip's edge and its badge say the agent's one state (agents.js), the word every view uses for it.
+      const state = agentState(s);
+      const color = STRIP_TONE[state];
       // A dialog answered from here shows its question; the pane's footer ("Esc to cancel") is the buttons now.
       const keys = s.lane === 'wait' ? keysRow(s) : null;
       const tail = keys ? [s.ask?.text ?? s.dialog?.question].filter(Boolean) : (s.tail?.length ? s.tail : s.aiGist ? [s.aiGist] : s.tail);
@@ -182,7 +185,7 @@ export default {
         'data-peek': `${idn.primary}: ${(s.ask?.text ?? s.aiGist ?? s.tail?.filter(Boolean).at(-1) ?? s.status ?? '').toString().split('\n').filter(Boolean).at(-1) ?? ''}`,
         onclick: () => open(s), onkeydown: (e) => { if (e.key === 'Enter' && e.target === el) open(s); },
       },
-      h('div', { class: 'title' }, engine(s.engine), h('span', { class: 'name', title: idn.tooltip }, idn.primary), s.status === 'busy' || s.lane === 'work' ? dot('busy', { pulse: true }) : null,
+      h('div', { class: 'title' }, engine(s.engine), h('span', { class: 'name', title: idn.tooltip }, idn.primary), stateMark(state, { why: s.stateWhy ?? null, source: s.stateSource ?? null, pulse: true }),
         // A Grok bot's replies the owner has not read yet (read receipts): opening its chat reads them.
         s.unread ? h('span', { class: 'unread', title: `${plural(s.unread, 'reply', 'replies')} you have not read; open the chat to read them` }, `${s.unread} unread`) : null),
       h('span', { class: 'age', title: s.since ? new Date(ms(s.since)).toLocaleString() : '' }, s.since ? ago(s.since) : ''),

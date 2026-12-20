@@ -1,21 +1,28 @@
-// The details drawer: one place to read a session, see its pane, talk to it,
-// answer its dialog, press keys, pin it, note it. Opened by the board, Sessions and Tmux views.
+// The details drawer: one agent (ui/agents.js), whether a view knew it as a session or as a tmux window. One place to
+// read it, see its terminal, talk to it, answer its dialog, press keys, pin it, note it. Opened by Lanes, List,
+// Windows, Wall, the palette and notifications. Tabs: Chat (its transcript, when it has one), Terminal (its pane, when it
+// has one: an agent with no transcript opens there), Info. Its head shows the agent's one state (glyph and word).
 // target = { kind: 'session'|'window', id, host, name?, tmux?, engine?, session?, window?, tab?, focusComposer? }
+//
+// One composer, one send (send-message.js sendToAgent, the daemon's agents.send): the daemon picks the channel (its
+// inbox, else its terminal) and types a slash command into the terminal. A dialog on screen refuses the send: the ask
+// shows on the answer card with its keys, the text stays in the box, and two explicit actions resend it anyway (queue it
+// through the inbox, or type it into the terminal). A send that went through leaves a one-line receipt under the box.
 //
 // Chat follows the shared rendering rule (chat-model.js, chat.js): tool calls grouped with their results,
 // Markdown replies, one copy of every turn (a local echo gives way to the server's), a working line while the
 // session works. Live turns arrive as `turn` events; the transcript is read again only as a fallback (every 3 s
 // for a session no event covers, every 15 s for a followed one). When the session shows a dialog, an answer
-// card sits above the composer in Chat and Screen, and the composer's key row is that dialog's keys. One click on
+// card sits above the composer in Chat and Terminal, and the composer's key row is that dialog's keys. One click on
 // an option presses it; the card then follows the screen (the next question, a review screen, or nothing).
 //
 // The composer takes pasted or dropped files (uploaded to the session's host,
 // the message names their absolute paths), push-to-talk dictation (on-device
 // recognition when Chrome has it; cloud only when allowed in Settings), and the
-// usual history / nudges / keys. The head has copy, pop-out, mute and share. Terminal opens a ttyd attached to the
-// window (terminals.open) in the drawer's own Terminal tab when the window is on this machine (ttyd binds loopback),
+// usual history / nudges / keys. The head has copy, pop-out, mute and share. Attach opens a ttyd attached to the
+// window (terminals.open) in the drawer's own Attached tab when the window is on this machine (ttyd binds loopback),
 // else in a tab of its own.
-import { h, append, clear, btn, engine, dot, statusNote, ago, kv, fmtTime, shortPath, loading, empty, seg, plural } from './dom.js';
+import { h, clear, btn, engine, statusNote, ago, kv, fmtTime, shortPath, loading, empty, seg, plural, stateMark } from './dom.js';
 import { tmuxWindowTarget, isWindow } from './transcript.js';
 import { copyButton, copyText, saveText, canShare, share, fileToBase64 } from './clip.js';
 import { openMenu } from './menu.js';
@@ -28,7 +35,9 @@ import { chatItems, mergeTurns, rebase, withReceipts, lastUnreadReply } from './
 import { answerCard } from './answer.js';
 import { answerModel, readScreen, screenHash } from './answer-model.js';
 import { owner } from './owner.js';
-import { sendMessage } from './send-message.js';
+import { sendToAgent, receiptFor, refusalView, toastSendError } from './send-message.js';
+import { channelsFor, slashCommand, literalSlash, stateLabel } from './agents.js';
+import { drawerState, refusalAnswerModel, screenAgentState } from './agent-view.js';
 import { identityOf } from './identity.js';
 import { appUrl } from './focus.js';
 
@@ -43,7 +52,8 @@ const POLL_TICK_MS = 3000;        // the poll timer; whether a tick reads depend
 const FOLLOWED_POLL_MS = 15_000;  // once turn events arrive for a session, a read is only a safety net
 const AFTER_PRESS_MS = 4000;      // how long after a press the answered dialog's screen counts as not moved on yet
 const BOARD_LAG_MS = 20_000;      // how long after a press the board's strip is older than the pane
-const INBOX_ENGINES = new Set(['claude', 'codex', 'headless', 'grok', 'hermes', 'antigravity']);
+/** Old tab ids a caller may still pass (a notification opens 'screen'): the Terminal tab was Screen, Attached was Terminal. */
+const TAB_ALIASES = { screen: 'terminal', term: 'attached' };
 
 export class Drawer {
   constructor(el, stage, ctx) {
@@ -58,7 +68,8 @@ export class Drawer {
       call: (op, args, opts) => this.ctx.callQuiet(op, args, opts), toast: (m, k, ms) => this.ctx.toast(m, k, ms),
       approve: (id, n, opts) => this.ctx.answerApproval(id, n, opts),
       // After a press the card follows the screen: nothing until the pane shows what comes next.
-      onDone: (_r, m) => { this.pressedAt = Date.now(); this.pressedHash = m?.hash ?? null; this.screenRead = null; this.#readDialogSoon(250); if (this.tab === 'screen') setTimeout(() => this.#poll(), 400); },
+      // A refused send stood behind the dialog just answered: its text is still in the box, Send delivers it now.
+      onDone: (_r, m) => { this.pressedAt = Date.now(); this.pressedHash = m?.hash ?? null; this.screenRead = null; if (this.refusal) { this.refusal = null; this.#renderComposer(); } this.#readDialogSoon(250); if (this.tab === 'terminal') setTimeout(() => this.#poll(), 400); },
       onRefresh: () => this.#readDialogSoon(0),
     });
     const w = localStorage.getItem(WIDTH_KEY); if (w) document.documentElement.style.setProperty('--drawer', w);
@@ -82,15 +93,18 @@ export class Drawer {
   async open(target) {
     if (!target) return;
     const same = this.target && this.target.kind === target.kind && this.target.id === target.id && (this.target.host ?? 'local') === (target.host ?? 'local');
+    const tab = TAB_ALIASES[target.tab] ?? target.tab;
     this.#stopTimers();
     if (this.following && !same) { this.ctx.follow(this.following, false).catch(() => {}); this.following = null; }
-    if (!same) { this.ctx.reader?.stop('drawer:'); this.dict?.abort(); this.dict = null; this.attachments = []; this.mode = undefined; this.pendingForce = null; this.pushed = false; this.pressedHash = null; this.term = null; }
+    if (!same) { this.ctx.reader?.stop('drawer:'); this.dict?.abort(); this.dict = null; this.attachments = []; this.refusal = null; this.receipt = null; this.pushed = false; this.pressedHash = null; this.term = null; }
     this.target = { host: this.ctx.host(), ...target };
     this.alive = true;
     if (!same) {
-      this.turns = []; this.offset = 0; this.chat = null; this.lastTurnAt = 0; this.lastReadAt = 0; this.screenRead = null; this.card.set(null);
-      this.tab = target.tab ?? (target.kind === 'window' && !target.session && !target.sessionId ? 'screen' : 'chat');
-    } else if (target.tab) this.tab = target.tab;
+      this.turns = []; this.offset = 0; this.chat = null; this.lastTurnAt = 0; this.lastReadAt = 0; this.screenRead = null; this.card.set(null); this.loaded = false;
+      // An agent with no transcript (a window with no session) opens on its terminal.
+      this.tab = tab ?? (target.kind === 'window' && !target.session && !target.sessionId ? 'terminal' : 'chat');
+      this.#markSeen();
+    } else if (tab) this.tab = tab;
     this.stage.classList.add('drawer-open');
     requestAnimationFrame(() => this.#placeResizer());
     this.#render();
@@ -108,8 +122,17 @@ export class Drawer {
     document.dispatchEvent(new CustomEvent('drover:drawer', { detail: null }));
   }
   focusComposer() { this.ta?.focus(); }
+  /**
+   * The owner looked at this agent: a finished turn stops showing as done (agents.seen), once per opening. A daemon
+   * from before the op, or one that cannot find the agent, changes nothing worth telling.
+   */
+  #markSeen() {
+    const t = this.target; const id = t.kind === 'session' ? t.id : (t.sessionId ?? t.id);
+    if (!id) return;
+    try { Promise.resolve(this.ctx.callQuiet('agents.seen', { id }, { host: t.host })).catch(() => {}); } catch { /* the same */ }
+  }
   #stopTimers() { for (const t of this.timers) clearInterval(t); this.timers = []; clearTimeout(this.dialogTimer); }
-  #startPoll() { this.#stopTimers(); this.timers.push(setInterval(() => { if (this.alive) this.#poll(); }, this.tab === 'screen' ? 2000 : POLL_TICK_MS)); }
+  #startPoll() { this.#stopTimers(); this.timers.push(setInterval(() => { if (this.alive) this.#poll(); }, this.tab === 'terminal' ? 2000 : POLL_TICK_MS)); }
   #call(op, args) { return this.ctx.call(op, { ...args }, { host: this.target.host }); }
   #quiet(op, args) { return this.ctx.callQuiet(op, { ...args }, { host: this.target.host }); }
 
@@ -129,6 +152,7 @@ export class Drawer {
       }
     } catch { /* header shows what we have */ }
     if (!this.alive) return;
+    this.loaded = true;
     this.#render();
     this.#loadTab();
     this.#startPoll();
@@ -139,27 +163,33 @@ export class Drawer {
   hostLabel() { const host = this.target?.host ?? 'local'; return host === 'local' ? (this.ctx.state.frontHost ?? 'local') : host; }
   /** The board's strip for this target (lane, status, dialog, hash, keys), when the board has one. */
   strip() { return this.target ? this.ctx.stripFor?.(this.target) ?? null : null; }
-  /** The head's status: the board's lane when the board has this session (it is the freshest), else the session's own. */
-  statusLabel() {
+  /**
+   * The agent's one state (agents.js), as every surface says it: the board's strip when the board has this agent (it
+   * is the freshest), else this drawer's own reading of its session, window and pane. null while nothing is known.
+   */
+  agentState() {
     const s = this.strip(); const t = this.target ?? {};
-    // Just answered here, and this drawer's own read shows no dialog any more: the board's "waiting" is behind.
     const r = this.screenRead;
-    if (s?.lane === 'wait' && Date.now() - this.pressedAt < BOARD_LAG_MS && r && r.at >= this.pressedAt && !r.dialog) return 'idle';
-    if (s) return s.lane === 'wait' ? 'waiting' : s.lane === 'work' ? 'busy' : s.status && s.status !== 'busy' ? s.status : 'idle';
-    return t.session?.status ?? t.window?.agent?.status ?? t.window?.screen?.state ?? null;
+    const state = drawerState({ strip: s, session: t.session ?? null, window: t.window ?? null, screen: r?.dialog ? 'dialog' : this.screenState, now: Date.now() });
+    // Just answered here, and this drawer's own read shows no dialog any more: the board's "needs you" is behind.
+    if (state === 'blocked' && s && Date.now() - this.pressedAt < BOARD_LAG_MS && r && r.at >= this.pressedAt && !r.dialog) return 'idle';
+    return state;
   }
-  isWorking() {
-    const s = this.strip();
-    if (s) return s.lane === 'work';
-    const st = this.target?.session?.status ?? this.target?.window?.agent?.status;
-    return st === 'busy' || this.screenState === 'busy' || (this.target?.engine === 'codex' && /active|running/i.test(st ?? ''));
+  /** The head's state word (the Info tab and tests read it). */
+  statusLabel() { const st = this.agentState(); return st ? stateLabel(st) : null; }
+  isWorking() { return this.agentState() === 'working'; }
+  /** How a message reaches this agent: the board's word when it has one, else what its engine and pane allow. */
+  channels() {
+    const s = this.strip(); if (Array.isArray(s?.channels)) return s.channels;
+    const t = this.target ?? {}; const sess = t.session ?? {};
+    return channelsFor({ engine: t.engine, kind: this.sessionIdForChat() ? 'session' : 'window', headless: sess.headless === true || sess.kind === 'headless', tmux: this.windowTarget(), inbox: !(t.engine === 'claude' && (sess.socket === null || sess.socket === '')) });
   }
 
   async #loadTab() {
     const body = this.el.querySelector('.drawer-body'); if (!body) return;
     if (this.tab === 'chat') await this.#loadChat(body);
-    else if (this.tab === 'screen') await this.#loadScreen(body);
-    else if (this.tab === 'term') this.#renderTerm(body);
+    else if (this.tab === 'terminal') await this.#loadScreen(body);
+    else if (this.tab === 'attached') this.#renderTerm(body);
     else this.#renderInfo(body);
   }
   async #poll() {
@@ -171,12 +201,12 @@ export class Drawer {
       const every = this.pushed ? FOLLOWED_POLL_MS : POLL_TICK_MS;
       if (Date.now() - Math.max(this.lastTurnAt, this.lastReadAt) < every - 250) return;
       await this.#loadChat(this.el.querySelector('.drawer-body'), { incremental: true });
-    } else if (this.tab === 'screen') await this.#loadScreen(this.el.querySelector('.drawer-body'), { quiet: true });
+    } else if (this.tab === 'terminal') await this.#loadScreen(this.el.querySelector('.drawer-body'), { quiet: true });
   }
   async #loadChat(body, { incremental = false } = {}) {
     const sid = this.sessionIdForChat();
     if (!body) return;
-    if (!sid) { clear(body); body.append(empty('No agent session in this window', 'Use the Screen tab to read and type into the pane.')); return; }
+    if (!sid) { clear(body); body.append(empty('No agent session in this window', 'Use the Terminal tab to read its pane; the box below types into it.')); return; }
     if (!incremental && !this.turns.length) { clear(body); body.append(loading('Reading transcript')); }
     else if (!incremental && !this.chat) this.#renderChat(body, null);   // back on Chat: what is known shows at once, the read lines it up
     this.lastReadAt = Date.now();
@@ -272,13 +302,13 @@ export class Drawer {
     const at = Date.now();
     try {
       const r = await this.#quiet('tmux.capture', { target, lines: this.screenLines ?? 200 });
-      if (!this.alive || this.tab !== 'screen' || this.windowTarget() !== target) return;
+      if (!this.alive || this.tab !== 'terminal' || this.windowTarget() !== target) return;
       let pre = body.querySelector('.screen');
       const atEnd = !pre || pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
       if (!pre) {
         clear(body);
         const head = h('div', { class: 'toolbar' },
-          h('span', { class: 'mark', id: 'scr-state' }, dot(r.screen?.state), r.screen?.state ?? 'unknown', h('span', { class: 'muted small' }, r.screen?.reason ? ` · ${r.screen.reason}` : '')),
+          h('span', { id: 'scr-state' }, this.#screenMark(r.screen)),
           h('span', { class: 'spacer' }),
           copyButton(() => body.querySelector('.screen')?.textContent ?? '', 'Copy pane', { title: 'Copy the captured pane text' }),
           seg([[100, '100'], [200, '200'], [600, '600'], [2000, '2000']], this.screenLines ?? 200, (v) => { this.screenLines = v; this.#loadScreen(body); }),
@@ -288,7 +318,7 @@ export class Drawer {
       }
       // A capture repeats every 2 s: the pane text is swapped only when it changed, so selection and scroll stay put.
       if (pre.textContent !== r.text) pre.textContent = r.text;
-      const st = body.querySelector('#scr-state'); if (st) { clear(st); st.append(dot(r.screen?.state), r.screen?.state ?? 'unknown', h('span', { class: 'muted small' }, r.screen?.reason ? ` · ${r.screen.reason}` : '')); }
+      const st = body.querySelector('#scr-state'); if (st) { clear(st); st.append(this.#screenMark(r.screen)); }
       const ts = body.querySelector('#scr-ts'); if (ts) ts.textContent = fmtTime(Date.now());
       this.screenState = r.screen?.state;
       if (atEnd) pre.scrollTop = pre.scrollHeight;
@@ -296,8 +326,13 @@ export class Drawer {
     } catch (e) { if (!quiet) { clear(body); body.append(empty('Could not capture the pane', e.message)); } }
   }
 
+  /** What the captured pane says of the agent, in the one vocabulary, with the classifier's reason after it. */
+  #screenMark(screen) {
+    return stateMark(screenAgentState(screen?.state), { note: h('span', { class: 'muted small' }, ` · its screen${screen?.reason ? `: ${screen.reason}` : ''}`), why: 'what its pane shows now' });
+  }
+
   // ------------------------------------------------------------ the answer card
-  /** A screen read (the Screen tab, or a read for the card): the freshest word on what the dialog is. */
+  /** A screen read (the Terminal tab, or a read for the card): the freshest word on what the dialog is. */
   async #takeScreen(text, startedAt = Date.now()) {
     if (startedAt < this.pressedAt) return;   // read before the last press landed: it shows the dialog that was answered
     const d = readScreen(text);
@@ -305,16 +340,16 @@ export class Drawer {
     if (!this.alive) return;
     // The pane has not moved since the press yet: that is the dialog just answered, not one to answer again. Read
     // again shortly; after a few seconds an unchanged screen is shown (the key may not have registered).
-    if (d && hash && hash === this.pressedHash && Date.now() - this.pressedAt < AFTER_PRESS_MS) { if (this.tab !== 'screen') this.#readDialogSoon(350); return; }
+    if (d && hash && hash === this.pressedHash && Date.now() - this.pressedAt < AFTER_PRESS_MS) { if (this.tab !== 'terminal') this.#readDialogSoon(350); return; }
     this.screenRead = { at: Date.now(), dialog: d, hash, text };
     this.#paintCard();
-    const st = this.statusLabel(); if (st) this.#paintStatus(st);
+    this.#paintStatus();
   }
   /** Read the pane once for the card (the Chat tab has no capture of its own); a burst of triggers reads once. */
   #readDialogSoon(ms = 500) {
     clearTimeout(this.dialogTimer);
     const win = this.windowTarget();
-    if (!win || this.tab === 'screen') { this.#paintCard(); return; }
+    if (!win || this.tab === 'terminal') { this.#paintCard(); return; }
     this.dialogTimer = setTimeout(async () => {
       const at = Date.now();
       try { const r = await this.#quiet('tmux.capture', { target: win, lines: 60 }); if (this.alive && this.windowTarget() === win) { this.screenState = r.screen?.state ?? this.screenState; await this.#takeScreen(r.text, at); } }
@@ -330,6 +365,8 @@ export class Drawer {
     if (s?.reported && s.lane === 'wait') return answerModel({ ...s, kind: t.kind, id: this.sessionIdForChat() ?? t.id, host: t.host ?? 'local', sessionId: this.sessionIdForChat() });
     const base = { kind: t.kind, id: t.kind === 'window' ? win : (this.sessionIdForChat() ?? t.id), tmux: win, host: t.host ?? 'local', sessionId: this.sessionIdForChat() };
     const r = this.screenRead;
+    // A send a dialog refused says what the dialog asks, as the daemon read it then: shown until this drawer reads the pane.
+    if (this.refusal?.model && !(r && r.at > this.refusal.at)) return this.refusal.model;
     // The board lags the pane by up to a warm cycle: after a press only this drawer's own later reads say what is on
     // screen (the next question, a review screen, or nothing), never the board's copy of the dialog just answered.
     // A card from this drawer's own read is marked source "screen"; one from the board's strip is checked against the
@@ -374,9 +411,13 @@ export class Drawer {
       resume ? copyButton(resume, 'Copy resume command', { title: resume }) : null,
       (s.cwd ?? w.cwd) ? copyButton(s.cwd ?? w.cwd, 'Copy cwd') : null,
       this.windowTarget() ? copyButton(this.windowTarget(), 'Copy tmux target') : null));
-    const status = h('span', null, this.statusLabel(), this.#statusNote());
+    const status = h('span', null, this.#stateMark());
+    const strip = this.strip();
+    // The state, who decided it and why; the engine's own status word beside it, as evidence (agents.explain says more).
     body.append(kv([
-      ['engine', t.engine], ['name', t.name], ['status', status], ['host', this.hostLabel()], ['session id', h('code', null, sid)],
+      ['engine', t.engine], ['name', t.name], ['state', status], ['why', strip?.stateWhy ? `${strip.stateWhy}${strip.stateSource ? ` (by its ${strip.stateSource})` : ''}` : null],
+      ['engine status', s.status ?? w.agent?.status ?? null], ['reached by', this.channels().map((c) => (c === 'pane' ? 'terminal' : c)).join(', ') || 'nothing'],
+      ['host', this.hostLabel()], ['session id', h('code', null, sid)],
       ['tmux', h('code', null, t.tmux ?? w.target ?? '')], ['pid', s.pid ?? w.panePid], ['cwd', h('code', null, s.cwd ?? w.cwd ?? '')], ['started', s.startedAt ? fmtTime(s.startedAt) : null], ['version', s.version], ['model', s.model],
       ['resume', resume ? h('code', null, resume) : null],
       ['transcript', s.transcript ? h('code', null, s.transcript) : null], ['socket', s.socket ? h('code', null, s.socket) : null], ['kind', s.sessionKind ?? s.kind], ['command', w.cmd], ['panes', w.panes],
@@ -389,8 +430,8 @@ export class Drawer {
         const row = sessions?.find((x) => x.id === sid || x.sessionId === sid);
         if (!row?.statusStale && !row?.statusReconciled) return;
         Object.assign(s, { status: row.status, statusStale: row.statusStale, statusReconciled: row.statusReconciled });
-        clear(status); append(status, [this.statusLabel(), this.#statusNote()]);
-        this.#paintStatus(this.statusLabel());
+        clear(status); status.append(this.#stateMark());
+        this.#paintStatus();
       }).catch(() => {});
     }
     // A bot's own Routine; "every Grok bot" (grok:*, where broadcasts go) has none.
@@ -441,42 +482,70 @@ export class Drawer {
   }
 
   // ------------------------------------------------------------ actions
-  async send(text) {
+  /**
+   * Send what is in the composer (and the files attached) to the agent: one call, agents.send, whatever the channel.
+   * opts resend past a dialog that refused it: { queue: true } through the inbox, { force: true, via: 'pane' } typed into
+   * the terminal. A refusal keeps the text in the box and shows what the dialog asks; a send that went through leaves a
+   * receipt line; an error is toasted and the text stays.
+   */
+  async send(text, opts = {}) {
     const t = this.target; const sid = this.sessionIdForChat(); const win = this.windowTarget();
     if (this.attachments.some((a) => a.status === 'uploading')) { this.ctx.toast('Waiting for uploads to finish', 'info', 2000); await Promise.all(this.attachments.map((a) => a.promise).filter(Boolean)); }
     const ready = this.attachments.filter((a) => a.status === 'ready');
     if (!text.trim() && !ready.length) return;
     this.#clearDictNotice();
     const full = ready.length ? `${text.trim()}${text.trim() ? '\n\n' : ''}Attached file${ready.length > 1 ? 's' : ''} on ${this.hostLabel()} (read ${ready.length > 1 ? 'them' : 'it'} with the Read tool):\n${ready.map((a) => `- ${a.path}`).join('\n')}` : text;
-    const viaInbox = Boolean(sid) && INBOX_ENGINES.has(t.engine) && this.mode !== 'pane';
+    // The echo shows at once in Chat and gives way to the transcript's copy (chat-model.js mergeTurns). A slash command
+    // is typed into the terminal and runs there: it leaves no turn of its own to echo.
+    const literal = literalSlash(full);
+    const said = literal ?? full;
     let echo = null;
+    if (sid && (literal !== null || !slashCommand(full))) {
+      echo = { role: 'user', ts: new Date().toISOString(), text: said, local: true, localId: `local:${++this.seq}`, actor: owner() };
+      this.turns = [...this.turns, echo]; this.#updateChat({ stick: true });
+    }
+    const dropEcho = () => { if (echo) { this.turns = this.turns.filter((x) => x.localId !== echo.localId); this.#updateChat(); } };
+    const terminalOnly = !this.channels().includes('inbox');
+    let r;
     try {
-      if (viaInbox) {
-        // The echo shows at once and gives way to the transcript's copy (chat-model.js mergeTurns).
-        echo = { role: 'user', ts: new Date().toISOString(), text: full, local: true, localId: `local:${++this.seq}`, actor: owner() };
-        this.turns = [...this.turns, echo]; this.#updateChat({ stick: true });
-        const r = await sendMessage(this.ctx, { id: sid, host: t.host, name: t.name, text: full });
-        const mine = this.turns.find((x) => x.localId === echo.localId); if (mine && r?.event) mine.serverId = r.event;
-        this.lastReadAt = 0;   // the next poll tick reads (an unfollowed session's copy arrives by reading)
-      } else {
-        if (!win) throw new Error('nothing to send to');
-        const r = await this.#call('tmux.send', { target: win, text: full, enter: this.enter !== false });
-        if (r.refused) { this.pendingForce = full; this.#renderComposer({ keep: text }); this.ctx.toast('Refused: a dialog is on screen. Answer it above, or Force if you mean it.', 'error', 7000); this.#readDialogSoon(0); return; }
-        this.ctx.toast('Pasted into the pane', 'ok');
-      }
-      this.#pushHistory(text);
-      this.pendingForce = null; this.attachments = []; this.#renderComposer({ keep: '' });
+      r = await sendToAgent(this.ctx, { id: sid ?? win, host: t.host, text: full, target: win, ...opts, ...(terminalOnly && this.enter === false ? { enter: false } : {}) });
+      if (!r.refused && r.ok === false && !r.queued) throw new Error(r.error ?? r.why ?? r.reason ?? 'delivery failed');
     } catch (e) {
       if (echo) { this.turns = this.turns.map((x) => (x.localId === echo.localId ? { ...x, failed: e.message } : x)); this.#updateChat(); }
+      toastSendError(this.ctx, e);
+      this.receipt = null;
       this.#renderComposer({ keep: text });
+      return null;
     }
+    if (r.refused) {
+      // Nothing was sent: the dialog's question and keys show on the card, the text stays, and two actions resend it.
+      dropEcho();
+      const base = { kind: t.kind, id: t.kind === 'window' ? win : (sid ?? t.id), tmux: win, host: t.host ?? 'local', sessionId: sid };
+      this.refusal = { at: Date.now(), view: refusalView(r, { channels: this.channels() }), model: refusalAnswerModel(r, base) };
+      this.receipt = null;
+      this.#renderComposer({ keep: text });
+      this.#paintCard();
+      if (r.blocked) this.#readDialogSoon(1500);
+      return r;
+    }
+    const mine = echo ? this.turns.find((x) => x.localId === echo.localId) : null;
+    if (mine && r.event) mine.serverId = r.event;
+    this.lastReadAt = 0;   // the next poll tick reads (an unfollowed session's copy arrives by reading)
+    this.#pushHistory(text);
+    this.refusal = null; this.receipt = receiptFor(r); this.attachments = [];
+    this.#renderComposer({ keep: '' });
+    if (r.via === 'pane') this.#readDialogSoon(600);
+    return r;
   }
-  async force() {
-    const text = this.pendingForce; if (!text) return;
-    const win = this.windowTarget();
-    try { await this.#call('tmux.send', { target: win, text, enter: this.enter !== false, force: true }); this.pendingForce = null; this.attachments = []; this.#renderComposer({ keep: '' }); this.ctx.toast('Forced into the pane', 'ok'); } catch { /* toasted */ }
+  /** Raw keys to the agent's terminal (agents.keys; tmux.keys on a daemon from before it). */
+  async keys(k) {
+    const win = this.windowTarget(); if (!win) return;
+    try {
+      try { await this.#quiet('agents.keys', { id: win, keys: [k] }); }
+      catch (e) { if (!/unknown op agents\./.test(String(e?.message ?? ''))) throw e; await this.#quiet('tmux.keys', { target: win, keys: [k] }); }
+      if (this.tab === 'terminal') setTimeout(() => this.#poll(), 350); else this.#readDialogSoon(400);
+    } catch (e) { this.ctx.toast(`Keys: ${e.message}`, 'error'); }
   }
-  async keys(k) { const win = this.windowTarget(); if (!win) return; try { await this.#call('tmux.keys', { target: win, keys: [k] }); if (this.tab === 'screen') setTimeout(() => this.#poll(), 350); else this.#readDialogSoon(400); } catch { /* toasted */ } }
   #pushHistory(text) { if (!text.trim()) return; this.history = [text, ...this.history.filter((x) => x !== text)].slice(0, 50); localStorage.setItem(HISTORY_KEY, JSON.stringify(this.history)); this.histIdx = -1; }
 
   // ------------------------------------------------------------ attachments
@@ -596,25 +665,32 @@ export class Drawer {
     const keep = this.ta?.value ?? '';
     clear(this.el);
     const s = t.session ?? {}; const w = t.window ?? {};
-    const status = this.statusLabel();
+    // Chat when it has a transcript, Terminal when it has a pane: a tab the agent has nothing for is not offered. The
+    // tab asked for stands until the agent was read (a session's pane is known only then).
+    const win = this.windowTarget(); const hasChat = Boolean(this.sessionIdForChat()) || !win;
+    if (this.loaded) {
+      if (this.tab === 'attached' && !this.term) this.tab = win ? 'terminal' : 'chat';
+      if (this.tab === 'chat' && !hasChat) this.tab = 'terminal';
+      if (this.tab === 'terminal' && !win) this.tab = 'chat';
+    }
     // The session's one identity (identity.js): the board's strip when it has it, so the title here is the title there.
     const idn = identityOf(this.strip() ?? { name: t.name, id: t.id, host: t.host, cwd: s.cwd ?? w.cwd, tmux: t.tmux ?? w.target }, { frontHost: this.ctx.state.frontHost, window: true });
     const sub = [idn.secondary, shortPath(s.cwd ?? w.cwd, 60), s.sessionId ? s.sessionId.slice(0, 8) : null].filter(Boolean).join('   ');
     const appLink = appUrl(s.sessionId ?? s.threadId ?? t.sessionId ?? (t.kind === 'session' ? t.id : null), t.host, this.ctx.state.frontHost);
     const sid = s.sessionId ?? s.threadId ?? t.sessionId ?? (t.kind === 'session' ? t.id : null);
     const head = h('div', { class: 'drawer-head' },
-      h('div', { class: 'title' }, t.engine ? engine(t.engine) : null, h('h2', { title: idn.tooltip }, idn.primary === 'session' ? (t.name ?? t.id) : idn.primary), h('span', { class: 'mark' }, status ? [dot(status, { pulse: status === 'busy' }), status, this.#statusNote()] : null), s.startedAt ? h('span', { class: 'muted small' }, 'since ', ago(s.startedAt)) : null),
+      h('div', { class: 'title' }, t.engine ? engine(t.engine) : null, h('h2', { title: idn.tooltip }, idn.primary === 'session' ? (t.name ?? t.id) : idn.primary), h('span', { class: 'head-state' }, this.#stateMark()), s.startedAt ? h('span', { class: 'muted small' }, 'since ', ago(s.startedAt)) : null),
       h('div', { class: 'actions' },
         sid ? copyButton(sid, 'Copy id', { title: `Copy the session id ${sid}` }) : null,
         appLink && t.engine !== 'openclaw' ? h('a', { class: 'btn sm quiet', href: appLink, title: 'Open this session in the Drover app (drover:// link)' }, 'Open in app') : null,
-        this.windowTarget() ? btn('Terminal', () => this.#openTerminal(), { cls: 'sm quiet', title: 'Open a real terminal attached to this window' }) : null,
+        win ? btn('Attach', () => this.#openTerminal(), { cls: 'sm quiet', title: 'Open a live terminal attached to its tmux window, to type into it yourself' }) : null,
         btn('Mute', (e) => this.#muteMenu(e.currentTarget), { cls: 'sm quiet', title: 'Mute alerts from this session, its tmux session or its host' }),
         !this.ctx.solo ? btn('Pop out', () => this.popOut(), { cls: 'sm quiet', title: 'Open this drawer in its own window (p)' }) : null,
         btn('Pin', () => this.#call('events.append', { event: { type: 'pin', target: this.sessionIdForChat() ?? t.id } }).then(() => this.ctx.toast('Pinned', 'ok')), { cls: 'sm quiet' }),
         btn(this.ctx.solo ? 'Close window' : 'Close', () => this.close(), { cls: 'sm quiet', key: 'esc' })),
       h('div', { class: 'sub' }, sub));
     const tabs = h('div', { class: 'drawer-tabs' },
-      ...[['chat', 'Chat'], ['screen', 'Screen'], this.term ? ['term', 'Terminal'] : null, ['info', 'Info']].filter(Boolean).map(([id, label]) => h('button', { class: 'tab', type: 'button', 'aria-current': this.tab === id ? 'page' : null, onclick: () => { if (this.tab === id) return; this.tab = id; this.chat = null; this.#render(); this.#loadTab(); this.#startPoll(); this.#paintCard(); } }, label)));
+      ...[hasChat ? ['chat', 'Chat'] : null, win ? ['terminal', 'Terminal'] : null, this.term ? ['attached', 'Attached'] : null, ['info', 'Info']].filter(Boolean).map(([id, label]) => h('button', { class: 'tab', type: 'button', 'aria-current': this.tab === id ? 'page' : null, onclick: () => { if (this.tab === id) return; this.tab = id; this.chat = null; this.#render(); this.#loadTab(); this.#startPoll(); this.#paintCard(); } }, label)));
     const body = h('div', { class: 'drawer-body' });
     const foot = h('div', { class: 'drawer-foot' });
     this.card.el.remove();
@@ -627,9 +703,15 @@ export class Drawer {
     return strip?.statusStale || strip?.statusReconciled ? strip : this.target.session ?? this.target.window?.agent;
   }
   #statusNote() { return statusNote(this.#statusSource()); }
-  #paintStatus(status) {
-    const m = this.el.querySelector('.drawer-head .mark'); if (!m) return;
-    clear(m); if (status) append(m, [dot(status, { pulse: status === 'busy' }), status, this.#statusNote()]);
+  /** The agent's state as every surface draws it (glyph and word), with why in its tooltip. null while nothing is known. */
+  #stateMark() {
+    const st = this.agentState(); if (!st) return null;
+    const strip = this.strip();
+    return stateMark(st, { note: this.#statusNote(), why: strip?.stateWhy ?? null, source: strip?.stateSource ?? null, pulse: true });
+  }
+  #paintStatus() {
+    const m = this.el.querySelector('.drawer-head .head-state'); if (!m) return;
+    clear(m); const mk = this.#stateMark(); if (mk) m.append(mk);
   }
   #renderKeys() {
     const box = this.el.querySelector('.composer .keys'); if (!box) return;
@@ -657,14 +739,14 @@ export class Drawer {
     const prior = keep ?? this.ta?.value ?? '';
     clear(foot);
     const t = this.target; const sid = this.sessionIdForChat(); const win = this.windowTarget();
-    const canInbox = Boolean(sid) && INBOX_ENGINES.has(t.engine);
-    if (!canInbox && !win) { this.ta = null; foot.append(h('div', { class: 'muted small' }, 'Nothing to send to.')); return; }
-    if (this.mode === undefined) this.mode = canInbox ? 'inbox' : 'pane';
-    if (!canInbox) this.mode = 'pane';
+    // One composer for every agent: the daemon decides the channel (agents.send), so anything it can find takes a message.
+    if (!sid && !win) { this.ta = null; foot.append(h('div', { class: 'muted small' }, 'Nothing to send to.')); return; }
+    // An agent only reached through its terminal (a plain window) may want text typed without Enter.
+    const terminalOnly = !this.channels().includes('inbox');
     // A keyboard shortcut means nothing on a touch screen or a phone-width window, where the placeholder
     // has no room for more words: there the Dictate button is the way in.
     const talkHint = dictation.supported() && !globalThis.matchMedia?.('(pointer: coarse), (max-width: 760px)').matches ? ` Hold ${dictation.holdShortcut()} to dictate.` : '';
-    const ta = h('textarea', { placeholder: (this.mode === 'inbox' ? `Message ${t.name ?? 'this session'}. Enter sends, Shift+Enter for a new line, ↑ for history. Paste or drop files to attach.` : `Text to paste into ${win}. Enter sends.`) + talkHint, rows: 2, 'aria-label': 'Message' });
+    const ta = h('textarea', { placeholder: `Message ${t.name ?? (terminalOnly ? win : 'this agent')}. Enter sends, Shift+Enter for a new line, ↑ for history; a /command runs in its terminal. Paste or drop files to attach.${talkHint}`, rows: 2, 'aria-label': 'Message' });
     ta.value = prior;
     this.ta = ta;
     // "No speech was heard" is about the last try: typing something is the owner moving on from it.
@@ -683,8 +765,7 @@ export class Drawer {
     composer.addEventListener('drop', (e) => { composer.classList.remove('dropping'); const files = [...(e.dataTransfer?.files ?? [])]; if (files.length) { e.preventDefault(); this.attach(files); } });
     const picker = h('input', { type: 'file', multiple: true, hidden: true, onchange: () => { if (picker.files?.length) this.attach(picker.files); picker.value = ''; } });
     const bar = h('div', { class: 'bar' });
-    if (canInbox && win) bar.append(seg([['inbox', 'to session'], ['pane', 'to pane']], this.mode, (v) => { this.mode = v; this.#renderComposer(); }));
-    if (this.mode === 'pane') bar.append(h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: this.enter !== false ? true : null, onchange: (e) => { this.enter = e.target.checked; } }), 'press Enter'));
+    if (terminalOnly && win) bar.append(h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: this.enter !== false ? true : null, onchange: (e) => { this.enter = e.target.checked; } }), 'press Enter'));
     if (win) bar.append(h('span', { class: 'keys', role: 'group', 'aria-label': 'Keys' }));
     bar.append(h('span', { class: 'spacer' }));
     for (const n of NUDGES) bar.append(btn(n, () => this.send(n), { cls: 'sm quiet', title: `send "${n}"` }));
@@ -696,13 +777,23 @@ export class Drawer {
       mic.setAttribute('aria-describedby', 'dict-status');
       bar.append(mic);
     }
-    if (this.pendingForce) bar.append(btn('Force', () => this.force(), { cls: 'sm danger', title: 'A dialog was on screen. Send anyway.' }));
     bar.append(btn('Send', () => { const v = ta.value; ta.value = ''; this.send(v); }, { cls: 'sm primary' }));
-    composer.append(h('div', { class: 'attachments', hidden: true, 'aria-label': 'Attachments' }), ta, bar);
+    composer.append(...[h('div', { class: 'attachments', hidden: true, 'aria-label': 'Attachments' }), this.#refusedBar(ta), ta, bar, h('div', { class: 'send-receipt', role: 'status', 'aria-live': 'polite' }, this.receipt ?? '')].filter(Boolean));
     if (dictation.supported()) composer.append(h('div', { class: 'dict-status small', id: 'dict-status', role: 'status', 'aria-live': 'polite' }));
     composer.append(picker);
     foot.append(composer);
     this.#renderChips(); this.#drawMic(); this.#renderKeys(); this.#refreshDictPlan();
+  }
+  /**
+   * Why the last send was refused, and the explicit ways past a dialog (refusalView): each resends what is in the box
+   * now. The dialog's own question and keys are on the answer card above; answering it there clears this.
+   */
+  #refusedBar(ta) {
+    const v = this.refusal?.view; if (!v) return null;
+    return h('div', { class: 'send-refused', role: 'alert' },
+      h('span', { class: 'why' }, `Not sent: ${v.reason}.`),
+      ...v.actions.map((a) => btn(a.label, () => { const text = ta.value; ta.value = ''; this.send(text, a.args); }, { cls: `sm${a.id === 'type' ? ' danger' : ''}`, title: a.title })),
+      btn('Dismiss', () => { this.refusal = null; this.#renderComposer(); this.#paintCard(); }, { cls: 'sm quiet', title: 'Hide this; the text stays in the box' }));
   }
   async #openTerminal() {
     const win = this.windowTarget(); if (!win) return;
@@ -710,7 +801,7 @@ export class Drawer {
       const r = await this.#call('terminals.open', { target: win });
       // ttyd binds 127.0.0.1 on the window's machine: in the drawer only when that is this one.
       if ((this.target.host ?? 'local') === 'local' && this.ctx.isLocal()) {
-        this.term = r; this.tab = 'term'; this.chat = null; this.#render(); this.#loadTab(); this.#startPoll(); this.#paintCard();
+        this.term = r; this.tab = 'attached'; this.chat = null; this.#render(); this.#loadTab(); this.#startPoll(); this.#paintCard();
       } else { this.ctx.toast(`Terminal on ${r.url}`, 'ok'); window.open(r.url, '_blank', 'noopener'); }
     } catch { /* toasted */ }
   }
@@ -719,7 +810,7 @@ export class Drawer {
     const r = this.term; if (!r) return;
     body.append(h('div', { class: 'toolbar' }, h('span', { class: 'muted small' }, `ttyd on ${r.url}${r.readOnly ? ', read only' : ''}`), h('span', { class: 'spacer' }),
       btn('Pop out', () => window.open(r.url, '_blank', 'noopener'), { cls: 'sm quiet', title: 'Open this terminal in its own tab' }),
-      btn('Close terminal', async () => { try { await this.#call('terminals.close', { id: r.id }); } catch { /* toasted */ } this.term = null; this.tab = 'screen'; this.#render(); this.#loadTab(); this.#startPoll(); }, { cls: 'sm quiet danger', title: 'Stop the ttyd (the tmux window stays)' })),
+      btn('Close terminal', async () => { try { await this.#call('terminals.close', { id: r.id }); } catch { /* toasted */ } this.term = null; this.tab = 'terminal'; this.#render(); this.#loadTab(); this.#startPoll(); }, { cls: 'sm quiet danger', title: 'Stop the ttyd (the tmux window stays)' })),
       h('iframe', { class: 'term drawer-term', src: r.url, title: `terminal ${r.target ?? this.windowTarget()}`, allow: 'clipboard-read; clipboard-write' }));
   }
 
@@ -740,8 +831,7 @@ export class Drawer {
       // The head's mark and the working line follow the board; a board that now says "waiting" reads the pane.
       const sess = type === 'snapshot' ? data?.sessions?.find((x) => x.id === this.sessionIdForChat() || x.sessionId === this.sessionIdForChat()) : null;
       if (sess && this.target.session) Object.assign(this.target.session, { status: sess.status, statusStale: sess.statusStale, statusReconciled: sess.statusReconciled });
-      const status = this.statusLabel();
-      if (status) this.#paintStatus(status);
+      this.#paintStatus();
       const sig = s ? `${s.lane}|${s.hash ?? ''}|${s.screen ?? ''}` : '';
       if (sig !== this.stripSig) { this.stripSig = sig; if (s?.lane === 'wait' || this.card.model) this.#readDialogSoon(300); else this.#paintCard(); }
       if (this.tab === 'chat') this.#updateChat();

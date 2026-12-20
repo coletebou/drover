@@ -1,8 +1,8 @@
 // Answering a dialog from the browser: what the card shows and which key each button presses (pure; tested in
 // test/ui-answer-model.test.js), and the press itself. A strip from native.board carries dialog, hash, keys and
 // answer; a strip built here from fleet.summary (an older daemon) has dialog and hash, and the keys are derived
-// the way the daemon derives them. A press goes through sessions.answer with the screen hash the card showed;
-// a daemon from before that op gets tmux.answer on the strip's window instead. A refusal is an answer, not an
+// the way the daemon derives them. A press goes through agents.answer with the screen hash the card showed;
+// an older daemon gets sessions.answer, and one older still tmux.answer on the strip's window. A refusal is an answer, not an
 // error: it says why, and carries the screen as it is now. A Grok bot's approval request (answer "approval") is not on
 // a screen: its card has one button per option, answered by the request's id (approvalModel, pressApproval).
 
@@ -178,6 +178,10 @@ export async function pressKey(call, m, key, { verify = false } = {}) {
     if (cap?.text != null && !readScreen(cap.text)) return { ok: false, refused: true, local: true, reason: 'no dialog is on screen any more (the pane shows the prompt)' };
   }
   const expect = m.hash ? { expect: m.hash } : {};
+  // One op for every agent, whether it is known as a session or only as a window (agents.answer); a daemon from before
+  // it has sessions.answer, and one older still only tmux.answer on the window.
+  try { return await call('agents.answer', { id: m.id, key, ...expect }, { host: m.host }); }
+  catch (e) { if (!isUnknownOp(e)) throw e; }
   try { return await call('sessions.answer', { id: m.id, key, ...expect }, { host: m.host }); }
   catch (e) {
     if (!isUnknownOp(e) || !m.target) throw e;
@@ -221,7 +225,7 @@ const DIALOG_PATTERNS = [/Do you want to (proceed|allow|run|make this edit|creat
 // Claude Code's idle prompt footer (core/tmux.js CLAUDE_IDLE). A dialog takes the bottom of its pane, its own footer
 // last ("Esc to cancel", "Enter to select"); a pane whose last line is the prompt's footer shows no dialog, whatever
 // the lines above hold: tmux keeps answered dialogs in the scrollback a capture reads.
-const IDLE_FOOTER = /\? for shortcuts|bypass permissions on|accept edits on|plan mode on/i;
+const IDLE_FOOTER = /\? for shortcuts|bypass permissions on|accept edits on|plan mode on|auto mode on/i;
 const DIALOG_FOOTER = /Esc to (cancel|drop)|Enter to (select|confirm|deliver)/i;
 /** Is the bottom of these pane lines Claude Code's idle prompt (so any dialog above it is an answered one)? */
 export function promptAtBottom(lines) {
@@ -244,8 +248,15 @@ export function readScreen(text) {
   const dialogOn = yn || (question && options) || (options && /Esc to cancel/i.test(tail));
   if (!dialogOn && !heldOn) return null;
   const lines = s.split('\n').map((l) => l.replace(/[│╭╮╰╯]/g, '').trimEnd()).filter((l) => l.trim()).slice(-30);
+  // As core/tmux.js dialogSummary: the question is the lowest line that asks and is neither an option nor the footer
+  // that only names keys; else the line the options stand under; else whatever asks.
+  const asks = (l) => DIALOG_PATTERNS.some((re) => re.test(l)) || /\?\s*$/.test(l);
+  const optionLine = (l) => /^\s*(?:[❯>›]\s*)?\d\.\s+\S/.test(l);
+  const keyHint = (l) => String(l).split(/[·•|]/).every((part) => /^(?:enter|return|esc(?:ape)?|tab|space|shift\+tab|ctrl\+\w|↑\/↓|[←→↑↓]+)\s+to\s+[a-z ]+$/i.test(part.trim()));
   let qi = -1;
-  for (let i = lines.length - 1; i >= 0; i--) if (DIALOG_PATTERNS.some((re) => re.test(lines[i])) || /\?\s*$/.test(lines[i])) { qi = i; break; }
+  for (let i = lines.length - 1; i >= 0; i--) if (asks(lines[i]) && !optionLine(lines[i]) && !keyHint(lines[i])) { qi = i; break; }
+  if (qi < 0) { const first = lines.findIndex(optionLine); if (first > 0) qi = first - 1; }
+  if (qi < 0) for (let i = lines.length - 1; i >= 0; i--) if (asks(lines[i])) { qi = i; break; }
   const opts = [];
   for (const l of lines.slice(qi + 1)) {
     const m = l.match(/^\s*(?:[❯>›]\s*)?(\d)\.\s+(.{1,120})$/);

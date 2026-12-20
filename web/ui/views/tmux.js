@@ -2,7 +2,10 @@
 // The drawer shows the pane and takes input. Terminals (a ttyd per window, terminals.*) open in a panel at the top
 // (#/agents/windows/terminal/<id>, where the old #/terminals/<id> lands) or in the drawer's Terminal tab. The selected
 // agent (ctx.selected(), shared with Lanes, List, Wall and Space) is marked here when its window is on this host.
-import { h, clear, engine, dot, ago, empty, loading, matchQ, plural, btn, field, tildePath } from '../dom.js';
+// A window with an agent in it shows the agent's one state (agents.js), from the board's strip when it has one: the
+// word Lanes and List show for the same agent, and a click opens the same drawer.
+import { h, clear, engine, ago, empty, loading, matchQ, plural, btn, field, tildePath, stateMark } from '../dom.js';
+import { agentState } from '../agent-view.js';
 import { isWindow } from '../transcript.js';
 import { mountTerminals } from './terminals.js';
 
@@ -39,17 +42,21 @@ export default {
       if (!vis.length) { wrap.append(empty(windows.length ? 'Nothing matches' : 'No tmux server on this host', windows.length ? '' : 'Launch an agent to create one.')); return; }
       const bySession = new Map();
       for (const w of vis) { if (!bySession.has(w.session)) bySession.set(w.session, []); bySession.get(w.session).push(w); }
+      // The state of the agent in a window: the board's strip for it when there is one, else what the window shows.
+      const stateOf = (w) => agentState(w, { strip: w.agent ? ctx.stripFor?.({ kind: 'window', id: w.target, host: ctx.host(), sessionId: w.agent.sessionId, tmux: w.target }) ?? null : null });
       for (const [session, wins] of bySession) {
-        const waitN = wins.filter((w) => w.screen?.state === 'dialog' || w.aiState === 'waiting-on-input').length;
-        const errN = wins.filter((w) => w.aiState === 'error').length;
+        const states = wins.map(stateOf);
+        const waitN = states.filter((x) => x === 'blocked').length;
+        const errN = states.filter((x) => x === 'error').length;
         const metaBits = [
           `${plural(wins.length, 'window')}${wins[0].sessionAttached ? ', attached' : ''}`,
-          waitN ? `${waitN} waiting` : null,
-          errN ? `${errN} error` : null,
+          waitN ? `${waitN} need${waitN === 1 ? 's' : ''} you` : null,
+          errN ? `${errN} failed` : null,
         ].filter(Boolean).join(' · ');
         const g = h('section', { class: 'group' }, h('div', { class: 'group-head' }, h('h2', null, session), h('span', { class: 'meta' }, metaBits)));
-        for (const w of wins) {
-          const st = w.screen?.state ?? w.agent?.status ?? (w.aiState && w.aiState !== 'idle' ? w.aiState : null);
+        for (const [i, w] of wins.entries()) {
+          // A plain window (no agent) shows a state only when its screen says something.
+          const st = w.agent || (w.screen?.state && w.screen.state !== 'unknown') ? states[i] : null;
           const open = () => { selected = w.target; render(); ctx.open({ kind: 'window', id: w.target, host: ctx.host(), name: w.agent?.name ?? w.name, engine: w.agent?.engine, sessionId: w.agent?.sessionId, tmux: w.target }); };
           const peekText = w.aiGist || w.tail?.filter(Boolean).at(-1) || '';
           g.append(h('div', { class: 'row', tabindex: 0, 'data-target': w.target, 'aria-selected': isWindow(w, selected) ? 'true' : 'false', 'data-peek': peekText ? `${w.target}: ${peekText}` : null, onclick: open, onkeydown: (e) => { if (e.key === 'Enter' && e.target === e.currentTarget) open(); } },
@@ -57,8 +64,8 @@ export default {
             h('div', { class: 'main-col' },
               h('div', { class: 'l1' }, h('span', { class: 'target' }, w.target), h('span', { class: 'trunc' }, w.name), w.agent?.name && w.agent.name !== w.name ? h('span', { class: 'muted small trunc' }, w.agent.name) : null),
               h('div', { class: 'l2' }, [w.aiGist || null, w.panes > 1 ? plural(w.panes, 'pane') : null, w.cwd ? tildePath(w.cwd) : null, !w.aiGist ? w.tail?.at(-1) : null].filter(Boolean).join('   '))),
-            h('span', { class: 'row-acts' }, h('span', { class: 'mark' }, st ? dot(st, { pulse: st === 'busy' || st === 'working' }) : null, st ?? '', w.activityTs ? h('span', { class: 'muted small' }, ' ', ago(w.activityTs)) : null),
-              ctx.isLocal() && term.available() !== null ? h('button', { class: 'btn sm quiet row-term', type: 'button', title: `Open a terminal attached to ${w.target}`, onclick: (e) => { e.stopPropagation(); openTerminal(w); } }, 'Terminal') : null)));
+            h('span', { class: 'row-acts' }, st ? stateMark(st, { note: w.activityTs ? h('span', { class: 'muted small' }, ' ', ago(w.activityTs)) : null, pulse: true }) : w.activityTs ? h('span', { class: 'mark muted small' }, ago(w.activityTs)) : null,
+              ctx.isLocal() && term.available() !== null ? h('button', { class: 'btn sm quiet row-term', type: 'button', title: `Open a terminal attached to ${w.target}`, onclick: (e) => { e.stopPropagation(); openTerminal(w); } }, 'Attach') : null)));
         }
         wrap.append(g);
       }

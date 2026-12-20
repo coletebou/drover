@@ -158,12 +158,13 @@ function rig(t, responses = {}, extra = {}) {
   return { ctx, root, calls, opened, nav, toasts, hostChanges, mount };
 }
 
+// One composer, one send: the drawer asks agents.send and the daemon picks the channel, with or without a pane.
 for (const tmuxTarget of [undefined, 'work:1']) {
-  test(`Antigravity drawer sends to the session inbox ${tmuxTarget ? 'even with a pane' : 'without a pane target'}`, async (t) => {
+  test(`Antigravity drawer sends through agents.send ${tmuxTarget ? 'even with a pane' : 'without a pane target'}`, async (t) => {
     const r = rig(t, {
       'sessions.get': { engine: 'antigravity', sessionId: 'agy-1', tmux: tmuxTarget, status: 'idle' },
       'sessions.transcript': { turns: [] },
-      'sessions.message': { ok: true, via: 'tmux' },
+      'agents.send': { ok: true, via: 'inbox', agent: { id: 'agy-1', name: 'agy-1', host: 'box-a', engine: 'antigravity', state: 'idle' } },
     });
     const panel = new Element('aside');
     r.root.append(panel);
@@ -171,12 +172,11 @@ for (const tmuxTarget of [undefined, 'work:1']) {
     t.after(() => drawer.close());
     await drawer.open({ kind: 'session', id: 'agy-1', engine: 'antigravity', host: 'box-a' });
     assert.ok(drawer.ta);
-    assert.equal(drawer.mode, 'inbox');
     await drawer.send('Check the build');
-    assert.deepEqual(r.calls.filter((c) => ['sessions.message', 'tmux.send'].includes(c.op)), [
-      { op: 'sessions.message', args: { id: 'agy-1', text: 'Check the build' }, host: 'box-a' },
+    assert.deepEqual(r.calls.filter((c) => ['agents.send', 'sessions.message', 'tmux.send'].includes(c.op)), [
+      { op: 'agents.send', args: { id: 'agy-1', text: 'Check the build' }, host: 'box-a' },
     ]);
-    assert.match(r.toasts[0][0], /Delivered to agy-1/);
+    assert.equal(panel.querySelector('.send-receipt').textContent, 'sent · inbox');
   });
 }
 
@@ -185,7 +185,7 @@ test('drawer keeps the draft on an inbox refusal and reports an offline mailbox 
   const r = rig(t, {
     'sessions.get': { engine: 'antigravity', sessionId: 'agy-1', status: 'idle' },
     'sessions.transcript': { turns: [] },
-    'sessions.message': () => { if (!offline) throw new Error('the session has no live pane'); return { ok: false, queued: true, why: 'host is offline' }; },
+    'agents.send': () => { if (!offline) throw new Error('the session has no live pane'); return { ok: false, queued: true, why: 'host is offline' }; },
   });
   const panel = new Element('aside');
   r.root.append(panel);
@@ -199,7 +199,9 @@ test('drawer keeps the draft on an inbox refusal and reports an offline mailbox 
   offline = true;
   await drawer.send('Try again');
   assert.equal(drawer.ta.value, '');
-  assert.match(r.toasts[1][0], /^Queued for agy-1\. host is offline$/);
+  // Queued for an offline host is said on the receipt line under the box, not in a toast.
+  assert.equal(r.toasts.length, 1);
+  assert.equal(panel.querySelector('.send-receipt').textContent, 'queued: host is offline');
 });
 
 test('drawer Info uses the compact live status when the registry still says busy', async (t) => {
@@ -392,7 +394,7 @@ test('Sessions Live skips recent transcripts, All fetches them and live status m
   const ctrl = r.mount(sessions);
   await settle();
   assert.deepEqual(r.calls[0].args, { includeRecent: false });
-  assert.match(r.root.textContent, /busy \(stale\)/);
+  assert.match(r.root.textContent, /working \(stale\)/);
   assert.match(r.root.textContent, /idle \(reconciled from busy\)/);
   ctrl.sse('snapshot', { sessions: [live('busy', { status: 'busy' }), corrected] });
   assert.doesNotMatch(r.root.textContent, /\(stale\)/);
@@ -470,7 +472,7 @@ test('Palette keeps row identity on hover and keyboard navigation and renders Gr
 });
 
 test('Palette, waiting window and notification replies report the shared inbox outcomes', async (t) => {
-  const r = rig(t, { 'sessions.message': { ok: true, queuedBehindTurn: true, resolvedTo: { name: 'successor' }, warning: 'Slash commands arrive as plain text.' } });
+  const r = rig(t, { 'agents.send': { ok: true, via: 'inbox', queuedBehindTurn: true, queued: true, resolvedTo: { name: 'successor' }, warning: 'Slash commands arrive as plain text.' } });
   const strip = { ...live('agent'), key: 'box-a|agent', host: 'box-a', sessionId: 'agent', kind: 'session', lane: 'wait', ask: { kind: 'question', text: 'Ready?' }, answer: 'reply' };
   r.ctx.state.board = { hosts: [], strips: [strip] };
   r.ctx.strips = () => [strip];
@@ -485,7 +487,7 @@ test('Palette, waiting window and notification replies report the shared inbox o
   await ta.fire('input');
   await button(r.root, 'Send').click();
   await settle();
-  assert.deepEqual(r.calls.filter((c) => c.op === 'sessions.message').map((c) => [c.args.text, c.host]), [['first', 'box-a'], ['second', 'box-a'], ['third', 'box-a']]);
+  assert.deepEqual(r.calls.filter((c) => c.op === 'agents.send').map((c) => [c.args.text, c.host]), [['first', 'box-a'], ['second', 'box-a'], ['third', 'box-a']]);
   assert.deepEqual(r.toasts.map(([text, kind]) => [text, kind]), Array.from({ length: 3 }, () => [
     ['Queued for successor after the current turn', 'info'],
     ['Slash commands arrive as plain text.', 'warning'],
