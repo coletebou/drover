@@ -121,8 +121,35 @@ terminals and search.
 
 ### Terminal UI and CLI
 
-`drover tui` opens on the manager, then the board, sessions and every web view as tables. `drover` itself runs any
-op (`drover op sessions.list`), searches every transcript, and lists the docker stacks on every host.
+`drover tui` opens on the agents: a sidebar of who needs you and every agent by project, host or tmux session, and
+beside it the selected agent with its chat, its terminal and one composer. When the agent is blocked, the composer
+is what it asks, and its keys answer it.
+
+```
+ drover   1 Manager  2 Agents  3 Prompts  4 Work  5 Fleet  6 Find  7 Settings              live  ◉1 needs you · ✓1 done
+  Herd  Lanes  List  Windows  Wall  Space                    What is every agent doing, and who waits on me?
+ ◉1 ✓1 ●2 ○3                  │ ◉ needs you  demo-build  claude · box-a · work:1 · demo
+ ◆ manager                  up│   a permission dialog is on its screen  (decided by its screen)
+                              │  chat   term   info
+ ATTENTION                   2│  you  01:50
+▌ ◉ demo-build              1m│  Make the demo parser keep line numbers in its errors.
+  ✓ api-migrate          box-a│
+                              │  claude  01:51
+ PROJECTS                    7│  I will read the parser first.
+ ▾ ◉ demo             ◉1 ●1 ○1│  ▸ Read 1 file, ran 1 command  1 error  npm test
+   ◉ demo-build             1m│
+   ● demo-work           box-a│ ┌ needs a decision · 1m
+   ○ demo-idle           box-a│ │ Do you want to proceed?
+ ▾ ✓ api                    ✓1│ │ ❯ 1 Yes
+   ✓ api-migrate         box-a│ │   2 Yes, and don't ask again for npm test
+ ▾ ● web                 ●1 ○2│ │   3 No
+   ● web-lint           devbox│ └ 1-3 pick · Enter approve (1) · Esc deny · m write a message instead
+  BLOCKED   1-3 pick  Enter approve (1)  Esc deny  m message  h list
+```
+
+`Ctrl-G` goes to any agent on any machine, `a` jumps to its real tmux pane, and the other workspaces (the manager,
+prompts, work, fleet, find, settings) are one key away: [web/tui/README.md](web/tui/README.md). `drover` itself runs
+any op (`drover op sessions.list`), searches every transcript, and lists the docker stacks on every host.
 
 <p>
   <img alt="The terminal UI's board: lanes on the left, the selected agent's dialog with its keys on the right" src="docs/screenshots/tui-board.png" width="49%">
