@@ -34,7 +34,8 @@ export const USAGE = `  drover agents [--state S,..] [--host H] [--engine E] [--
                                                             wire an agent's hooks to Drover, so it reports its state and its terminal is
                                                             read only as a fallback
   drover tmux status [--long]                                 the fleet in a tmux status line: #(drover tmux status)
-  drover tmux install [--print]                               that status segment and a key (prefix + a) for the agent picker
+  drover tmux menu                                            a tmux menu of the agents that want you or are working; pick one to jump to it
+  drover tmux install [--print]                               the status segment, prefix + A for that menu and prefix + a for the full picker
 `;
 
 const C = { blocked: '33;1', error: '31;1', done: '32', working: '36', idle: '2', unknown: '2', ended: '2' };
@@ -133,10 +134,43 @@ export function statusSegment(r, { long = false } = {}) {
 }
 
 /** What `drover tmux install` adds to a tmux config. */
-export const TMUX_SNIPPET = `# Drover: the fleet in the status line, and a key for the agent picker.
+export const TMUX_SNIPPET = `# Drover: the fleet in the status line, a menu of the agents that want you, and the full picker.
 set -ga status-right ' #(drover tmux status)'
+bind-key A run-shell -b 'drover tmux menu'
 bind-key a display-popup -E -w 85% -h 80% 'drover tui --view agents'
 `;
+
+// The key each menu item takes: 1 to 9, then the letters; q is left out, it closes a tmux menu.
+const MENU_KEYS = [...Array.from({ length: 9 }, (_, i) => String(i + 1)), ...Array.from({ length: 26 }, (_, i) => String.fromCharCode(97 + i)).filter((c) => c !== 'q')];
+const tmuxQuote = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
+
+/**
+ * The arguments of `tmux display-menu` for a list of agents: one item per agent that wants attention or is working
+ * (at most `max`), most urgent first, each jumping to the agent's own tmux window. An agent on this machine switches
+ * the client there; one on another machine opens a window that attaches to it over ssh; one with no terminal is
+ * listed but cannot be picked. Empty when there is nothing to show. Pure.
+ */
+export function tmuxMenu(rows, { max = 24, title = 'Drover', local = 'local' } = {}) {
+  const want = (rows ?? []).filter((a) => { const s = stateOf(a); return s === 'blocked' || s === 'error' || s === 'done' || s === 'working'; }).slice(0, max);
+  if (!want.length) return [];
+  const clean = (t, n) => { const x = String(t ?? '').replace(/\s+/g, ' ').replace(/#/g, '##').trim(); return x.length > n ? `${x.slice(0, n - 1)}…` : x; };
+  const args = ['display-menu', '-T', `#[align=centre] ${title}: ${summaryLine(rows).replace(/#/g, '##')} `, '-x', 'C', '-y', 'C'];
+  let last = null;
+  want.forEach((a, i) => {
+    const s = stateOf(a);
+    if (last !== null && last !== s) args.push('');
+    last = s;
+    const text = s === 'blocked' ? a.ask?.text ?? a.headline : a.headline;
+    const label = `${stateGlyph(s)} ${clean(a.name, 28)}${a.host && a.host !== local ? `  @${clean(a.host, 14)}` : ''}${text ? `  ${clean(text, 46)}` : ''}`;
+    const win = a.tmux ? String(a.tmux).replace(/\.%\d+$/, '') : null;
+    const cmd = !win ? '' : a.host && a.host !== local
+      ? `new-window -n ${tmuxQuote(clean(a.name, 20))} ${tmuxQuote(`ssh -t ${a.host} tmux attach-session -t ${tmuxQuote(win)}`)}`
+      : `switch-client -t ${tmuxQuote(win)}`;
+    // An item with no command is drawn dim and cannot be chosen: a headless agent has no terminal to jump to.
+    args.push(win ? label : `-${label}`, MENU_KEYS[i] ?? '', cmd);
+  });
+  return args;
+}
 
 /**
  * Run the command. io: { run(op, args, opts) -> result (the daemon when one answers, else here), out(text), err(text),
@@ -168,7 +202,16 @@ export async function agentCli(cmd, args, io) {
       io.out(`wrote ${file}\nadd to ~/.tmux.conf:   source-file ${file}\nthen:                 tmux source-file ~/.tmux.conf\n`);
       return 0;
     }
-    return usage('drover tmux status [--long] | install [--print]');
+    if (sub === 'menu') {
+      // A menu is drawn by the tmux client that asked: outside tmux there is none.
+      if (!io.env.TMUX) { io.err('drover tmux menu runs inside tmux (bind it: drover tmux install)\n'); return 1; }
+      let r; try { r = await io.run('agents.list', {}, { daemonOnly: true, timeoutMs: 4000 }); } catch { r = null; }
+      const argv = r ? tmuxMenu(r.agents) : [];
+      if (args.includes('--print')) { io.out(JSON.stringify(argv) + '\n'); return 0; }
+      if (!argv.length) { await io.exec(['tmux', 'display-message', r ? 'Drover: no agent needs you, and none is working' : 'Drover: the daemon is not answering (drover status)']); return 0; }
+      return (await io.exec(['tmux', ...argv])) === 0 ? 0 : 1;
+    }
+    return usage('drover tmux status [--long] | menu | install [--print]');
   }
 
   if (cmd === 'integration' || cmd === 'integrations') {

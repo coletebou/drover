@@ -70,6 +70,7 @@ drover agent explain api-refactor                # why it is in its state, who d
 drover agent read | wait | attach | keys | seen <agent>
 drover integration install claude                # Claude Code reports its state (or: /plugin install drover-hooks)
 drover tmux status                               # ◉2 ✓1 ●5 for a tmux status line
+drover tmux menu                                 # a tmux menu of the agents that want you: pick one to jump to its window
 ```
 
 Over MCP the same are `drover_agents`, `drover_agent`, `drover_send`, `drover_answer`, `drover_read`, `drover_wait` and

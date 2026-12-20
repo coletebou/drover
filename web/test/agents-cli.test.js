@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { agentCli, parseArgs, formatList, formatSend, attachPlan, statusSegment, USAGE } from '../core/agent-cli.js';
+import { agentCli, parseArgs, formatList, formatSend, attachPlan, statusSegment, tmuxMenu, USAGE } from '../core/agent-cli.js';
 import { mergeClaudeHooks, installedEvents, installClaude, claudeStatus, claudeHooks, CLAUDE_EVENTS, HOOK_SCRIPT } from '../core/integration.js';
 
 const tmp = await mkdtemp(path.join(tmpdir(), 'drover-agentcli-'));
@@ -146,7 +146,37 @@ test('tmux status: a few characters from the daemon only, and nothing at all whe
   assert.equal(io.text, '\n', 'a status line never shows an error');
   io = fake();
   await agentCli('tmux', ['install', '--print'], io);
-  assert.match(io.text, /status-right.*drover tmux status.*bind-key a display-popup/s);
+  assert.match(io.text, /status-right.*drover tmux status.*bind-key A run-shell -b 'drover tmux menu'.*bind-key a display-popup/s);
+});
+
+test('tmux menu: the agents that want you, most urgent first, each a jump to its own window', async () => {
+  const rows = [
+    { id: '1', name: 'reviewer', host: 'local', state: 'blocked', tmux: 'work:@12.%40', ask: { text: 'Allow the deploy to #staging?' } },
+    { id: '2', name: "it's-done", host: 'box-a', state: 'done', tmux: 'api:@3', headline: 'All 12 tests pass.' },
+    { id: '3', name: 'batch', host: 'local', state: 'working', headline: 'Bash: npm test' },
+    { id: '4', name: 'quiet', host: 'local', state: 'idle', tmux: 'work:@9' },
+  ];
+  const m = tmuxMenu(rows);
+  assert.deepEqual(m.slice(0, 2), ['display-menu', '-T']);
+  assert.match(m[2], /Drover: 1 needs you · 1 done · 1 working · 1 idle/);
+  const items = m.slice(7);
+  assert.deepEqual(items, [
+    '◉ reviewer  Allow the deploy to ##staging?', '1', "switch-client -t 'work:@12'",
+    '',
+    "✓ it's-done  @box-a  All 12 tests pass.", '2', `new-window -n 'it'\\''s-done' 'ssh -t box-a tmux attach-session -t '\\''api:@3'\\'''`,
+    '',
+    '-● batch  Bash: npm test', '3', '',
+  ], 'a # is doubled for tmux, a quote survives the shell, a headless agent is listed and cannot be picked, idle ones are left out');
+  assert.deepEqual(tmuxMenu([{ id: '4', name: 'quiet', state: 'idle' }]), []);
+  assert.equal(tmuxMenu(Array.from({ length: 60 }, (_, i) => ({ id: String(i), name: `a${i}`, state: 'working', tmux: `w:@${i}` }))).filter((x) => x.startsWith('switch-client')).length, 24);
+  // The command: inside tmux it hands the menu to tmux; with nothing to show it says so; outside tmux it explains.
+  let io = fake({ 'agents.list': { agents: rows } }, { env: { TMUX: '/tmp/x,1,0' } });
+  assert.equal(await agentCli('tmux', ['menu'], io), 0);
+  assert.deepEqual([io.execs[0][0][0], io.execs[0][0][1], io.calls[0][2].daemonOnly], ['tmux', 'display-menu', true]);
+  io = fake({ 'agents.list': { agents: [] } }, { env: { TMUX: '/tmp/x,1,0' } });
+  await agentCli('tmux', ['menu'], io);
+  assert.deepEqual(io.execs[0][0].slice(0, 2), ['tmux', 'display-message']);
+  assert.equal(await agentCli('tmux', ['menu'], fake({}, { env: {} })), 1);
 });
 
 test('report and release write the report file themselves: a hook needs no daemon', async () => {
@@ -206,7 +236,7 @@ test('integration: Drover\'s hooks go into a Claude Code settings file without t
 });
 
 test('the help text names every verb the command takes', () => {
-  for (const v of ['agents', 'agent start', 'agent send', 'agent answer', 'agent keys', 'agent read', 'agent wait', 'agent get', 'agent attach', 'agent seen', 'agent report', 'agent release', 'integration status', 'tmux status', 'tmux install']) assert.match(USAGE, new RegExp(`drover ${v}`), v);
+  for (const v of ['agents', 'agent start', 'agent send', 'agent answer', 'agent keys', 'agent read', 'agent wait', 'agent get', 'agent attach', 'agent seen', 'agent report', 'agent release', 'integration status', 'tmux status', 'tmux menu', 'tmux install']) assert.match(USAGE, new RegExp(`drover ${v}`), v);
   const bin = fileURLToPath(new URL('../bin/drover', import.meta.url));
   const help = spawnSync(process.execPath, [bin, 'help'], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: tmp } });
   assert.equal(help.status, 0);
