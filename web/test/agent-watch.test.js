@@ -307,7 +307,18 @@ describe('the watchers on a real directory', () => {
     assert.equal(kept.armed(), false, 'the inode came back for a new folder');
     const moved = watching(looks(st({}), st({ ino: 43 })));
     assert.equal(moved.armed(), false, 'another inode');
-    noStatx(); none(); kept(); moved();
+    // A folder just made has its birth and change times equal: its birth time counts from the first look where a file
+    // added moved the change time and left the birth time, so the inode coming back for a new folder is still seen.
+    const fresh = watching(looks(st({ birthtimeMs: 5000, ctimeMs: 5000 }), st({ birthtimeMs: 5000, ctimeMs: 6000 }), st({ birthtimeMs: 9000, ctimeMs: 9000 })));
+    assert.equal(fresh.armed(), true, 'a file added to the new folder');
+    assert.equal(fresh.armed(), false, 'the inode came back for another folder');
+    // Made again on that inode before any such look: a birth time kept, and not the one it had at the start.
+    const swapped = watching(looks(st({ birthtimeMs: 5000, ctimeMs: 5000 }), st({ birthtimeMs: 9000, ctimeMs: 9500 })));
+    assert.equal(swapped.armed(), false);
+    // Without statx the change time stands in for the birth time at every look: never taken for one.
+    const stillNoStatx = watching(looks(st({ birthtimeMs: 5000, ctimeMs: 5000 }), st({ birthtimeMs: 6000, ctimeMs: 6000 })));
+    assert.equal(stillNoStatx.armed(), true);
+    noStatx(); none(); kept(); moved(); fresh(); swapped(); stillNoStatx();
   });
 
   test('readFirst: every file already there is read once at the start; a pid file there before the start, removed after, is the session ending', async () => {

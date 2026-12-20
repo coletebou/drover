@@ -9,7 +9,10 @@ import path from 'node:path';
  * directory removed and made again (ext4 hands a freed one out again), and the watch on the old one hears nothing.
  * The birth time counts only where the system keeps one: Linux without statx, and file systems with none, report 0 or
  * the change time there, which moves with every file added or removed, so the directory would look replaced at every
- * look. Whether it counts is settled once, when the watch starts (withBirth).
+ * look. It counts from the first look where it differs from the change time (withBirth): a directory just made has the
+ * two equal until a file is added, and from then on its birth time stays where it was while the change time moves. A
+ * birth time that differs from both the change time and the one it had at the start is another directory, made again
+ * on the same inode before that look.
  */
 const keepsBirth = (st) => Number(st.birthtimeMs) > 0 && st.birthtimeMs !== st.ctimeMs;
 const identity = (st, withBirth) => `${st.dev}:${st.ino}${withBirth ? `:${st.birthtimeMs}` : ''}`;
@@ -25,9 +28,17 @@ const identity = (st, withBirth) => `${st.dev}:${st.ino}${withBirth ? `:${st.bir
 export function watchDir(dir, onFile, { accept = () => true, coalesceMs = 100, watch = fsWatch, readFirst = false, stat = statSync } = {}) {
   const idle = () => {};
   idle.armed = () => false;
-  let id, withBirth;
-  try { if (!existsSync(dir)) return idle; const st = stat(dir); withBirth = keepsBirth(st); id = identity(st, withBirth); } catch { return idle; }
-  const same = () => { try { return identity(stat(dir), withBirth) === id; } catch { return false; } };
+  let id, withBirth, birth0;
+  try { if (!existsSync(dir)) return idle; const st = stat(dir); withBirth = keepsBirth(st); birth0 = Number(st.birthtimeMs) || 0; id = identity(st, withBirth); } catch { return idle; }
+  const same = () => {
+    let st;
+    try { st = stat(dir); } catch { return false; }
+    if (!withBirth && birth0 > 0 && keepsBirth(st) && identity(st, false) === id) {
+      if (st.birthtimeMs !== birth0) return false;   // a kept birth time, not the one it had: made again on that inode
+      withBirth = true; id = identity(st, true);
+    }
+    return identity(st, withBirth) === id;
+  };
   const self = path.basename(dir);
   const due = new Map();
   let w, over = false;   // over: failed, or stopped
