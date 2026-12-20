@@ -22,7 +22,8 @@ export function resumeCommand({ engine, sessionId, threadId, cwd }) {
 /** The facts the panel shows, from a strip, a sessions.get row and a tmux window (any may be missing). */
 export function detailsOf({ strip = null, session = null, window = null, frontHost = null } = {}) {
   const s = session ?? {}; const st = strip ?? {}; const w = window ?? {};
-  const row = { ...st, ...s, activity: s.activity ?? st.activity ?? null, host: st.host ?? s.host ?? 'local' };
+  // The strip's activity is the live one (the stream patches it); a sessions.get row is as old as the session view.
+  const row = { ...st, ...s, activity: st.activity ?? s.activity ?? null, host: st.host ?? s.host ?? 'local' };
   const id = identityOf(row, { frontHost });
   const engine = s.engine ?? st.engine ?? w.agent?.engine ?? null;
   const sessionId = s.sessionId ?? st.sessionId ?? (st.kind === 'window' ? null : st.id) ?? null;

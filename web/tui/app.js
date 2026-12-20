@@ -824,7 +824,7 @@ export class App {
   }
   /** The session the details panel describes: the open one, else the sidebar's cursor, else the selected agent. */
   #detailsTarget() {
-    if (this.overlay) return { strip: this.overlay.strip(), session: this.overlay.session, window: this.overlay.window };
+    if (this.overlay) { const o = this.overlay; return { strip: o.strip(), session: o.session ? { ...o.session, activity: o.row().activity } : null, window: o.window }; }
     const k = this.sbCursor?.replace(/^a:/, '') ?? null;
     const s = (k && this.board.strips.find((x) => stripKey(x) === k)) || this.selectedStrip();
     return s ? { strip: s, session: null, window: null } : null;
