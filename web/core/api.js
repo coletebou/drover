@@ -627,15 +627,16 @@ async function typeInto(target, text, { actor, force = false, session = null } =
   return { ok: true, via: 'typed', target, event: ev.id, ...(session ? { session: { id: session.sessionId ?? session.id, name: session.name ?? null, status: session.status ?? null } } : {}) };
 }
 
-/** The transport a delivery used, in the contract's words (inbox, queue, turn, gateway, stdin, typed, bot, http). */
+/**
+ * The transport a delivery used, for the deliveries that did not say: inbox (Claude), stdin (headless), bot. One that
+ * names its own method keeps it (turn/start, codex queue, hermes prompt.submit, tmux paste): clients and agents read it.
+ */
 function viaOf(s, delivery) {
+  if (delivery?.via) return delivery.via;
   if (s.headless) return 'stdin';
   if (s.engine === 'claude') return 'inbox';
   if (s.engine === grok.ENGINE) return 'bot';
-  if (s.engine === hermes.ENGINE) return 'gateway';
-  if (s.engine === antigravity.ENGINE) return 'typed';
-  if (s.engine === 'codex') return delivery?.via === 'turn/start' ? 'turn' : 'queue';
-  return delivery?.via ?? null;
+  return null;
 }
 
 /**
@@ -1019,7 +1020,7 @@ export const local = {
     const warning = slashWarning(s, text);
     // A Claude session that waits on a request still queues the message (it runs after the dialog): the result says so.
     const waitingOn = s.engine === 'claude' && s.sessionId ? activity.openRequest(s.sessionId) : null;
-    return { ...delivery, via: viaOf(s, delivery) ?? delivery.via, event: ev.id, session: { id: s.id ?? s.sessionId ?? s.threadId, name: s.name, status: s.status }, ...resolved, ...(warning ? { warning } : {}), ...(waitingOn ? { waitingOn: activity.requestBrief(waitingOn) } : {}) };
+    return { ...delivery, via: viaOf(s, delivery), event: ev.id, session: { id: s.id ?? s.sessionId ?? s.threadId, name: s.name, status: s.status }, ...resolved, ...(warning ? { warning } : {}), ...(waitingOn ? { waitingOn: activity.requestBrief(waitingOn) } : {}) };
   },
 
   // ---- launch
