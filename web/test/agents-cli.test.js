@@ -95,6 +95,35 @@ test('agents: the list leads with what needs the owner; idle rows wait behind --
   assert.equal(await agentCli('agent', [], fake({ 'agents.list': list })), 0, 'drover agent alone lists');
 });
 
+test('start: an agent in a tmux window here, headless, or placed on another machine; --wait follows its first turn', async () => {
+  const started = { ok: true, target: 'work:@14', sessionId: 'feedbeef-0000-4000-8000-000000000001', name: 'fix-login', host: 'box-a' };
+  let io = fake({ 'launch.start': started });
+  io.cwd = () => '/home/me/code/app';
+  assert.equal(await agentCli('agent', ['start', 'fix', 'the', 'login', 'test', '--name', 'fix-login', '--model', 'opus', '--effort', 'high'], io), 0);
+  assert.deepEqual(io.calls[0].slice(0, 2), ['launch.start', { engine: 'claude', mode: 'tmux', cwd: '/home/me/code/app', name: 'fix-login', model: 'opus', effort: 'high', prompt: 'fix the login test' }]);
+  assert.match(io.text, /^started claude fix-login on box-a in work:@14 {3}id feedbeef-/);
+  assert.match(io.text, /drover agent attach fix-login/);
+  // Another machine: this directory means nothing there, so no cwd is sent unless one is named. Headless, another engine.
+  io = fake({ 'launch.start': { ok: true, mode: 'headless', headlessId: 'h-1', threadId: 't-1', placement: { host: 'devbox' } } });
+  io.cwd = () => '/home/me/code/app';
+  await agentCli('agent', ['start', '--host', 'auto', '--engine', 'codex', '--headless', '--cwd', '/srv/app', 'go'], io);
+  assert.deepEqual(io.calls[0][1], { engine: 'codex', mode: 'headless', host: 'auto', cwd: '/srv/app', prompt: 'go' });
+  assert.match(io.text, /^started codex on devbox \(headless\) {3}id h-1\n/, 'the fleet placed it; a headless agent is named by the id the daemon holds it under');
+  io = fake({ 'launch.start': { ok: true, id: 'h-2' } });
+  io.cwd = () => '/home/me/code/app';
+  await agentCli('agent', ['start', '--host', 'devbox'], io);
+  assert.deepEqual(io.calls[0][1], { engine: 'claude', mode: 'tmux', host: 'devbox' });
+  // --wait: its first turn is followed to the end, or to the question it stops on (exit 4 when it is still going).
+  io = fake({ 'launch.start': started, 'agents.wait': { done: true, state: 'blocked', ask: { text: 'Do you want to proceed?' }, keys: ['1', 'Escape'] } });
+  io.cwd = () => '/home/me/code/app';
+  assert.equal(await agentCli('agent', ['start', 'run the suite', '--wait'], io), 0);
+  assert.deepEqual(io.calls[1].slice(0, 2), ['agents.wait', { id: started.sessionId, host: 'box-a', timeoutSec: 120 }]);
+  assert.match(io.text, /needs you\n {2}Do you want to proceed\?/);
+  io = fake({ 'launch.start': started, 'agents.wait': { done: false, state: 'working' } });
+  io.cwd = () => '/home/me/code/app';
+  assert.equal(await agentCli('agent', ['start', 'a long job', '--wait', '5'], io), 4);
+});
+
 test('attach: inside tmux the client switches; outside it attaches; another machine goes over ssh', async () => {
   const where = { window: 'work:@12', pane: '%40' };
   assert.deepEqual(attachPlan(where, { insideTmux: true }).map((s) => s.argv.join(' ')), ['tmux switch-client -t work:@12', 'tmux select-pane -t work:@12.%40']);
@@ -177,7 +206,7 @@ test('integration: Drover\'s hooks go into a Claude Code settings file without t
 });
 
 test('the help text names every verb the command takes', () => {
-  for (const v of ['agents', 'agent send', 'agent answer', 'agent keys', 'agent read', 'agent wait', 'agent get', 'agent attach', 'agent seen', 'agent report', 'agent release', 'integration status', 'tmux status', 'tmux install']) assert.match(USAGE, new RegExp(`drover ${v}`), v);
+  for (const v of ['agents', 'agent start', 'agent send', 'agent answer', 'agent keys', 'agent read', 'agent wait', 'agent get', 'agent attach', 'agent seen', 'agent report', 'agent release', 'integration status', 'tmux status', 'tmux install']) assert.match(USAGE, new RegExp(`drover ${v}`), v);
   const bin = fileURLToPath(new URL('../bin/drover', import.meta.url));
   const help = spawnSync(process.execPath, [bin, 'help'], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: tmp } });
   assert.equal(help.status, 0);

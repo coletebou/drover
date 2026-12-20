@@ -9,6 +9,10 @@ import { stateGlyph, stateLabel, stateOf, summaryLine, STATES } from '../ui/agen
 export const USAGE = `  drover agents [--state S,..] [--host H] [--engine E] [--project P] [--all] [--json] [words...]
                                                             every agent on the fleet, most urgent first (blocked, failed, done, working;
                                                             --all adds the idle ones). Alias: drover agent list
+  drover agent start [<prompt...|->] [--engine claude|codex|hermes|cursor|antigravity] [--host H|auto] [--cwd DIR] [--name N]
+                     [--profile P] [--model M] [--effort E] [--headless] [--session S] [--resume ID] [--wait [SEC]] [--json]
+                                                            start an agent in a tmux window (or --headless) on any machine; --host auto
+                                                            lets the fleet place it. Default engine claude, default cwd this directory
   drover agent send <agent> <text...|-> [--via inbox|pane] [--queue] [--force] [--key K] [--wait [SEC]] [--host H] [--json]
                                                             message an agent by the best channel: its inbox, else its terminal. A slash
                                                             command is typed into its terminal (// sends the words). A dialog on its screen
@@ -198,6 +202,33 @@ export async function agentCli(cmd, args, io) {
   const verb = { prompt: 'send', tell: 'send', jump: 'attach', open: 'attach', show: 'get', why: 'explain' }[args[0]] ?? args[0];
   const rest = args.slice(1);
 
+  if (verb === 'start' || verb === 'launch' || verb === 'new') {
+    const pre = rest.flatMap((a, i) => (a === '--wait' && !/^\d+$/.test(rest[i + 1] ?? '') ? ['--wait=120'] : [a]));
+    const { flags, words } = parseArgs(pre, ['engine', 'host', 'cwd', 'name', 'profile', 'model', 'effort', 'session', 'resume', 'wait']);
+    let prompt = words.join(' ');
+    if (prompt === '-') prompt = (await io.stdin()).replace(/\n+$/, '');
+    const val = (k) => (flags[k] && flags[k] !== true ? flags[k] : undefined);
+    // An agent started on this machine works where the command was typed; on another machine the path must be named.
+    const cwd = val('cwd') ?? (val('host') && val('host') !== 'local' ? undefined : io.cwd?.());
+    const args = Object.fromEntries(Object.entries({ engine: val('engine') ?? 'claude', mode: flags.headless ? 'headless' : 'tmux', host: val('host'), cwd, name: val('name'), profile: val('profile'), model: val('model'), effort: val('effort'), tmuxSession: val('session'), resume: val('resume'), prompt: prompt.trim() ? prompt : undefined }).filter(([, v]) => v !== undefined));
+    const r = await io.run('launch.start', args, { timeoutMs: 180_000 });
+    // What names the new agent: a headless one by the id the daemon holds it under, a tmux one by its session id when the
+    // launch fixed one, else by its window (which is that session as soon as its registry entry appears).
+    const id = r?.headlessId ?? r?.sessionId ?? r?.threadId ?? r?.target ?? null;
+    const where = r?.placement?.host ?? r?.host ?? (args.host && args.host !== 'auto' ? args.host : null);
+    const waitFor = flags.wait === undefined ? 0 : Number(flags.wait) || 120;
+    const waited = waitFor && id && prompt.trim() ? await io.run('agents.wait', { id, ...(where ? { host: where } : {}), timeoutSec: waitFor }, { timeoutMs: (waitFor + 90) * 1000 }).catch((e) => ({ done: false, state: 'unknown', note: e.message })) : null;
+    if (flags.json) { json(waited ? { ...r, waited } : r); return waited && !waited.done ? 4 : 0; }
+    io.out(`${paint(color, C.done, 'started')} ${args.engine}${r?.name ?? args.name ? ` ${r?.name ?? args.name}` : ''}${where ? ` on ${where}` : ''}${r?.target ? ` in ${r.target}` : args.mode === 'headless' ? ' (headless)' : ''}${id ? `   id ${id}` : ''}\n`);
+    if (r?.doneIgnored) io.out(paint(color, '2', `${r.doneIgnored}\n`));
+    if (id) io.out(paint(color, '2', `  drover agent send ${r?.name ?? id} "..."    drover agent wait ${r?.name ?? id}    drover agent attach ${r?.name ?? id}\n`));
+    if (waited) {
+      io.out(`${paint(color, C[waited.state] ?? '2', `${stateGlyph(waited.state)} ${stateLabel(waited.state)}`)}${waited.done ? '' : `  (still waiting after ${waitFor} s)`}\n`);
+      if (waited.state === 'blocked') io.out(formatAsk(waited, { color }).join('\n') + '\n'); else if (waited.reply?.text) io.out(`\n${waited.reply.text}\n`);
+    }
+    return waited && !waited.done ? 4 : 0;
+  }
+
   if (verb === 'report' || verb === 'release') {
     const { flags } = parseArgs(rest, ['state', 'session', 'pane', 'event', 'message', 'agent']);
     const reports = await import('./agent-reports.js');
@@ -211,7 +242,7 @@ export async function agentCli(cmd, args, io) {
   }
 
   const valued = { send: ['via', 'key', 'host', 'wait', 'actor'], answer: ['expect', 'host'], keys: ['host'], interrupt: ['host'], read: ['turns', 'lines', 'host'], wait: ['until', 'timeout', 'since', 'host'], get: ['host'], explain: ['host'], attach: ['host'], seen: ['host'] }[verb];
-  if (!valued) return usage('drover agent list | send | answer | keys | interrupt | read | wait | get | explain | attach | seen | report | release   (drover help shows each)');
+  if (!valued) return usage('drover agent list | start | send | answer | keys | interrupt | read | wait | get | explain | attach | seen | report | release   (drover help shows each)');
   // --wait takes its seconds only when a number follows: `send x --wait hello` is a wait and the word hello.
   const pre = verb === 'send' ? rest.flatMap((a, i) => (a === '--wait' && !/^\d+$/.test(rest[i + 1] ?? '') ? ['--wait=60'] : [a])) : rest;
   const { flags, words } = parseArgs(pre, valued);
@@ -338,7 +369,7 @@ export async function realIo() {
     const codex = await import('./codex.js'); codex.sharedClient().stop(); codex.stopReadClient();
   };
   return {
-    run, close, env: process.env, tty: Boolean(process.stdout.isTTY), columns: process.stdout.columns,
+    run, close, env: process.env, cwd: () => process.cwd(), tty: Boolean(process.stdout.isTTY), columns: process.stdout.columns,
     out: (s) => process.stdout.write(s), err: (s) => process.stderr.write(s),
     stdin: async () => { let s = ''; for await (const c of process.stdin) s += c; return s; },
     exec: (argv, { tty } = {}) => (tty
