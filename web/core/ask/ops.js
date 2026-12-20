@@ -2,6 +2,7 @@
 // routes the answer back (core/ask/router.js). ask.deliver and ask.mark are the hub's calls to the asking host, over
 // the ssh rpc peer it already holds; agents use ask.create, ask.get, ask.list, ask.cancel and ask.status.
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import * as events from '../events.js';
@@ -103,6 +104,15 @@ async function stageFiles(list) {
     throw e;
   }
   return { dir, copies };
+}
+
+/** Whether a Drover daemon other than this process runs on this host (its daemon.json names a live pid). */
+function daemonRunning() {
+  try {
+    const pid = JSON.parse(readFileSync(path.join(_deps.stateDir(), 'daemon.json'), 'utf8'))?.pid;
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
+    try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; }
+  } catch { return false; }
 }
 
 /** The hub's copies, once a direct page went out, was withdrawn or went stale. Only under filesRoot, never elsewhere. */
@@ -326,8 +336,11 @@ export const ops = {
     const clean = (s) => redactSecrets(s, { hexSafe: true });
     const k = key ?? `direct|${src}|${createHash('sha256').update(JSON.stringify([t, text, copies.map((c) => c.sha256)])).digest('hex').slice(0, 32)}`;
     // In the hub's daemon the page goes out now (or is held); recorded anywhere else on the hub (drover op with no
-    // daemon answering), the daemon's next tick sends it.
+    // daemon answering), the daemon's next tick sends it. A daemon that runs but did not take the op is older code
+    // (drover op falls back to this process on its "unknown op"): it would text a direct page as a bot's page, so
+    // nothing is recorded until it restarts, and the caller hears "unknown op" and tries again later.
     const live = router.running;
+    if (!live && daemonRunning()) throw new Error('unknown op ask.page in the daemon here: it runs older code and takes direct pages once it restarts');
     let r;
     try { r = await router.page({ source: src, key: k, title: clean(t), body: clean(text), urgent: urgent === true || urgent === 'true', direct: true, files: copies, send: live }); }
     catch (e) { await rm(dir, { recursive: true, force: true }).catch(() => {}); throw e; }

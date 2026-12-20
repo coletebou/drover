@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { createServer as createNet } from 'node:net';
 import { mkdtemp, mkdir, writeFile, readFile, chmod, appendFile, rm, symlink, readdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -360,6 +361,24 @@ describe('direct pages on iMessage', () => {
     await assert.rejects(dispatch('ask.page', { title: 'x', files: ['relative.png'], actor: 'test' }), /absolute paths/);
     await assert.rejects(dispatch('ask.page', { title: 'x', files: [await pic('run.sh', Buffer.from('echo'))], actor: 'test' }), /only png, jpg/);
     assert.deepEqual(await readdirOr(path.join(process.env.DROVER_STATE, 'ask', 'files')), [], 'no copy is left behind');
+  });
+
+  test('outside the daemon: recorded for its tick when none runs, refused as "unknown op" while an older one runs', async () => {
+    const daemonJson = path.join(process.env.DROVER_STATE, 'daemon.json');
+    router.running = false;
+    const sleeper = spawn('sleep', ['30'], { stdio: 'ignore' });
+    try {
+      const queued = await dispatch('ask.page', { title: 'No daemon yet', actor: 'test' });
+      assert.deepEqual([queued.sent, queued.queued], [false, true]);
+      assert.match(queued.note, /next tick/);
+      await mkdir(process.env.DROVER_STATE, { recursive: true });
+      await writeFile(daemonJson, JSON.stringify({ pid: sleeper.pid }));
+      await assert.rejects(dispatch('ask.page', { title: 'Old daemon', actor: 'test' }), /unknown op ask\.page in the daemon here/);
+    } finally {
+      router.running = true;
+      sleeper.kill();
+      await rm(daemonJson, { force: true });
+    }
   });
 
   test('work words need the hub owner\'s yes (DROVER_ASK_WORK_PAGES=on)', async () => {
