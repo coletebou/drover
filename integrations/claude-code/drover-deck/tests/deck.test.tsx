@@ -1389,3 +1389,78 @@ test('a row says the state word the daemon sends, and why', async ($, on) => {
   expect(rows.map(row => row.state)).toEqual(['working', 'done', undefined])
   expect(rows.map(statusLabel)).toEqual(['working', 'done', 'idle'])
 })
+
+// A request a session's hook holds is answered by its id (agents.answer), not with the keys its row lists.
+const REQUEST = { id: 'rq_0a1b2c3d', kind: 'approval', tool: 'Bash', title: 'Run a command', summary: 'npm run deploy -- --env staging' }
+const DETAIL = Array.from({ length: 18 }, (_, i) => `step ${i + 1}`).join('\n')
+const withRequest = (request: Record<string, unknown>) => ({
+  ...BOARD,
+  strips: BOARD.strips.map(one => (one.id === 's-1' ? { ...one, request, hash: request.id, keys: ['1', '2', 'Enter', 'Escape'] } : one)),
+})
+
+test('a request its hook holds shows its summary and detail, and Allow answers it by its id', async ($, on) => {
+  const daemon = world(on, {
+    routes: {
+      'op/native.summary': () => ok({ ...SUMMARY, waiting: [{ ...WAITING, request: REQUEST, hash: REQUEST.id, keys: ['1', '2', 'Enter', 'Escape'] }] }),
+      'op/native.board': () => ok(withRequest({ ...REQUEST, detail: DETAIL, choices: [{ id: 'allow', label: 'Allow' }, { id: 'deny', label: 'Deny' }] })),
+      'op/agents.answer': () => ok({ ok: true, via: 'hook' }),
+    },
+  })
+
+  await $.session.start(START)
+  await $.command.run({ command: 'fleet', args: 'needs', ...TYPED })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  await ui.press({ key: 'row-box-a_s-1' })
+  expect(await ui.find({ type: 'Text', text: /It asks to run a command/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /npm run deploy -- --env staging/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /3 more lines/ })).toBeDefined()
+  // The request's own choices, never the keys its row lists for the same dialog.
+  expect(await ui.find({ key: 'key-1' })).toBeUndefined()
+  expect(await ui.find({ key: 'key-Enter' })).toBeUndefined()
+  expect((await ui.find({ key: 'req-deny' }))?.props.label).toBe('Deny')
+
+  await ui.press({ key: 'req-allow' })
+  expect(daemon.calls.find(call => call.path === 'op/agents.answer')?.body).toEqual({
+    id: 's-1',
+    request: 'rq_0a1b2c3d',
+    decision: 'allow',
+    actor: 'owner',
+    host: 'box-a',
+  })
+  expect(daemon.calls.some(call => call.path === 'op/sessions.answer')).toBe(false)
+  expect(await ui.find({ type: 'Text', text: /Allowed Bash for deploy-api\./ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a question its hook holds is answered with one of its options, and a refusal says why', async ($, on) => {
+  const question = { id: 'rq_99aa88bb', kind: 'question', title: 'Fixtures', summary: 'Which fixtures?', questions: [{ question: 'Which fixtures?', header: 'Fixtures', multiSelect: false, options: [{ label: 'All', description: 'every fixture' }, { label: 'New only' }] }] }
+  let answers = 0
+  const daemon = world(on, {
+    routes: {
+      'op/native.summary': () => ok({ ...SUMMARY, waiting: [{ ...WAITING, kind: 'question', request: { id: 'rq_99aa88bb', kind: 'question', summary: 'Which fixtures?' } }] }),
+      'op/native.board': () => ok(withRequest(question)),
+      'op/agents.answer': () => (++answers === 1 ? ok({ ok: true, via: 'hook' }) : ok({ ok: false, refused: true, reason: 'that request was already settled (answered in the pane)' })),
+    },
+  })
+
+  await $.session.start(START)
+  await $.command.run({ command: 'fleet', args: 'needs', ...TYPED })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  await ui.press({ key: 'row-box-a_s-1' })
+  expect(await ui.find({ type: 'Text', text: /It asks you/ })).toBeDefined()
+  expect((await ui.find({ key: 'req-1' }))?.props.label).toBe('1. All (every fixture)')
+  await ui.press({ key: 'req-2' })
+  expect(daemon.calls.find(call => call.path === 'op/agents.answer')?.body).toEqual({
+    id: 's-1',
+    request: 'rq_99aa88bb',
+    answers: { 'Which fixtures?': 'New only' },
+    actor: 'owner',
+    host: 'box-a',
+  })
+  expect(await ui.find({ type: 'Text', text: /Answered deploy-api: New only\./ })).toBeDefined()
+  await ui.press({ key: 'req-1' })
+  expect(await ui.find({ type: 'Text', text: /deploy-api was not answered: that request was already settled \(answered in the pane\)/ })).toBeDefined()
+  await ui.unmount()
+})

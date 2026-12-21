@@ -7,7 +7,7 @@
 
 import type { PluginOptions, RenderSurface } from 'claude-code'
 
-import type { Approval, Core, Echo, Extras, Flash, Fleet, Link, Need, Roster, Tab, Target } from '../../types'
+import type { Approval, Core, Echo, Extras, Flash, Fleet, Link, Need, Roster, SessionRequest, Tab, Target } from '../../types'
 import { callOp, findEndpoint, request } from './daemon'
 import type { Answer, Endpoint, Failure } from './daemon'
 import type { Io } from './io'
@@ -773,6 +773,39 @@ export function createDeck(options: Options) {
     await refresh(io)
   }
 
+  /**
+   * Answers a request a session's hook holds, by its id: a decision for an approval, an answer for a question
+   * (`agents.answer`, `sessions.answer` on a daemon from before it). The dialog closes by itself; a refusal (answered
+   * in the pane, gone, held by the owner's delegate) is said, and the board is read again.
+   */
+  async function answerRequest(
+    io: Io,
+    who: { id: string; host: string; name: string },
+    request: SessionRequest,
+    choice: { decision: 'allow' | 'deny'; message?: string } | { answers: Record<string, string> },
+  ): Promise<void> {
+    const args = { id: who.id, request: request.id, ...choice, actor: 'owner', ...hostArg(who.host) }
+    let answered = await op(io, 'agents.answer', args, 30_000)
+
+    if (!answered.ok && /unknown op agents\./i.test(answered.failure.message)) answered = await op(io, 'sessions.answer', args, 30_000)
+    const said =
+      'decision' in choice
+        ? choice.decision === 'allow'
+          ? `Allowed ${request.tool ?? 'it'} for ${who.name}.`
+          : request.kind === 'question' ? `Dismissed ${who.name}'s question.` : `Denied ${request.tool ?? 'it'} for ${who.name}.`
+        : `Answered ${who.name}: ${Object.values(choice.answers).join(', ')}.`
+
+    await (answered.ok
+      ? say(io, said)
+      : say(
+          io,
+          `${who.name} was not answered: ${answered.failure.message}`,
+          answered.failure.kind === 'refused' ? 'warn' : 'error',
+        ))
+    await refresh(io)
+    await loadRoster(io, true)
+  }
+
   /** Answers a Grok bot's approval request by its id. */
   async function approve(io: Io, approval: Approval, choice: number): Promise<void> {
     const answered = await route(io, 'api/approvals/answer', {
@@ -900,6 +933,7 @@ export function createDeck(options: Options) {
       patch(io, core => ({ view: { ...core.view, isUnfolded: !core.view.isUnfolded } })),
     send,
     answer,
+    answerRequest,
     approve,
     jump,
     toPrompt,

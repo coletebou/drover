@@ -12,6 +12,7 @@ import type {
   Need,
   Roster,
   Session,
+  SessionRequest,
   Target,
   Worker,
 } from '../../types'
@@ -121,6 +122,45 @@ function approvalOf(value: unknown): Approval | undefined {
   }
 }
 
+/**
+ * A request a session's hook holds (a board strip's or a summary item's request), or undefined. The summary's is one
+ * line (id, kind, tool, summary); the strip's is whole.
+ */
+export function requestOf(value: unknown): SessionRequest | undefined {
+  const r = rec(value)
+  const id = oneLine(r.id, 120)
+  const kind = r.kind === 'approval' || r.kind === 'question' ? r.kind : undefined
+
+  if (id === '' || kind === undefined) return undefined
+  const tool = text(r.tool, 80)
+  const title = text(r.title, 120)
+  const detail = clean(r.detail, 4000).trim()
+  const questions = list(r.questions).map(rec).map(q => {
+    const header = text(q.header, 60)
+
+    return {
+      question: oneLine(q.question, 600),
+      ...(header === undefined ? {} : { header }),
+      multiSelect: q.multiSelect === true,
+      options: list(q.options).map(rec).map(o => {
+        const description = text(o.description, 300)
+
+        return { label: oneLine(o.label, 200), ...(description === undefined ? {} : { description }) }
+      }).filter(o => o.label !== '').slice(0, 9),
+    }
+  }).filter(q => q.question !== '').slice(0, 8)
+
+  return {
+    id,
+    kind,
+    ...(tool === undefined ? {} : { tool }),
+    ...(title === undefined ? {} : { title }),
+    summary: oneLine(r.summary, 600) || questions[0]?.question || '',
+    ...(detail === '' ? {} : { detail }),
+    questions: kind === 'question' ? questions : [],
+  }
+}
+
 function answerOf(value: unknown): Need['answer'] {
   return value === 'keys' || value === 'reply' || value === 'approval'
     ? value
@@ -147,6 +187,7 @@ function needOf(value: unknown): Need | undefined {
   const tmux = text(item.tmux, 120)
   const hash = text(item.hash, 200)
   const more = num(item.moreApprovals)
+  const request = requestOf(item.request)
 
   return {
     key: keyOf(host, id),
@@ -168,6 +209,7 @@ function needOf(value: unknown): Need | undefined {
     ...(item.reported === true ? { reported: true } : {}),
     ...(approval === undefined ? {} : { approval }),
     ...(more > 0 ? { moreApprovals: more } : {}),
+    ...(request === undefined ? {} : { request }),
   }
 }
 
@@ -330,6 +372,7 @@ export function rosterOf(result: unknown, at: number): Roster {
     const unread = num(strip.unread)
     const reconciled = text(rec(strip.statusReconciled).why, 200)
     const stateWhy = text(strip.stateWhy, 200)
+    const request = requestOf(strip.request)
     const state = STATES.includes(strip.state as AgentState) ? (strip.state as AgentState) : undefined
 
     rows.push({
@@ -349,6 +392,7 @@ export function rosterOf(result: unknown, at: number): Roster {
       ...(unread > 0 ? { unread } : {}),
       ...(strip.statusStale === true ? { statusStale: true } : {}),
       ...(reconciled === undefined ? {} : { reconciled }),
+      ...(request === undefined ? {} : { request }),
     })
   }
   const managerHost = text(manager.host, 120)
