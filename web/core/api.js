@@ -152,8 +152,8 @@ const readHeadless = async (id) => launchMod.headlessGet(id) ?? preferDaemon('he
 // A follow-up or a stop goes to the process that holds the agent: this one when it does, else the daemon. A daemon that
 // fails the call is not tried again here (the message may already be delivered); only no daemon runs it here.
 const isOwnHeadless = (id) => launchMod.headlessGet(id) !== null;
-const sendHeadless = (id, text) => (isOwnHeadless(id) ? launchMod.headlessSend(id, text)
-  : preferDaemon('headless.send', { id, text }, () => launchMod.headlessSend(id, text)));
+const sendHeadless = (id, text, { turn = false } = {}) => (isOwnHeadless(id) ? launchMod.headlessSend(id, text, { turn })
+  : preferDaemon('headless.send', { id, text, ...(turn ? { turn: true } : {}) }, () => launchMod.headlessSend(id, text, { turn })));
 const stopHeadless = (id) => (isOwnHeadless(id) ? launchMod.headlessStop(id)
   : preferDaemon('headless.stop', { id }, () => launchMod.headlessStop(id)));
 const interruptHeadless = (id) => (isOwnHeadless(id) ? launchMod.headlessInterrupt(id)
@@ -583,14 +583,17 @@ function promptAsked(hash) {
  * Why actor may not act on the dialog a pane shows, or null: the owner's delegate holds it, or sent it on to the owner
  * (core/delegate-items.js answerBlock). The hold is filed under the pane as its alert named it ("work:3"), or under the
  * session (a prompt a session reported names no pane); it is looked up under every spelling of the pane
- * (targetSpellings) and under the session: the one given, else every live session the registry places in that pane.
- * expect and dialog are the screen the caller acts on; since leaves out holds filed before a request's dialog came
- * up; unplaced: the session's pane cannot be found. When no dialog is held anywhere, nothing is looked up.
+ * (targetSpellings) and under the session: the one given (or every one of sessionIds: the ids one session goes by),
+ * else every live session the registry places in that pane. With no pane (target null) it is the session's alone: a
+ * prompt its engine holds (a Hermes approval or question). expect and dialog are the screen the caller acts on; since
+ * leaves out holds filed before a request's dialog came up; unplaced: the session's pane cannot be found. When no
+ * dialog is held anywhere, nothing is looked up.
  */
-async function delegateHold(target, actor, { expect, dialog, since, sessionId, unplaced = false } = {}) {
+async function delegateHold(target, actor, { expect, dialog, since, sessionId, sessionIds: ids = [], unplaced = false } = {}) {
   if (isReservedActor(actor) || !delegateItems.holding()) return null;
   const targets = target ? await targetSpellings(target) : [];
-  const sessionIds = sessionId ? [sessionId] : await sessionsOnPane(targets);
+  const named = [...new Set([sessionId, ...ids].filter(Boolean))];
+  const sessionIds = named.length ? named : await sessionsOnPane(targets);
   return delegateItems.answerBlock(null, actor, expect, { targets, sessionIds, dialog, since, unplaced, asked: promptAsked });
 }
 
@@ -651,6 +654,14 @@ async function holdFacts({ op, args = {}, ids = [] } = {}) {
     return { kind: 'request', targets: target ? await targetSpellings(target) : [], sessionIds: [sessionId], ...(r ? { since: r.askedAt - 5000 } : {}), unplaced: !target, asked };
   };
   const requestOf = (x) => (typeof x.request === 'string' && x.request ? x.request : typeof x.expect === 'string' && requests.REQUEST_ID.test(x.expect) ? x.expect : null);
+  // A prompt its engine holds (a Hermes approval or question) is drawn in no pane: a hold on it is filed under the
+  // session alone (core/notify.js), by the ids the session goes by. question: a message would answer it (hermes.send).
+  const inEngine = (ids, extra = {}) => ({ kind: 'request', targets: [], sessionIds: [...new Set(ids.filter(Boolean))], unplaced: false, ...extra, asked });
+  // A key, as sessions.answer presses it: a Hermes session's prompt through its gateway, else the session's own pane.
+  const byKey = async (sid) => {
+    const hs = await hermesToAnswer(sid);
+    return hs ? inEngine([hs.id, sid]) : onPane(await answerTarget(sid).catch(() => null));
+  };
   switch (op) {
     case 'tmux.answer': case 'tmux.keys': return onPane(str(a.target, 'target'));
     // Unforced, a paste refuses a dialog (tmux.send): only a forced one can answer it.
@@ -659,13 +670,23 @@ async function holdFacts({ op, args = {}, ids = [] } = {}) {
       const sid = str(a.id, 'id', { max: 200 });
       const byId = requestOf(a);
       if (byId || a.decision || a.answers != null) return byRequest(sid, byId);
-      // A key: the session's own pane. A session with none (Codex, headless, Hermes, whose gateway holds its prompts) is refused there.
-      return onPane(await answerTarget(sid).catch(() => null));
+      // A key: a Hermes session's prompt, held by its gateway, else the session's own pane. Any other session with no
+      // pane (Codex, headless) is refused there: it presses nothing.
+      return byKey(sid);
+    }
+    // A message to a Hermes session answers the question it waits on (hermes.send); sent as a turn of its own (turn)
+    // it does not. Any other message touches no dialog.
+    case 'sessions.message': {
+      const s = await sessionById(str(a.id, 'id', { max: 200 })).catch(() => null);
+      return s?.engine === hermes.ENGINE ? inEngine([s.sessionId, s.id], { question: true }) : none;
     }
     case 'agents.answer': case 'agents.keys': case 'agents.interrupt': case 'agents.send': {
       const h = await agentsApi.find(a.id).catch(() => null);
       if (!h) return none;   // not here: the act fails there too
-      if (op === 'agents.send') return a.force === true || a.force === 'true' ? onPane(h.target) : none;
+      if (op === 'agents.send') {
+        if ((a.force === true || a.force === 'true') && h.target) return onPane(h.target);
+        return h.engine === hermes.ENGINE && h.kind === 'session' ? inEngine([h.sessionId, h.id], { question: true }) : none;
+      }
       // An interrupt of an agent with no pane goes through its engine (headless, Hermes, a Codex thread): it presses
       // nothing on a pane, and a hold filed under its session holds it (engineInterrupt).
       if (op === 'agents.interrupt' && !h.target) return h.sessionId ? { kind: 'request', targets: [], sessionIds: [h.sessionId], unplaced: false, asked } : none;
@@ -674,7 +695,7 @@ async function holdFacts({ op, args = {}, ids = [] } = {}) {
       // prompt its engine holds, through sessions.answer too; else tmux.answer on its pane.
       const byId = h.sessionId ? requestOf(a) : null;
       if (byId || a.decision || a.answers != null) return h.sessionId ? byRequest(h.sessionId, byId) : none;
-      if ((h.kind === 'session' && !h.target) || (h.session?.dialog && h.session?.hash)) return onPane(await answerTarget(h.sessionId ?? h.id).catch(() => null));
+      if ((h.kind === 'session' && !h.target) || (h.session?.dialog && h.session?.hash)) return byKey(h.sessionId ?? h.id);
       return onPane(h.target);
     }
     default: throw new Error(`delegates.holdFacts: ${op} presses nothing a hold covers`);
@@ -713,15 +734,12 @@ function machineNames(host, own, place) {
 async function remoteHold(host, op, args = {}) {
   const actor = args.actor ?? OWNER;
   if (!HELD_ACTS.has(op) || isReservedActor(actor)) return null;
-  const held = delegateItems.heldHosts();
-  if (!held.length) return null;
-  // An unforced paste or send never types over a dialog there: nothing to ask.
+  // An unforced paste or send never types over a dialog there: nothing to ask (a message that would answer a question
+  // an engine holds is remoteQuestion's).
   if ((op === 'tmux.send' && !args.force) || (op === 'agents.send' && !(args.force === true || args.force === 'true'))) return null;
-  const place = await fleetPlaces();
-  const key = String(host).toLowerCase(), mine = place.get(key);
-  const maybe = held.filter((h) => h === key || !mine || !place.has(h) || place.get(h) === mine);
-  if (!maybe.length) return null;
-  const on = maybe.every((h) => h === key || (mine && place.get(h) === mine)) ? `on ${host}` : `that may be on ${host} (held under ${maybe.join(', ')})`;
+  const where = await heldThere(host);
+  if (!where) return null;
+  const { place, maybe, on } = where;
   const { host: _h, ...rest } = args;
   let f;
   try { f = await callOn(host, 'delegates.holdFacts', { op, args: rest, ids: delegateItems.heldPrompts(maybe) }, dispatchLocal, { timeoutMs: 25_000 }); }
@@ -730,13 +748,53 @@ async function remoteHold(host, op, args = {}) {
     return `refused: the owner's delegate holds a dialog ${on}, and ${host} cannot say which pane this would act on (${why}); until it can, only the owner acts on its dialogs`;
   }
   if (!f || typeof f !== 'object' || !HOLD_KINDS.has(f.kind)) return `refused: the owner's delegate holds a dialog ${on}, and ${host} did not say which pane this would act on; only the owner acts on its dialogs`;
-  if (f.kind === 'none') return null;
+  // A message that would answer a question an engine holds goes in as a turn of its own instead (remoteQuestion).
+  if (f.kind === 'none' || f.question) return null;
   const names = machineNames(host, f.machine, place);
   const asked = (id) => (f.asked && Object.hasOwn(f.asked, id) ? f.asked[id] !== false : true);
   const targets = Array.isArray(f.targets) ? f.targets.map(String) : [], sessionIds = Array.isArray(f.sessionIds) ? f.sessionIds.map(String) : [];
   if (f.kind === 'request') return delegateItems.answerBlock(null, actor, undefined, { host: names, targets, sessionIds, since: Number.isFinite(f.since) ? f.since : undefined, unplaced: Boolean(f.unplaced), asked });
   if (f.screen?.none) return null;
   return delegateItems.answerBlock(null, actor, f.screen?.expect, { host: names, targets, sessionIds, dialog: f.screen?.dialog, asked });
+}
+
+/**
+ * The hub's holds that may be on host: { place, maybe (the names they were filed under), on (how a refusal names
+ * where) }, or null when the hub holds nothing that machine could be (remoteHold).
+ */
+async function heldThere(host) {
+  const held = delegateItems.heldHosts();
+  if (!held.length) return null;
+  const place = await fleetPlaces();
+  const key = String(host).toLowerCase(), mine = place.get(key);
+  const maybe = held.filter((h) => h === key || !mine || !place.has(h) || place.get(h) === mine);
+  if (!maybe.length) return null;
+  const on = maybe.every((h) => h === key || (mine && place.get(h) === mine)) ? `on ${host}` : `that may be on ${host} (held under ${maybe.join(', ')})`;
+  return { place, maybe, on };
+}
+
+/** What a message that went in as a turn of its own, past a held question, says (sessions.message, remoteQuestion). */
+const HELD_TURN_NOTE = 'the owner\'s delegate holds what this session asks: the message went in as a turn of its own, queued behind it, not as its answer';
+/** The messages that answer a question a Hermes session waits on there (hermes.send), unless sent as a turn of their own. */
+const QUESTION_ACTS = new Set(['sessions.message', 'agents.send']);
+
+/**
+ * Whether a message the hub sends to host would answer a question a Hermes session there waits on that the hub's
+ * delegate holds (holdFacts: kind request with question). Such a message is sent as a turn of its own (turn: true),
+ * which Drover on that host queues behind the question; a host that cannot say (its Drover predates this, or it does
+ * not answer) is sent the message as before, since only a Hermes question is answered by one.
+ */
+async function remoteQuestion(host, op, args = {}) {
+  const actor = args.actor ?? OWNER;
+  if (!QUESTION_ACTS.has(op) || isReservedActor(actor)) return false;
+  const where = await heldThere(host);
+  if (!where) return false;
+  const { host: _h, ...rest } = args;
+  const f = await callOn(host, 'delegates.holdFacts', { op, args: rest, ids: delegateItems.heldPrompts(where.maybe) }, dispatchLocal, { timeoutMs: 25_000 }).catch(() => null);
+  if (!f || f.kind !== 'request' || !f.question) return false;
+  const asked = (id) => (f.asked && Object.hasOwn(f.asked, id) ? f.asked[id] !== false : true);
+  const sessionIds = Array.isArray(f.sessionIds) ? f.sessionIds.map(String) : [];
+  return Boolean(delegateItems.answerBlock(null, actor, undefined, { host: machineNames(host, f.machine, where.place), sessionIds, asked }));
 }
 
 const NO_PANE = 'this session has no tmux pane; reply with a message instead';
@@ -1122,10 +1180,15 @@ export const local = {
     const byRequest = await answerRequest(sid, { key, expect, request, decision, message, answers, interrupt, actor });
     if (byRequest) return byRequest;
     // A Hermes session's approval or question is held by its gateway, not drawn in a pane: answered there (core/hermes.js
-    // answer). A headless Hermes entry answers for the conversation it made.
-    const h = WINDOW_TARGET.test(sid) || !hermes.configured() || (await claude.findSession(sid)) ? null
-      : (await headlessHermesSession(await readHeadless(sid))) ?? await hermes.findSession(sid).catch(() => null);
-    if (h) return answerHermes(h, str(key, 'key', { max: 20 }), expect, actor);
+    // answer). A headless Hermes entry answers for the conversation it made. A hold on that prompt is filed under the
+    // session (core/notify.js): checked here, as a key on a pane is checked on the pane.
+    const h = await hermesToAnswer(sid);
+    if (h) {
+      const k = str(key, 'key', { max: 20 });
+      const blocked = await delegateHold(null, actor, { sessionIds: [h.id, sid] });
+      if (blocked) return { ok: false, refused: true, held: true, reason: blocked, target: h.id };
+      return answerHermes(h, k, expect, actor);
+    }
     // The key goes to the session's own pane; the answer names its window, as it always has.
     const target = await answerTarget(sid);
     return { ...(await local['tmux.answer']({ target, key, expect, actor })), target: windowOf(target) };
@@ -1231,7 +1294,7 @@ export const local = {
       await _waitReply.sleep(Math.min(WAIT_REPLY_EVERY_MS, lim.timeoutSec * 1000 - waitedMs));
     }
   },
-  async 'sessions.message'({ id, text, actor = OWNER, wait, thread }) {
+  async 'sessions.message'({ id, text, actor = OWNER, wait, thread, turn }) {
     let s = await sessionById(str(id, 'id'));
     // A Claude session that handed off is gone or dead; its handoff chain says which live session carries on.
     const handoff = await handoffSuccessor(id, s);
@@ -1257,12 +1320,19 @@ export const local = {
       const r = await openclaw.message(text, { actor, thread, wait: !(wait === false || wait === 'false') });
       return { ...r, session: { id: s.id, name: s.name, status: r.pending ? 'busy' : s.status } };
     }
+    // A question a Hermes session waits on takes a message as its answer (hermes.send). While the owner's delegate holds
+    // a prompt of that session (or sent it on to the owner), an agent's message does not answer it: it goes in as a
+    // turn of its own, queued behind the question (prompt.submit, Hermes's own inbox), and the result says so (held).
+    // turn: the hub found such a hold for this host (core/api.js remoteQuestion), where none is filed.
+    const isHermes = s.engine === hermes.ENGINE;
+    const held = isHermes ? await delegateHold(null, actor, { sessionIds: [s.sessionId, s.id] }) : null;
+    const asTurn = isHermes && (Boolean(held) || turn === true || turn === 'true');
     let delivery;
     try {
-      if (s.headless) delivery = await sendHeadless(s.id, text);
+      if (s.headless) delivery = await sendHeadless(s.id, text, asTurn ? { turn: true } : {});
       else if (s.engine === grok.ENGINE) delivery = await grok.send(s.id, text, { actor });
       else if (s.engine === 'claude') delivery = await claude.sendToSession(s, text, { fromName: `drover (${actor})` });
-      else if (s.engine === hermes.ENGINE) delivery = await hermes.send(s, text);
+      else if (isHermes) delivery = await hermes.send(s, text, asTurn ? { turn: true } : {});
       else if (s.engine === antigravity.ENGINE) delivery = await antigravity.send(s, text);
       else delivery = await codex.sendTurn(s.threadId, text, { cwd: s.cwd });
     } catch (e) { delivery = { ok: false, error: resolved ? `${e.message} (sent on: ${resolved.resolvedWhy})` : withNote(e.message, handoff) }; }
@@ -1271,7 +1341,7 @@ export const local = {
     const ev = await events.append({ type: 'message', to, text, ...(delivery.ref ? { ref: delivery.ref } : {}), delivery, ...resolved }, { actor });
     if (!delivery.ok) throw Object.assign(new Error(delivery.error ?? 'delivery failed'), { event: ev.id }, handoff && !handoff.to ? { candidates: handoff.candidates } : {});
     const warning = slashWarning(s, text);
-    return { ...delivery, event: ev.id, session: { id: s.id ?? s.sessionId ?? s.threadId, name: s.name, status: s.status }, ...resolved, ...(warning ? { warning } : {}) };
+    return { ...delivery, event: ev.id, session: { id: s.id ?? s.sessionId ?? s.threadId, name: s.name, status: s.status }, ...resolved, ...(warning ? { warning } : {}), ...(held ? { held: true, queued: true, note: HELD_TURN_NOTE } : {}) };
   },
 
   // ---- launch
@@ -1288,7 +1358,7 @@ export const local = {
   },
   async 'codex.thread'({ threadId }) { return readCodexThread(str(threadId, 'threadId', { max: 200 })); },
   async 'headless.get'({ id }) { return readHeadless(str(id, 'id')); },
-  async 'headless.send'({ id, text }) { return sendHeadless(str(id, 'id'), str(text, 'text')); },
+  async 'headless.send'({ id, text, turn }) { return sendHeadless(str(id, 'id'), str(text, 'text'), { turn: turn === true || turn === 'true' }); },
   async 'headless.stop'({ id }) { return stopHeadless(str(id, 'id')); },
   async 'headless.interrupt'({ id }) { return interruptHeadless(str(id, 'id')); },
 
@@ -1441,6 +1511,12 @@ export const local = {
   async 'terminals.open'({ target, readOnly = false }) { return terminals.open(target, { readOnly }); },
   async 'terminals.close'({ id }) { return terminals.close(str(id, 'id')); },
 };
+
+/** The Hermes session whose prompt sessions.answer would answer for sid (by id, title or headless id), or null: a window target, or a Claude session, is not one. */
+async function hermesToAnswer(sid) {
+  if (WINDOW_TARGET.test(sid) || !hermes.configured() || (await claude.findSession(sid))) return null;
+  return (await headlessHermesSession(await readHeadless(sid))) ?? await hermes.findSession(sid).catch(() => null);
+}
 
 /** sessions.answer for a Hermes session: the gateway answers the prompt it holds; an answer that went through is recorded as a message. */
 async function answerHermes(s, key, expect, actor) {
@@ -2299,8 +2375,15 @@ async function dispatchRouted(op, args = {}) {
   if (op === 'files.wait') return callOn(host, op, rest, dispatchLocal, { timeoutMs: hostTimeoutMs(op, rest) }).catch((e) => {
     throw /unknown op files\.wait/.test(e?.message ?? '') ? new Error(`${host} runs Drover code from before files.wait: update Drover there (${UPDATE_HINT})`) : e;
   });
-  if (op === 'sessions.message' && !grok.isGrokTarget(rest.id)) return messageOrQueue(host, rest);
+  if (op === 'sessions.message' && !grok.isGrokTarget(rest.id)) return messageThere(host, rest);
   return callOn(host, op, rest, dispatchLocal, { timeoutMs: hostTimeoutMs(op, rest) });
+}
+
+/** sessions.message to another host: past a question the hub's delegate holds there, as a turn of its own (remoteQuestion). */
+async function messageThere(host, rest) {
+  const held = await remoteQuestion(host, 'sessions.message', rest);
+  const r = await messageOrQueue(host, held ? { ...rest, turn: true } : rest);
+  return held ? { ...r, held: true, queued: true, note: HELD_TURN_NOTE } : r;
 }
 
 /**
@@ -2332,7 +2415,9 @@ async function agentRouted(op, host, rest) {
     // A key or an answer on its pane there: the hub's holds for that host first (remoteHold).
     const blocked = await remoteHold(h, op, args);
     if (blocked) return { ok: false, refused: true, reason: blocked, host: h };
-    try { return await call(op, args); }
+    // A message that would answer a question the delegate holds there goes in as a turn of its own (remoteQuestion).
+    const held = op === 'agents.send' && await remoteQuestion(h, op, args);
+    try { const r = await call(op, held ? { ...args, turn: true } : args); return held ? { ...r, held: true, queued: true, note: HELD_TURN_NOTE } : r; }
     catch (e) {
       if (String(e?.message ?? '').includes(`unknown op ${op}`)) return agentLegacy(op, args, call, h);
       // That host cannot be reached at all: a plain message waits for it, as sessions.message's does.
@@ -2363,7 +2448,7 @@ async function messageHereOrWhereItLives(rest) {
     const found = Array.isArray(e?.elsewhere) ? e.elsewhere : [];
     const only = found.length === 1 ? found[0] : null;
     if (!only || !/^session not found/.test(e.message ?? '') || !(only.id === want || only.name === want) || !(Number.isFinite(only.seenAgoS) && only.seenAgoS <= ROUTE_SEEN_MAX_S) || !only.route || only.route === hosts.LOCAL) throw e;
-    const r = await messageOrQueue(only.route, rest);
+    const r = await messageThere(only.route, rest);
     return { ...r, routedTo: { host: only.route, id: only.id, name: only.name ?? null, why: `not on this machine; live on ${only.route} as of ${only.seenAgoS} s ago, the only host that shows it` } };
   }
 }

@@ -186,7 +186,7 @@ export function agentOps(deps) {
     return key ? sent.get(key) ?? null : null;
   }
 
-  async function send({ id, text, via = 'auto', force = false, queue = false, enter = true, key, actor = OWNER, wait, thread } = {}) {
+  async function send({ id, text, via = 'auto', force = false, queue = false, enter = true, key, actor = OWNER, wait, thread, turn } = {}) {
     const body = str(text, 'text');
     const dedupe = key == null || key === '' ? null : `${str(String(key), 'key', { max: 200 })}`;
     const before = remembered(dedupe);
@@ -217,7 +217,8 @@ export function agentOps(deps) {
     else {
       try {
         // The id as it was given: a session that handed off, or that lives elsewhere, is resolved as sessions.message does.
-        const r = await local['sessions.message']({ id: h.given ?? h.id, text: plan.text, actor, ...(wait === undefined ? {} : { wait }), ...(thread === undefined ? {} : { thread }) });
+        // turn: past a question its engine holds, a turn of its own (sessions.message; the hub asks it of another host).
+        const r = await local['sessions.message']({ id: h.given ?? h.id, text: plan.text, actor, ...(wait === undefined ? {} : { wait }), ...(thread === undefined ? {} : { thread }), ...(yes(turn) ? { turn: true } : {}) });
         const { session: _session, warning: _warning, ...rest } = r ?? {};
         out = { ...rest, ok: r?.ok !== false, via: 'inbox', agent: brief(row), ...(plan.command ? { command: plan.command, note: `${plan.command} went through the inbox as plain words: a command only runs when it is typed into the terminal` } : {}), ...(r?.queuedBehindTurn || row.state === 'working' ? { queued: true } : {}) };
         // Delivered while it is blocked: it waits in the inbox behind the dialog, and the caller is told what it asks.

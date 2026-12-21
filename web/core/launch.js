@@ -457,7 +457,8 @@ export async function launch(asked, { actor = 'drover' } = {}) {
   return { ok: true, mode, headlessId: id, threadId: started.threadId, ...withEffort, credential: null, credentialReason, ...withBudget, event: ev.id };
 }
 
-export async function headlessSend(id, text) {
+/** turn: a Hermes message goes in as a turn of its own, never as the answer to a question the session waits on (hermes.send). */
+export async function headlessSend(id, text, { turn = false } = {}) {
   const e = headless.get(id); if (!e) throw new Error('no such headless session');
   if (e.engine === 'claude') { e.handle.send(text); e.status = 'busy'; recordHeadlessEvent(e, { type: 'user', text }); return { ok: true }; }
   if (e.engine === 'hermes') {
@@ -469,7 +470,7 @@ export async function headlessSend(id, text) {
     if (e.status === 'stopped') throw new Error('this headless Hermes session was stopped');
     if (!e.handle.child && e.sessionId) {
       const s = await hermes.findSession(e.sessionId);
-      if (s && await hermes.gatewayFor(s.home ?? hermes.rootHome())) return hermes.send(s, text);
+      if (s && await hermes.gatewayFor(s.home ?? hermes.rootHome())) return hermes.send(s, text, { turn });
     }
     // A Hermes turn already running: this one waits for it (HeadlessHermes), so its output still comes back here.
     const r = e.handle.send(text); return { ok: true, ...(r.queued ? { queuedBehindTurn: true } : {}) };

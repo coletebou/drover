@@ -1188,7 +1188,10 @@ is wrapped in an untrusted fence; strings shaped like Drover's own verified head
 apart) or six hours pass, every caller but the owner's own clients and the delegate is refused on it (`answerBlock`):
 a key (`agents.answer`, `sessions.answer`, `tmux.answer`), an answer by request id, raw keys (`agents.keys`,
 `tmux.keys`, a forced `agents.interrupt`, also through the agent's engine, where the hold is found under its session)
-and a forced paste (`tmux.send` with `force`) while a dialog shows. Only a
+and a forced paste (`tmux.send` with `force`) while a dialog shows. A prompt a Hermes session's gateway holds is drawn
+in no pane: its hold is filed and found under the session, and a key on it is refused the same way. A message to a
+Hermes session answers the question it waits on, so an agent's message to one whose prompt is held goes in as a turn of
+its own instead (`prompt.submit`, queued behind the question; the result says `held`); the owner's still answers it. Only a
 notice about a dialog holds (a dialog, a question, a held peer message, a session waiting on an answer), never one
 about anything else. The hold is found under every spelling of the pane (by window index or id, with or without the
 pane, the pane alone) and under the session: the one answered, or the one the registry places in the pane a key goes
@@ -1203,7 +1206,8 @@ that pane shows now (`delegates.holdFacts`, read only), and applies its holds fo
 the alias it used, the names the host gives itself in its reply, or any name the fleet catalog ties to those (a hold
 filed under `box-a` holds a key sent through `box-a-public`). A host is not asked while every hold is on a machine the
 fleet's lists place elsewhere; a host that cannot say (Drover there predates the op) is refused while a hold may be on
-it. An agent that calls the daemon on the pane's own
+it. A message the hub sends there that would answer a held Hermes question goes as a turn of its own (`turn`); a host
+too old to say so gets the message as before. An agent that calls the daemon on the pane's own
 host directly is not checked against the hub's holds.
 
 The hold guards what agents do through Drover's tools; it is not a sandbox. A process running as the same account can

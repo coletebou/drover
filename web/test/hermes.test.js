@@ -5,7 +5,7 @@
 // may reach it, live state and pending prompts, answering, messaging, a named profile the root gateway multiplexes.
 // Then launches (tmux, headless one-shot turns, the remote guard), the op table, board strips and alerts. Everything
 // lives in a temp dir: HERMES_HOME, Drover's state and events, Claude and Codex homes; nothing here reads ~/.hermes.
-import { test, describe, before, after, afterEach } from 'node:test';
+import { test, describe, before, beforeEach, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile, chmod, rm } from 'node:fs/promises';
 import { chmodSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
@@ -47,6 +47,7 @@ const remote = await import('../core/remote.js');
 const { stripsFor } = await import('../ui/lanes.js');
 const { snapshotOf, diffSnapshots } = await import('../core/notify.js');
 const native = await import('../core/native.js');
+const items = await import('../core/delegate-items.js');
 const { answerModel } = await import('../ui/answer-model.js');
 
 let psText = '';
@@ -532,6 +533,77 @@ describe('ops: sessions.list, get, transcript, lastReply, message and answer rea
     assert.deepEqual(evs.slice(-2).map((e) => [e.to.kind, e.text, e.delivery.via]), [['hermes', '[approval: once]', 'hermes approval.respond'], ['hermes', 'hello hermes', 'hermes prompt.submit']]);
     const refused = await api.dispatch('sessions.answer', { id: S.plain, key: '1' });
     assert.equal(refused.refused, true);
+  });
+});
+
+describe('a hold the owner\'s delegate keeps on a Hermes prompt (filed under the session: the prompt is drawn in no pane)', () => {
+  let gw;
+  const APPROVAL = { kind: 'approval', prompt_id: 'p-held', execution_generation: 1, command: 'make deploy', choices: ['once', 'deny'] };
+  const QUESTION = { kind: 'clarify', prompt_id: 'q-held', execution_generation: 1, question: 'What should I call it?', choices: [] };
+  const at = () => new Date().toISOString(), until = () => new Date(Date.now() + 600_000).toISOString();
+  /** Holds as core/notify.js files a reported prompt: no pane, the session, the prompt id as hash; host: the machine it is on (none: here). */
+  const holds = (host = null) => [
+    { id: 'dn_hp1', kind: 'dialog', target: null, sessionId: S.plain, host, hash: 'p-held', state: 'open', createdAt: at(), holdUntil: until() },
+    { id: 'dn_hq1', kind: 'question', target: null, sessionId: S.tui, host, hash: 'q-held', state: 'open', createdAt: at(), holdUntil: until() },
+  ];
+  before(async () => { rmSync(HOME, { recursive: true, force: true }); makeHome(HOME, homeRows()); reset(); });
+  beforeEach(async () => { gw = await startFakeHermes(HOME, { live: { [S.plain]: { status: 'waiting', prompts: [{ ...APPROVAL }] }, [S.tui]: { status: 'waiting', prompts: [{ ...QUESTION }] } } }); });
+  afterEach(async () => { items._reset(); remote.stopAll(); await gw?.close(); gw = null; reset(); });
+  const responded = () => gw.calls.filter((c) => c.method === 'approval.respond' || c.method === 'clarify.respond');
+
+  test('an agent\'s key on a held approval or question is refused by every route; the owner\'s goes through', async () => {
+    items._reset(holds());
+    for (const [op, args] of [['agents.answer', { id: S.plain, key: 'Enter', expect: 'p-held' }], ['sessions.answer', { id: S.plain, key: '1', expect: 'p-held' }], ['sessions.answer', { id: 'fix the parser', key: 'Escape' }]]) {
+      const r = await api.dispatch(op, { ...args, actor: 'mcp' });
+      assert.deepEqual([r.ok, r.refused, r.held], [false, true, true], `${op}: ${JSON.stringify(r)}`);
+      assert.match(r.reason, /with the owner's delegate \(dn_hp1\)/, op);
+    }
+    assert.deepEqual(responded(), [], 'nothing reached the gateway');
+    const own = await api.dispatch('agents.answer', { id: S.plain, key: 'Enter', expect: 'p-held' });
+    assert.deepEqual([own.ok, own.choice], [true, 'once'], JSON.stringify(own));
+  });
+
+  test('an agent\'s message to a session waiting on a held question does not answer it: it goes in as a turn, queued behind it; the owner\'s answers it', async () => {
+    items._reset(holds());
+    const viaAgent = await api.dispatch('agents.send', { id: S.tui, text: 'call it parser-v2', actor: 'mcp' });
+    assert.deepEqual([viaAgent.ok, viaAgent.via, viaAgent.held, viaAgent.queued], [true, 'inbox', true, true], JSON.stringify(viaAgent));
+    const direct = await api.dispatch('sessions.message', { id: S.tui, text: 'no, call it v3', actor: 'manager' });
+    assert.deepEqual([direct.ok, direct.via, direct.held], [true, 'hermes prompt.submit', true], JSON.stringify(direct));
+    assert.deepEqual(responded(), [], 'the question was not answered');
+    assert.deepEqual(gw.submitted.map((x) => x.text), ['call it parser-v2', 'no, call it v3']);
+    const own = await api.dispatch('sessions.message', { id: S.tui, text: 'call it parser' });
+    assert.deepEqual([own.via, own.answered, own.held], ['hermes clarify.respond', 'q-held', undefined]);
+  });
+
+  test('the hub asks where an act on a Hermes session lands: no pane, the session; a message says it would answer a question', async () => {
+    for (const [op, args, question] of [['agents.answer', { id: S.plain, key: '1' }, undefined], ['sessions.answer', { id: S.plain, key: '1' }, undefined],
+      ['agents.send', { id: S.tui, text: 'x' }, true], ['sessions.message', { id: S.tui, text: 'x' }, true]]) {
+      const f = await api.dispatch('delegates.holdFacts', { op, args });
+      assert.deepEqual([f.kind, f.targets, f.question], ['request', [], question], `${op}: ${JSON.stringify(f)}`);
+      assert.ok(f.sessionIds.includes(args.id), `${op}: ${f.sessionIds}`);
+    }
+  });
+
+  test('held on the hub for another host: an agent\'s key there is refused at the hub, its message goes there as a turn of its own', async () => {
+    items._reset(holds('hermes-new'));
+    const calls = [];
+    // hermes-new's rpc is this process's own ops (its Hermes is the stand-in gateway), where no hold is filed.
+    fakeRemote((gen, op, args) => { calls.push(op); return api.dispatchLocal(op, args); });
+    const key = await api.dispatch('agents.answer', { host: 'hermes-new', id: S.plain, key: '1', actor: 'mcp' });
+    assert.deepEqual([key.ok, key.refused], [false, true], JSON.stringify(key));
+    assert.match(key.reason, /with the owner's delegate/);
+    assert.deepEqual(calls, ['delegates.holdFacts'], 'the key was never sent');
+    const msg = await api.dispatch('agents.send', { host: 'hermes-new', id: S.tui, text: 'call it parser-v2', actor: 'mcp' });
+    assert.deepEqual([msg.ok, msg.held, msg.via], [true, true, 'inbox'], JSON.stringify(msg));
+    const direct = await api.dispatch('sessions.message', { host: 'hermes-new', id: S.tui, text: 'or v3', actor: 'mcp' });
+    assert.deepEqual([direct.ok, direct.held], [true, true], JSON.stringify(direct));
+    assert.deepEqual(responded(), [], 'the question was not answered');
+    assert.deepEqual(gw.submitted.map((x) => x.text), ['call it parser-v2', 'or v3']);
+    // The owner's message is not checked at all, and answers it.
+    calls.length = 0;
+    const own = await api.dispatch('sessions.message', { host: 'hermes-new', id: S.tui, text: 'call it parser' });
+    assert.equal(own.via, 'hermes clarify.respond');
+    assert.deepEqual(calls, ['sessions.message']);
   });
 });
 
