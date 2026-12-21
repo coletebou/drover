@@ -493,3 +493,55 @@ test('Palette, waiting window and notification replies report the shared inbox o
     ['Slash commands arrive as plain text.', 'warning'],
   ]).flat());
 });
+
+// A board strip whose session's hook holds a request: Allow and Deny (or the question's options) answer it by its id,
+// with no key buttons; one with more to read opens its card; a strip with no request keeps its keys exactly.
+test('Lanes answers a request in place by its id, opens one with more to read, and keeps keys for a strip without one', async (t) => {
+  const approval = { id: 'rq_0a1b2c3d', kind: 'approval', tool: 'Bash', title: 'Run a command', summary: 'npm test', detail: 'npm test', choices: [{ id: 'allow', label: 'Allow' }, { id: 'deny', label: 'Deny' }], answer: 'hook' };
+  const long = { ...approval, id: 'rq_11112222', tool: 'Edit', title: 'Edit a file', summary: 'src/a.js', detail: Array.from({ length: 12 }, (_, i) => `+ line ${i}`).join('\n') };
+  const question = { id: 'rq_99aa88bb', kind: 'question', tool: 'AskUserQuestion', title: 'Fruit', summary: 'Which fruit?', questions: [{ question: 'Which fruit?', header: 'Fruit', multiSelect: false, options: [{ label: 'Apple' }, { label: 'Pear' }] }], answer: 'hook' };
+  const asking = (id, request) => ({ ...live(id), key: `box-a|${id}`, host: 'box-a', sessionId: id, kind: 'session', lane: 'wait', state: 'blocked', reported: true, tmux: `work:${id}`, request, hash: request.id, keys: ['1', '2', 'Enter', 'Escape'], answer: 'keys', dialog: { question: `${request.title}: ${request.summary}`, options: [{ n: 1, label: 'Allow' }, { n: 2, label: 'Deny' }] }, ask: { kind: 'decision', label: 'needs a decision', text: request.summary, options: [] } });
+  const keysOnly = { ...live('k'), key: 'box-a|k', host: 'box-a', sessionId: 'k', kind: 'session', lane: 'wait', state: 'blocked', screen: 'dialog', tmux: 'work:k', hash: 'h-k', keys: ['1', '2', 'Enter', 'Escape'], answer: 'keys', dialog: { question: 'Do you want to proceed?', options: [{ n: 1, label: 'Yes' }, { n: 2, label: 'No' }] }, ask: { kind: 'decision', label: 'needs a decision', text: 'Do you want to proceed?', options: [] } };
+  const strips = [asking('a', approval), asking('b', long), asking('q', question), keysOnly];
+  const replies = [{ ok: false, refused: true, reason: 'that request was already settled (answered in the pane)' }, { ok: true, via: 'hook', decision: 'allow' }, { ok: true, via: 'hook', decision: 'allow' }];
+  const r = rig(t, { 'native.board': { strips, hosts: [] }, 'events.state': {}, 'events.tail': [], 'agents.answer': () => replies.shift() }, { strips: () => strips, attention: () => ({ count: 4, waiting: 4, stalled: 0, items: [] }) });
+  r.ctx.state.board = { strips, hosts: [] };
+  r.mount(board);
+  await settle();
+  const stripEl = (id) => r.root.querySelectorAll('.strip').find((x) => x.getAttribute('data-key') === `box-a|${id}`);
+  const labels = (id) => stripEl(id).querySelectorAll('.strip-keys button').map((b) => b.textContent);
+  assert.deepEqual(labels('a'), ['Allow', 'Deny']);
+  assert.match(stripEl('a').querySelector('.tail').textContent, /^Run a command: npm test$/);
+  assert.deepEqual(labels('b'), ['Review and answer'], 'twelve lines of diff are read on the card');
+  assert.deepEqual(labels('q'), ['Apple', 'Pear']);
+  assert.deepEqual(labels('k'), ['1. Yes', '2. No', 'Enter', 'Esc'], 'no request: the dialog\'s keys, as before');
+  // A refusal: said, nothing marked answered, the board read again.
+  await button(stripEl('a'), 'Allow').click();
+  await settle();
+  assert.deepEqual(r.calls.filter((c) => c.op === 'agents.answer').map((c) => [c.args, c.host]), [[{ id: 'a', request: 'rq_0a1b2c3d', decision: 'allow' }, 'box-a']]);
+  assert.deepEqual(r.toasts.at(-1), ['a: not answered, that request was already settled (answered in the pane)', 'error', 7000]);
+  assert.deepEqual(labels('a'), ['Allow', 'Deny']);
+  await button(stripEl('q'), 'Pear').click();
+  await settle();
+  assert.deepEqual(r.calls.filter((c) => c.op === 'agents.answer').at(-1).args, { id: 'q', request: 'rq_99aa88bb', answers: { 'Which fruit?': 'Pear' } });
+  assert.match(stripEl('q').querySelector('.strip-keys').textContent, /Answered/);
+  await button(stripEl('b'), 'Review and answer').click();
+  assert.deepEqual(r.opened.at(-1), { kind: 'session', id: 'b', host: 'box-a', engine: 'claude', name: 'b', tmux: 'work:b', sessionId: 'b' });
+  assert.equal(r.calls.some((c) => c.op === 'tmux.answer' || c.op === 'sessions.answer'), false, 'no key pressed for a request');
+});
+
+test('the waiting window answers a request by its id: Allow and Deny, never keys', async (t) => {
+  const request = { id: 'rq_0a1b2c3d', kind: 'approval', tool: 'Bash', title: 'Run a command', summary: 'npm test', detail: 'npm test', choices: [{ id: 'allow', label: 'Allow' }, { id: 'deny', label: 'Deny' }], answer: 'hook' };
+  const strip = { ...live('a'), key: 'box-a|a', host: 'box-a', sessionId: 'a', kind: 'session', lane: 'wait', state: 'blocked', reported: true, tmux: 'work:a', request, hash: request.id, keys: ['1', '2', 'Enter', 'Escape'], answer: 'keys', dialog: { question: 'Run a command: npm test', options: [{ n: 1, label: 'Allow' }, { n: 2, label: 'Deny' }] }, ask: { kind: 'decision', label: 'needs a decision', text: 'npm test', options: [] } };
+  const r = rig(t, { 'agents.answer': { ok: true, via: 'hook', decision: 'deny' } });
+  r.ctx.state.board = { hosts: [], strips: [strip] };
+  r.ctx.strips = () => [strip];
+  const pip = mountWaiting(r.root, r.ctx);
+  t.after(() => pip.destroy());
+  const acts = r.root.querySelector('.pip-acts');
+  assert.deepEqual(acts.querySelectorAll('button').map((b) => b.textContent), ['Allow', 'Deny', 'Open']);
+  await button(acts, 'Deny').click();
+  await settle();
+  assert.deepEqual(r.calls.filter((c) => /answer$/.test(c.op)).map((c) => [c.op, c.args, c.host]), [['agents.answer', { id: 'a', request: 'rq_0a1b2c3d', decision: 'deny' }, 'box-a']]);
+  assert.match(r.root.querySelector('.pip-acts').textContent, /Answered/);
+});

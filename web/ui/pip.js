@@ -1,8 +1,9 @@
 // "Waiting on you": a small always-on-top board of every session that needs
 // the owner, with the question, one button per key the dialog takes (sent only to the
 // dialog that was read: agents.answer with its screen hash, the older ops on an
-// older daemon), one button per option of a Grok bot's approval request, a reply box
-// for agents that asked, and Open (back to the main window, drawer open).
+// older daemon), one button per option of a Grok bot's approval request, Allow and Deny
+// (or the question's options) for a request a session's hook holds, answered by its id,
+// a reply box for agents that asked, and Open (back to the main window, drawer open).
 //
 // Opens in a Document Picture-in-Picture window when Chrome has the API (it
 // floats above every app), else in a small popup on #/pip. Either way it is
@@ -10,7 +11,7 @@
 import { h, clear, engine, ago, btn, empty } from './dom.js';
 import { waitingStrips, finishedStrips } from './strips.js';
 import { identityOf } from './identity.js';
-import { answerModel, pressKey, pressedLabel, announceAnswered, pressApproval, oneTap, approvalToast } from './answer-model.js';
+import { answerModel, pressKey, pressedLabel, announceAnswered, pressApproval, oneTap, approvalToast, pressRequest, requestToast, requestOneTap, requestText } from './answer-model.js';
 import { sendMessage } from './send-message.js';
 
 /** Render the waiting list into `root`; returns { update(), destroy() }. */
@@ -23,7 +24,22 @@ export function mountWaiting(root, ctx, { compact = true, onOpen } = {}) {
   // A press that went through: no buttons for that dialog until the strip shows the screen moved on (as on the board).
   const sent = new Map();   // strip key -> { hash, at }
   const dialogWords = (s) => JSON.stringify([s.dialog?.question ?? s.ask?.text ?? null, (s.dialog?.options ?? []).map((o) => o.label)]);
-  const sentFor = (s) => { const x = sent.get(s.key); return Boolean(x && Date.now() - x.at < 6000 && (x.approval ? x.approval === s.approval?.id : (x.hash && x.hash === s.hash) || x.words === dialogWords(s))); };
+  const sentFor = (s) => { const x = sent.get(s.key); return Boolean(x && Date.now() - x.at < 6000 && (x.approval ? x.approval === s.approval?.id : x.request ? x.request === s.request?.id : (x.hash && x.hash === s.hash) || x.words === dialogWords(s))); };
+
+  /** A request a session's hook holds: Allow, Deny or an option, answered by the request's id. */
+  async function request(s, m, choice) {
+    busy.add(s.key); paint();
+    try {
+      const r = await pressRequest((op, args, opts) => ctx.callQuiet(op, args, opts), m, choice);
+      if (!r || r.ok === false || r.refused) ctx.toast(`${s.name}: not answered, ${r?.reason ?? 'refused'}`, 'error', 7000);
+      else {
+        const [text, kind] = requestToast(m, choice, r);
+        ctx.toast(`${s.name}: ${text}`, kind); sent.set(s.key, { request: m.id, at: Date.now() }); setTimeout(paint, 6100);
+        globalThis.document?.dispatchEvent(new CustomEvent('drover:answered', { detail: { host: m.host, id: m.agent, request: m.id } }));
+      }
+    } catch (e) { ctx.toast(`${s.name}: not answered, ${e.message}`, 'error', 7000); }
+    busy.delete(s.key); paint();
+  }
 
   async function answer(s, m, key) {
     busy.add(s.key); paint();
@@ -61,9 +77,15 @@ export function mountWaiting(root, ctx, { compact = true, onOpen } = {}) {
       h('div', { class: 'title' }, engine(s.engine), h('span', { class: 'name', title: identityOf(s).tooltip }, identityOf(s).primary), h('span', { class: 'muted small' }, identityOf(s).secondary), h('span', { class: 'spacer' }), s.since ? h('span', { class: 'age' }, ago(s.since)) : null),
       h('div', { class: 'where' }, [s.host !== 'local' ? s.host : null, s.tmux].filter(Boolean).join('  ')),
       s.ask ? h('div', { class: 'ask-label' }, s.ask.label) : null,
-      h('div', { class: s.answer === 'approval' ? 'tail whole' : 'tail' }, s.ask?.text || s.question || (s.tail ?? []).join('\n')));
+      h('div', { class: s.answer === 'approval' || m?.mode === 'request' ? 'tail whole' : 'tail' }, m?.mode === 'request' ? `${m.kind === 'question' ? '' : `${m.title}: `}${requestOneTap(m) || m.kind === 'question' ? requestText(m) : m.summary}` : s.ask?.text || s.question || (s.tail ?? []).join('\n')));
     const acts = h('div', { class: 'pip-acts' });
-    if (m?.mode === 'approval') {
+    if (m?.mode === 'request') {
+      // Answered by its id, never with keys; more to read than this shows: Open reads it whole.
+      if (sentFor(s)) acts.append(h('span', { class: 'muted small' }, 'Answered; waiting for it to move on'));
+      else if (!requestOneTap(m)) acts.append(h('span', { class: 'muted small' }, 'More to read: Open to read it whole and answer'));
+      else if (m.kind === 'approval') acts.append(btn('Allow', () => request(s, m, 'allow'), { cls: 'sm primary', disabled: busy.has(s.key), title: `Allow ${m.tool ?? 'it'}, this once` }), btn('Deny', () => request(s, m, 'deny'), { cls: 'sm', disabled: busy.has(s.key), title: 'Deny it' }));
+      else for (const o of m.questions[0].options) acts.append(btn(o.label, () => request(s, m, { n: o.n }), { cls: 'sm', disabled: busy.has(s.key), title: `Answer ${o.label}` }));
+    } else if (m?.mode === 'approval') {
       // Never the reply box: a message would reach the bot, but answer nothing.
       if (sentFor(s)) acts.append(h('span', { class: 'muted small' }, 'Answered; telling the bot'));
       else if (!oneTap(m)) acts.append(h('span', { class: 'muted small' }, 'Has details: Open to read them and answer'));

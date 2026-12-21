@@ -85,7 +85,7 @@ export function refusalAnswerModel(r, base = {}) {
   const dialog = r.dialog ?? (r.ask ? { question: r.ask.text || r.ask.label || null, options: r.ask.options ?? [] } : null);
   const byKeys = r.answer === 'keys' || (Array.isArray(r.keys) && r.keys.length > 0) || Boolean(r.dialog);
   return answerModel({
-    ...base, dialog, hash: r.hash ?? null, ask: r.ask ?? null,
+    ...base, dialog, hash: r.hash ?? null, ask: r.ask ?? null, ...(r.request ? { request: r.request } : {}),
     ...(Array.isArray(r.keys) ? { keys: r.keys } : {}),
     ...(r.answer === 'reply' ? { answer: 'reply' } : byKeys ? { screen: 'dialog' } : {}),
   });

@@ -4,7 +4,9 @@
 // the way the daemon derives them. A press goes through agents.answer with the screen hash the card showed;
 // an older daemon gets sessions.answer, and one older still tmux.answer on the strip's window. A refusal is an answer, not an
 // error: it says why, and carries the screen as it is now. A Grok bot's approval request (answer "approval") is not on
-// a screen: its card has one button per option, answered by the request's id (approvalModel, pressApproval).
+// a screen: its card has one button per option, answered by the request's id (approvalModel, pressApproval). A
+// request a Claude Code session's hook holds (the strip's request, core/requests.js) is a request card: Allow and Deny,
+// or the question's options, answered by its id through agents.answer (requestModel, pressRequest), never with keys.
 
 export const ANSWER_KEYS = ['Enter', 'Escape', 'Up', 'Down', 'Tab', 'Space', 'y', 'n', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
 const KEY_SET = new Set(ANSWER_KEYS);
@@ -121,15 +123,127 @@ export async function pressApproval(answer, m, n) {
   return answer(m.id, n, { host: m.host });
 }
 
+// ---------------------------------------------------------------- a request its hook holds
+
+/**
+ * The card for a request a session's hook holds (a strip's or an agent row's request, native.board requestFields), or
+ * null when it carries none: { mode: 'request', id (the request), agent (the agent's id for agents.answer), kind
+ * (approval | question), tool, title, summary, detail, questions: [{ question, header, multiSelect, options: [{ n,
+ * label, description }] }], choices: [{ id, label }], answer (hook | keys), from, askedAt, host }.
+ */
+export function requestModel(s) {
+  const r = s?.request;
+  if (!r || typeof r.id !== 'string' || !r.id || (r.kind !== 'approval' && r.kind !== 'question')) return null;
+  const questions = r.kind === 'question' ? (Array.isArray(r.questions) ? r.questions : []).map((q) => ({
+    question: String(q?.question ?? ''), header: q?.header ?? null, multiSelect: Boolean(q?.multiSelect),
+    options: (Array.isArray(q?.options) ? q.options : []).slice(0, 9).map((o, i) => ({ n: i + 1, label: String(o?.label ?? ''), description: o?.description ?? null })),
+  })).filter((q) => q.question) : [];
+  // An older shape names no questions: its dialog's own options stand in for the one question.
+  if (r.kind === 'question' && !questions.length && (r.dialog?.question || s.dialog?.question)) {
+    const d = r.dialog ?? s.dialog;
+    questions.push({ question: String(d.question), header: null, multiSelect: false, options: (d.options ?? []).slice(0, 9).map((o, i) => ({ n: Number(o.n) || i + 1, label: String(o.label ?? ''), description: null })) });
+  }
+  const choices = r.kind === 'approval' ? (Array.isArray(r.choices) && r.choices.length ? r.choices : [{ id: 'allow', label: 'Allow' }, { id: 'deny', label: 'Deny' }]).filter((c) => c?.id === 'allow' || c?.id === 'deny').map((c) => ({ id: c.id, label: String(c.label ?? c.id) })) : [];
+  return {
+    mode: 'request', id: r.id, agent: s.sessionId ?? s.id ?? null, kind: r.kind, tool: r.tool ?? null,
+    title: r.title ?? (r.kind === 'question' ? 'Question' : `Use ${r.tool ?? 'a tool'}`), summary: r.summary ?? '', detail: r.detail ?? null,
+    questions, choices, answer: r.answer === 'keys' ? 'keys' : 'hook', from: r.from ?? null, askedAt: r.askedAt ?? null, host: s.host ?? 'local',
+  };
+}
+
+/**
+ * The agents.answer arguments for one choice on a request card: 'allow' or 'deny' (an approval; deny also cancels a
+ * question), { n } (option n of a one-question request), { text } (the owner's own words for a one-question request),
+ * or { answers: { [question]: label | label[] } }. message: what a deny tells the agent. Throws on a choice the card
+ * does not offer.
+ */
+export function requestAnswer(m, choice, { message } = {}) {
+  if (m?.mode !== 'request') throw new Error('not a request card');
+  const base = { id: m.agent, request: m.id };
+  const note = typeof message === 'string' && message.trim() ? { message: message.trim() } : {};
+  if (choice === 'deny') return { ...base, decision: 'deny', ...note };
+  if (m.kind === 'approval') {
+    if (choice !== 'allow' || !m.choices.some((c) => c.id === 'allow')) throw new Error(`not a choice of that request: ${typeof choice === 'string' ? choice : JSON.stringify(choice)}`);
+    return { ...base, decision: 'allow' };
+  }
+  if (choice?.answers && typeof choice.answers === 'object') return { ...base, answers: choice.answers };
+  const q = m.questions[0];
+  if (!q || m.questions.length !== 1) throw new Error('that question asks several things: answer each, then submit');
+  if (typeof choice?.text === 'string') {
+    if (!choice.text.trim()) throw new Error('write an answer first');
+    return { ...base, answers: { [q.question]: choice.text.trim() } };
+  }
+  const o = q.options.find((x) => x.n === Number(choice?.n ?? choice));
+  if (!o) throw new Error(`not an option of that question: ${choice?.n ?? choice}`);
+  return { ...base, answers: { [q.question]: q.multiSelect ? [o.label] : o.label } };
+}
+
+/** Lines and characters of an approval's detail a compact surface (a board strip, the waiting window) shows whole. */
+export const ONE_TAP_DETAIL_LINES = 6;
+export const ONE_TAP_DETAIL_MAX = 400;
+/**
+ * Whether a compact surface may answer a request in one tap: an approval whose whole detail (the command, the path)
+ * it can show (at most ONE_TAP_DETAIL_LINES lines), or one question with options to pick and nothing to tick. Any
+ * other request is answered on the card that shows all of it (the drawer).
+ */
+export function requestOneTap(m) {
+  if (m?.mode !== 'request') return false;
+  if (m.kind === 'approval') {
+    const d = String(m.detail ?? m.summary ?? '');
+    return m.choices.some((c) => c.id === 'allow') && d.length <= ONE_TAP_DETAIL_MAX && d.split('\n').length <= ONE_TAP_DETAIL_LINES;
+  }
+  const q = m.questions[0];
+  return m.questions.length === 1 && !q.multiSelect && q.options.length > 0 && String(q.question).length <= ONE_TAP_QUESTION_MAX * 2;
+}
+/** What a compact surface shows of a request: an approval's detail (else its summary), a question's words. */
+export const requestText = (m) => (m?.kind === 'question' ? m.questions[0]?.question ?? m.summary : m?.detail ?? m?.summary ?? '');
+
+/** What a key does on a request card (the TUI): y or Enter allows, n or Escape denies, a digit picks an option. */
+export function requestKey(m, key) {
+  if (m?.mode !== 'request') return null;
+  if (m.kind === 'approval') {
+    if (key === 'y' || key === 'Enter' || key === '1') return 'allow';
+    if (key === 'n' || key === 'Escape' || key === '2') return 'deny';
+    return null;
+  }
+  if (key === 'Escape') return 'deny';
+  if (/^[1-9]$/.test(key) && m.questions.length === 1 && !m.questions[0].multiSelect && m.questions[0].options.some((o) => o.n === Number(key))) return { n: Number(key) };
+  return null;
+}
+
+/**
+ * Answer a request card. call(op, args, { host }) -> the daemon's result: { ok: true, via: 'hook' | 'keys' } or a
+ * refusal { ok: false, refused: true, reason } (the delegate holds it, it was answered in the pane, it is gone). A
+ * daemon from before agents.answer gets sessions.answer, which takes the same fields.
+ */
+export async function pressRequest(call, m, choice, opts) {
+  const args = requestAnswer(m, choice, opts);
+  try { return await call('agents.answer', args, { host: m.host }); }
+  catch (e) { if (!isUnknownOp(e)) throw e; }
+  return call('sessions.answer', args, { host: m.host });
+}
+
+/** What answering a request did, for a toast: [text, kind]. */
+export function requestToast(m, choice, r) {
+  const how = r?.via === 'keys' ? ' (typed into its dialog)' : '';
+  if (choice === 'deny') return [`${m?.kind === 'question' ? 'Dismissed the question' : `Denied ${m?.tool ?? 'it'}`}${how}`, 'ok'];
+  if (m?.kind === 'approval') return [`Allowed ${m.tool ?? 'it'}${how}`, 'ok'];
+  const picked = choice?.text ?? (choice?.answers ? Object.values(choice.answers).flat().join(', ') : m?.questions?.[0]?.options?.find((o) => o.n === Number(choice?.n ?? choice))?.label);
+  return [`Answered${picked ? `: ${picked}` : ''}${how}`, 'ok'];
+}
+
 /**
  * The answer card for a strip (or a screen read), or null when nothing on screen asks for a key.
  * { mode: 'keys', question, held, heldFrom, options, buttons: [{ key, label, kind, selected?, n? }], hash, id, target, host }
  * { mode: 'reply', question } when the agent asked in text (answer: "reply"): the composer answers it.
  * { mode: 'approval', ... } for a Grok bot's approval request (approvalModel).
+ * { mode: 'request', ... } for a request a session's hook holds (requestModel): answered by its id, not with keys.
  */
 export function answerModel(s) {
   if (!s) return null;
   if (s.answer === 'approval' || s.approval) return approvalModel(s);
+  const req = requestModel(s);
+  if (req) return req;
   // The strip's tail ends with the pane's last line: the idle prompt there means the dialog it names was answered.
   if (Array.isArray(s.tail) && s.tail.length && promptAtBottom(s.tail) && s.answer !== 'reply') return null;
   const dialog = s.dialog ?? null;

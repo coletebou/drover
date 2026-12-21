@@ -4,7 +4,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { answerModel, deriveKeys, pressKey, afterRefusal, pressedLabel, readScreen, screenHash, isUnknownOp } from '../ui/answer-model.js';
+import { answerModel, deriveKeys, pressKey, afterRefusal, pressedLabel, readScreen, screenHash, isUnknownOp, requestModel, requestAnswer, requestKey, pressRequest, requestOneTap, requestToast } from '../ui/answer-model.js';
 import { importsDialog } from './dialog-screens.js';
 
 const strip = (extra = {}) => ({ key: 'h|s1', id: 's1', sessionId: 's1', kind: 'session', host: 'local', name: 'api', lane: 'wait', screen: 'dialog', tmux: 'work:@3', hash: 'abc123', dialog: { question: 'Do you want to proceed?', options: [{ n: 1, label: 'Yes', selected: true }, { n: 2, label: "Yes, and don't ask again" }, { n: 3, label: 'No' }] }, ...extra });
@@ -200,5 +200,63 @@ describe('reading a screen', () => {
     const want = createHash('sha1').update(lines.replace(/\s+$/, '').split('\n').map((l) => l.replace(/\s+$/, '')).filter((l) => l.trim()).slice(-20).join('\n')).digest('hex').slice(0, 16);
     assert.equal(await screenHash(lines), want);
     assert.equal(await screenHash(screen), createHash('sha1').update(screen.split('\n').map((l) => l.replace(/\s+$/, '')).filter((l) => l.trim()).slice(-20).join('\n')).digest('hex').slice(0, 16));
+  });
+});
+
+// A request a session's hook holds (core/requests.js, native.board requestFields): a request card answered by its id.
+const APPROVAL = { id: 'rq_0a1b2c3d', kind: 'approval', tool: 'Bash', title: 'Run a command', summary: 'npm test', detail: 'npm test\n# Run the suite', choices: [{ id: 'allow', label: 'Allow' }, { id: 'deny', label: 'Deny' }], answer: 'hook' };
+const QUESTION = { id: 'rq_99aa88bb', kind: 'question', tool: 'AskUserQuestion', title: 'Fruit', summary: 'Which fruit?', questions: [{ question: 'Which fruit?', header: 'Fruit', multiSelect: false, options: [{ label: 'Apple', description: 'red' }, { label: 'Pear' }] }], answer: 'keys' };
+// As the board has it: the request, and the keys that would press its card on a client that does not know requests.
+const reqStrip = (request, extra = {}) => strip({ id: 'b', sessionId: 's1', host: 'box-a', reported: true, request, hash: request.id, keys: ['1', '2', 'Enter', 'Escape'], dialog: { question: `${request.title}: ${request.summary}`, options: [{ n: 1, label: 'Allow' }, { n: 2, label: 'Deny' }] }, ...extra });
+
+describe('request cards', () => {
+  test('a strip that carries a request is a request card, never keys; one without keeps its keys exactly', () => {
+    const m = answerModel(reqStrip(APPROVAL));
+    assert.equal(m.mode, 'request');
+    assert.deepEqual([m.id, m.agent, m.host, m.kind, m.tool, m.title, m.summary, m.detail, m.answer], ['rq_0a1b2c3d', 's1', 'box-a', 'approval', 'Bash', 'Run a command', 'npm test', 'npm test\n# Run the suite', 'hook']);
+    assert.deepEqual(m.choices.map((c) => c.id), ['allow', 'deny']);
+    assert.equal(m.buttons, undefined, 'no key buttons for the same dialog');
+    const q = requestModel(reqStrip(QUESTION));
+    assert.deepEqual(q.questions, [{ question: 'Which fruit?', header: 'Fruit', multiSelect: false, options: [{ n: 1, label: 'Apple', description: 'red' }, { n: 2, label: 'Pear', description: null }] }]);
+    assert.deepEqual(q.choices, []);
+    const keys = answerModel(strip({ keys: ['1', '2', '3', 'Enter', 'Escape'], answer: 'keys' }));
+    assert.equal(keys.mode, 'keys');
+    assert.deepEqual(keys.buttons.map((b) => b.key), ['1', '2', '3', 'Enter', 'Escape']);
+    assert.equal(requestModel(strip()), null);
+    assert.equal(requestModel(strip({ request: { id: 'rq_1', kind: 'other' } })), null, 'a shape it does not know is no card');
+  });
+  test('Allow, Deny (with a note) and an option become agents.answer fields for that request', () => {
+    const a = requestModel(reqStrip(APPROVAL));
+    assert.deepEqual(requestAnswer(a, 'allow'), { id: 's1', request: 'rq_0a1b2c3d', decision: 'allow' });
+    assert.deepEqual(requestAnswer(a, 'deny', { message: '  use the dev database  ' }), { id: 's1', request: 'rq_0a1b2c3d', decision: 'deny', message: 'use the dev database' });
+    assert.deepEqual(requestAnswer(a, 'deny', { message: '   ' }), { id: 's1', request: 'rq_0a1b2c3d', decision: 'deny' });
+    assert.throws(() => requestAnswer(a, { n: 1 }), /not a choice/);
+    const q = requestModel(reqStrip(QUESTION));
+    assert.deepEqual(requestAnswer(q, { n: 2 }), { id: 's1', request: 'rq_99aa88bb', answers: { 'Which fruit?': 'Pear' } });
+    assert.deepEqual(requestAnswer(q, { text: ' a ripe mango ' }), { id: 's1', request: 'rq_99aa88bb', answers: { 'Which fruit?': 'a ripe mango' } });
+    assert.deepEqual(requestAnswer(q, 'deny'), { id: 's1', request: 'rq_99aa88bb', decision: 'deny' }, 'deny dismisses a question');
+    assert.throws(() => requestAnswer(q, 'allow'), /not an option/);
+    assert.throws(() => requestAnswer(q, { n: 7 }), /not an option/);
+    assert.deepEqual([requestKey(a, 'y'), requestKey(a, 'Enter'), requestKey(a, 'n'), requestKey(a, 'Escape'), requestKey(a, '3')], ['allow', 'allow', 'deny', 'deny', null]);
+    assert.deepEqual([requestKey(q, '1'), requestKey(q, '3'), requestKey(q, 'Escape'), requestKey(q, 'y')], [{ n: 1 }, null, 'deny', null]);
+  });
+  test('pressRequest calls agents.answer on the strip\'s host; sessions.answer on a daemon from before it; a refusal comes back as it is', async () => {
+    const calls = [];
+    const m = requestModel(reqStrip(APPROVAL));
+    const r = await pressRequest(async (op, args, opts) => { calls.push([op, args, opts.host]); return { ok: true, via: 'hook', decision: 'allow' }; }, m, 'allow');
+    assert.deepEqual(calls, [['agents.answer', { id: 's1', request: 'rq_0a1b2c3d', decision: 'allow' }, 'box-a']]);
+    assert.deepEqual(requestToast(m, 'allow', r), ['Allowed Bash', 'ok']);
+    calls.length = 0;
+    const old = await pressRequest(async (op, args) => { calls.push(op); if (op === 'agents.answer') throw new Error('unknown op agents.answer'); return { ok: false, refused: true, reason: 'no such request: it was answered, or the session moved on' }; }, m, 'deny');
+    assert.deepEqual(calls, ['agents.answer', 'sessions.answer']);
+    assert.deepEqual([old.refused, old.reason], [true, 'no such request: it was answered, or the session moved on']);
+    await assert.rejects(pressRequest(async () => { throw new Error('host unreachable'); }, m, 'allow'), /host unreachable/);
+  });
+  test('a compact surface answers in one tap only what it shows whole', () => {
+    assert.equal(requestOneTap(requestModel(reqStrip(APPROVAL))), true);
+    assert.equal(requestOneTap(requestModel(reqStrip({ ...APPROVAL, detail: Array.from({ length: 9 }, (_, i) => `line ${i}`).join('\n') }))), false, 'a long diff is read on its card');
+    assert.equal(requestOneTap(requestModel(reqStrip(QUESTION))), true);
+    assert.equal(requestOneTap(requestModel(reqStrip({ ...QUESTION, questions: [{ ...QUESTION.questions[0], multiSelect: true }] }))), false);
+    assert.equal(requestOneTap(answerModel(strip())), false);
   });
 });

@@ -210,3 +210,86 @@ test('an error keeps the text, marks the echo failed and toasts it; keys go thro
   await r.drawer.keys('Escape');
   assert.deepEqual(r.calls.filter((c) => /keys$/.test(c.op)).map((c) => [c.op, c.args]), [['agents.keys', { id: 'work:1', keys: ['Escape'] }], ['tmux.keys', { target: 'work:1', keys: ['Escape'] }]]);
 });
+
+// ---------------------------------------------------------------- request cards (a request the session's hook holds)
+const APPROVAL = { id: 'rq_0a1b2c3d', kind: 'approval', tool: 'Bash', title: 'Run a command', summary: 'npm test', detail: 'npm test\n# Run the suite', choices: [{ id: 'allow', label: 'Allow' }, { id: 'deny', label: 'Deny' }], answer: 'hook' };
+const QUESTION = { id: 'rq_99aa88bb', kind: 'question', tool: 'AskUserQuestion', title: 'Fruit', summary: 'Which fruit?', questions: [{ question: 'Which fruit?', header: 'Fruit', multiSelect: false, options: [{ label: 'Apple', description: 'red' }, { label: 'Pear' }] }], answer: 'hook' };
+/** The board's strip for s1 with a request: the keys that would press its card stay on it for clients that do not know requests. */
+const requestStrip = (request) => ({ key: 'devbox|s1', id: 's1', sessionId: 's1', host: 'devbox', kind: 'session', lane: 'wait', state: 'blocked', stateSource: 'report', reported: true, tmux: 'work:1', channels: ['inbox', 'pane'],
+  request, hash: request.id, keys: request.kind === 'question' ? ['1', '2', 'Escape'] : ['1', '2', 'Enter', 'Escape'], answer: 'keys', dialog: { question: `${request.title}: ${request.summary}`, options: [{ n: 1, label: 'Allow' }, { n: 2, label: 'Deny' }] }, ask: { kind: 'decision', label: 'needs a decision', text: request.summary, options: [] } });
+const answersSent = (calls) => calls.filter((c) => /answer$/.test(c.op)).map((c) => [c.op, c.args, c.host]);
+
+test('a request card in place of the keys: Allow answers the request by its id on its host, and the card goes', async (t) => {
+  const r = await drawerOn(t, { ...session({ status: 'waiting' }), 'agents.answer': { ok: true, via: 'hook', request: APPROVAL.id, decision: 'allow' } }, { kind: 'session', id: 's1', host: 'devbox' }, { stripFor: () => requestStrip(APPROVAL) });
+  const card = r.panel.querySelector('.answer-card');
+  assert.equal(card.hidden, false);
+  assert.ok(card.classList.contains('request'));
+  assert.match(card.textContent, /Run a command/);
+  assert.match(card.querySelector('.ac-detail').textContent, /# Run the suite/, 'the whole command, not just its summary');
+  assert.deepEqual(card.querySelectorAll('button').map((b) => b.textContent), ['Allow', 'Deny', 'Deny with a note…']);
+  assert.deepEqual(r.panel.querySelectorAll('.composer .keys button').map((b) => b.textContent), [], 'no key buttons answer the same dialog a second way');
+  assert.equal(r.panel.querySelector('.composer .keys .keys-label').textContent, 'answered on the card above');
+  await buttons(card, 'Allow')[0].click();
+  await flush();
+  assert.deepEqual(answersSent(r.calls), [['agents.answer', { id: 's1', request: 'rq_0a1b2c3d', decision: 'allow' }, 'devbox']]);
+  assert.equal(r.calls.some((c) => c.op === 'tmux.answer' || c.op === 'agents.keys'), false, 'no key typed');
+  assert.deepEqual(r.toasts.map((x) => x.slice(0, 2)), [['Allowed Bash', 'ok']]);
+  assert.equal(card.hidden, true, 'answered: the board still shows it for a moment, the drawer does not');
+  r.drawer.sse('board', {});
+  await flush();
+  assert.equal(card.hidden, true, 'a board that has not caught up yet brings back neither the card nor keys for it');
+  assert.equal(answersSent(r.calls).length, 1);
+});
+
+test('Deny with a note sends the note; a refusal stays on the card with its reason and the board is read again', async (t) => {
+  let refreshed = 0;
+  const replies = [{ ok: false, refused: true, held: true, reason: 'the owner\'s delegate holds this dialog' }, { ok: true, via: 'hook', decision: 'deny' }];
+  const r = await drawerOn(t, { ...session({ status: 'waiting' }), 'agents.answer': () => replies.shift() }, { kind: 'session', id: 's1', host: 'devbox' }, { stripFor: () => requestStrip(APPROVAL), refreshBoard: async () => { refreshed++; } });
+  const card = r.panel.querySelector('.answer-card');
+  await buttons(card, 'Deny with a note…')[0].click();
+  const note = card.querySelector('.ac-note-in');
+  note.value = 'use the dev database instead';
+  await note.fire('input');
+  await buttons(card, 'Deny')[0].click();
+  await flush();
+  assert.deepEqual(answersSent(r.calls)[0], ['agents.answer', { id: 's1', request: 'rq_0a1b2c3d', decision: 'deny', message: 'use the dev database instead' }, 'devbox']);
+  assert.equal(card.hidden, false, 'refused: the card stays');
+  assert.match(card.querySelector('.ac-reason').textContent, /^Not answered: the owner's delegate holds this dialog\./);
+  assert.equal(refreshed, 1, 'and asks the board what it waits on now');
+  assert.deepEqual(r.toasts.at(-1), ['Not answered: the owner\'s delegate holds this dialog', 'error', 7000]);
+  await buttons(card, 'Deny')[0].click();
+  await flush();
+  assert.equal(answersSent(r.calls).length, 2);
+  assert.equal(card.hidden, true);
+});
+
+test('a question card: an option answers it by its label; the owner may answer in their own words', async (t) => {
+  const r = await drawerOn(t, { ...session({ status: 'waiting' }), 'agents.answer': { ok: true, via: 'hook', decision: 'allow' } }, { kind: 'session', id: 's1', host: 'devbox' }, { stripFor: () => requestStrip(QUESTION) });
+  const card = r.panel.querySelector('.answer-card');
+  assert.match(card.textContent, /Which fruit\?/);
+  assert.deepEqual(card.querySelectorAll('.ac-opt').map((b) => b.textContent), ['1Apple red', '2Pear']);
+  await card.querySelectorAll('.ac-opt')[1].click();
+  await flush();
+  assert.deepEqual(answersSent(r.calls), [['agents.answer', { id: 's1', request: 'rq_99aa88bb', answers: { 'Which fruit?': 'Pear' } }, 'devbox']]);
+  // The same question again (another drawer): its own words.
+  const o = await drawerOn(t, { ...session({ status: 'waiting' }), 'agents.answer': { ok: true, via: 'keys' } }, { kind: 'session', id: 's1', host: 'devbox' }, { stripFor: () => requestStrip(QUESTION) });
+  const c2 = o.panel.querySelector('.answer-card');
+  await buttons(c2, 'Answer in your own words…')[0].click();
+  const own = c2.querySelector('.ac-own-in');
+  own.value = 'a ripe mango';
+  await own.fire('input');
+  await buttons(c2, 'Send')[0].click();
+  await flush();
+  assert.deepEqual(answersSent(o.calls), [['agents.answer', { id: 's1', request: 'rq_99aa88bb', answers: { 'Which fruit?': 'a ripe mango' } }, 'devbox']]);
+  assert.deepEqual(o.toasts.map((x) => x.slice(0, 2)), [['Answered: a ripe mango (typed into its dialog)', 'ok']]);
+});
+
+test('a refused send names the request it waits on: the drawer shows that request\'s card, not keys', async (t) => {
+  const r = await drawerOn(t, { ...session(), 'agents.send': { ...refusal, request: APPROVAL, hash: APPROVAL.id } }, { kind: 'session', id: 's1', host: 'devbox' });
+  await r.drawer.send('run the tests');
+  const card = r.panel.querySelector('.answer-card');
+  assert.equal(card.hidden, false);
+  assert.ok(card.classList.contains('request'));
+  assert.deepEqual(card.querySelectorAll('button').map((b) => b.textContent), ['Allow', 'Deny', 'Deny with a note…']);
+  assert.deepEqual(r.panel.querySelectorAll('.composer .keys button').map((b) => b.textContent), []);
+});

@@ -421,6 +421,13 @@ it changed). A report is trusted only while it is not older than the engine's la
   answers}` answers it, and the dialog closes in the pane with no key typed; `requests.list` shows what is held. It
   fails open (no daemon, a daemon that goes quiet, no decision) and prints only a decision; the delegate hold applies.
   The rules are in the spec, docs/specs/2026-12-20-one-agent.md "Answers by request id".
+  Every client draws such a request as a **request card** in place of the dialog's keys: an approval's tool, summary
+  and detail with Allow and Deny (Deny may carry a note), a question's options (and, on the owner's own clients, an
+  answer in their own words), answered by the request's id. The board strip and the waiting window answer in one tap
+  only what they show whole (an approval of at most six lines, one question with options to pick); anything else has
+  "Review and answer", which opens the drawer's card. A refusal (the delegate holds it, it was answered in the pane,
+  it is gone) is shown on the card, which reads the board again. An agent with no request (answers off, an older
+  daemon, another engine) keeps its key buttons as before.
 - **Anything else**: `drover agent report --state blocked --message "wants to push"` from its own hook or notify
   program (inside tmux, `$TMUX_PANE` names the agent; outside, pass `--session <id>`), `drover agent release` when it
   exits. It writes the report file directly, so it works with no daemon. `drover integration help` prints the

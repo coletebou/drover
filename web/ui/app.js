@@ -211,6 +211,8 @@ const ctx = {
   onSelect: (fn) => { selectSubs.add(fn); return () => selectSubs.delete(fn); },
   stripKey: (s) => (s ? s.key ?? `${s.host ?? 'local'}|${s.id}` : null),
   stripFor: (t) => stripFor(state, t),
+  /** Read the daemon's compact board now (a request card refused: what the agent waits on now). */
+  refreshBoard: () => (state.boardOp !== false ? loadBoard() : Promise.resolve()),
   /** Palette entries: every workspace and sub-view ("Agents › Wall"). */
   navEntries: () => navEntries(WS),
   perf: perfMark,

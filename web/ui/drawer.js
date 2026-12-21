@@ -35,7 +35,7 @@ import { lastReplyText } from './read-reply.js';
 import { ChatView, atBottom } from './chat.js';
 import { chatItems, mergeTurns, rebase, withReceipts, lastUnreadReply } from './chat-model.js';
 import { answerCard } from './answer.js';
-import { answerModel, readScreen, screenHash } from './answer-model.js';
+import { answerModel, requestModel, readScreen, screenHash } from './answer-model.js';
 import { owner } from './owner.js';
 import { sendToAgent, receiptFor, refusalView, toastSendError } from './send-message.js';
 import { channelsFor, slashCommand, literalSlash, stateLabel } from './agents.js';
@@ -71,8 +71,9 @@ export class Drawer {
       approve: (id, n, opts) => this.ctx.answerApproval(id, n, opts),
       // After a press the card follows the screen: nothing until the pane shows what comes next.
       // A refused send stood behind the dialog just answered: its text is still in the box, Send delivers it now.
-      onDone: (_r, m) => { this.pressedAt = Date.now(); this.pressedHash = m?.hash ?? null; this.screenRead = null; if (this.refusal) { this.refusal = null; this.#renderComposer(); } this.#readDialogSoon(250); if (this.tab === 'terminal') setTimeout(() => this.#poll(), 400); },
-      onRefresh: () => this.#readDialogSoon(0),
+      onDone: (_r, m) => { this.pressedAt = Date.now(); this.pressedHash = m?.hash ?? null; this.answeredRequest = m?.mode === 'request' ? m.id : null; this.screenRead = null; if (this.refusal) { this.refusal = null; this.#renderComposer(); } this.#readDialogSoon(250); if (this.tab === 'terminal') setTimeout(() => this.#poll(), 400); },
+      // A request card refused (answered in the pane, gone, held): the board says what the agent waits on now.
+      onRefresh: (_r, m) => { if (m?.mode === 'request') { this.refusal = null; this.ctx.refreshBoard?.()?.then?.(() => this.#paintCard(), () => {}); return; } this.#readDialogSoon(0); },
     });
     const w = localStorage.getItem(WIDTH_KEY); if (w) document.documentElement.style.setProperty('--drawer', w);
     this.#resizer();
@@ -98,7 +99,7 @@ export class Drawer {
     const tab = TAB_ALIASES[target.tab] ?? target.tab;
     this.#stopTimers();
     if (this.following && !same) { this.ctx.follow(this.following, false).catch(() => {}); this.following = null; }
-    if (!same) { this.ctx.reader?.stop('drawer:'); this.dict?.abort(); this.dict = null; this.attachments = []; this.refusal = null; this.receipt = null; this.pushed = false; this.pressedHash = null; this.term = null; }
+    if (!same) { this.ctx.reader?.stop('drawer:'); this.dict?.abort(); this.dict = null; this.attachments = []; this.refusal = null; this.receipt = null; this.pushed = false; this.pressedHash = null; this.answeredRequest = null; this.term = null; }
     this.target = { host: this.ctx.host(), ...target };
     this.alive = true;
     if (!same) {
@@ -342,7 +343,9 @@ export class Drawer {
     if (!this.alive) return;
     // The pane has not moved since the press yet: that is the dialog just answered, not one to answer again. Read
     // again shortly; after a few seconds an unchanged screen is shown (the key may not have registered).
-    if (d && hash && hash === this.pressedHash && Date.now() - this.pressedAt < AFTER_PRESS_MS) { if (this.tab !== 'terminal') this.#readDialogSoon(350); return; }
+    // A request answered here by its id: its dialog closes a moment later, so a dialog read in that moment is the one answered.
+    const justAnswered = d && Date.now() - this.pressedAt < AFTER_PRESS_MS && ((hash && hash === this.pressedHash) || this.answeredRequest);
+    if (justAnswered) { if (this.tab !== 'terminal') this.#readDialogSoon(350); return; }
     this.screenRead = { at: Date.now(), dialog: d, hash, text };
     this.#paintCard();
     this.#paintStatus();
@@ -351,17 +354,36 @@ export class Drawer {
   #readDialogSoon(ms = 500) {
     clearTimeout(this.dialogTimer);
     const win = this.windowTarget();
-    if (!win || this.tab === 'terminal') { this.#paintCard(); return; }
+    // A request its hook holds says what it asks: its card shows now, with no read of the pane.
+    if (!win || this.tab === 'terminal' || (this.target && this.#waitsOnRequest(this.strip()))) { this.#paintCard(); return; }
     this.dialogTimer = setTimeout(async () => {
       const at = Date.now();
       try { const r = await this.#quiet('tmux.capture', { target: win, lines: 60 }); if (this.alive && this.windowTarget() === win) { this.screenState = r.screen?.state ?? this.screenState; await this.#takeScreen(r.text, at); } }
       catch { this.#paintCard(); }
     }, ms);
   }
+  /**
+   * The request its hook holds, as a request card: the board's strip when it has this agent (pushed within a second of
+   * any change), else the session as this drawer read it. A request answered here is not shown again while the board
+   * catches up. null when it waits on no request: the screen and the keys decide, as before.
+   */
+  #requestCard(s) {
+    const t = this.target;
+    const src = s ? (s.lane === 'wait' ? s : null) : (t.session?.request ? { ...t.session, id: this.sessionIdForChat() ?? t.id } : null);
+    const m = src ? requestModel({ ...src, host: t.host ?? 'local', sessionId: src.sessionId ?? this.sessionIdForChat() ?? t.id }) : null;
+    if (m && m.id === this.answeredRequest && Date.now() - this.pressedAt < BOARD_LAG_MS) return null;
+    return m;
+  }
+  /** Whether the agent waits on a request its hook holds (the board's strip, else the session as read here). */
+  #waitsOnRequest(s) { return Boolean(s ? s.lane === 'wait' && requestModel(s) : this.target?.session?.request); }
   /** The card from the freshest reading: this drawer's own screen read when recent, else the board's strip. */
   #model() {
     const t = this.target; if (!t) return null;
     const s = this.strip();
+    // A request its hook holds is answered by its id: its card, never a screen read's keys for the same dialog.
+    // One just answered here shows nothing while the board catches up (not its keys, not its card again).
+    const req = this.#requestCard(s);
+    if (req || this.#waitsOnRequest(s)) return req;
     const win = this.windowTarget();
     // A prompt the session reports itself (a Hermes approval or question) is not drawn in the pane, so no screen read says otherwise.
     if (s?.reported && s.lane === 'wait') return answerModel({ ...s, kind: t.kind, id: this.sessionIdForChat() ?? t.id, host: t.host ?? 'local', sessionId: this.sessionIdForChat() });
@@ -726,6 +748,13 @@ export class Drawer {
     if (m?.mode === 'keys' && !m.stale) {
       box.classList.add('dialog');
       box.append(h('span', { class: 'keys-label' }, 'dialog'), ...m.buttons.map((b) => btn(b.kind === 'option' ? String(b.n) : b.label, () => this.card.press(b.key), { cls: `sm${b.selected ? ' selected' : ''}`, title: `${b.kind === 'option' ? b.label : `Press ${b.key}`} (only on the dialog shown above)` })));
+      return;
+    }
+    // A request its hook holds is answered on its card, by its id: no keys beside it (Enter or Esc here would answer
+    // the same dialog a second way). The Terminal tab still reaches the pane.
+    if (m?.mode === 'request') {
+      box.classList.add('dialog');
+      box.append(h('span', { class: 'keys-label' }, 'answered on the card above'));
       return;
     }
     box.classList.remove('dialog');
