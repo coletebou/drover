@@ -26,7 +26,7 @@ and in the MCP server's instructions, and a plugin's own skill, when it has one,
 |---|---|---|
 | Which agents need the owner, which are working, on every host | `drover_agents` | one row per agent, most urgent first, one state word: `blocked`, `error`, `done`, `working`, `idle`, `unknown`. Narrow with `state` (`blocked` is who waits on the owner), `host`, `engine`, `project`, `q`, `limit`; cached a few seconds, `fresh:true` to force. Read this first; see "Agents" below |
 | Why an agent has the state it has | `drover_agent` with `explain: true` | the evidence (its engine, what its hooks reported, its transcript, its screen), which one decided, and how a send would travel. Without `explain`, the agent read now |
-| Message an agent | `drover_send` | one send for every agent; `waitFor`, `queue`, `force`, `key`; see "Agents" below |
+| Message an agent | `drover_send` | one send for every agent; `waitFor`, `force`, `key`; a blocked agent's inbox takes a message to wait (`blocked: true`); see "Agents" below |
 | Wait for an agent to finish, or to stop on a question | `drover_wait` | instead of sleeping and capturing the pane |
 | Answer the dialog an agent shows | `drover_answer` | one key, with `expect` |
 | What an agent last said, or what its terminal shows | `drover_read` | |
@@ -94,15 +94,18 @@ The loop:
 6. **Interrupt.** `drover_keys { id, keys: ["Escape"] }`.
 7. **A state looks wrong.** `drover_agent { id, explain: true }` before anything else.
 
-What a refused send means. A dialog on its screen refuses the send on both channels and delivers nothing:
-`{ ok: false, refused: true, blocked: true, ask, keys, hash }`. The agent is blocked, and the message would sit unseen or
-its Enter would answer the dialog. Read `ask`, then pick one:
+A send to a blocked agent (a dialog on its screen, a held message, an open request). `blocked: true` with `ask`, `keys`
+and `hash` says what it waits on, whether the send went or not:
 
-- answer it with `drover_answer` (with `expect: hash`), if it is yours to answer, then send again;
-- `queue: true` to deliver through the inbox anyway, to be read once the dialog is answered (not for a slash command);
-- `force: true` to type it into the terminal anyway, only after reading what the dialog asks, because the Enter would
-  answer it;
-- or leave it, and tell the owner.
+- **Queued** (`ok: true, via: "inbox", queued: true, blocked: true`): a message to an agent with an inbox was delivered
+  and waits there; the agent reads it only once the dialog is answered. Until then it stays blocked, and
+  `waitFor`/`drover_wait` returns at once with the same question. Answer it with `drover_answer` (with `expect: hash`)
+  if it is yours to answer; else tell the owner, or leave it: your message is already in line.
+- **Refused** (`ok: false, refused: true, blocked: true`): nothing was delivered, because it could only be typed into
+  the terminal, where its Enter would answer the dialog: a slash command, an agent with no inbox, or `via: "pane"`.
+  Answer the dialog and send again, or `force: true` to type it anyway, only after reading what the dialog asks.
+
+`queue: true` is accepted and changes nothing (a message to an inbox waits there anyway).
 
 A refusal without `blocked` has a `reason`: the agent has neither inbox nor terminal, or a slash command was sent to an
 agent with no terminal.

@@ -58,7 +58,8 @@ One send, `agents.send`, for every agent:
 |---|---|
 | A message | Through the agent's inbox when its engine has one, else typed into its terminal |
 | A slash command (`/compact`) | Typed into its terminal, the only place a command runs. `//x` sends the words `/x` |
-| Anything, while a dialog is on its screen | Refused with what it asks and the keys that answer it, nothing delivered. `--queue` delivers through the inbox to be read after the dialog; `--force` types it anyway |
+| A message, while a dialog is on its screen | Delivered to its inbox to be read once the dialog is answered, and the result shows what it asks and the keys that answer it |
+| What would be typed over a dialog (a slash command, an agent with no inbox, `--via pane`) | Refused with what it asks and the keys that answer it, nothing delivered (exit 3). `--force` types it anyway |
 | The same `--key` twice | Delivered once |
 
 ```
