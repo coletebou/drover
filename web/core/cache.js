@@ -36,25 +36,31 @@ const storedSeq = new Map(); // key -> seq of the load its value came from
  * Loads of a key that keep hanging do not pile up one a minute: each one of its loads still hung doubles how long the
  * next runs before it too is taken for stuck (1, 2, 4 … 64 minutes), so a key whose every load hangs holds a handful
  * a day, never stops trying, and is back to a minute once they end, or once any load of it stores a value (the ones
- * left hung before it count no more: a promise that never settles would otherwise keep the key at an hour for good).
- * At most maxHung of its loads are left hung at once: past that no other starts until one of them ends or a load
- * stores, and a read gets the value the key holds with an error that says so (that error alone when it holds none).
+ * left hung before it count no more for the wait: a promise that never settles would otherwise keep the key at an hour
+ * for good). At most maxHung of its loads are left hung at once, counted until each ends whatever stored meanwhile (a
+ * key whose loads sometimes hang and sometimes store would otherwise pile up promises that never settle without
+ * limit): past that no other starts until one of them ends, and a read gets the value the key holds with an error that
+ * says so (that error alone when it holds none).
  * Timed on the monotonic clock: a wall clock that steps back must not make a stuck load look young again.
  */
 export const limits = { stuckMs: 60_000, maxHung: 8 };
 const clock = () => performance.now();
-const hung = new Map(); // key -> the loads taken for stuck that have not ended since its last stored value
+const hung = new Map();  // key -> its loads taken for stuck that have not ended (the cap)
+const waits = new Map(); // key -> those of them left hung since its last stored value (the wait before the next is stuck)
 const hungCount = (key) => hung.get(key)?.size ?? 0;
-const stuckAfter = (key) => limits.stuckMs * 2 ** Math.min(hungCount(key), 6);
+const stuckAfter = (key) => limits.stuckMs * 2 ** Math.min(waits.get(key)?.size ?? 0, 6);
 const stuck = (key, job) => clock() - job.at >= stuckAfter(key);
-/** A load left running behind a newer one: counted while it runs (stuckAfter), until a load of its key stores. */
+/** A load left running behind a newer one: counted until it ends, for the cap; for the wait (stuckAfter), until a load of its key stores. */
 function leftHung(key, job) {
   if (job.hung || !job.p) return;
   job.hung = true;
-  let set = hung.get(key);
-  if (!set) { set = new Set(); hung.set(key, set); }
-  set.add(job);
-  job.p.then(noop, noop).then(() => { set.delete(job); if (!set.size && hung.get(key) === set) hung.delete(key); });
+  const sets = [hung, waits].map((m) => {
+    let set = m.get(key);
+    if (!set) { set = new Set(); m.set(key, set); }
+    set.add(job);
+    return [m, set];
+  });
+  job.p.then(noop, noop).then(() => { for (const [m, set] of sets) { set.delete(job); if (!set.size && m.get(key) === set) m.delete(key); } });
 }
 /** Too many of a key's loads hang: what it holds, with why nothing loads it now (the error alone when it holds nothing). */
 function hungTooMany(key) {
@@ -135,7 +141,7 @@ async function refresh(key, loader, { persistIt = true, past = false } = {}) {
       if (!current() || job.seq < (storedSeq.get(key) ?? 0)) return entry;
       mem.set(key, entry);
       storedSeq.set(key, job.seq);
-      hung.delete(key);   // its loads end: the ones left hung before this one count no more
+      waits.delete(key);   // its loads end: the ones left hung before this one no longer lengthen the wait (they still count for the cap)
       if (persistIt) persist(key, entry);
       for (const l of warmers.get(key)?.listeners ?? []) { try { l(value, entry); } catch { /* listener error */ } }
       return entry;

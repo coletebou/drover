@@ -665,6 +665,41 @@ describe('cache.renew', () => {
     } finally { Object.assign(cache.limits, was); }
   });
 
+  test('loads that hang between loads that store still count for the cap until they end; each store still resets the wait', async () => {
+    const was = { ...cache.limits };
+    Object.assign(cache.limits, { stuckMs: 200, maxHung: 2 });   // wide margins: a busy box overshoots its timers
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    try {
+      const key = cache.keyFor('test.renew', { n: 10 });
+      const started = [], releases = new Map();
+      const hangs = (name) => () => { started.push(name); return new Promise((r) => releases.set(name, () => r(name))); };
+      const stores = (name) => async () => { started.push(name); return name; };
+      const read = (name, loader) => cache.get(key, loader(name), { fresh: true, persist: false });
+      const a = read('a', hangs);
+      await sleep(260);
+      assert.equal((await read('s1', stores)).value, 's1');   // a left hung (one), then s1 stores
+      const b = read('b', hangs);
+      await sleep(260);   // past one cap, not two: the store reset the wait, though a still hangs
+      assert.equal((await within(read('s2', stores), 2000, 'a read past one cap')).value, 's2', 'b was taken for stuck after one cap');   // b left hung (two)
+      const c = read('c', hangs);
+      await sleep(260);
+      // c is stuck too, but a and b have not ended: two are left hung, the cap, whatever stored between them.
+      const served = await within(read('d', stores), 2000, 'a read past the cap');
+      assert.equal(served.value, 's2');
+      assert.match(served.meta.error, /2 loads of this key were taken for stuck and have not ended: no other starts until one ends/);
+      assert.deepEqual(started, ['a', 's1', 'b', 's2', 'c'], 'no load started past the cap');
+      // One that hung ends at last: its slot is free, and the next read starts its own (c is left hung in its place).
+      releases.get('a')();
+      assert.equal((await a).value, 'a');
+      await sleep(0);   // past the microtasks its end is counted in
+      assert.equal((await within(read('e', stores), 2000, 'a read once a slot is free')).value, 'e');
+      assert.deepEqual(started, ['a', 's1', 'b', 's2', 'c', 'e']);
+      assert.equal(cache.peek(key)?.value, 'e', 'and stores');
+      for (const r of releases.values()) r();
+      await Promise.all([b, c]);
+    } finally { Object.assign(cache.limits, was); }
+  });
+
   test('a load that is slow, not stuck, still lands when it ends before the one started past it', async () => {
     const was = cache.limits.stuckMs;
     cache.limits.stuckMs = 50;
