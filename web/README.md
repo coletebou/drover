@@ -326,6 +326,7 @@ All by the same `id`. Writes (marked) are recorded in the truth file with the ca
 | `agents.send` (write) | One message, by the best channel (below) | `id`, `text`, `via` (`auto`, `inbox`, `pane`), `queue`, `force`, `key`, `waitFor`, `enter` | `{ ok, via: "inbox" \| "pane", agent, queued?, command?, fallback?, routedTo?, waited? }`; refused: `{ ok: false, refused: true, blocked: true, ask, keys, hash, hint }` |
 | `agents.answer` (write) | One key for the dialog it shows | `id`, `key` (Enter, Escape, 1..9, y, n, Space, Tab, Up, Down), `expect` (the ask's `hash`) | `{ ok, agent }`; `{ ok: false, refused: true, reason }` when the screen is no longer the one `expect` names, or shows no dialog |
 | `agents.keys` (write) | Raw keys to its terminal (Escape interrupts a turn) | `id`, `keys` (tmux key names) | `{ ok, agent }` |
+| `agents.interrupt` (write) | Stop the turn it is running, only while it is working: through its engine where Drover reaches it, else Escape in its terminal (below) | `id`, `force` (whatever its state) | `{ ok, interrupted, via: "engine" \| "pane", how?, fallback?, agent }`; refused: `{ ok: false, refused: true, interrupted: false, reason, ask? }` |
 | `agents.read` | What it last said, or what its terminal shows | `id`, `source` (`auto`, `chat`, `screen`), `limit` (its last turns), `lines`, `mark` | the row plus `source` and `reply { text, line, ts }`, `turns`, or `text` and `screen` |
 | `agents.wait` | Until it is idle, done, blocked or failed | `id`, `until` (states, default `idle,done,blocked,error`), `since`, `timeoutSec` (default 60, at most 600) | `{ done, state, reply, replied?, ask?, keys?, hash?, waitedMs }`; at the timeout `done: false`, `timeoutSec`, `since`, `note?` |
 | `agents.explain` | The evidence behind its state | `id` | `{ agent, decided { state, by, why }, evidence { engine, report, transcript, screen }, boardReadsItsScreen { yes, why }, reach { channels, aMessage, aCommand }, scrape }` |
@@ -338,6 +339,21 @@ All by the same `id`. Writes (marked) are recorded in the truth file with the ca
 `done` count only once the agent has said something after `since` (default: when the call began; pass `0` to take
 whatever it last said, or the time a message was sent). `waitFor` on `agents.send` is the same wait in one call and
 adds `waited`.
+
+`agents.interrupt` stops a turn through the engine that runs it when there is a way this host reaches, and says which
+(`via: "engine"`, `how` the call): a headless Claude session gets a stream-json `control_request` with subtype
+`interrupt` on its stdin (`HeadlessClaude.interrupt`, as the Agent SDK sends it), a headless Codex thread or one this
+host's app-server started gets `turn/interrupt`, a Hermes session its gateway's `session.interrupt` (headless ones
+through `headless.interrupt`, which also takes a headless id directly), and a Claude Code session forced off a dialog
+its hook holds as a request has that request denied with `interrupt`, which ends the turn, no key pressed. Everything
+else that runs in tmux (an interactive Claude Code session, a Codex or Cursor TUI, a window Drover only knows as one)
+gets Escape in its pane (`via: "pane"`). An engine call that fails before anything reached the engine (no Hermes
+gateway running, a request no hook holds any more) falls back to Escape in the pane when there is one, with `fallback
+{ from: "engine", how, why }`; one that may have reached it is reported as the error, never followed by a second stop.
+An agent with neither (a Codex thread another process runs, outside tmux) is an error. Either way the turn is stopped
+only while the agent is `working`: at its prompt Escape would clear what is typed there, and on a dialog it would
+answer it (`agents.answer`'s to do); `force` stops it whatever its state. `drover agent interrupt` prints the path
+taken. A host whose Drover predates `agents.interrupt` is sent Escape for a named terminal only (`legacy`).
 
 ### One send
 
@@ -1155,7 +1171,8 @@ is wrapped in an untrusted fence; strings shaped like Drover's own verified head
 (the delegate sent it on, or did not act in time) until its pane has shown it no more at two sweeps in a row (30 s
 apart) or six hours pass, every caller but the owner's own clients and the delegate is refused on it (`answerBlock`):
 a key (`agents.answer`, `sessions.answer`, `tmux.answer`), an answer by request id, raw keys (`agents.keys`,
-`tmux.keys`, a forced `agents.interrupt`) and a forced paste (`tmux.send` with `force`) while a dialog shows. Only a
+`tmux.keys`, a forced `agents.interrupt`, also through the agent's engine, where the hold is found under its session)
+and a forced paste (`tmux.send` with `force`) while a dialog shows. Only a
 notice about a dialog holds (a dialog, a question, a held peer message, a session waiting on an answer), never one
 about anything else. The hold is found under every spelling of the pane (by window index or id, with or without the
 pane, the pane alone) and under the session: the one answered, or the one the registry places in the pane a key goes
