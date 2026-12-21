@@ -186,6 +186,47 @@ describe('the hook and the route', () => {
     assert.ok(evs.some((e) => e.type === 'message' && e.delivery?.via === 'hook' && e.delivery.request === req.id), 'the answer is in the truth file');
   });
 
+  test('the board a client draws its request card from carries the request whole, and a card\'s Deny with a note answers it by id', async () => {
+    await setAnswers(true);
+    // A live Claude session in the registry (this process's pid), waiting on its permission dialog.
+    const reg = path.join(process.env.CLAUDE_CONFIG_DIR, 'sessions');
+    await mkdir(reg, { recursive: true });
+    const file = path.join(reg, `${process.pid}.json`);
+    // The board lists every engine on this machine: stand-ins for the CLIs it would start (a real codex app-server
+    // would outlive the test by minutes), answering that they have nothing to list.
+    const bin = path.join(tmp, 'board-bin');
+    await mkdir(bin, { recursive: true });
+    for (const cli of ['codex', 'claude', 'agy', 'hermes', 'cursor-agent']) await writeFile(path.join(bin, cli), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    const PATH0 = process.env.PATH;
+    process.env.PATH = `${bin}:${PATH0}`;
+    await writeFile(file, JSON.stringify({ pid: process.pid, sessionId: SID, cwd: tmp, name: 'probe', status: 'waiting', waitingFor: 'permission prompt', kind: 'interactive', startedAt: Date.now() - 60_000, statusUpdatedAt: Date.now() }));
+    try {
+      const { done } = hook('permission', perm(SID, 'Bash', { command: 'rm -rf build', description: 'Clear the build' }));
+      const req = await heldFor(SID);
+      let strip = null;
+      for (let i = 0; i < 40 && !strip?.request; i++) {
+        strip = (await dispatch('native.board', { fresh: true })).strips.find((x) => x.id === SID) ?? null;
+        if (!strip?.request) await sleep(50);
+      }
+      assert.ok(strip?.request, `the board's strip carries the request: ${JSON.stringify(strip)}`);
+      assert.deepEqual([strip.lane, strip.request.id, strip.request.kind, strip.request.tool, strip.request.summary, strip.request.detail, strip.request.answer],
+        ['wait', req.id, 'approval', 'Bash', 'rm -rf build', 'rm -rf build\n# Clear the build', 'hook']);
+      assert.deepEqual(strip.request.choices.map((c) => c.id), ['allow', 'deny']);
+      assert.equal(strip.hash, req.id, 'its keys press the request\'s own card on a client that does not know requests');
+      // The card's Deny with a note, as the browser sends it (no actor: the owner).
+      const a = await dispatch('agents.answer', { id: SID, request: req.id, decision: 'deny', message: 'keep the build' });
+      assert.deepEqual([a.ok, a.via, a.decision], [true, 'hook', 'deny']);
+      assert.deepEqual(JSON.parse((await done).out).hookSpecificOutput.decision, { behavior: 'deny', message: 'keep the build' });
+      const again = await dispatch('agents.answer', { id: SID, request: req.id, decision: 'allow' });
+      assert.deepEqual([again.ok, again.refused], [false, true], 'a second answer is refused with why, as a card shows it');
+      assert.match(again.reason, /already settled/);
+    } finally {
+      // A failed check must not leave the hook waiting its hour: let go of whatever is still held.
+      requests.settle(SID, 'the test ended');
+      process.env.PATH = PATH0; await rm(file, { force: true });
+    }
+  });
+
   test('a key on the request\'s card (expect: its id) through agents.answer: 2 denies', async () => {
     await setAnswers(true);
     const { done } = hook('permission', perm(SID, 'Write', { file_path: path.join(tmp, 'x.txt'), content: 'hi' }));
