@@ -265,15 +265,15 @@ export function heldPrompts(host) {
 }
 
 /**
- * Whether the dialog an escalated item was about is the one this answer acts on. With no screen to compare (an answer
- * by request id, or a pane that could not be read) it may be. An item about a prompt the session reported names no
- * pane and has no screen of its own (its hash is the prompt's id): it is that prompt while the prompt is still asked
- * (asked). Else the same screen (expect), or the same dialog drawn again (dialog: sig of the screen shown now; a
- * resize changes the hash, not the dialog).
+ * Whether the dialog an escalated item was about is the one this answer acts on. An item about a prompt the session
+ * reported names no pane and has no screen of its own (its hash is the prompt's id): it is that prompt while the
+ * prompt is still asked (asked), whatever screen the answer acts on, or none. Else, with no screen to compare (an
+ * answer by request id, or a pane that could not be read) it may be; with one, the same screen (expect), or the same
+ * dialog drawn again (dialog: sig of the screen shown now; a resize changes the hash, not the dialog).
  */
 function sameDialog(it, { expect, dialog, asked }) {
-  if (!expect && !dialog) return true;
   if (!it.target) return asked ? asked(it.hash) !== false : true;
+  if (!expect && !dialog) return true;
   if (expect && expect === it.hash) return true;
   return Boolean(dialog) && sigOf(it) === dialog;
 }
@@ -286,8 +286,9 @@ function sameDialog(it, { expect, dialog, asked }) {
  * A hold is found under the pane (target, or any spelling of it in targets) or the session (sessionId, or any in
  * sessionIds: a prompt a session reports itself names no pane). unplaced: the session's pane cannot be found, so a hold
  * filed under a pane no session was tied to may be this one. since leaves out holds filed before a request's dialog
- * came up; expect and dialog are the screen the answer acts on (sameDialog). host: the pane is on that host, a name or
- * every name of that machine (the hub checks a key it sends there, core/api.js remoteHold); else on this one.
+ * came up; expect and dialog are the screen the answer acts on (sameDialog); asked(promptId) false: that reported
+ * prompt is asked no more, and its hold holds nothing. host: the pane is on that host, a name or every name of that
+ * machine (the hub checks a key it sends there, core/api.js remoteHold); else on this one.
  */
 export function answerBlock(target, actor, expect, { host, since, sessionId, targets = [], sessionIds = [], dialog, unplaced = false, asked } = {}) {
   if (isReservedActor(actor)) return null;
@@ -299,6 +300,9 @@ export function answerBlock(target, actor, expect, { host, since, sessionId, tar
     const ours = (it.target && panes.has(it.target)) || (it.sessionId && sessions.has(it.sessionId)) || (unplaced && it.target && !it.sessionId);
     if (!ours) continue;
     if (Number.isFinite(since) && Date.parse(it.createdAt) < since) continue;
+    // A prompt a session reported that is asked no more (answered, or settled when its turn went on) holds nothing,
+    // whether the delegate still has it or sent it on.
+    if (!it.target && it.hash && asked && asked(it.hash) === false) continue;
     if (it.state === 'open') return `refused: this dialog is with the owner's delegate (${it.id}), which answers it first`;
     if (escalatedLately(it, now) && sameDialog(it, { expect, dialog, asked })) return `refused: the owner's delegate sent this dialog to the owner (${it.id}); only the owner answers it`;
   }
@@ -435,6 +439,12 @@ export async function sweep() {
         continue;
       }
     }
+    // A prompt the session reported (no pane): resolved once its host says it is asked no more.
+    if (!it.target && it.hash && await promptGone(it)) {
+      close(it, { state: 'resolved', reason: 'the prompt is asked no more' }, 'drover');
+      await delegates.audit(it.delegate, 'timeout', { item: it.id, kind: it.kind, resolved: true });
+      continue;
+    }
     const r = _deps.page ? await _deps.page({ source: delegates.actorOf(it.delegate), key: `delegate|${it.id}`, title: `${[it.name, it.host].filter(Boolean).join(' on ') || it.title} needs you`, body: `${off ? 'Your delegate is off' : `${delegates.labelOf(it.delegate)} did not act in time`} · ${it.title}`, urgent: false, byDelegate: it.delegate, covers: it.sessionId ?? null }) : null;
     close(it, { state: 'timeout', page: r?.pageId ?? null }, 'drover');
     await delegates.audit(it.delegate, 'timeout', { item: it.id, kind: it.kind, paged: Boolean(r?.pageId) });
@@ -443,13 +453,31 @@ export async function sweep() {
 }
 
 /**
+ * Whether the host of an item about a prompt a session reported (no pane; its hash is the prompt's id) says that prompt
+ * is asked no more (delegates.holdFacts with no op: a request settled, a Hermes prompt its gateway no longer holds). A
+ * host that cannot say keeps it.
+ */
+async function promptGone(it) {
+  if (!_deps.dispatch) return false;
+  const f = await _deps.dispatch('delegates.holdFacts', onHost(it.host, { ids: [it.hash], ...(it.sessionId ? { sessionIds: [it.sessionId] } : {}) })).catch(() => null);
+  return f?.asked?.[it.hash] === false;
+}
+
+/**
  * A dialog sent to the owner is held until its pane shows it no more (the owner answered it, or the session went on):
  * read at two sweeps in a row, so one redraw (copy mode, a resize) does not end the hold. A pane that cannot be read
- * keeps it; a pane that is gone ends it. A prompt a session reported (no pane) is held while it is asked (answerBlock).
+ * keeps it; a pane that is gone ends it. A prompt a session reported (no pane) is held while it is asked: answerBlock
+ * asks on each act, and the sweep lets it go once its host says it is asked no more (a settled prompt is not asked
+ * again, so one reading is enough).
  */
 async function releaseMoved(now) {
   if (!_deps.dispatch) return;
   let changed = false;
+  for (const it of [...loadItems().values()].filter((x) => !x.target && x.hash && holdsDialog(x) && escalatedLately(x, now))) {
+    if (!(await promptGone(it))) continue;
+    it.released = { at: new Date(now).toISOString(), reason: 'the prompt is asked no more' };
+    changed = true;
+  }
   for (const it of [...loadItems().values()].filter((x) => x.target && holdsDialog(x) && escalatedLately(x, now))) {
     const c = await _deps.dispatch('tmux.capture', onHost(it.host, { target: it.target, lines: CAPTURE_LINES })).catch((e) => (/can't find|no such|not found|no server/i.test(String(e?.message)) ? { gone: true } : null));
     if (!c) continue;

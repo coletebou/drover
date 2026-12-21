@@ -584,6 +584,32 @@ describe('a hold the owner\'s delegate keeps on a Hermes prompt (filed under the
     }
   });
 
+  test('a hold on a prompt the gateway no longer holds holds nothing, open or sent on; the sweep lets it go', async () => {
+    await gw.close();
+    // p-held was answered; the session now asks something else.
+    gw = await startFakeHermes(HOME, { live: { [S.plain]: { status: 'waiting', prompts: [{ ...APPROVAL, prompt_id: 'p-next' }] } } });
+    for (const state of ['open', 'escalated']) {
+      items._reset([{ ...holds()[0], state, closedAt: at() }]);
+      const r = await api.dispatch('agents.answer', { id: S.plain, key: 'Escape', expect: 'p-next', actor: 'mcp' });
+      assert.deepEqual([r.ok, r.choice], [true, 'deny'], `${state}: ${JSON.stringify(r)}`);
+      gw.live.get(S.plain).prompts = [{ ...APPROVAL, prompt_id: 'p-next' }];
+    }
+    // Still asked, the same hold holds; the hub's sweep asks the gateway and lets it go once it is not.
+    items._reset([{ ...holds()[0], state: 'escalated', closedAt: at() }]);
+    gw.live.get(S.plain).prompts = [{ ...APPROVAL }];
+    const saved = { ...items._deps };
+    try {
+      items._deps.dispatch = (op, args) => api.dispatch(op, args); items._deps.page = null;
+      await items.sweep();
+      assert.equal(items.holding(), true, 'p-held is still asked');
+      assert.equal((await api.dispatch('agents.answer', { id: S.plain, key: 'Escape', actor: 'mcp' })).held, true);
+      gw.live.get(S.plain).prompts = [];
+      await items.sweep();
+      assert.equal(items.holding(), false);
+      assert.equal(items.get('dn_hp1').released.reason, 'the prompt is asked no more');
+    } finally { Object.assign(items._deps, saved); }
+  });
+
   test('held on the hub for another host: an agent\'s key there is refused at the hub, its message goes there as a turn of its own', async () => {
     items._reset(holds('hermes-new'));
     const calls = [];

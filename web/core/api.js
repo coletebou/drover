@@ -580,6 +580,38 @@ function promptAsked(hash) {
 }
 
 /**
+ * Of the prompt ids holds name (a hold with no pane: its hash is the prompt's id), what this machine can say about
+ * each, as a Map id -> still asked: a request its hooks handed over, until it is settled (promptAsked); a Hermes
+ * prompt, while the gateway of a Hermes session among sessionIds holds it (read now, hermes.pendingPrompts). An id it
+ * cannot judge (a gateway that cannot be read, a prompt of no session named) is left out: it may still be asked.
+ */
+async function promptsAskedHere(ids, sessionIds = []) {
+  const out = new Map(), other = [];
+  for (const id of ids) {
+    if (requests.REQUEST_ID.test(id)) out.set(id, promptAsked(id));
+    else other.push(id);
+  }
+  if (!other.length || !sessionIds.length || !hermes.configured()) return out;
+  const pending = new Set();
+  let read = false;
+  for (const sid of [...new Set(sessionIds)].slice(0, 8)) {
+    const s = await hermes.findSession(sid).catch(() => null);
+    if (!s) continue;
+    const held = await hermes.pendingPrompts(s).catch(() => null);
+    if (held === null) return out;   // one of them cannot be read: none of their prompts is ruled out
+    read = true;
+    for (const p of held) pending.add(p);
+  }
+  if (read) for (const id of other) out.set(id, pending.has(id));
+  return out;
+}
+/** promptsAskedHere as answerBlock's asked: an id this machine cannot judge may still be asked. */
+async function askedHere(sessionIds, host) {
+  const known = await promptsAskedHere(delegateItems.heldPrompts(host), sessionIds);
+  return (id) => (known.has(id) ? known.get(id) : true);
+}
+
+/**
  * Why actor may not act on the dialog a pane shows, or null: the owner's delegate holds it, or sent it on to the owner
  * (core/delegate-items.js answerBlock). The hold is filed under the pane as its alert named it ("work:3"), or under the
  * session (a prompt a session reported names no pane); it is looked up under every spelling of the pane
@@ -594,7 +626,7 @@ async function delegateHold(target, actor, { expect, dialog, since, sessionId, s
   const targets = target ? await targetSpellings(target) : [];
   const named = [...new Set([sessionId, ...ids].filter(Boolean))];
   const sessionIds = named.length ? named : await sessionsOnPane(targets);
-  return delegateItems.answerBlock(null, actor, expect, { targets, sessionIds, dialog, since, unplaced, asked: promptAsked });
+  return delegateItems.answerBlock(null, actor, expect, { targets, sessionIds, dialog, since, unplaced, asked: await askedHere(sessionIds) });
 }
 
 /**
@@ -634,29 +666,37 @@ const HOLD_KINDS = new Set(['none', 'screen', 'request']);
  * sessions in it; screen: screenFacts, null when it cannot be read). kind request: an answer by request id (the
  * request's session and pane; since: when it was asked, less 5 s; unplaced: its pane cannot be found). kind none: the
  * act presses nothing a hold covers here (a paste that refuses a dialog, an agent or session with no pane, which then
- * fails there too). asked: of the prompt ids given (ids), whether each is still asked. The op adds machine: this
- * machine's own names (hosts.selfNames). Read only.
+ * fails there too). asked: of the prompt ids given (ids), each this machine can judge, whether it is still asked
+ * (promptsAskedHere: a request, or a prompt a Hermes session there holds, under the act's sessions and sessionIds).
+ * With no op, asked alone (the hub's sweep, which lets a hold go once its prompt is not asked any more). The op adds
+ * machine: this machine's own names (hosts.selfNames). Read only.
  */
-async function holdFacts({ op, args = {}, ids = [] } = {}) {
-  const a = args && typeof args === 'object' ? args : {};
-  const asked = Object.fromEntries((Array.isArray(ids) ? ids : []).map(String).filter((id) => requests.REQUEST_ID.test(id)).slice(0, 100).map((id) => [id, promptAsked(id)]));
-  const none = { kind: 'none', asked };
+async function holdFacts({ op, args = {}, ids = [], sessionIds = [] } = {}) {
+  const want = (Array.isArray(ids) ? ids : []).map(String).filter((id) => id && id.length <= 200).slice(0, 100);
+  const f = op == null || op === '' ? { kind: 'none' } : await actFacts(op, args && typeof args === 'object' ? args : {});
+  const named = Array.isArray(sessionIds) ? sessionIds.map(String).filter(Boolean).slice(0, 16) : [];
+  return { ...f, asked: Object.fromEntries(await promptsAskedHere(want, [...(f.sessionIds ?? []), ...named])) };
+}
+
+/** holdFacts for one act: where it would land, without asked. */
+async function actFacts(op, a) {
+  const none = { kind: 'none' };
   const onPane = async (target) => {
     if (!target) return none;
     const targets = await targetSpellings(target);
-    return { kind: 'screen', targets, sessionIds: await sessionsOnPane(targets), screen: await screenFacts(target), asked };
+    return { kind: 'screen', targets, sessionIds: await sessionsOnPane(targets), screen: await screenFacts(target) };
   };
   // As answerRequest finds it: the session, its open request (in the process that holds them) and its pane.
   const byRequest = async (sid, byId) => {
     const sessionId = await requestSession(sid);
     const r = requests.heldHere() ? requests.openRequest(sessionId, byId ?? undefined) : null;
     const target = requests.paneOf(sessionId) ?? await answerTarget(sessionId).catch(() => null);
-    return { kind: 'request', targets: target ? await targetSpellings(target) : [], sessionIds: [sessionId], ...(r ? { since: r.askedAt - 5000 } : {}), unplaced: !target, asked };
+    return { kind: 'request', targets: target ? await targetSpellings(target) : [], sessionIds: [sessionId], ...(r ? { since: r.askedAt - 5000 } : {}), unplaced: !target };
   };
   const requestOf = (x) => (typeof x.request === 'string' && x.request ? x.request : typeof x.expect === 'string' && requests.REQUEST_ID.test(x.expect) ? x.expect : null);
   // A prompt its engine holds (a Hermes approval or question) is drawn in no pane: a hold on it is filed under the
   // session alone (core/notify.js), by the ids the session goes by. question: a message would answer it (hermes.send).
-  const inEngine = (ids, extra = {}) => ({ kind: 'request', targets: [], sessionIds: [...new Set(ids.filter(Boolean))], unplaced: false, ...extra, asked });
+  const inEngine = (ids, extra = {}) => ({ kind: 'request', targets: [], sessionIds: [...new Set(ids.filter(Boolean))], unplaced: false, ...extra });
   // A key, as sessions.answer presses it: a Hermes session's prompt through its gateway, else the session's own pane.
   const byKey = async (sid) => {
     const hs = await hermesToAnswer(sid);
@@ -688,8 +728,15 @@ async function holdFacts({ op, args = {}, ids = [] } = {}) {
         return h.engine === hermes.ENGINE && h.kind === 'session' ? inEngine([h.sessionId, h.id], { question: true }) : none;
       }
       // An interrupt of an agent with no pane goes through its engine (headless, Hermes, a Codex thread): it presses
-      // nothing on a pane, and a hold filed under its session holds it (engineInterrupt).
-      if (op === 'agents.interrupt' && !h.target) return h.sessionId ? { kind: 'request', targets: [], sessionIds: [h.sessionId], unplaced: false, asked } : none;
+      // nothing on a pane, and a hold filed under its session holds it while the agent waits on a prompt
+      // (engineInterrupt: a working agent's interrupt ends no prompt). Since: the prompt its hook holds was asked.
+      if (op === 'agents.interrupt' && !h.target) {
+        if (!h.sessionId) return none;
+        const d = await agentsApi.describe(h, { read: false }).catch(() => null);
+        if (d && d.row.state !== 'blocked') return none;
+        const askedAt = Date.parse(h.session?.request?.askedAt ?? '');
+        return { kind: 'request', targets: [], sessionIds: [h.sessionId], unplaced: false, ...(Number.isFinite(askedAt) ? { since: askedAt - 5000 } : {}) };
+      }
       if (op !== 'agents.answer') return onPane(h.target);
       // As agents.answer goes: by request id through sessions.answer; a key on a session with no pane, or on a
       // prompt its engine holds, through sessions.answer too; else tmux.answer on its pane.

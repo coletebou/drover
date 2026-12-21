@@ -429,6 +429,22 @@ describe('real tmux: agents.* reach an agent by one rule set, whatever names it 
     } finally { items._reset(); _sessionLookup.override = null; h.close(); }
   });
 
+  test('a working agent with no pane is not held by a hold its session had on an earlier prompt: the manager interrupts it, here and at the hub', async () => {
+    const items = await import('../core/delegate-items.js');
+    const h = await headlessClaude();
+    const at = new Date().toISOString(), until = new Date(Date.now() + 600_000).toISOString();
+    _sessionLookup.override = async (want) => h.lookup(want);
+    try {
+      items._reset([{ id: 'dn_hl2', kind: 'dialog', target: null, sessionId: h.sessionId, host: null, state: 'open', createdAt: at, holdUntil: until }]);
+      // The hub asks where it would land: a turn, no prompt; nothing a hold covers.
+      const f = await dispatch('delegates.holdFacts', { op: 'agents.interrupt', args: { id: h.id, actor: 'manager' } });
+      assert.equal(f.kind, 'none', JSON.stringify(f));
+      const r = await dispatch('agents.interrupt', { id: h.id, actor: 'manager' });
+      assert.deepEqual([r.ok, r.interrupted, r.via, r.agent.state], [true, true, 'engine', 'working'], JSON.stringify(r));
+      assert.equal((await h.sent()).length, 1);
+    } finally { items._reset(); _sessionLookup.override = null; h.close(); }
+  });
+
   test('the same key is one message', async () => {
     const a = await agent({ sid: uuid(7) });
     const first = await dispatch('agents.send', { id: a.sid, text: 'once', key: 'job-41-step-2' });

@@ -500,6 +500,38 @@ describe('dialogs in a session\'s pane (permission prompts, questions, plan appr
       assert.equal(keyOn(() => false), null, 'answered since: the pane\'s next dialog is fair game');
     } finally { items._reset(); }
   });
+  test('a hold on a prompt a session reported holds nothing once the prompt is asked no more, open or sent on, whatever screen the act names; the sweep lets it go', async () => {
+    const at = new Date().toISOString(), until = new Date(Date.now() + 600_000).toISOString();
+    const item = (over) => ({ id: 'dn_p1', host: null, state: 'escalated', createdAt: at, closedAt: at, holdUntil: until, target: null, sessionId: 's-7', kind: 'dialog', hash: 'rq_00000002', delegate: 'aide', ...over });
+    const saved = { ...items._deps };
+    try {
+      for (const state of ['open', 'escalated']) {
+        items._reset([item({ state })]);
+        const by = (asked) => items.answerBlock(null, 'mcp', undefined, { sessionIds: ['s-7'], asked });
+        assert.match(by(() => true) ?? '', /owner's delegate/, `${state}: still asked`);
+        assert.equal(by(() => false), null, `${state}: answered, it holds nothing (an answer by id has no screen to compare)`);
+      }
+      // The sweep asks the prompt's host; the first answer that it is asked no more lets it go.
+      let asked = true;
+      const seen = [];
+      items._deps.dispatch = async (op, args) => { seen.push({ op, args }); return op === 'delegates.holdFacts' ? { kind: 'none', asked: { rq_00000002: asked } } : { ok: true }; };
+      items._deps.page = null;
+      items._reset([item({})]);
+      await items.sweep();
+      assert.ok(items.holding(), 'still asked: held');
+      assert.deepEqual(seen.at(-1), { op: 'delegates.holdFacts', args: { ids: ['rq_00000002'], sessionIds: ['s-7'] } });
+      asked = false;
+      await items.sweep();
+      assert.equal(items.holding(), false);
+      assert.equal(items.get('dn_p1').released.reason, 'the prompt is asked no more');
+      // One the delegate still had when its hold ran out is resolved, not sent to the owner.
+      const pages = [];
+      items._deps.page = async (p) => { pages.push(p); return { pageId: 'pg-p1' }; };
+      items._reset([item({ state: 'open', closedAt: undefined, holdUntil: new Date(Date.now() - 1000).toISOString() })]);
+      await items.sweep();
+      assert.deepEqual([items.get('dn_p1').state, pages.length], ['resolved', 0]);
+    } finally { Object.assign(items._deps, saved); items._reset(); }
+  });
   test('a hold is one dialog: another command\'s prompt (the same question and options) is not held; timed out holds as sent on; held until its pane shows it no more, twice', async () => {
     const at = new Date().toISOString();
     const bash = (cmd) => `Bash command\n\n  ${cmd}\n  Run it\n\nDo you want to proceed?\n❯ 1. Yes\n  2. Yes, and always allow access to /work/project from this project\n  3. No`;

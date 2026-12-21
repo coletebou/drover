@@ -1191,7 +1191,10 @@ a key (`agents.answer`, `sessions.answer`, `tmux.answer`), an answer by request 
 and a forced paste (`tmux.send` with `force`) while a dialog shows. A prompt a Hermes session's gateway holds is drawn
 in no pane: its hold is filed and found under the session, and a key on it is refused the same way. A message to a
 Hermes session answers the question it waits on, so an agent's message to one whose prompt is held goes in as a turn of
-its own instead (`prompt.submit`, queued behind the question; the result says `held`); the owner's still answers it. Only a
+its own instead (`prompt.submit`, queued behind the question; the result says `held`); the owner's still answers it.
+A hold on a prompt a session reported (no pane) holds only while its host says the prompt is still asked (a request
+until it is settled, a Hermes prompt while its gateway holds it), whether the delegate has it or sent it on; the sweep
+then lets it go, and an interrupt of an agent with no pane is held only while the agent waits on a prompt. Only a
 notice about a dialog holds (a dialog, a question, a held peer message, a session waiting on an answer), never one
 about anything else. The hold is found under every spelling of the pane (by window index or id, with or without the
 pane, the pane alone) and under the session: the one answered, or the one the registry places in the pane a key goes
