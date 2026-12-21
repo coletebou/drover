@@ -120,22 +120,50 @@ describe('real tmux: agents.* reach an agent by one rule set, whatever names it 
     assert.match(got[1], /\/model opus/);
   });
 
-  test('a dialog on screen refuses the send on both channels, with what it asks; queue and force are the ways past', async () => {
+  test('a dialog on screen: a message waits in the inbox, with what it asks; what would be typed over it is refused unless forced', async () => {
     const a = await agent({ sid: uuid(3), screen: PERMISSION, status: 'busy' });
-    for (const via of ['auto', 'inbox', 'pane']) {
-      const r = await dispatch('agents.send', { id: a.sid, text: 'yes do it', via });
-      assert.deepEqual([r.ok, r.refused, r.blocked, r.agent.state], [false, true, true, 'blocked'], via);
-      assert.equal(r.ask.text, 'Do you want to proceed?');
-      assert.deepEqual([r.answer, r.keys.includes('1'), typeof r.hash], ['keys', true, 'string']);
-      assert.match(r.hint, /agents\.answer/);
+    // Rule 1: a plain message is delivered through the inbox and the result says the agent is blocked, as a refusal would.
+    // queue: true (what the inbox needed before) and naming the inbox change nothing.
+    for (const extra of [{}, { via: 'inbox' }, { queue: true }]) {
+      const r = await dispatch('agents.send', { id: a.sid, text: 'after you answer: run the suite', ...extra });
+      const label = JSON.stringify(extra);
+      assert.deepEqual([r.ok, r.refused, r.via, r.queued, r.blocked, r.agent.state], [true, undefined, 'inbox', true, true, 'blocked'], `${label} ${JSON.stringify(r)}`);
+      assert.equal(r.ask.text, 'Do you want to proceed?', label);
+      assert.deepEqual([r.answer, r.keys.includes('1'), typeof r.hash, r.dialog.question], ['keys', true, 'string', 'Do you want to proceed?'], label);
+      assert.match(r.hint, /agents\.answer/, label);
     }
-    assert.equal(await a.typed(), ''); assert.deepEqual(await a.inbox(), []);
-    const queued = await dispatch('agents.send', { id: a.sid, text: 'after you answer: run the suite', queue: true });
-    assert.deepEqual([queued.ok, queued.via], [true, 'inbox']);
-    assert.equal((await a.inbox()).length, 1);
+    assert.equal((await a.inbox()).length, 3);
+    assert.equal(await a.typed(), '', 'nothing typed over the dialog');
+    // Rule 4: the terminal named by the caller is refused, and the refusal names the inbox as the way that waits.
+    const pane = await dispatch('agents.send', { id: a.sid, text: 'yes do it', via: 'pane' });
+    assert.deepEqual([pane.ok, pane.refused, pane.blocked, pane.via, pane.ask.text], [false, true, true, 'pane', 'Do you want to proceed?'], JSON.stringify(pane));
+    assert.match(pane.hint, /force: true/); assert.match(pane.hint, /via: "inbox"/);
+    // Rule 2: a slash command only runs typed, so it is refused, and the inbox is not offered for it.
+    const cmd = await dispatch('agents.send', { id: a.sid, text: '/compact' });
+    assert.deepEqual([cmd.ok, cmd.refused, cmd.blocked, cmd.command, cmd.queued], [false, true, true, '/compact', undefined], JSON.stringify(cmd));
+    assert.doesNotMatch(cmd.hint, /inbox/);
+    assert.equal(await a.typed(), ''); assert.equal((await a.inbox()).length, 3, 'nothing more delivered');
+    // force types: into the terminal, where the dialog is.
     const forced = await dispatch('agents.send', { id: a.sid, text: '3', via: 'pane', force: true, enter: false });
-    assert.deepEqual([forced.ok, forced.via], [true, 'pane']);
+    assert.deepEqual([forced.ok, forced.via, forced.queued], [true, 'pane', undefined]);
     assert.equal(await a.typed(), '3');
+  });
+
+  test('a dialog on screen: an agent with no inbox is refused unless forced, and a failed inbox never falls back to typing over it', async () => {
+    // Rule 3: a terminal only (no session behind it).
+    const w = await agent({ screen: PERMISSION });
+    const r = await dispatch('agents.send', { id: w.target, text: 'yes do it' });
+    assert.deepEqual([r.ok, r.refused, r.blocked, r.via], [false, true, true, 'pane'], JSON.stringify(r));
+    assert.doesNotMatch(r.hint, /inbox/, 'it has no inbox to offer');
+    assert.equal((await dispatch('agents.send', { id: w.target, text: 'later', queue: true })).refused, true, 'queue has no inbox to use');
+    assert.equal(await w.typed(), '');
+    const forced = await dispatch('agents.send', { id: w.target, text: '1', force: true, enter: false });
+    assert.deepEqual([forced.ok, forced.via], [true, 'pane']);
+    assert.equal(await w.typed(), '1');
+    // An inbox that cannot be written to: the message is not typed over the dialog instead.
+    const dead = await agent({ sid: uuid(3).replace(/^3/, '0'), screen: PERMISSION, status: 'busy', inbox: false });
+    await assert.rejects(dispatch('agents.send', { id: dead.sid, text: 'after you answer' }), /ENOENT|ECONNREFUSED/);
+    assert.equal(await dead.typed(), '');
   });
 
   test('agents.answer presses one key on the agent\'s own pane, only on the screen that was read', async () => {
@@ -427,7 +455,7 @@ describe('real tmux: agents.* reach an agent by one rule set, whatever names it 
     const both = await dispatch('agents.get', { id: p.sid });
     assert.deepEqual([both.state, both.stateSource, both.verified], ['blocked', 'report', true]);
     const why = await dispatch('agents.explain', { id: p.sid });
-    assert.deepEqual([why.decided.by, why.evidence.report.event, why.evidence.screen.state, why.reach.aMessage.refused, why.boardReadsItsScreen.why], ['report', 'permission', 'dialog', true, 'verify']);
+    assert.deepEqual([why.decided.by, why.evidence.report.event, why.evidence.screen.state, why.reach.aMessage.channel, why.reach.aMessage.queued, why.reach.aCommand.refused, why.boardReadsItsScreen.why], ['report', 'permission', 'dialog', 'inbox', true, true, 'verify'], 'a message waits in its inbox; a command is refused');
     assert.equal((await dispatch('agents.release', { session: p.sid })).removed, 1);
     assert.equal((await dispatch('agents.get', { id: p.sid })).stateSource, 'screen');
   });
@@ -509,4 +537,20 @@ describe('real tmux: agents.* reach an agent by one rule set, whatever names it 
     assert.equal(one.agents.some((a) => a.name === 'a1'), true);
     await assert.rejects(dispatch('agents.list', { state: 'sleeping' }), /state must be one of/);
   });
+});
+
+test('a host from before agents.*: a send goes the old way, and says it cannot tell whether the agent was blocked', async () => {
+  const { legacy } = await import('../core/agents.js');
+  const calls = [];
+  const call = async (op, args) => { calls.push([op, args]); return op === 'tmux.send' ? { ok: false, refused: true, screen: 'dialog' } : { ok: true }; };
+  // A session: its inbox, as before; the old host's sessions.message does not look at the screen.
+  const inbox = await legacy('agents.send', { id: 'sess-1', text: 'after you answer', actor: 'owner' }, call, 'box-a');
+  assert.deepEqual([inbox.ok, inbox.via, inbox.blocked], [true, 'inbox', undefined]);
+  assert.match(inbox.legacy, /box-a runs Drover code from before agents\.\*/);
+  assert.match(inbox.legacy, /does not say whether a dialog was on its screen/);
+  // A terminal: the old tmux.send refuses on a dialog, as today.
+  const pane = await legacy('agents.send', { id: 'work:3', text: 'yes', actor: 'owner' }, call, 'box-a');
+  assert.deepEqual([pane.ok, pane.refused, pane.via], [false, true, 'pane']);
+  assert.doesNotMatch(pane.legacy, /dialog/);
+  assert.deepEqual(calls.map(([op]) => op), ['sessions.message', 'tmux.send']);
 });

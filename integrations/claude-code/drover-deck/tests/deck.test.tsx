@@ -911,6 +911,10 @@ test('stalls, features and send outcomes read the daemon as it answers', () => {
   expect(sendOutcome(target, { ok: true, result: { warning: 'careful' } }).tone).toBe('warn')
   expect(sendOutcome(target, { ok: true, result: { ok: false, queued: true, why: 'x' } })).toMatchObject({ ok: false, tone: 'warn' })
   expect(sendOutcome(target, { ok: false, failure: { kind: 'offline', message: 'down' } })).toEqual({ ok: false, tone: 'error', text: 'Not sent to deploy-api: down' })
+  // Delivered to a blocked agent: it waits in the inbox, and the words say what it waits on.
+  expect(
+    sendOutcome(target, { ok: true, result: { ok: true, via: 'inbox', queued: true, blocked: true, ask: { text: 'Allow the deploy?', options: [{ n: 1, label: 'Yes' }, { n: 2, label: 'No' }] } } }),
+  ).toEqual({ ok: true, tone: 'warn', text: 'Sent to deploy-api, queued until its question is answered: it is waiting on you. It asks: Allow the deploy? (1 Yes · 2 No).' })
 })
 
 test('while the daemon does not answer, the band and meter keep the last counts, dimmed, with their age and an offline mark', async ($, on) => {
@@ -1315,6 +1319,34 @@ test('a send refused for a dialog says what the agent asks, and the pane opens t
   expect(await ui.find({ type: 'Text', text: /It is asking/ })).toBeDefined()
   await ui.press({ key: 'key-2' })
   expect(daemon.calls.find(call => call.path === 'op/sessions.answer')?.body).toEqual({ id: 's-1', key: '2', actor: 'owner', host: 'box-a', expect: 'h1' })
+  await ui.unmount()
+})
+
+test('a message to a blocked agent waits in its inbox: the words say what it asks, and the pane opens that dialog with its keys', async ($, on) => {
+  const waiting = {
+    ok: true,
+    via: 'inbox',
+    queued: true,
+    blocked: true,
+    agent: { id: 's-1', name: 'deploy-api', host: 'box-a', engine: 'claude', state: 'blocked' },
+    ask: { kind: 'decision', text: 'Allow the deploy to staging?', options: [{ n: 1, label: 'Yes' }, { n: 2, label: 'No' }] },
+    answer: 'keys',
+    keys: ['1', '2', 'Escape'],
+    hash: 'h1',
+    dialog: WAITING.dialog,
+  }
+  const daemon = world(on, { routes: { 'op/agents.send': () => ok(waiting) } })
+
+  await $.session.start(START)
+  await $.command.run({ command: 'fleet', args: '', ...TYPED })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const told = await $.command.run({ command: 'tell', args: 'deploy after that, ship it', ...TYPED })
+
+  expect(told.text).toBe('Sent to deploy-api on box-a, queued until its question is answered: it is waiting on you. It asks: Allow the deploy to staging? (1 Yes · 2 No).')
+  // Delivered, and the row it waits on is open, with one button per key, so the question that holds it up is answered.
+  expect(await ui.find({ type: 'Text', text: /It is asking/ })).toBeDefined()
+  await ui.press({ key: 'key-1' })
+  expect(daemon.calls.find(call => call.path === 'op/sessions.answer')?.body).toEqual({ id: 's-1', key: '1', actor: 'owner', host: 'box-a', expect: 'h1' })
   await ui.unmount()
 })
 

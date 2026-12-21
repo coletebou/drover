@@ -170,12 +170,16 @@ export async function startFakeDaemon({ token = 'test-token', mode = 'new', port
   const agentOf = (id) => board().strips.find((s) => (s.sessionId ?? s.id) === id || s.id === id || s.name === id || s.tmux === id) ?? null;
   const askOf = (s) => ({ ask: s.ask ?? null, answer: s.answer ?? null, keys: s.keys ?? null, hash: s.hash ?? null, dialog: s.dialog ?? null });
   const agentOps = {
-    'agents.send': ({ id, text, queue }) => {
+    // As sendPlan: past a dialog a message waits in the inbox (blocked, with the ask); what would be typed is refused.
+    'agents.send': ({ id, text, queue, force, via = 'auto' }) => {
       const s = agentOf(id); if (!s) throw new Error(`no agent ${id}`);
-      if (s.state === 'blocked' && !queue) return { ok: false, refused: true, blocked: true, reason: 'a dialog is open on its screen: answer it first, or send with queue', ...askOf(s), hint: 'agents.answer' };
       const command = /^\/[a-z]/i.test(String(text ?? '').trim()) ? String(text).trim().split(/\s+/)[0] : null;
-      if (command && (s.channels ?? []).includes('pane')) return { ok: true, via: 'pane', agent: s.id, command };
-      return { ok: true, via: (s.channels ?? ['inbox']).includes('inbox') ? 'inbox' : 'pane', agent: s.id, ...(s.state === 'working' || queue ? { queued: true } : {}) };
+      const inbox = (s.channels ?? ['inbox']).includes('inbox');
+      const typed = via === 'pane' || (via !== 'inbox' && command && (s.channels ?? []).includes('pane')) || !inbox;
+      if (s.state === 'blocked' && typed && !force) return { ok: false, refused: true, blocked: true, via: 'pane', channels: s.channels ?? [], reason: 'a dialog is open on its screen: answer it first', ...askOf(s), hint: 'agents.answer' };
+      if (s.state === 'blocked' && !typed) return { ok: true, via: 'inbox', agent: s.id, queued: true, blocked: true, ...askOf(s), hint: 'agents.answer' };
+      if (command && (s.channels ?? []).includes('pane') && via !== 'inbox') return { ok: true, via: 'pane', agent: s.id, command };
+      return { ok: true, via: inbox && via !== 'pane' ? 'inbox' : 'pane', agent: s.id, ...(s.state === 'working' || queue ? { queued: true } : {}) };
     },
     'agents.answer': ({ id, key, expect }) => (expect && expect !== HASH ? { ok: false, refused: true, reason: 'the screen changed since you read it; read it again', hash: HASH } : { ok: true, key, agent: agentOf(id)?.id ?? id, hash: HASH }),
     'agents.keys': ({ id, keys }) => ({ ok: true, agent: agentOf(id)?.id ?? id, keys }),

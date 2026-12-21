@@ -201,7 +201,7 @@ export function agentOps(deps) {
         ok: false, refused: true, ...(plan.ask ? { blocked: true } : {}), via: plan.channel, reason: plan.reason, agent: brief(row), ...(plan.command ? { command: plan.command } : {}),
         // Typed and not sent: what is there, so the caller can tell whose it is.
         ...(plan.typed ? { typed: String(d.scr.input.text).slice(0, 200), hint: 'send or clear what is typed there first; force: true types after it anyway' } : {}),
-        ...(plan.ask ? { ...blockedFields(row), hint: `answer it first (agents.answer${row.keys?.length ? `, one of: ${row.keys.join(' ')}` : ''}); or send anyway with ${plan.channel === 'inbox' ? 'queue: true (read once the dialog is answered)' : 'force: true (Enter would answer the dialog)'}` } : {}),
+        ...(plan.ask ? { ...blockedFields(row), channels: row.channels, hint: `answer it first (agents.answer${row.keys?.length ? `, one of: ${row.keys.join(' ')}` : ''}); or send anyway with force: true (Enter would answer the dialog)${!plan.command && row.channels?.includes('inbox') ? `, or via: "inbox" (read once the dialog is answered)` : ''}` } : {}),
       };
     }
     const t0 = now();
@@ -219,9 +219,12 @@ export function agentOps(deps) {
         const r = await local['sessions.message']({ id: h.given ?? h.id, text: plan.text, actor, ...(wait === undefined ? {} : { wait }), ...(thread === undefined ? {} : { thread }) });
         const { session: _session, warning: _warning, ...rest } = r ?? {};
         out = { ...rest, ok: r?.ok !== false, via: 'inbox', agent: brief(row), ...(plan.command ? { command: plan.command, note: `${plan.command} went through the inbox as plain words: a command only runs when it is typed into the terminal` } : {}), ...(r?.queuedBehindTurn || row.state === 'working' ? { queued: true } : {}) };
+        // Delivered while it is blocked: it waits in the inbox behind the dialog, and the caller is told what it asks.
+        if (plan.ask && out.ok) Object.assign(out, { queued: true, blocked: true, ...blockedFields(row), hint: `it reads this once its dialog is answered: answer it with agents.answer${row.keys?.length ? ` (one of: ${row.keys.join(' ')})` : ''}` });
       } catch (e) {
         // Nothing was written to the inbox, and its terminal shows the agent at its prompt: the message goes there.
-        const canType = h.target && (d.scr?.screen.state === 'idle' || d.scr?.screen.state === 'busy') && !d.scr?.held;
+        // Never past a dialog: a message that was to wait in the inbox behind one is not typed over it.
+        const canType = h.target && !plan.ask && (d.scr?.screen.state === 'idle' || d.scr?.screen.state === 'busy') && !d.scr?.held;
         if (via !== 'auto' || !UNDELIVERED.test(e?.message ?? '') || !canType) throw e;
         out = await viaPane({ from: 'inbox', why: e.message });
       }
@@ -382,7 +385,7 @@ export function agentOps(deps) {
       const h = await find(id);
       const d = await describe(h, { read: true });
       const t = now();
-      const plan = (text) => { const p = sendPlan({ engine: h.engine, channels: d.row.channels, screen: d.own ? undefined : d.scr?.screen.state, held: Boolean(!d.own && d.scr?.held), answer: d.row.answer, reported: Boolean(d.own), hash: d.row.hash }, text); return { channel: p.channel, ...(p.refused ? { refused: true, reason: p.reason } : { why: p.why }) }; };
+      const plan = (text) => { const p = sendPlan({ engine: h.engine, channels: d.row.channels, screen: d.own ? undefined : d.scr?.screen.state, held: Boolean(!d.own && d.scr?.held), answer: d.row.answer, reported: Boolean(d.own), hash: d.row.hash }, text); return { channel: p.channel, ...(p.refused ? { refused: true, reason: p.reason } : { ...(p.queued ? { queued: true } : {}), why: p.why }) }; };
       return {
         agent: d.row,
         decided: { state: d.verdict.state, by: d.verdict.source, why: d.verdict.why, ...(d.verdict.verified ? { verified: 'its screen shows it too' } : {}) },
@@ -480,7 +483,9 @@ export async function legacy(op, args, call, host) {
   const old = (r, via) => ({ ...r, via, legacy: `${host} runs Drover code from before agents.*: sent the old way` });
   if (op === 'agents.send') {
     if (TMUX_TARGET.test(id)) return old(await call('tmux.send', { target: id, text: args.text, ...(args.force ? { force: true } : {}), actor: args.actor }), 'pane');
-    return old(await call('sessions.message', { id, text: args.text, actor: args.actor, ...(args.wait === undefined ? {} : { wait: args.wait }) }), 'inbox');
+    // As on a current host, a message to a blocked agent waits in its inbox; the older host cannot say that it is blocked.
+    const r = old(await call('sessions.message', { id, text: args.text, actor: args.actor, ...(args.wait === undefined ? {} : { wait: args.wait }) }), 'inbox');
+    return { ...r, legacy: `${r.legacy}, so the result does not say whether a dialog was on its screen (blocked)` };
   }
   if (op === 'agents.answer') {
     // An answer by request id has no older form: that host's hooks cannot hold a request.

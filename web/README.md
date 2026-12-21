@@ -363,16 +363,16 @@ taken. A host whose Drover predates `agents.interrupt` is sent Escape for a name
 |---|---|
 | A message | Through the inbox when the engine has one, else typed into its terminal. The inbox is a Claude Code session's messaging socket, a Codex thread, a Hermes gateway, a headless agent's stdin, a bot's inbox or the manager's gateway |
 | A slash command (`/compact`) | Typed into its terminal, the only place a command runs; the result says `command`. `//x` sends the words `/x`. `via: "inbox"` sends it as words on purpose |
-| A dialog on its screen | Refused on both channels: `{ ok: false, refused: true, blocked: true, ask, keys, hash }`, nothing delivered. `queue: true` delivers through the inbox anyway (read once the dialog is answered). `force: true` types anyway (Enter would answer the dialog) |
+| A dialog on its screen (or a held message, an open request) | A message to an agent with an inbox is delivered there and waits, read once the dialog is answered: `{ ok: true, via: "inbox", queued: true, blocked: true, ask, keys, hash, answer, dialog }`. What would be typed over the dialog is refused, nothing delivered: `{ ok: false, refused: true, blocked: true, ask, keys, hash }` for a slash command, an agent with no inbox and `via: "pane"`; `force: true` types it anyway (Enter would answer the dialog). `queue: true` is accepted and changes nothing |
 | The inbox cannot be written to | When nothing was written and its terminal shows the agent at its prompt, the message is typed there and `fallback` says so. Never when the caller asked for the inbox by name, and never into a pane that does not look like an agent |
 | `key` | The same key within ten minutes is delivered once (`duplicate: true`): a retry after a timeout does not say it twice |
 | A host that cannot be reached | The message waits in the mailbox, as `sessions.message` does ([Mailbox](#mailbox)); the result is `queued: true` with a `mailbox` id |
-| A host that predates `agents.*` | The same act through `sessions.message`, `sessions.answer` or the `tmux.*` ops; the result carries `legacy` |
+| A host that predates `agents.*` | The same act through `sessions.message`, `sessions.answer` or the `tmux.*` ops; the result carries `legacy`. A message there cannot say whether the agent was blocked (`legacy` says that too) |
 
 `sessions.message` is unchanged: a slash command sent to a session's inbox still arrives as words, with a `warning`
 (see [Messages that miss](#messages-that-miss)). `agents.send` is the op that types it into the terminal. Over MCP,
-`drover_send` is `agents.send`, so a slash command now runs instead of arriving as words, and a send to a blocked agent
-is refused with what it asks instead of queueing unseen; `queue: true` is the old behaviour.
+`drover_send` is `agents.send`, so a slash command now runs instead of arriving as words, and a message to a blocked
+agent queues in its inbox as before but says so (`blocked`, with what it asks) instead of queueing unseen.
 
 ### When a pane is read
 

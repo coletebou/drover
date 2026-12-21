@@ -601,6 +601,10 @@ export function sendOutcome(
 
   // agents.send typed a slash command into its terminal: the inbox would have taken it as words.
   if (command !== '' && result.via === 'pane') return { ok: true, tone: 'ok', text: `Ran ${command} in ${target.name}'s terminal${where}.` }
+  // Delivered to a blocked agent: it waits in the inbox until its question is answered, so say what it asks.
+  if (result.blocked === true && result.via === 'inbox') {
+    return { ok: true, tone: 'warn', text: `Sent to ${target.name}${where}, queued until its question is answered: ${refusalWords(result)}.` }
+  }
   const to = rec(result.resolvedTo)
   const newer = oneLine(to.name, 120) || oneLine(to.id, 12)
   const note =

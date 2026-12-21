@@ -75,10 +75,14 @@ export function refusalActions(res, { hasPane = false } = {}) {
   return { canQueue: res.via === 'inbox', canType: hasPane || res.via === 'pane' };
 }
 
-/** The receipt after an `agents.send` that went: "Sent", "Queued: read at its next step", "Ran /compact in its terminal". */
+/**
+ * The receipt after an `agents.send` that went: "Sent", "Queued: read at its next step", "Queued: read once its question
+ * is answered" (a message to a blocked agent waits in its inbox: `ok` with `blocked`), "Ran /compact in its terminal".
+ */
 export function receipt(res) {
   if (res?.duplicate) return 'Already sent';
   if (res?.command && res.via === 'pane') return `Ran ${res.command} in its terminal`;
+  if (res?.blocked && res.via === 'inbox') return 'Queued: read once its question is answered';
   if (res?.queued) return 'Queued: read at its next step';
   if (res?.fallback) return 'Sent: typed into its terminal, its inbox did not take it';
   return 'Sent';

@@ -11,7 +11,7 @@ import { agentCli, parseArgs, formatList, formatSend, attachPlan, statusSegment,
 import { mergeClaudeHooks, installedEvents, installClaude, claudeStatus, claudeHooks, CLAUDE_EVENTS, HOOK_SCRIPT } from '../core/integration.js';
 
 const tmp = await mkdtemp(path.join(tmpdir(), 'drover-agentcli-'));
-const BLOCKED = { ok: false, refused: true, blocked: true, via: 'inbox', reason: 'a dialog is on its screen: answer that first', agent: { id: 'abc12345', name: 'reviewer', host: 'box-a', engine: 'claude', state: 'blocked' }, ask: { kind: 'decision', text: 'Do you want to proceed?', options: [] }, dialog: { question: 'Do you want to proceed?', options: [{ n: 1, label: 'Yes' }, { n: 2, label: 'No' }] }, keys: ['1', '2', 'Enter', 'Escape'], hash: 'h1' };
+const BLOCKED = { ok: false, refused: true, blocked: true, via: 'pane', channels: ['inbox', 'pane'], reason: 'a dialog is on its screen: answer that first', agent: { id: 'abc12345', name: 'reviewer', host: 'box-a', engine: 'claude', state: 'blocked' }, ask: { kind: 'decision', text: 'Do you want to proceed?', options: [] }, dialog: { question: 'Do you want to proceed?', options: [{ n: 1, label: 'Yes' }, { n: 2, label: 'No' }] }, keys: ['1', '2', 'Enter', 'Escape'], hash: 'h1' };
 const SENT = { ok: true, via: 'inbox', agent: { id: 'abc12345', name: 'reviewer', host: 'box-a', engine: 'claude', state: 'working' }, queued: true };
 /** A fake io: answers[op] is the result (or a function of the args); calls records what was asked. */
 const fake = (answers = {}, { tty = false, env = {}, stdin = '' } = {}) => {
@@ -37,6 +37,17 @@ test('send: the op is asked once with what was typed; a refusal prints what it a
   assert.match(typed, /not sent: reviewer@box-a has unsent text\..*typed there: half a thought.*--force/s);
   assert.match(io.text, /Do you want to proceed\?\n {4}1 {2}Yes\n {4}2 {2}No\n.*keys: 1 2 Enter Escape/s);
   assert.match(io.text, /drover agent answer reviewer <key>/);
+  assert.match(io.text, /or send anyway: {3}--via inbox \(waits in its inbox: read once the dialog is answered\) {3}--force/, 'words to an agent with an inbox: the inbox is the way that waits');
+  assert.match(formatSend({ ...BLOCKED, command: '/compact' }), /or send anyway: {3}--force \(typed/, 'a command is never offered the inbox');
+  assert.match(formatSend({ ...BLOCKED, channels: ['pane'] }), /or send anyway: {3}--force \(typed/, 'nor is an agent without one');
+  // Delivered while blocked: it waits in the inbox (exit 0), and the question it waits on is shown with how to answer it.
+  const { ok: _o, refused: _r, reason: _why, ...asks } = BLOCKED;
+  io = fake({ 'agents.send': { ...asks, ok: true, via: 'inbox', queued: true, hint: 'it reads this once its dialog is answered' } });
+  assert.equal(await agentCli('agent', ['send', 'reviewer', 'after that, run the suite'], io), 0);
+  assert.match(io.text, /^sent to reviewer@box-a through its inbox: ◉ it is blocked, and reads it once its question is answered\n {2}Do you want to proceed\?\n {4}1 {2}Yes\n {4}2 {2}No\n {2}keys: 1 2 Enter Escape\n {2}answer it: {8}drover agent answer reviewer <key>\n$/);
+  io = fake({ 'agents.send': { ...asks, ok: true, via: 'inbox', queued: true, waited: { done: true, state: 'blocked', ask: BLOCKED.ask, dialog: BLOCKED.dialog, keys: BLOCKED.keys, hash: 'h1' } } });
+  assert.equal(await agentCli('agent', ['send', 'reviewer', '--wait', '5', 'after that'], io), 0);
+  assert.equal(io.text.match(/Do you want to proceed/g).length, 1, 'still on the same question after --wait: shown once');
   // The ways past it, a slash command's receipt, stdin as the text, and --wait.
   io = fake({ 'agents.send': { ...SENT, via: 'pane', command: '/compact', queued: undefined } });
   await agentCli('agent', ['send', 'reviewer', '/compact', '--force', '--queue', '--via', 'pane'], io);

@@ -106,6 +106,22 @@ import Testing
         #expect(plain.refused && !plain.blocked && !plain.isBlockedRefusal)
     }
 
+    @Test func aMessageToABlockedAgentWaitsInItsInbox() throws {
+        let r = try sendResult(#"""
+        {"ok":true,"result":{"ok":true,"via":"inbox","queued":true,"blocked":true,
+         "agent":{"id":"s1","name":"demo-build","host":"box-a","engine":"claude","state":"blocked"},
+         "ask":{"kind":"decision","text":"Allow Bash: rm -rf build?","options":[{"n":1,"label":"Yes"},{"n":2,"label":"No"}]},
+         "answer":"keys","keys":["1","2","Escape"],"hash":"h-demo-02",
+         "hint":"it reads this once its dialog is answered: answer it with agents.answer (one of: 1 2 Escape)"}}
+        """#)
+        #expect(r.ok && !r.refused && r.blocked && r.queued && r.isQueuedBehindAsk)
+        #expect(!r.isBlockedRefusal && !r.canQueue, "delivered: nothing to resend")
+        #expect(r.receipt == "Queued: read once its question is answered")
+        #expect(r.question == "Allow Bash: rm -rf build?" && r.hash == "h-demo-02")
+        let forced = try sendResult(#"{"ok":true,"result":{"ok":true,"via":"pane","blocked":true}}"#)
+        #expect(!forced.isQueuedBehindAsk && forced.receipt == "Sent", "typed past it: not waiting in an inbox")
+    }
+
     @Test func argumentsLeaveOutWhatIsNotAsked() {
         let a = AgentSend.args(id: "s1", text: "hi", host: "local", actor: "owner")
         #expect(a == ["id": .string("s1"), "text": .string("hi"), "actor": .string("owner")])

@@ -156,15 +156,17 @@ rule, and a receipt line under the composer says what happened for 6 s:
 | `ran /compact in its terminal` | a `/command` goes to the terminal, where the engine runs it |
 | `sent · typed into its terminal: its inbox failed (why)` | the inbox refused and the daemon fell back (in the warning colour) |
 | `not sent: <reason>` | refused; the text stays in the composer |
-| `queued: it reads it once the dialog is answered` | `m` on a blocked agent (`queue: true`) |
+| `queued: it reads it after its question is answered` | a message to a blocked agent: it waits in the inbox (`m`, or one that turned out to be blocked, in the warning colour, with its ask back in the composer's place) |
 
 **BLOCKED.** An agent whose ask is answered with keys (a dialog on its screen, a held tool, an engine asking for
 keys) has its composer replaced by the ask: the question, the numbered options and the keys. Only the ask the last
 frame drew is armed, and its digits, `y`/`n`, Enter and Esc go out as `agents.answer {id, key, expect}` with that
 frame's screen hash, so a dialog that changed in between is refused by the daemon, never answered blind. The ask is
 armed only once Enter (or a click) has opened that agent; the cursor arriving on it arms nothing. `m` writes a message
-instead, sent with `queue: true`. A send refused because a dialog came up between frames switches the pane to that
-ask at once and keeps the typed text (`m` then sends it after the dialog).
+instead: it waits in the inbox and is read once the dialog is answered (sent with `queue: true`, which a daemon that
+still refused the inbox needs). A message to an agent that turned out to be blocked between frames waits the same way,
+and its ask takes the composer's place again. A send refused because a dialog came up (a `/command`, or an agent with
+no inbox) switches the pane to that ask at once and keeps the typed text (`m` then sends it after the dialog).
 
 **Modes**, named by a coloured badge at the left of the footer:
 

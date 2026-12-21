@@ -15,8 +15,10 @@ export const USAGE = `  drover agents [--state S,..] [--host H] [--engine E] [--
                                                             lets the fleet place it. Default engine claude, default cwd this directory
   drover agent send <agent> <text...|-> [--via inbox|pane] [--queue] [--force] [--key K] [--wait [SEC]] [--host H] [--json]
                                                             message an agent by the best channel: its inbox, else its terminal. A slash
-                                                            command is typed into its terminal (// sends the words). A dialog on its screen
-                                                            refuses (exit 3) with what it asks. - reads the text from stdin. Alias: prompt
+                                                            command is typed into its terminal (// sends the words). A dialog on its screen:
+                                                            a message waits in its inbox (read once it is answered) and the ask is shown;
+                                                            what would be typed over it (a command, an agent with no inbox, --via pane) is
+                                                            refused (exit 3) unless --force. - reads the text from stdin. Alias: prompt
   drover agent answer <agent> <key> [--expect HASH]           one key for the dialog it shows: Enter, Escape, 1..9, y, n
   drover agent interrupt <agent> [--force]                    stop the turn it is running, through its engine where Drover reaches it,
                                                             else Escape in its terminal (refused, exit 3, when it is not working)
@@ -96,15 +98,22 @@ export function formatAsk(r, { color = false } = {}) {
 
 const who = (a) => (a ? `${a.name ?? a.id}${a.host ? `@${a.host}` : ''}` : 'the agent');
 
-/** One line for a send's result (and the ask, when it was refused). */
+/** One line for a send's result, and the ask when the agent is blocked (refused, or delivered to wait in its inbox). */
 export function formatSend(r, { color = false, id = '' } = {}) {
+  const answerIt = `  answer it:        drover agent answer ${id || r.agent?.id} <key>`;
   if (r.refused) {
     const lines = [`${paint(color, C.blocked, `${stateGlyph('blocked')} not sent`)}: ${who(r.agent)} ${r.blocked ? 'is blocked' : r.typed ? 'has unsent text' : 'cannot take it'}. ${r.reason ?? ''}`.trim(), ...formatAsk(r, { color })];
     if (r.typed) lines.push(`  typed there: ${r.typed}`, '  send anyway:      --force (typed after it)');
-    if (r.blocked) lines.push(`  answer it:        drover agent answer ${id || r.agent?.id} <key>`, '  or send anyway:   --queue (its inbox: read once the dialog is answered)   --force (typed into its terminal)');
+    // The inbox is offered only for words to an agent that has one: a command only runs typed.
+    if (r.blocked) lines.push(answerIt, `  or send anyway:   ${!r.command && r.channels?.includes('inbox') ? '--via inbox (waits in its inbox: read once the dialog is answered)   ' : ''}--force (typed into its terminal)`);
     return lines.join('\n') + '\n';
   }
   if (r.queued && !r.ok) return `queued for ${r.host ?? who(r.agent)}: ${r.why ?? 'it is not reachable; the message waits in the mailbox'}\n`;
+  // Delivered to a blocked agent: it waits in the inbox, and what it waits on is shown so someone can answer it.
+  if (r.blocked && r.via === 'inbox') {
+    const extra = [r.routedTo ? `on ${r.routedTo.host}` : null, r.duplicate ? 'already sent with this key' : null, r.note ?? null].filter(Boolean);
+    return [`${paint(color, C.done, 'sent')} to ${who(r.agent)} through its inbox: ${paint(color, C.blocked, `${stateGlyph('blocked')} it is blocked`)}, and reads it once its question is answered${extra.length ? ` (${extra.join('; ')})` : ''}`, ...formatAsk(r, { color }), answerIt].join('\n') + '\n';
+  }
   const how = r.command ? (r.via === 'pane' ? `ran ${r.command} in its terminal` : `sent ${r.command} as words`) : r.via === 'pane' ? 'typed into its terminal' : 'through its inbox';
   const extra = [r.queued ? 'it is mid-turn: read at its next step' : null, r.fallback ? `its inbox did not take it (${r.fallback.why})` : null, r.routedTo ? `on ${r.routedTo.host}` : null, r.duplicate ? 'already sent with this key' : null, r.legacy ?? null].filter(Boolean);
   const head = r.command && r.via === 'pane' ? `${paint(color, C.done, 'ran')} ${r.command} in the terminal of ${who(r.agent)}` : `${paint(color, C.done, 'sent')} to ${who(r.agent)} ${how}`;
@@ -321,7 +330,9 @@ export async function agentCli(cmd, args, io) {
         const w = r.waited;
         // What it said since the send, then what it stopped on, if anything.
         if (w.replied && w.reply?.text) io.out(`${w.reply.text}\n`);
-        if (w.state === 'blocked') io.out([`${paint(color, C.blocked, `${stateGlyph('blocked')} ${w.replied ? 'then it stopped on a question' : 'it stopped on a question'}`)}`, ...formatAsk(w, { color })].join('\n') + '\n');
+        // Blocked before the send and still on the same question: the send's lines already show it.
+        const sameAsk = r.blocked && !w.replied && (!w.hash || w.hash === r.hash);
+        if (w.state === 'blocked') { if (!sameAsk) io.out([`${paint(color, C.blocked, `${stateGlyph('blocked')} ${w.replied ? 'then it stopped on a question' : 'it stopped on a question'}`)}`, ...formatAsk(w, { color })].join('\n') + '\n'); }
         else if (!w.done) io.out(`still ${w.state} after ${waitFor} s${w.note ? `: ${w.note}` : ''}\n`);
         else if (!w.replied) io.out(`${w.reply?.text ?? '(it said nothing)'}\n`);
       }

@@ -10,8 +10,9 @@
 //                transcript, or screen (what its pane shows: the fallback, and the check on a reported block)
 //   channels     how a message can reach it: inbox (structured) and/or pane (its terminal)
 //
-// and one plan for sending to it (sendPlan), whatever the channel: a dialog on screen refuses with what it asks, a
-// slash command goes to the terminal (the only place a command runs), anything else through the inbox when there is one.
+// and one plan for sending to it (sendPlan), whatever the channel: a slash command goes to the terminal (the only place
+// a command runs), anything else through the inbox when there is one; a dialog on screen lets a message wait in the
+// inbox (read once it is answered) and refuses, with what it asks, anything that would be typed over it.
 
 /** Every state, most urgent first. `ended` is a row that no longer runs; the rest are live. */
 export const STATES = ['blocked', 'error', 'done', 'working', 'idle', 'unknown', 'ended'];
@@ -226,15 +227,19 @@ export const needsKeys = (a) => Boolean(a) && (a.screen === 'dialog' || a.held =
 
 /**
  * What sending `text` to an agent does, decided the same way for every channel and on every surface:
- * { channel, text, command?, refused?, reason?, ask?, why }.
+ * { channel, text, command?, refused?, queued?, reason?, ask?, why }.
  *
  *   via    'auto' (default) | 'inbox' | 'pane'
  *   force  paste into the terminal even though a dialog is on screen (Enter would answer it), or though text is
  *          typed there and not sent (agent.typed: Enter would send that text together with this one)
- *   queue  deliver through the inbox even though a dialog is on screen (it is read once the dialog is answered)
+ *   queue  accepted for older callers and a no-op: a message to a blocked agent with an inbox goes there anyway. With
+ *          force it keeps force from moving the message to the terminal.
  *
- * Refusals carry what to do next. A dialog on screen refuses by default on both channels: what was typed is almost
- * never the dialog's answer, and a message that queues behind it looks delivered while the agent stays blocked.
+ * A dialog on screen (needsKeys): a message to an agent with an inbox is delivered there and waits behind the dialog
+ * (queued: true, ask: true: the caller shows what it asks, since the agent stays blocked until someone answers).
+ * Anything that would be typed into the terminal is refused with ask: true unless forced, because Enter would answer
+ * the dialog: a slash command (it only runs typed), a send to an agent with no inbox, and via: 'pane'. Refusals carry
+ * what to do next.
  */
 export function sendPlan(agent = {}, text = '', { via = 'auto', force = false, queue = false } = {}) {
   const channels = Array.isArray(agent.channels) ? agent.channels : channelsFor(agent);
@@ -253,11 +258,12 @@ export function sendPlan(agent = {}, text = '', { via = 'auto', force = false, q
     if (agent.typed && !force) return { channel: 'pane', text: body, command, refused: true, typed: true, reason: `text is typed in its terminal and not sent: ${command} would be typed after it and sent with it (send it or clear it there, or send anyway)`, why: 'typed text' };
     return { channel: 'pane', text: body, command, why: `${command} is typed into its terminal, where commands run` };
   }
-  // force means "type it anyway": past a dialog it goes to the terminal, where the dialog is (queue is the inbox's way past).
+  // force means "type it anyway": past a dialog it goes to the terminal, where the dialog is (queue keeps it in the inbox).
   const channel = via === 'auto' ? (blocked && force && !queue && has('pane') ? 'pane' : has('inbox') ? 'inbox' : 'pane') : via;
   if (blocked) {
-    if (channel === 'pane' && !force) return { channel, text: body, refused: true, reason: 'a dialog is on its screen: answer that first (or send anyway: Enter would answer the dialog)', ask: true, why: 'blocked' };
-    if (channel === 'inbox' && !queue && !force) return { channel, text: body, refused: true, reason: 'a dialog is on its screen: answer that first (or queue the message: it is read once the dialog is answered)', ask: true, why: 'blocked' };
+    if (channel === 'pane' && !force) return { channel, text: body, refused: true, reason: `a dialog is on its screen: answer that first (or send anyway: Enter would answer the dialog${has('inbox') ? '; or send it through its inbox, read once the dialog is answered' : ''})`, ask: true, why: 'blocked' };
+    // The inbox touches nothing on screen: the message waits there and is read once the dialog is answered.
+    if (channel === 'inbox') return { channel, text: body, ...(command ? { command } : {}), queued: true, ask: true, why: 'through its inbox: a dialog is on its screen, so it reads this once the dialog is answered' };
   }
   // Text someone typed in its terminal and has not sent: typing after it and pressing Enter would send both as one.
   if (channel === 'pane' && agent.typed && !force) return { channel, text: body, ...(command ? { command } : {}), refused: true, typed: true, reason: 'text is typed in its terminal and not sent: Enter would send it together with this (send it or clear it there, or send anyway)', why: 'typed text' };

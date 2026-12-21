@@ -69,12 +69,17 @@ test('drawerState: the strip first, else the session record, the window and what
   assert.deepEqual(['dialog', 'busy', 'idle', 'unknown', undefined].map(screenAgentState), ['blocked', 'working', 'idle', 'unknown', 'unknown']);
 });
 
+// A refusal as agents.send gives it now: words sent to the terminal by name while a dialog is up (a message with no via
+// waits in the inbox instead: `waiting` below).
 const refusal = {
-  ok: false, refused: true, blocked: true, via: 'inbox', reason: 'a dialog is on its screen: answer that first (or queue the message: it is read once the dialog is answered)',
+  ok: false, refused: true, blocked: true, via: 'pane', channels: ['inbox', 'pane'], reason: 'a dialog is on its screen: answer that first (or send anyway: Enter would answer the dialog; or send it through its inbox, read once the dialog is answered)',
   agent: { id: 's1', name: 'api', host: 'devbox', engine: 'claude', state: 'blocked' },
   ask: { kind: 'permission', label: 'asks permission', text: 'Run npm test?', options: [{ n: 1, label: 'Yes' }, { n: 2, label: 'No' }] },
   answer: 'keys', keys: ['1', '2', 'Enter', 'Escape'], hash: 'h-1', dialog: { question: 'Run npm test?', options: [{ n: 1, label: 'Yes', selected: true }, { n: 2, label: 'No' }] },
 };
+// A message delivered to the same blocked agent: it waits in the inbox, and the result carries what it asks.
+const { refused: _r, reason: _why, channels: _c, ...asks } = refusal;
+const waiting = { ...asks, ok: true, via: 'inbox', queued: true, hint: 'it reads this once its dialog is answered: answer it with agents.answer' };
 
 test('refusalAnswerModel: a refused send becomes the answer card for the dialog it names, pressed where the agent is', () => {
   const m = refusalAnswerModel(refusal, { kind: 'session', id: 's1', tmux: 'work:1', host: 'devbox', sessionId: 's1' });
@@ -88,13 +93,19 @@ test('refusalAnswerModel: a refused send becomes the answer card for the dialog 
   assert.equal(refusalAnswerModel({ refused: true, blocked: true, answer: 'keys', ask: { text: 'Allow?', options: [] } }, {}).question, 'Allow?');
   assert.equal(refusalAnswerModel({ refused: true, reason: 'this agent has no terminal' }, {}), null, 'not a dialog');
   assert.equal(refusalAnswerModel({ ok: true }, {}), null);
+  assert.equal(refusalAnswerModel({ ok: true, via: 'inbox', queued: true }, {}), null, 'queued mid-turn: nothing to answer');
+  // Delivered to wait behind the dialog: the same card, so the owner can answer what holds it up.
+  const w = refusalAnswerModel(waiting, { kind: 'session', id: 's1', tmux: 'work:1', host: 'devbox', sessionId: 's1' });
+  assert.deepEqual([w.mode, w.question, w.buttons.map((b) => b.key), w.hash], ['keys', 'Run npm test?', ['1', '2', 'Enter', 'Escape'], 'h-1']);
 });
 
 test('refusalView: a dialog offers queue (inbox) and type (terminal) as explicit resends; a command is never queued', () => {
   const v = refusalView(refusal, { channels: ['inbox', 'pane'] });
   assert.equal(v.reason, refusal.reason);
   assert.deepEqual(v.actions.map((a) => [a.label, a.args]), [['Queue it anyway', { queue: true }], ['Type it anyway', { force: true, via: 'pane' }]]);
-  assert.deepEqual(refusalView({ ...refusal, via: 'pane' }, { channels: ['pane'] }).actions.map((a) => a.id), ['type'], 'no inbox: nothing to queue in');
+  assert.deepEqual(refusalView(refusal).actions.map((a) => a.id), ['queue', 'type'], "the refusal's own channels say it has an inbox");
+  assert.equal(refusalView(waiting), null, 'delivered to wait in the inbox: nothing to resend');
+  assert.deepEqual(refusalView({ ...refusal, channels: ['pane'] }, { channels: ['pane'] }).actions.map((a) => a.id), ['type'], 'no inbox: nothing to queue in');
   assert.deepEqual(refusalView({ ...refusal, via: 'pane', command: '/compact' }, { channels: ['inbox', 'pane'] }).actions.map((a) => a.id), ['type'], 'a queued /command would arrive as words');
   assert.deepEqual(refusalView({ ok: false, refused: true, reason: 'this agent has no terminal (it runs without a tmux pane)' }, { channels: ['inbox'] }).actions, [], 'not a dialog: nothing to resend past');
   assert.equal(refusalView({ ok: true, via: 'inbox' }), null);
@@ -112,6 +123,8 @@ test('receiptFor: one quiet line for each way a send goes through', () => {
   assert.equal(receiptFor({ ok: true, via: 'inbox', routedTo: { host: 'box-a', id: 's1' } }), 'sent · inbox (on box-a)');
   assert.equal(receiptFor({ ok: true, via: 'socket', legacy: 'old' }), 'sent · inbox', "an old daemon's transport word is still the inbox");
   assert.equal(receiptFor(refusal), null);
+  assert.equal(receiptFor(waiting), 'queued: it reads it after its question is answered', 'blocked: not "at its next step"');
+  assert.equal(receiptFor({ ...waiting, routedTo: { host: 'box-a' } }), 'queued: it reads it after its question is answered (on box-a)');
 });
 
 test('sendToast and recipientOf: the words the palette, the waiting window and notification replies toast', () => {
@@ -125,6 +138,7 @@ test('sendToast and recipientOf: the words the palette, the waiting window and n
   assert.deepEqual(sendToast({ ok: true, via: 'bot inbox', queued: true }, 'bot'), ['Queued for bot via bot inbox', 'info']);
   assert.deepEqual(sendToast({ ok: true, via: 'inbox', queued: true, queuedBehindTurn: true }, 'api'), ['Queued for api after the current turn', 'info']);
   assert.equal(sendToast({ ok: true, via: 'pane', fallback: { why: 'no messaging socket' } }, 'api')[1], 'warning');
+  assert.deepEqual(sendToast(waiting, 'api'), ['Queued for api: it is waiting on a question and reads it after that is answered (Run npm test?)', 'warning', 10_000]);
 });
 
 /** A fake daemon: answers by op, and an op it does not know as the old daemons do. */

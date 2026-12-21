@@ -5,9 +5,11 @@
 // target = { kind: 'session'|'window', id, host, name?, tmux?, engine?, session?, window?, tab?, focusComposer? }
 //
 // One composer, one send (send-message.js sendToAgent, the daemon's agents.send): the daemon picks the channel (its
-// inbox, else its terminal) and types a slash command into the terminal. A dialog on screen refuses the send: the ask
-// shows on the answer card with its keys, the text stays in the box, and two explicit actions resend it anyway (queue it
-// through the inbox, or type it into the terminal). A send that went through leaves a one-line receipt under the box.
+// inbox, else its terminal) and types a slash command into the terminal. A dialog on screen: a message to an agent with
+// an inbox waits there (the receipt says it is read after the question is answered, and the ask shows on the answer
+// card so it can be answered); what would be typed over the dialog is refused: the ask shows on the card, the text stays
+// in the box, and explicit actions resend it anyway (queue it through the inbox, or type it into the terminal). A send
+// that went through leaves a one-line receipt under the box.
 //
 // Chat follows the shared rendering rule (chat-model.js, chat.js): tool calls grouped with their results,
 // Markdown replies, one copy of every turn (a local echo gives way to the server's), a working line while the
@@ -532,9 +534,13 @@ export class Drawer {
     if (mine && r.event) mine.serverId = r.event;
     this.lastReadAt = 0;   // the next poll tick reads (an unfollowed session's copy arrives by reading)
     this.#pushHistory(text);
-    this.refusal = null; this.receipt = receiptFor(r); this.attachments = [];
+    // Delivered to a blocked agent: it waits in the inbox, and the card shows what it waits on (as the daemon read it,
+    // until this drawer reads the pane), so the owner can answer. No refused bar: nothing waits to be resent.
+    const waiting = r.blocked ? refusalAnswerModel(r, { kind: t.kind, id: t.kind === 'window' ? win : (sid ?? t.id), tmux: win, host: t.host ?? 'local', sessionId: sid }) : null;
+    this.refusal = waiting ? { at: Date.now(), view: null, model: waiting } : null; this.receipt = receiptFor(r); this.attachments = [];
     this.#renderComposer({ keep: '' });
-    if (r.via === 'pane') this.#readDialogSoon(600);
+    if (waiting) { this.#paintCard(); this.#readDialogSoon(1500); }
+    else if (r.via === 'pane') this.#readDialogSoon(600);
     return r;
   }
   /** Raw keys to the agent's terminal (agents.keys; tmux.keys on a daemon from before it). */

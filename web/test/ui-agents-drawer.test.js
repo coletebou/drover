@@ -118,8 +118,10 @@ test('an agent with no transcript opens on Terminal with no Chat tab; one with n
   assert.equal(old.drawer.tab, 'terminal');
 });
 
+// A refused send as agents.send gives it now: words sent to the terminal by name while a dialog is up (a message with no
+// via is delivered to wait in the inbox instead: the next test).
 const refusal = {
-  ok: false, refused: true, blocked: true, via: 'inbox', reason: 'a dialog is on its screen: answer that first (or queue the message: it is read once the dialog is answered)',
+  ok: false, refused: true, blocked: true, via: 'pane', channels: ['inbox', 'pane'], reason: 'a dialog is on its screen: answer that first (or send anyway: Enter would answer the dialog; or send it through its inbox, read once the dialog is answered)',
   agent: { id: 's1', name: 'api', host: 'devbox', engine: 'claude', state: 'blocked' },
   ask: { kind: 'permission', label: 'asks permission', text: 'Run npm test?', options: [{ n: 1, label: 'Yes' }, { n: 2, label: 'No' }] },
   answer: 'keys', keys: ['1', '2', 'Enter', 'Escape'], hash: 'h-1', dialog: { question: 'Run npm test?', options: [{ n: 1, label: 'Yes', selected: true }, { n: 2, label: 'No' }] },
@@ -147,6 +149,21 @@ for (const [action, args, receipt] of [['Queue it anyway', { queue: true }, 'que
     assert.equal(r.panel.querySelector('.send-receipt').textContent, receipt);
   });
 }
+
+test('a message to a blocked agent is delivered to wait in its inbox: the receipt says so, and the dialog card stays to answer', async (t) => {
+  const { refused: _r, reason: _why, channels: _c, ...asks } = refusal;
+  const r = await drawerOn(t, { ...session(), 'agents.send': { ...asks, ok: true, via: 'inbox', queued: true } }, { kind: 'session', id: 's1', host: 'devbox' });
+  await r.drawer.send('after that, run the suite');
+  assert.equal(r.drawer.ta.value, '', 'delivered: the box is empty');
+  assert.deepEqual(r.drawer.turns.map((x) => x.text), ['after that, run the suite'], 'its echo stands in Chat');
+  assert.equal(r.panel.querySelector('.send-refused'), null, 'nothing to resend');
+  assert.equal(r.panel.querySelector('.send-receipt').textContent, 'queued: it reads it after its question is answered');
+  const card = r.panel.querySelector('.answer-card');
+  assert.equal(card.hidden, false, 'the question it waits on is shown');
+  assert.match(card.textContent, /Run npm test\?/);
+  assert.deepEqual(r.panel.querySelectorAll('.composer .keys button').map((b) => b.textContent), ['1', '2', 'Enter', 'Esc'], 'with the dialog\'s keys');
+  assert.deepEqual(r.toasts, []);
+});
 
 test('receipts: a slash command runs in the terminal (no echo), "//" sends a literal slash, a fallback says why', async (t) => {
   const replies = [{ ok: true, via: 'pane', command: '/compact' }, { ok: true, via: 'inbox' }, { ok: true, via: 'pane', fallback: { from: 'inbox', why: 'no messaging socket' } }];

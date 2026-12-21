@@ -3,9 +3,10 @@
 // and ONE composer: whatever is typed goes through the one send helper (agent-send.js: agents.send, which picks the
 // inbox or the terminal by one rule), with a quiet receipt line under it for a few seconds. A blocked agent that keys
 // answer has its composer replaced by the ask itself: the question, the numbered options and the keys; m writes a
-// message instead, delivered once the dialog is answered (queue). chat reuses the session view's transcript
-// (views/session.js), term reads its terminal (agents.read source screen, every 1.5 s while shown; tmux.capture on an
-// older daemon), info shows agents.explain as lines a person reads.
+// message instead, which waits in its inbox and is read once the dialog is answered. A message sent to an agent that
+// turned out to be blocked is delivered the same way: the receipt says so and the ask comes back in its place. chat
+// reuses the session view's transcript (views/session.js), term reads its terminal (agents.read source screen, every
+// 1.5 s while shown; tmux.capture on an older daemon), info shows agents.explain as lines a person reads.
 import { SessionView } from './session.js';
 import { Composer } from '../composer.js';
 import { stripKey, notSentText } from '../board.js';
@@ -149,7 +150,9 @@ export class AgentPane {
       } else if (r.ok === false) {
         this.composer.set(text); const [t, st] = r.receipt; this.setReceipt(t, st, 10_000);
       } else {
-        const [t, st] = r.receipt; this.setReceipt(t, st === 'ok' ? 'dim' : st);
+        const [t, st] = r.receipt; this.setReceipt(t, st === 'ok' ? 'dim' : st, r.blocked ? 10_000 : RECEIPT_MS);
+        // Delivered to wait behind a dialog the board may not show yet: the ask takes the composer's place again.
+        if (r.blocked && (r.keys || r.dialog || r.ask)) this.override = { key, at: Date.now(), fields: { state: 'blocked', lane: 'wait', answer: r.answer ?? 'keys', keys: r.keys, hash: r.hash, dialog: r.dialog ?? null, ask: r.ask ?? s.ask } };
         this.writing = false;
         setTimeout(() => this.refresh(), 600);
         this.app.refreshBoardSoon(1000);

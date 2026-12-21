@@ -76,12 +76,12 @@ export function drawerState({ strip = null, session = null, window: win = null, 
 }
 
 /**
- * The answer card (answer-model.js) for a send a dialog refused (agents.send { refused, blocked, ask, answer, keys,
- * hash, dialog }), or null when the refusal does not say what is asked. base: where a press goes ({ kind, id, host,
- * sessionId, tmux }).
+ * The answer card (answer-model.js) for a send to a blocked agent (agents.send { blocked, ask, answer, keys, hash,
+ * dialog }): one a dialog refused, or a message delivered to wait in its inbox behind it. null when the result does not
+ * say the agent is blocked. base: where a press goes ({ kind, id, host, sessionId, tmux }).
  */
 export function refusalAnswerModel(r, base = {}) {
-  if (!r?.refused || !r.blocked) return null;
+  if (!r?.blocked) return null;
   const dialog = r.dialog ?? (r.ask ? { question: r.ask.text || r.ask.label || null, options: r.ask.options ?? [] } : null);
   const byKeys = r.answer === 'keys' || (Array.isArray(r.keys) && r.keys.length > 0) || Boolean(r.dialog);
   return answerModel({

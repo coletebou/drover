@@ -182,7 +182,10 @@ test('receipts: what a send came to, in the words under the composer', () => {
   assert.deepEqual(receiptOf({ ok: true, via: 'pane' }), ['sent · typed into its terminal', 'ok']);
   assert.deepEqual(receiptOf({ ok: true, via: 'inbox', queued: true }), ['queued: it reads it at its next step', 'ok']);
   assert.deepEqual(receiptOf({ ok: true, via: 'pane', command: '/compact' }), ['ran /compact in its terminal', 'ok']);
-  assert.deepEqual(receiptOf({ ok: true, via: 'inbox', queued: true }, { queueAsked: true }), ['queued: it reads it once the dialog is answered', 'ok']);
+  assert.deepEqual(receiptOf({ ok: true, via: 'inbox', queued: true }, { queueAsked: true }), ['queued: it reads it after its question is answered', 'ok']);
+  // Delivered to a blocked agent: it waits in the inbox. Noticed when the owner did not ask for that (m), quiet when they did.
+  assert.deepEqual(receiptOf({ ok: true, via: 'inbox', queued: true, blocked: true, keys: ['Enter'] }), ['queued: it reads it after its question is answered', 'wait']);
+  assert.deepEqual(receiptOf({ ok: true, via: 'inbox', queued: true, blocked: true }, { queueAsked: true }), ['queued: it reads it after its question is answered', 'ok']);
   assert.deepEqual(receiptOf({ ok: true, via: 'pane', fallback: { from: 'inbox', why: 'the socket is gone' } }), ['sent · typed into its terminal: its inbox failed (the socket is gone)', 'wait']);
   assert.deepEqual(receiptOf({ ok: false, refused: true, blocked: true, reason: 'a dialog is open' }), ['not sent: a dialog is open', 'wait']);
   assert.deepEqual(receiptOf({ ok: true, via: 'inbox', note: '/compact went as plain text' }), ['sent · inbox. /compact went as plain text', 'wait']);
@@ -201,13 +204,18 @@ test('send: agents.send with the agent\'s id and host; an older daemon gets the 
   assert.deepEqual(old.calls.map(([op]) => op), ['agents.send', 'sessions.message', 'tmux.send']);
   assert.deepEqual(old.calls[2][1], { target: 'work:2', text: '/compact', enter: true });
   assert.equal(old.caps.agents, false);
-  // A dialog on screen: refused here as the daemon would, the ask says so; queue goes through the inbox.
-  const refused = await sendToAgent(old, BUILD, 'go on');
-  assert.equal(refused.refused, true); assert.equal(refused.blocked, true);
-  assert.equal(old.calls.length, 3, 'nothing was sent');
+  // A dialog on screen, decided here as the daemon would: a message waits in the inbox, with the ask the board shows;
+  // a command (typed, where Enter would answer the dialog) is refused and nothing is sent.
+  const waits = await sendToAgent(old, BUILD, 'go on');
+  assert.deepEqual(old.calls.at(-1), ['sessions.message', { id: 's-build', text: 'go on' }]);
+  assert.deepEqual([waits.ok, waits.via, waits.queued, waits.blocked, waits.hash, waits.dialog.question], [true, 'inbox', true, true, HASH, 'Do you want to proceed?']);
+  assert.deepEqual(waits.receipt, ['queued: it reads it after its question is answered', 'wait']);
+  const refused = await sendToAgent(old, BUILD, '/compact');
+  assert.deepEqual([refused.refused, refused.blocked], [true, true]);
+  assert.equal(old.calls.length, 4, 'the command was not sent');
   const q = await sendToAgent(old, BUILD, 'after that, run the linter', { queue: true });
   assert.deepEqual(old.calls.at(-1), ['sessions.message', { id: 's-build', text: 'after that, run the linter' }]);
-  assert.deepEqual(q.receipt, ['queued: it reads it once the dialog is answered', 'ok']);
+  assert.deepEqual(q.receipt, ['queued: it reads it after its question is answered', 'ok'], 'queue (m) is the same delivery, said quietly');
   assert.deepEqual(legacyChannels({ kind: 'session', id: 'x', engine: 'claude', tmux: 'a:1' }), ['inbox', 'pane']);
   // Another failure is not "unknown op": it is thrown for the caller to show, the text kept.
   const bad = stubApp({ 'agents.send': new OpError('session not found') });
@@ -316,7 +324,7 @@ test('PROMPT: one composer, Enter sends through agents.send, the receipt line sa
     for (const ch of 'later') f.app.key({ ...key(ch), ch });
     f.app.key(key('enter')); await tick(20);
     assert.deepEqual(f.ops('agents.send').at(-1), ['agents.send', { id: 's-build', text: 'later', queue: true }]);
-    assert.match(text(f.frame()), /queued: it reads it once the dialog is answered/);
+    assert.match(text(f.frame()), /queued: it reads it after its question is answered/);
   } finally { f.stop(); }
 });
 
@@ -334,6 +342,23 @@ test('a send refused because a dialog came up shows the dialog in place of the c
     assert.equal(f.herd.pane.composer.value, 'ship it');
     f.app.key(key('enter')); await tick();
     assert.deepEqual(f.ops('agents.answer').at(-1), ['agents.answer', { id: 's-work', key: 'Enter', expect: 'beef' }], 'answered with the hash of the dialog it drew');
+  } finally { f.stop(); }
+});
+
+test('a message delivered to an agent that turned out to be blocked: the receipt says it waits, and the ask takes the composer\'s place', async () => {
+  const f = fakeApp({ results: { 'agents.send': { ok: true, via: 'inbox', queued: true, blocked: true, answer: 'keys', keys: ['Enter', 'Escape'], hash: 'beef', dialog: { question: 'Allow the edit?', options: [] } } } });
+  try {
+    await tick();
+    f.herd.selectKey('local|s-work', { open: true }); f.herd.open(); f.frame();
+    for (const ch of 'ship it') f.app.key({ ...key(ch === ' ' ? 'space' : ch), ch });
+    f.app.key(key('enter')); await tick(20);
+    const fr = f.frame();
+    assert.match(text(fr), /queued: it reads it after its question is answered/);
+    assert.match(text(fr), /Allow the edit\?/, 'the question it waits on is shown');
+    assert.match(footer(fr), /BLOCKED/);
+    assert.equal(f.herd.pane.composer.value, '', 'delivered: nothing kept');
+    f.app.key(key('enter')); await tick();
+    assert.deepEqual(f.ops('agents.answer').at(-1), ['agents.answer', { id: 's-work', key: 'Enter', expect: 'beef' }], 'answered there, with the hash it carried');
   } finally { f.stop(); }
 });
 

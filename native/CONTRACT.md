@@ -194,15 +194,21 @@ else typed into its terminal. A slash command (`/compact`) is typed into the ter
 runs; `//` sends words that start with a slash. `key` makes a retry safe (the same key within ten minutes is sent
 once). With no `host`, an agent on another machine is reached on the host whose board shows it (`routedTo`).
 
-Delivered: `{ok:true, via:"inbox"|"pane", agent:{id,name,host,engine,state}, queued?, command?, fallback?:{from,why},
-routedTo?}`. Say what happened in a short receipt: "Sent"; `queued: true` "Queued: read at its next step" (it was
-mid-turn); `command` with `via:"pane"` "Ran /compact in its terminal"; `fallback` "Sent: typed into its terminal, its
-inbox did not take it". `warning` (as on `sessions.message`) is shown in amber.
+Delivered: `{ok:true, via:"inbox"|"pane", agent:{id,name,host,engine,state}, queued?, blocked?, command?,
+fallback?:{from,why}, routedTo?}`. Say what happened in a short receipt: "Sent"; `queued: true` "Queued: read at its
+next step" (it was mid-turn); `command` with `via:"pane"` "Ran /compact in its terminal"; `fallback` "Sent: typed into
+its terminal, its inbox did not take it". `warning` (as on `sessions.message`) is shown in amber.
 
-Refused because a dialog is on its screen (the envelope is still `ok:true`; the result is not):
+Delivered to a blocked agent (a dialog on its screen, a held message, an open request): a message to an agent with an
+inbox waits there and is read once the dialog is answered. `{ok:true, via:"inbox", queued:true, blocked:true, ask,
+answer, keys, hash, dialog, hint}`, the ask fields as a refusal carries them. Receipt: "Queued: read once its question
+is answered" (not "at its next step"), and keep showing what it asks, with its answer buttons, so the owner can answer.
+
+Refused because a dialog is on its screen and the send could only be typed over it: a slash command, an agent with no
+inbox, or `via:"pane"` (the envelope is still `ok:true`; the result is not):
 
 ```
-{ ok:false, refused:true, blocked:true, via, reason,
+{ ok:false, refused:true, blocked:true, via, reason, channels,
   ask:{kind, text, options:[{n,label}]}, answer:"keys"|"reply", keys, hash, dialog, hint }
 ```
 
@@ -210,7 +216,8 @@ Nothing was sent: keep the typed text. Show what it asks (`dialog.question`, els
 the answer buttons the client already draws for a waiting dialog (`answer:"keys"`: one button per key, pressed with
 `hash` as `expect`), and offer two ways to send anyway:
 - **Queue it anyway**: the same send with `queue:true`. Delivered through the inbox and read once the dialog is
-  answered. Offer it only when `via` is `inbox` (an agent with no inbox has nothing to queue in).
+  answered. Offer it only for words (no `command`) to an agent with an inbox (`via` is `inbox`, from a daemon that
+  still refused the inbox, or `channels` holds `inbox`); an agent with no inbox has nothing to queue in.
 - **Type it anyway**: the same send with `force:true` and `via:"pane"`. Typed into the terminal now; Enter may answer
   the dialog. Offer it when the agent has a pane. (`force` alone types past a dialog too; naming `via:"pane"` says it
   outright.)

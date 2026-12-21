@@ -1,6 +1,7 @@
 // The one way the browser sends to an agent (agents.send), for the drawer, the palette, the waiting window and
 // notification replies: the daemon picks the channel (the agent's inbox, else its terminal), types a slash command into
-// the terminal, and refuses when a dialog is on screen. A daemon from before agents.* answers "unknown op agents.send":
+// the terminal, and when a dialog is on screen lets a message wait in the inbox (blocked: true, with what it asks) and
+// refuses what would be typed over the dialog. A daemon from before agents.* answers "unknown op agents.send":
 // then the old ops do it (sessions.message for a session, tmux.send for a window), so a browser that reaches an old
 // front daemon keeps working. The words for what happened (receiptFor, sendToast, refusalView) are pure and tested in
 // test/ui-agents-view.test.js.
@@ -10,11 +11,12 @@ const LEGACY = /unknown op agents\./;
 
 /**
  * Send text to an agent and return what the daemon said, a refusal included (never toasted, never thrown):
- * { ok, via: 'inbox' | 'pane', agent, queued?, command?, fallback?, routedTo?, legacy? } or
- * { ok: false, refused: true, blocked?, via, reason, ask?, answer?, keys?, hash?, dialog? }.
+ * { ok, via: 'inbox' | 'pane', agent, queued?, blocked?, ask?, ..., command?, fallback?, routedTo?, legacy? } or
+ * { ok: false, refused: true, blocked?, via, reason, ask?, answer?, keys?, hash?, dialog? }. A message delivered to a
+ * blocked agent waits in its inbox: ok, queued and blocked, with what it asks.
  *   id      the agent: a session id, an id prefix, a name, or a tmux window or pane target
  *   via     'auto' (default) | 'inbox' | 'pane'
- *   queue   deliver through the inbox although a dialog is on screen;  force: type into the terminal although one is
+ *   queue   for a daemon that still refuses a blocked inbox without it;  force: type into the terminal past a dialog
  *   enter   false: type into a terminal without pressing Enter
  *   target  its tmux window, for the old path when the daemon predates agents.send
  * Errors (not found, unreachable) are thrown as the daemon gave them.
@@ -47,12 +49,14 @@ export const recipientOf = (r, name) => r?.resolvedTo?.name ?? r?.resolvedTo?.id
 
 /**
  * The drawer's one-line receipt for a send that went through: "sent · inbox", "sent · terminal", "queued: it reads it
- * at its next step", "ran /compact in its terminal", or what the fallback was and why. null for a refusal.
+ * at its next step", "queued: it reads it after its question is answered" (it is blocked), "ran /compact in its
+ * terminal", or what the fallback was and why. null for a refusal.
  */
 export function receiptFor(r) {
   if (!r || r.refused) return null;
   const where = r.routedTo ? ` (on ${r.routedTo.host ?? r.routedTo})` : '';
   if (r.ok === false && r.queued) return `queued: ${r.why ?? 'its host is out of reach; it is delivered when the host collects its mailbox'}`;
+  if (r.blocked && r.via === 'inbox') return `queued: it reads it after its question is answered${where}`;
   if (r.command && r.via === 'pane') return `ran ${r.command} in its terminal${where}`;
   if (r.fallback) return `sent · terminal, because its inbox failed${r.fallback.why ? `: ${r.fallback.why}` : ''}${where}`;
   if (r.command && r.via === 'inbox') return `sent · inbox: ${r.command} went as plain words, not as a command${where}`;
@@ -64,6 +68,7 @@ export function receiptFor(r) {
 export function sendToast(r, who) {
   const transport = r?.via && r.via !== 'inbox' && r.via !== 'pane' ? r.via : null;   // an old daemon's word (bot inbox, socket)
   if (r?.ok === false && r.queued) return [`Queued for ${who}. ${r.why ?? 'It will be delivered when the host collects its mailbox.'}`, 'warning', 10_000];
+  if (r?.blocked && r.via === 'inbox') return [`Queued for ${who}: it is waiting on a question and reads it after that is answered${r.ask?.text ? ` (${r.ask.text})` : ''}`, 'warning', 10_000];
   if (r?.command && r.via === 'pane') return [`Ran ${r.command} in ${who}'s terminal`, 'ok'];
   if (r?.fallback) return [`Typed into ${who}'s terminal: its inbox failed${r.fallback.why ? ` (${r.fallback.why})` : ''}`, 'warning', 10_000];
   if (r?.queuedBehindTurn) return [`Queued for ${who} after the current turn`, 'info'];
@@ -76,12 +81,14 @@ export function sendToast(r, who) {
  * What the drawer shows for a refused send: { reason, blocked, ask, actions: [{ id, label, title, args }] }, or null.
  * A dialog on screen offers two ways past it, each resending the same text: queue it (through the inbox, read once the
  * dialog is answered) and type it (into the terminal: Enter may answer the dialog). A slash command is never queued
- * (it would arrive as plain words). channels: how a message reaches this agent (agents.js channelsFor), when known.
+ * (it would arrive as plain words). A message to an agent with an inbox is not refused at all (it waits there), so
+ * queue shows for a refusal of words sent to the terminal by name, or from a daemon that refused the inbox too.
+ * channels: how a message reaches this agent (agents.js channelsFor), when known; else the refusal's own.
  */
 export function refusalView(r, { channels = [] } = {}) {
   if (!r?.refused) return null;
   const blocked = Boolean(r.blocked);
-  const has = (c) => channels.includes(c) || r.via === c;
+  const has = (c) => channels.includes(c) || (Array.isArray(r.channels) && r.channels.includes(c)) || r.via === c;
   const actions = [];
   if (blocked && !r.command && has('inbox')) actions.push({ id: 'queue', label: 'Queue it anyway', title: 'Deliver it through its inbox: it is read once the dialog is answered', args: { queue: true } });
   if (blocked && has('pane')) actions.push({ id: 'type', label: 'Type it anyway', title: 'Type it into its terminal now: Enter may answer the dialog on screen', args: { force: true, via: 'pane' } });

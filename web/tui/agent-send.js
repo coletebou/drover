@@ -29,8 +29,8 @@ export function legacyChannels(s) {
 
 /**
  * The receipt line of a send: [text, style]. queueAsked: the owner sent it as a message while a dialog was up.
- * "sent · inbox", "sent · typed into its terminal", "queued: it reads it at its next step", "ran /compact in its
- * terminal", or why it went another way or not at all.
+ * "sent · inbox", "sent · typed into its terminal", "queued: it reads it at its next step", "queued: it reads it after
+ * its question is answered" (it is blocked), "ran /compact in its terminal", or why it went another way or not at all.
  */
 export function receiptOf(r, { queueAsked = false } = {}) {
   if (!r) return ['not sent', 'err'];
@@ -38,7 +38,9 @@ export function receiptOf(r, { queueAsked = false } = {}) {
   if (r.ok === false) return r.queued ? [`queued, not delivered yet: ${oneLine(r.why ?? 'its host is not reachable')}`, 'wait'] : [`not sent: ${oneLine(r.error ?? r.why ?? r.reason ?? 'not delivered')}`, 'err'];
   if (r.fallback) return [`sent · typed into its terminal: its inbox failed (${oneLine(r.fallback.why ?? 'not delivered')})`, 'wait'];
   if (r.via === 'pane' && r.command) return [`ran ${r.command} in its terminal`, 'ok'];
-  if (queueAsked && r.via === 'inbox') return ['queued: it reads it once the dialog is answered', 'ok'];
+  // Delivered to a blocked agent: it waits in the inbox. Quiet when the owner meant that (m), noticed when not.
+  if (r.blocked && r.via === 'inbox') return ['queued: it reads it after its question is answered', queueAsked ? 'ok' : 'wait'];
+  if (queueAsked && r.via === 'inbox') return ['queued: it reads it after its question is answered', 'ok'];
   if (r.queued || r.queuedBehindTurn) return ['queued: it reads it at its next step', 'ok'];
   const to = r.resolvedTo && typeof r.resolvedTo === 'object' ? oneLine(r.resolvedTo.name ?? String(r.resolvedTo.id ?? '').slice(0, 8)) : '';
   const base = r.via === 'pane' ? 'sent · typed into its terminal' : `sent · inbox${to ? ` (to ${to}, which it handed off to)` : ''}`;
@@ -57,7 +59,8 @@ const sendTimeout = (s) => (s.engine === 'openclaw' ? 16 * 60_000 : 30_000);
 
 /**
  * Send text to an agent: { ok, via, queued?, command?, fallback?, refused?, blocked?, reason?, ask..., receipt,
- * legacy? }. queue: deliver through its inbox although a dialog is up (read once it is answered). Throws what the
+ * legacy? }. A message to a blocked agent with an inbox is delivered there to wait (ok, queued and blocked, with what
+ * it asks). queue: what a daemon that refused the inbox past a dialog needed; accepted and passed on. Throws what the
  * daemon threw (the caller says "not sent: ..." and keeps the text).
  */
 export async function sendToAgent(app, s, text, { queue = false } = {}) {
@@ -70,6 +73,8 @@ export async function sendToAgent(app, s, text, { queue = false } = {}) {
   if (plan.channel === 'inbox') {
     const m = await app.client.call('sessions.message', { id: s.sessionId ?? s.id, text: plan.text, ...hostArg(s.host) }, { timeoutMs: sendTimeout(s) });
     out = { ...m, ok: m?.ok !== false, via: 'inbox', ...(m?.queuedBehindTurn ? { queued: true } : {}), legacy: true };
+    // Blocked by what the board shows: it waits in the inbox, and says what it waits on, as agents.send does.
+    if (plan.ask && out.ok) Object.assign(out, { queued: true, blocked: true, ...Object.fromEntries(['ask', 'answer', 'keys', 'hash', 'dialog'].filter((k) => s[k] != null).map((k) => [k, s[k]])) });
   } else {
     const p = await app.client.call('tmux.send', { target: s.tmux ?? s.id, text: plan.text, enter: true, ...hostArg(s.host) });
     out = p?.refused ? { ok: false, refused: true, blocked: true, via: 'pane', reason: 'a dialog came up on its screen: answer that first', legacy: true } : { ok: true, via: 'pane', ...(plan.command ? { command: plan.command } : {}), legacy: true };

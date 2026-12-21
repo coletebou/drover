@@ -142,26 +142,46 @@ test('sendPlan: one rule for every channel', () => {
   assert.deepEqual([lit.channel, lit.text, lit.command], ['inbox', '/compact later please', undefined]);
   assert.deepEqual([sendPlan(both, '/compact', { via: 'inbox' }).channel, sendPlan(both, '/compact', { via: 'inbox' }).command], ['inbox', '/compact'], 'asked for by name: sent as text');
   assert.equal(sendPlan({ engine: 'grok', channels: ['inbox'] }, '/status').channel, 'inbox', 'a bot has no terminal commands');
-  // A dialog on screen refuses on both channels; force types anyway, queue uses the inbox anyway.
+  // A dialog on screen (rule 1): a message to an agent with an inbox waits there, and the plan says it is blocked
+  // (ask) and queued. Naming the inbox, and queue (what it took before), plan the same.
   const blockedBoth = { ...both, screen: 'dialog' };
-  for (const via of ['auto', 'inbox', 'pane']) assert.deepEqual([sendPlan(blockedBoth, 'yes', { via }).refused, sendPlan(blockedBoth, 'yes', { via }).ask], [true, true], via);
-  assert.equal(sendPlan(blockedBoth, 'yes', { queue: true }).refused, undefined);
-  assert.equal(sendPlan(blockedBoth, 'yes', { queue: true }).channel, 'inbox');
+  const waits = (p) => [p.channel, p.refused, p.queued, p.ask];
+  for (const opts of [{}, { via: 'inbox' }, { queue: true }]) assert.deepEqual(waits(sendPlan(blockedBoth, 'yes', opts)), ['inbox', undefined, true, true], JSON.stringify(opts));
+  assert.match(sendPlan(blockedBoth, 'yes').why, /once the dialog is answered/);
+  assert.deepEqual(waits(sendPlan({ engine: 'hermes', channels: ['inbox'], reported: true, hash: 'h' }, 'x')), ['inbox', undefined, true, true], 'an approval its gateway holds: the message waits behind it');
+  assert.deepEqual(waits(sendPlan({ ...both, held: true }, 'hi')), ['inbox', undefined, true, true], 'a held message on screen is a block too');
+  // Rule 4: what the caller sends to the terminal is refused unless forced; the reason names the inbox as the way that waits.
+  const toPane = sendPlan(blockedBoth, 'yes', { via: 'pane' });
+  assert.deepEqual([toPane.channel, toPane.refused, toPane.ask, toPane.queued], ['pane', true, true, undefined]);
+  assert.match(toPane.reason, /through its inbox/);
   assert.equal(sendPlan(blockedBoth, 'yes', { via: 'pane', queue: true }).refused, true, 'queue is the inbox; a paste needs force');
   assert.equal(sendPlan(blockedBoth, 'yes', { via: 'pane', force: true }).refused, undefined);
   assert.deepEqual([sendPlan(blockedBoth, 'yes', { force: true }).channel, sendPlan(blockedBoth, 'yes', { force: true }).refused], ['pane', undefined], 'force alone types: the dialog is in the terminal');
-  assert.equal(sendPlan(blockedBoth, 'yes', { force: true, queue: true }).channel, 'inbox', 'both: the inbox, which touches nothing on screen');
-  assert.equal(sendPlan({ engine: 'claude', channels: ['inbox'], reported: true, hash: 'h' }, 'x', { force: true }).channel, 'inbox', 'no terminal to type into');
-  assert.equal(sendPlan({ ...paneOnly, held: true }, 'hi').refused, true);
-  assert.equal(sendPlan(blockedBoth, '/compact').refused, true);
-  // An ask answered with words (a question in its last reply, a Hermes clarify) is not a dialog.
-  assert.equal(sendPlan({ ...both, answer: 'reply', reported: true, hash: 'h' }, 'the second one').refused, undefined);
-  assert.equal(sendPlan({ engine: 'hermes', channels: ['inbox'], reported: true, hash: 'h' }, 'x').refused, true, 'an approval its gateway holds takes its keys');
+  assert.deepEqual(waits(sendPlan(blockedBoth, 'yes', { force: true, queue: true })), ['inbox', undefined, true, true], 'both: the inbox, which touches nothing on screen');
+  assert.deepEqual(waits(sendPlan({ engine: 'claude', channels: ['inbox'], reported: true, hash: 'h' }, 'x', { force: true })), ['inbox', undefined, true, true], 'no terminal to type into');
+  // Rule 3: no inbox, so the message could only be typed over the dialog.
+  const paneBlocked = sendPlan({ ...paneOnly, held: true }, 'hi');
+  assert.deepEqual([paneBlocked.channel, paneBlocked.refused, paneBlocked.ask], ['pane', true, true]);
+  assert.doesNotMatch(paneBlocked.reason, /inbox/, 'no inbox to offer');
+  assert.equal(sendPlan({ ...paneOnly, screen: 'dialog' }, 'hi', { queue: true }).refused, true, 'queue has no inbox to use');
+  assert.deepEqual([sendPlan({ ...paneOnly, screen: 'dialog' }, 'hi', { force: true }).channel, sendPlan({ ...paneOnly, screen: 'dialog' }, 'hi', { force: true }).refused], ['pane', undefined]);
+  // Rule 2: a slash command only runs typed, so it is refused (never queued as words), and force types it.
+  const cmdBlocked = sendPlan(blockedBoth, '/compact');
+  assert.deepEqual([cmdBlocked.channel, cmdBlocked.refused, cmdBlocked.ask, cmdBlocked.queued, cmdBlocked.command], ['pane', true, true, undefined, '/compact']);
+  assert.equal(sendPlan(blockedBoth, '/compact', { queue: true }).refused, true, 'queue does not turn a command into words');
+  assert.deepEqual([sendPlan(blockedBoth, '/compact', { force: true }).channel, sendPlan(blockedBoth, '/compact', { force: true }).refused], ['pane', undefined]);
+  assert.deepEqual(waits(sendPlan(blockedBoth, '/compact', { via: 'inbox' })), ['inbox', undefined, true, true], 'sent as words on purpose: it waits like a message');
+  // An ask answered with words (a question in its last reply, a Hermes clarify) is not a dialog: nothing waits.
+  const reply = sendPlan({ ...both, answer: 'reply', reported: true, hash: 'h' }, 'the second one');
+  assert.deepEqual([reply.channel, reply.refused, reply.queued, reply.ask], ['inbox', undefined, undefined, undefined]);
   // Text typed in its terminal and not sent: a paste would be sent together with it. The inbox touches nothing there.
   const typing = { ...both, typed: true };
   assert.equal(sendPlan(typing, 'status?').refused, undefined, 'a message goes through the inbox');
   assert.deepEqual([sendPlan(typing, '/compact').refused, sendPlan(typing, '/compact').typed], [true, true]);
   assert.deepEqual([sendPlan({ ...paneOnly, typed: true }, 'hi').refused, sendPlan({ ...paneOnly, typed: true }, 'hi').ask], [true, undefined], 'refused, and not as a dialog');
+  // Rule 5 with a dialog too: the inbox still takes a message past typed text; the terminal still refuses.
+  assert.deepEqual(waits(sendPlan({ ...blockedBoth, typed: true }, 'hi')), ['inbox', undefined, true, true]);
+  assert.equal(sendPlan({ ...blockedBoth, typed: true }, 'hi', { via: 'pane' }).refused, true);
   assert.equal(sendPlan(typing, '/compact', { force: true }).refused, undefined);
   // Nothing to send to, and bad arguments, say so.
   assert.equal(sendPlan({ engine: 'shell', channels: [] }, 'x').refused, true);

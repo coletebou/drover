@@ -86,10 +86,12 @@ public enum AgentState: String, Sendable, Hashable, Codable, CaseIterable {
     public var lane: BoardLane { self == .blocked ? .wait : self == .working ? .work : .idle }
 }
 
-/// `agents.send` (CONTRACT.md "Agents"): delivered (`ok: true`, `via` inbox or pane), or refused. A refusal with
-/// `blocked: true` carries what the agent asks (`ask`, `dialog`, `keys`, `hash`, `answer`): show it, answer it with
-/// `sessions.answer` / `agents.answer`, or send again with `queue: true` (through the inbox, read once the dialog is
-/// answered) or `force: true` (typed into its terminal: Enter would answer the dialog).
+/// `agents.send` (CONTRACT.md "Agents"): delivered (`ok: true`, `via` inbox or pane), or refused. `blocked: true` carries
+/// what the agent asks (`ask`, `dialog`, `keys`, `hash`, `answer`) on both: a message to a blocked agent with an inbox
+/// is delivered there to wait (`ok`, `queued`, `blocked`: read once the dialog is answered), and what would be typed
+/// over the dialog is refused (a slash command, an agent with no inbox, `via: "pane"`). Show the ask, answer it with
+/// `sessions.answer` / `agents.answer`, or send a refused one again with `force: true` (typed into its terminal: Enter
+/// would answer the dialog).
 public struct AgentSendResult: Sendable, Hashable, Codable {
     public struct Agent: Sendable, Hashable, Codable {
         public var id: String?
@@ -111,12 +113,14 @@ public struct AgentSendResult: Sendable, Hashable, Codable {
 
     public var ok: Bool
     public var refused: Bool
-    /// The refusal is a dialog or question on the agent's screen (the ask fields say what).
+    /// A dialog or question is on the agent's screen (the ask fields say what): why it was refused, or what a
+    /// delivered message waits behind.
     public var blocked: Bool
     /// `inbox` or `pane`: the channel it went by, or the one that refused.
     public var via: String?
     public var agent: Agent?
-    /// It went while the agent was mid-turn: read at its next step.
+    /// It went while the agent was mid-turn (read at its next step), or while it was blocked (`blocked`: read once the
+    /// dialog is answered).
     public var queued: Bool
     /// A slash command (`/compact`): typed into the terminal, where commands run.
     public var command: String?
@@ -182,8 +186,12 @@ public struct AgentSendResult: Sendable, Hashable, Codable {
     /// Refused because of something on the agent's screen: show the ask and its answer keys, keep the text.
     public var isBlockedRefusal: Bool { !ok && refused && blocked }
 
-    /// `queue: true` gets past the refusal: only when the inbox refused (a terminal has no queue).
+    /// `queue: true` gets past the refusal: only when the inbox refused (a terminal has no queue). A current daemon
+    /// never refuses the inbox for a dialog (the message waits there), so this is for one that still does.
     public var canQueue: Bool { isBlockedRefusal && via == "inbox" }
+
+    /// Delivered to a blocked agent: it waits in the inbox, read once the dialog is answered. The ask fields say what.
+    public var isQueuedBehindAsk: Bool { ok && blocked && via == "inbox" }
 
     /// What the agent asks, as one line to show: the dialog's question, else the ask's text.
     public var question: String? {
@@ -197,12 +205,13 @@ public struct AgentSendResult: Sendable, Hashable, Codable {
         return ask?.options ?? []
     }
 
-    /// The short receipt after a delivered send ("Sent", "Queued: read at its next step", "Ran /compact in its
-    /// terminal"); nil for a refusal.
+    /// The short receipt after a delivered send ("Sent", "Queued: read at its next step", "Queued: read once its
+    /// question is answered", "Ran /compact in its terminal"); nil for a refusal.
     public var receipt: String? {
         guard ok else { return nil }
         if duplicate { return "Already sent" }
         if let command, via == "pane" { return "Ran \(command) in its terminal" }
+        if isQueuedBehindAsk { return "Queued: read once its question is answered" }
         if queued { return "Queued: read at its next step" }
         if fallback != nil { return "Sent: typed into its terminal, its inbox did not take it" }
         return "Sent"

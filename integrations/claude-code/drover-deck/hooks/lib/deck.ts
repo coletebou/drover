@@ -705,23 +705,25 @@ export function createDeck(options: Options) {
 
     const outcome = sendOutcome(target, answer, { withHost })
     const sent: Sent = { ...outcome, answer }
+    // A dialog on its screen, whether it refused the message or the message waits behind it: show that dialog, with
+    // its key buttons, where the pane can. The fleet read brings its waiting row (keys, options, the screen hash); the
+    // row opens if it was not open.
+    const showDialog = async (): Promise<void> => {
+      await refresh(io)
+      const core = await io.core()
+
+      if ((await syncPane(io)) && core.view.target?.key !== target.key) {
+        await open(io, target, core.fleet?.waiting.find(need => need.key === target.key))
+        await say(io, outcome.text, outcome.tone)
+      }
+    }
 
     if (!outcome.ok) {
       // A message that waits in a mailbox is not lost, and not delivered: the pane says which. The words typed stay
       // in the field either way, to send again.
       await echo({ status: answer.ok ? 'queued' : 'failed', detail: outcome.text })
       await say(io, outcome.text, outcome.tone)
-      // Refused because a dialog is on its screen: show that dialog, with its key buttons, where the pane can. The
-      // fleet read brings its waiting row (keys, options, the screen hash); the row opens if it was not open.
-      if (!answer.ok && answer.failure.refusal?.blocked === true) {
-        await refresh(io)
-        const core = await io.core()
-
-        if ((await syncPane(io)) && core.view.target?.key !== target.key) {
-          await open(io, target, core.fleet?.waiting.find(need => need.key === target.key))
-          await say(io, outcome.text, outcome.tone)
-        }
-      }
+      if (!answer.ok && answer.failure.refusal?.blocked === true) await showDialog()
 
       return sent
     }
@@ -738,6 +740,7 @@ export function createDeck(options: Options) {
       view: { ...core.view, draft: core.view.draft + 1 },
       ...(isOpen ? { live: { key: target.key, state: 'waiting' as const, at } } : {}),
     }))
+    if (answer.ok && part(answer.result).blocked === true) await showDialog()
     // The answer comes later: follow the session while the pane shows this row (a /tell from the prompt opens
     // nothing, and a look nobody sees is wasted).
     if (isOpen) await follow(io, target, sentAt)

@@ -68,6 +68,14 @@ test('a send goes through agents.send and reads its receipt', async () => {
     { phase: 'sent', message: 'Sent (on box-b)' });
 });
 
+test('a message to a blocked agent is delivered to wait in its inbox: queued, and not "at its next step"', async () => {
+  const c = fakeClient({ 'agents.send': { ...BLOCKED, ok: true, refused: undefined, reason: undefined, queued: true } });
+  const res = await sendToAgent(c, { id: 's1', text: 'after that, run the suite', actor: 'owner' });
+  assert.equal(receipt(res), 'Queued: read once its question is answered');
+  assert.deepEqual(replyState(null, { type: 'ok', result: res }), { phase: 'queued', message: 'Queued: read once its question is answered' });
+  assert.equal(receipt({ ok: true, via: 'pane', blocked: true }), 'Sent', 'typed past it with force: not waiting in an inbox');
+});
+
 test('a refusal is a result: what the agent asks, and the ways to send anyway', async () => {
   const c = fakeClient({ 'agents.send': BLOCKED });
   const res = await sendToAgent(c, { id: 's1', text: 'hi', actor: 'owner' });
