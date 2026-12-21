@@ -1069,4 +1069,5 @@ async function channelsCli() {
   }
 }
 
-main().catch((e) => { console.error(e.stack ?? e.message); process.exit(1); });
+// A refusal that names its own exit code is said in one line, with no stack (cli-op.js reservedActorRefusal).
+main().catch((e) => { if (Number.isInteger(e?.exitCode)) { console.error(`drover: ${e.message}`); process.exit(e.exitCode); } console.error(e.stack ?? e.message); process.exit(1); });

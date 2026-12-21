@@ -135,7 +135,8 @@ This section is what each adapter does underneath.
   (the model rides the request as `x-openclaw-model`, the effort is the gateway session's thinking level through
   `sessions.patch`, re-applied before each message; the owner's clients share main, a named thread, an agent or
   another actor each have their own), scope `default` changes the manager's defaults (only the owner's clients: an
-  agent is refused; from the CLI pass `"actor":"owner"`) through `openclaw config set`, saved in
+  agent is refused; from the CLI pass `"actor":"owner"`, which `drover op` takes only from a person at an interactive
+  terminal) through `openclaw config set`, saved in
   `~/.openclaw-manager/drover-settings.json` so `drover manager setup` keeps them. Values are checked against the
   catalog and the model/effort pair before anything is written. In a composer: `/model`, `/effort` (`/think`,
   `/thinking`), `/settings` (`web/tui/README.md`); the Manager view has a Model and effort card.
