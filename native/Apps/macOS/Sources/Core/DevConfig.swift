@@ -33,8 +33,9 @@ enum DevConfig {
 
     /// Ops that change something somewhere. Reads (board, transcript, capture, threads, follow) are fine.
     static let mutatingOps: Set<String> = [
-        "sessions.message", "sessions.answer", "agents.send", "agents.answer", "agents.keys", "agents.seen", "tmux.send", "tmux.keys", "tmux.answer", "tmux.new", "tmux.kill",
-        "tmux.rename", "uploads.put", "openclaw.sweep", "launch.start", "headless.send", "headless.stop",
+        "sessions.message", "sessions.answer", "agents.send", "agents.answer", "agents.keys", "agents.interrupt", "agents.seen",
+        "agents.report", "agents.release", "tmux.send", "tmux.keys", "tmux.answer", "tmux.new", "tmux.kill",
+        "tmux.rename", "uploads.put", "openclaw.sweep", "launch.start", "headless.send", "headless.interrupt", "headless.stop",
         "events.append", "features.upsert", "prompts.sync", "prompts.mark",
     ]
 }
