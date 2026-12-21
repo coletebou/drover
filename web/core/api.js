@@ -861,7 +861,7 @@ async function answerRequest(sid, { key, expect, request, decision, message, ans
   const byId = typeof request === 'string' && request ? request : typeof expect === 'string' && requests.REQUEST_ID.test(expect) ? expect : null;
   if (!byId && !decision && answers == null) return null;
   // The hook posts to the daemon: another process (the CLI, an MCP server, a peer's rpc) sends the answer there.
-  if (!requests.heldHere()) return preferDaemon('sessions.answer', { id: sid, key, expect, request, decision, message, answers, interrupt, actor }, () => ({ ok: false, refused: true, reason: 'no Drover daemon on this machine holds requests: answer the dialog with a key' }));
+  if (!requests.heldHere()) return preferDaemon('sessions.answer', { id: sid, key, expect, request, decision, message, answers, interrupt, actor }, () => ({ ok: false, refused: true, unsent: true, reason: 'no Drover daemon on this machine holds requests: answer the dialog with a key' }));
   const sessionId = await requestSession(sid);
   const r = requests.openRequest(sessionId, byId ?? undefined);
   if (!r) return requests.answer(sessionId, byId, {});   // the refusal that says why (settled, unknown, several open)
@@ -926,7 +926,11 @@ async function answerTarget(id) {
   throw new Error('session not found');
 }
 
-/** An engine call that failed before anything reached the engine: agents.interrupt presses Escape in the pane instead. */
+/**
+ * An engine call that failed before anything reached the engine, or anything judged it: agents.interrupt presses
+ * Escape in the pane instead. A refusal some path judged (a hook's request settled, the dialog on screen is another
+ * one) is never one: Escape there would deny what is on screen.
+ */
 const unsent = (message) => Object.assign(new Error(message), { unsent: true });
 /** What stops a headless session's turn, by engine (core/launch.js headlessInterrupt). */
 const HEADLESS_HOW = { claude: 'control_request', hermes: 'session.interrupt', codex: 'turn/interrupt' };
@@ -937,9 +941,11 @@ const HEADLESS_HOW = { claude: 'control_request', hermes: 'session.interrupt', c
  * interrupt, which ends the turn (a Claude Code session, while that request is open); a headless session gets its
  * engine's own interrupt (core/launch.js headlessInterrupt); a Hermes session its gateway's session.interrupt; a Codex
  * thread this process's app-server runs, turn/interrupt. A Codex TUI in tmux is none of these: its pane is how it is
- * stopped. { how, run({ actor, blocked }) }: run resolves { ok: true, how } once the engine took it, and { ok: false,
- * refused: true, held: true, reason } when the owner's delegate holds the prompt the agent waits on (blocked: it waits
- * on one); it throws when the engine call failed, with unsent set when nothing reached the engine.
+ * stopped. { how, run({ actor, blocked }) }: run resolves { ok: true, how } once the engine took it (via: 'pane', how:
+ * 'keys' when a request no hook holds any more was denied with its dialog's own key), { ok: false, refused: true, held:
+ * true, reason } when the owner's delegate holds the prompt the agent waits on (blocked: it waits on one), and { ok:
+ * false, refused: true, reason } when the request path judged it and refused (the dialog on screen is another one);
+ * it throws when the engine call failed, with unsent set only when nothing reached the engine or judged the call.
  */
 function engineInterrupt(h) {
   const s = h?.session;
@@ -960,9 +966,14 @@ function engineInterrupt(h) {
       how: 'hook',
       async run({ actor = OWNER } = {}) {
         const res = await answerRequest(h.sessionId, { request: s.request.id, decision: 'deny', message: 'Stopped from Drover', interrupt: true, actor });
-        if (res?.ok) return { ok: true, how: 'hook', request: s.request.id };
+        // No hook held it any more: its dialog's own key denied it, in the pane.
+        if (res?.ok) return res.via === 'keys' ? { ok: true, via: 'pane', how: 'keys', request: s.request.id } : { ok: true, how: 'hook', request: s.request.id };
         if (res?.held) return { ok: false, refused: true, held: true, request: s.request.id, reason: res.reason };
-        throw unsent(res?.reason ?? 'its hook did not take the answer');
+        // Only a call nothing took or judged falls back to Escape in the pane (no daemon here holds requests).
+        if (!res || res.unsent) throw unsent(res?.reason ?? 'its hook did not take the answer');
+        // Judged and refused (the request settled, the dialog on screen is another one, its pane cannot be read):
+        // Escape now would land on whatever is on screen.
+        return { ok: false, refused: true, request: s.request.id, reason: res.reason ?? 'its hook did not take the answer', ...(res.dialog ? { dialog: res.dialog } : {}) };
       },
     };
   }

@@ -412,6 +412,7 @@ export async function agentCli(cmd, args, io) {
 /** How an interrupt went, after the agent's name: through its engine (and which call), or Escape in its terminal. Nothing for a host that does not say. */
 export function interruptPath(r) {
   if (r?.via === 'engine') return ` through its engine (${r.how ?? 'its own interrupt'})`;
+  if (r?.via === 'pane' && r.how === 'keys') return ': its dialog denied with its own key in its terminal (no hook held the request any more)';
   if (r?.via === 'pane') return `: Escape in its terminal${r.fallback ? ` (its engine did not take it: ${r.fallback.why})` : ''}`;
   return '';
 }

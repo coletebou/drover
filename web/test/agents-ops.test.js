@@ -409,6 +409,27 @@ describe('real tmux: agents.* reach an agent by one rule set, whatever names it 
     } finally { requests._reset(); }
   });
 
+  test('forced off a dialog no hook holds any more: its own key denies it, reported as the pane; a dialog on screen that is not the request is refused, never Escaped', async () => {
+    const requests = await import('../core/requests.js');
+    const { bashDialog } = await import('./dialog-screens.js');
+    const a = await agent({ sid: uuid('7').replace(/^7/, 'b'), status: 'busy', screen: bashDialog('npm test'), marker: 'Do you want to proceed?' });
+    requests.markHeld();
+    try {
+      // A request about another command, no hook waiting on it: the dialog on screen is not that one.
+      requests.ingest('claude', { session_id: a.sid, hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'rm -rf dist' }, cwd: a.cwd });
+      const no = await dispatch('agents.interrupt', { id: a.sid, force: true });
+      assert.deepEqual([no.ok, no.refused, no.interrupted, no.via, no.fallback], [false, true, false, 'engine', undefined], JSON.stringify(no));
+      assert.match(no.reason, /not this request/);
+      assert.equal(await a.typed(), '', 'no Escape: it would deny the dialog on screen');
+      requests.settle(a.sid, 'test');
+      // The request its dialog shows, no hook waiting: denied with that dialog's own key, in the pane.
+      const asked = requests.ingest('claude', { session_id: a.sid, hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'npm test' }, cwd: a.cwd });
+      const r = await dispatch('agents.interrupt', { id: a.sid, force: true });
+      assert.deepEqual([r.ok, r.interrupted, r.via, r.how, r.request], [true, true, 'pane', 'keys', asked.request.id], JSON.stringify(r));
+      assert.equal(await a.typed(), '\x1b', 'Escape, the deny key of that dialog, once');
+    } finally { requests._reset(); }
+  });
+
   test('the delegate hold covers a forced interrupt through the engine too: by the session the agent waits in, here and at the hub', async () => {
     const items = await import('../core/delegate-items.js');
     const h = await headlessClaude({ status: 'waiting', extra: { waitingFor: 'approve Bash(npm test)' } });

@@ -352,9 +352,12 @@ host's app-server started gets `turn/interrupt`, a Hermes session its gateway's 
 through `headless.interrupt`, which also takes a headless id directly), and a Claude Code session forced off a dialog
 its hook holds as a request has that request denied with `interrupt`, which ends the turn, no key pressed. Everything
 else that runs in tmux (an interactive Claude Code session, a Codex or Cursor TUI, a window Drover only knows as one)
-gets Escape in its pane (`via: "pane"`). An engine call that fails before anything reached the engine (no Hermes
-gateway running, a request no hook holds any more) falls back to Escape in the pane when there is one, with `fallback
-{ from: "engine", how, why }`; one that may have reached it is reported as the error, never followed by a second stop.
+gets Escape in its pane (`via: "pane"`). A request no hook holds any more is denied with its dialog's own key, checked
+on the screen first (`via: "pane"`, `how: "keys"`); a dialog on screen that is not that request is refused as it is,
+never pressed (Escape would deny the other one). An engine call that fails before anything reached or judged it (no
+Hermes gateway running, no daemon here holding requests) falls back to Escape in the pane when there is one, with
+`fallback { from: "engine", how, why }`; one that may have reached it is reported as the error, never followed by a
+second stop.
 An agent with neither (a Codex thread another process runs, outside tmux) is an error. Either way the turn is stopped
 only while the agent is `working`: at its prompt Escape would clear what is typed there, and on a dialog it would
 answer it (`agents.answer`'s to do); `force` stops it whatever its state. `drover agent interrupt` prints the path

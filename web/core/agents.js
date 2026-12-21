@@ -289,8 +289,9 @@ export function agentOps(deps) {
      * and on a dialog it would answer it: that is agents.answer's to do); force stops it whatever its state. Through its
      * engine first, when it has a way Drover reaches (deps.engineInterrupt: a request its hook holds, a headless
      * session's control request, a Hermes gateway, a Codex app-server's turn/interrupt), else Escape in its terminal;
-     * an engine call that failed before anything reached the engine falls back to the terminal too. via says which:
-     * engine (how names the call) or pane.
+     * an engine call that failed before anything reached or judged it falls back to the terminal too (one a path judged
+     * and refused, such as a dialog on screen that is not the request, does not: Escape would deny that one). via says
+     * which: engine (how names the call) or pane (how: keys when the request path pressed the dialog's own key).
      */
     async 'agents.interrupt'({ id, force = false, actor = OWNER } = {}) {
       const h = await find(id);
@@ -316,8 +317,9 @@ export function agentOps(deps) {
       }
       if (h.target) tmux.forgetScreen(h.target);
       const how = r?.how ?? engine.how;
-      if (r?.ok === false) return { ...r, ok: false, refused: r.refused !== false, interrupted: false, via: 'engine', how, agent: who };
-      return { ...r, ok: true, interrupted: true, via: 'engine', how, agent: who };
+      // via: what carried it (the engine, or keys in its pane when the engine's path fell back to them).
+      if (r?.ok === false) return { ...r, ok: false, refused: r.refused !== false, interrupted: false, via: r.via ?? 'engine', how, agent: who };
+      return { ...r, ok: true, interrupted: true, via: r?.via ?? 'engine', how, agent: who };
     },
 
     /**
