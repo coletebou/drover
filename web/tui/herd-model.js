@@ -8,7 +8,7 @@ import { STATES, isState, stateOf, stateLabel, stateGlyph, rollup, projectOf } f
 import { answerKeys } from './board.js';
 import { requestModel } from '../ui/answer-model.js';
 import { strWidth, truncate, fit, oneLine } from './width.js';
-import { ago } from './ui.js';
+import { ago, tilde } from './ui.js';
 
 // ---------------------------------------------------------------- glyphs and state
 
@@ -317,6 +317,35 @@ export const hasChat = (s) => Boolean(s) && s.kind !== 'window' && Boolean(s.ses
 export const hasTerm = (s) => Boolean(s) && Boolean(s.tmux || s.pane || s.kind === 'window');
 /** The tab an agent opens on: chat when it has a transcript, else its terminal. */
 export const defaultTab = (s) => (hasChat(s) ? 'chat' : hasTerm(s) ? 'term' : 'info');
+
+/**
+ * What the agent is doing now, the line under the pane's header (the one-session TUI's activity line): a working
+ * agent's tool in flight (activity.tool, where the board carries it) or else the board's own line for it, with how long
+ * it has been at it; an agent with background jobs, how many. Empty when there is nothing to add (the header's why and
+ * the ask say the rest).
+ */
+export function nowLine(s, now = Date.now()) {
+  if (!s) return '';
+  const st = agentStateOf(s);
+  const a = s.activity && typeof s.activity === 'object' ? s.activity : null;
+  if (st === 'working') {
+    const took = ago(a?.turn?.startedAt ?? a?.since ?? s.since, now);
+    const what = a?.tool ? `${a.tool.name}${a.tool.summary ? ` ${a.tool.summary}` : ''}` : s.headline ?? (Array.isArray(s.tail) ? s.tail.at(-1) : '') ?? '';
+    return ['working', took && `for ${took}`, oneLine(what)].filter(Boolean).join(' · ');
+  }
+  if (a?.background > 0) return `${stateLabel(st)} · ${a.background} background ${a.background === 1 ? 'job' : 'jobs'}`;
+  return '';
+}
+
+/** The command that resumes its conversation in a terminal (the one-session TUI's details), or null. */
+export function resumeCommand(s) {
+  if (!s || s.kind === 'window') return null;
+  const id = s.threadId ?? s.sessionId ?? s.id;
+  if (!id || id === 'manager') return null;
+  const e = s.engine;
+  const cmd = e === 'codex' ? `codex resume ${id}` : e === 'hermes' ? `hermes --tui --resume ${id}` : e === 'antigravity' ? `agy --conversation=${id}` : e === 'claude' || !e ? `claude --resume ${id}` : null;
+  return cmd ? `${s.cwd ? `cd ${tilde(s.cwd)} && ` : ''}${cmd}` : null;
+}
 
 /** Whether the state needs its "why" in the header: anything but plain working or idle that its engine reported. */
 export function showWhy(s) {

@@ -10,7 +10,8 @@ import path from 'node:path';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { glyphSet, agentStateOf, summarySegs, sidebarRows, sidebarRow, keepCursor, moveCursor, herdLayout, paneTabs, defaultTab, askOf, explainLines, gotoMatches, groupsOf, attentionOf, filterAgents, nextGrouping, showWhy, needYou, finishKey, countsText, countsSegs } from '../tui/herd-model.js';
+import { glyphSet, agentStateOf, summarySegs, sidebarRows, sidebarRow, keepCursor, moveCursor, herdLayout, paneTabs, defaultTab, askOf, explainLines, gotoMatches, groupsOf, attentionOf, filterAgents, nextGrouping, showWhy, needYou, finishKey, countsText, countsSegs, nowLine, resumeCommand } from '../tui/herd-model.js';
+import { paneKey, literalKeys } from '../tui/live-term.js';
 import { TABLES } from '../tui/views/tables.js';
 import { receiptOf, sendToAgent, answerAgent, keysToAgent, readScreen, markSeen, attachInfo, legacyChannels, agentIdOf, seeFinish } from '../tui/agent-send.js';
 import { jumpPlan, popupClient } from '../tui/jump.js';
@@ -675,6 +676,180 @@ test('--view agents (the tmux popup binding) opens Herd whatever Agents showed l
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+// ------------------------------------------------------------ TERMINAL mode: the term tab live, typed into directly
+const LIVE = { 'tmux.captureMany': ({ targets }) => ({ captures: targets.map((target) => ({ target, ok: true, text: `\x1b[32mlive line of ${target}\x1b[0m\n$ ` })) }) };
+const ch = (c) => ({ ...key(c === ' ' ? 'space' : c), ch: c });
+
+test('what a key sends to the pane: one literal character, a tmux key name, a paste; typed words are never read as key names', () => {
+  assert.deepEqual(paneKey(ch('a')), { text: 'a' });
+  assert.deepEqual(paneKey({ ...ch('A'), shift: true }), { text: 'A' });
+  assert.deepEqual(paneKey(ch(' ')), { text: ' ' });
+  assert.deepEqual(paneKey(key('enter')), { key: 'Enter' });
+  assert.deepEqual(paneKey(key('backspace')), { key: 'BSpace' });
+  assert.deepEqual(paneKey(key('up')), { key: 'Up' });
+  assert.deepEqual(paneKey(key('S-tab')), { key: 'BTab' });
+  assert.deepEqual(paneKey({ name: 'c', id: 'C-c', ctrl: true, alt: false }), { key: 'C-c' });
+  assert.deepEqual(paneKey({ name: 'x', ch: 'x', id: 'M-x', ctrl: false, alt: true }), { key: 'M-x' });
+  assert.deepEqual(paneKey({ name: 'paste', id: 'paste', text: 'two\nlines' }), { paste: 'two\nlines' });
+  assert.equal(paneKey({ name: 'mouse', id: 'mouse' }), null);
+  assert.deepEqual(literalKeys('Up Enter;'), ['U', 'p', 'Space', 'E', 'n', 't', 'e', 'r', ';'], 'one key per character: "Enter" is typed, never pressed');
+});
+
+test('the activity line under the header, and the command that resumes it', () => {
+  const now = Date.now();
+  assert.equal(nowLine({ ...WORK, since: new Date(now - 180_000).toISOString(), headline: 'Compiling the parser' }, now), 'working · for 3m · Compiling the parser');
+  assert.equal(nowLine({ ...WORK, since: null, activity: { since: now - 5000, tool: { name: 'Bash', summary: 'npm test' } } }, now), 'working · for 5s · Bash npm test', 'the tool in flight, where the board carries it');
+  assert.equal(nowLine({ ...FAR, activity: { background: 2 } }, now), 'idle · 2 background jobs');
+  assert.equal(nowLine(FAR, now), '', 'nothing to add: no line');
+  assert.equal(resumeCommand({ ...WORK, cwd: '/srv/demo' }), 'cd /srv/demo && claude --resume s-work');
+  assert.equal(resumeCommand(FAR), 'codex resume s-far');
+  assert.equal(resumeCommand(WIN), null, 'a window has no conversation to resume');
+});
+
+test('TERMINAL: Enter on the term tab enters it with its badge; keys go out as agents.keys, characters batched one key each, named keys alone and in order, Ctrl-C to the pane; Ctrl-\\ then Esc leaves', async () => {
+  const f = fakeApp({ results: LIVE });
+  let quit = false; f.app.quit = () => { quit = true; };
+  try {
+    await tick();
+    f.herd.selectKey('local|s-work'); f.frame();
+    f.app.key(key('tab')); assert.equal(f.herd.pane.tab, 'term');
+    assert.match(footer(f.frame()), /Enter its terminal/);
+    f.app.key(key('enter')); await tick(20);
+    let fr = f.frame();
+    assert.equal(f.herd.mode(), 'TERMINAL');
+    assert.ok(fr.at(-1).segs.some(([t, st]) => t === ' TERMINAL ' && st === 'modeTerm'), 'its own badge');
+    assert.match(footer(fr), /TERMINAL {3}keys go to its terminal {2}C-\\ Esc leave/);
+    assert.match(text(fr), /live line of work:2/, 'the pane, read live');
+    assert.match(text(fr), /typing into its terminal · C-\\ then Esc leaves/, 'one row in the composer\'s place');
+    for (const c of 'hi Up') f.app.key(ch(c));
+    f.app.key(key('enter'));
+    f.app.key({ name: 'c', id: 'C-c', ctrl: true, alt: false, shift: false });
+    f.app.key({ name: 'g', id: 'C-g', ctrl: true, alt: false, shift: false });
+    f.app.key({ name: '1', ch: '1', id: '1', ctrl: false, alt: false, shift: false });
+    await tick(80);
+    assert.deepEqual(f.ops('agents.keys').map(([, a]) => a), [
+      { id: 's-work', keys: ['h', 'i', 'Space', 'U', 'p'] }, { id: 's-work', keys: ['Enter'] }, { id: 's-work', keys: ['C-c'] }, { id: 's-work', keys: ['C-g'] }, { id: 's-work', keys: ['1'] },
+    ]);
+    assert.equal(quit, false, 'Ctrl-C went to the pane; the TUI did not quit');
+    assert.equal(f.app.modal, null, 'Ctrl-G went to the pane; no go-to picker');
+    assert.equal(f.app.where(), 'agents/herd', 'a digit went to the pane; no workspace switch');
+    assert.equal(f.ops('agents.send').length, 0, 'the composer is not used');
+    // The prefix: anything but its keys cancels it and sends nothing; then Esc leaves.
+    f.app.key({ name: '\\', id: 'C-\\', ctrl: true, alt: false, shift: false });
+    assert.match(footer(f.frame()), /TERMINAL {3}C-\\ Esc leave {2}a jump to its pane/);
+    f.app.key(ch('z')); await tick(40);
+    assert.equal(f.ops('agents.keys').length, 5, 'z after the prefix cancelled it: nothing sent');
+    assert.equal(f.herd.mode(), 'TERMINAL');
+    f.app.key({ name: '\\', id: 'C-\\', ctrl: true, alt: false, shift: false });
+    f.app.key({ name: '\\', id: 'C-\\', ctrl: true, alt: false, shift: false }); await tick(20);
+    assert.deepEqual(f.ops('agents.keys').at(-1)[1], { id: 's-work', keys: ['C-\\'] }, 'the prefix twice sends it');
+    f.app.key({ name: '\\', id: 'C-\\', ctrl: true, alt: false, shift: false });
+    f.app.key(key('escape')); fr = f.frame();
+    assert.equal(f.herd.mode(), 'NAVIGATE');
+    assert.equal(f.ops('agents.keys').length, 6, 'leaving sent nothing');
+    assert.doesNotMatch(text(fr), /typing into its terminal/);
+    // A blocked agent opens on its ask; on its term tab, i types into the terminal instead.
+    f.herd.selectKey('local|s-build'); f.app.key(key('enter')); f.frame();
+    assert.equal(f.herd.mode(), 'BLOCKED');
+    f.app.key(key('tab')); assert.equal(f.herd.pane.tab, 'term');
+    assert.match(f.herd.hints().map(([t]) => t).join(''), /i type in its terminal/);
+    f.app.key(ch('i')); assert.equal(f.herd.mode(), 'TERMINAL');
+    assert.equal(f.ops('agents.answer').length, 0, 'nothing answered on the way');
+  } finally { f.stop(); }
+});
+
+test('TERMINAL: a held dialog refuses the keys: the reason in the footer, still TERMINAL, nothing retried and what was typed meanwhile dropped', async () => {
+  const reason = 'refused: this dialog is with the owner\'s delegate (dg_7), which answers it first';
+  let n = 0;
+  const f = fakeApp({ results: { ...LIVE, 'agents.keys': async () => { n++; if (n === 1) { await tick(60); return { ok: false, refused: true, reason }; } return { ok: true }; } } });
+  try {
+    await tick();
+    f.herd.selectKey('local|s-work'); f.frame();
+    f.app.key(key('tab')); f.app.key(key('enter')); await tick(20);
+    assert.equal(f.herd.mode(), 'TERMINAL');
+    f.app.key(ch('y')); await tick(35);   // batched and sent; its answer is still on the way
+    f.app.key(key('enter'));               // typed before the refusal came back
+    await tick(80);
+    const fr = f.frame();
+    assert.equal(f.herd.mode(), 'TERMINAL', 'still TERMINAL');
+    assert.match(footer(fr), new RegExp(`TERMINAL {3}not typed: ${reason.replace(/[()]/g, '\\$&')}`));
+    assert.deepEqual(f.ops('agents.keys').map(([, a]) => a.keys), [['y']], 'the Enter typed while it was refused was not sent after it');
+    assert.equal(f.calls.filter(([op]) => /^tmux\.(keys|send)$|^agents\.(send|answer)$/.test(op)).length, 0, 'no fallback, no retry');
+    // The owner keeps typing: the next key goes out again (the daemon decides once more).
+    f.app.key(ch('n')); await tick(40);
+    assert.deepEqual(f.ops('agents.keys').map(([, a]) => a.keys), [['y'], ['n']]);
+  } finally { f.stop(); }
+});
+
+test('TERMINAL: none for an agent with no terminal; the live pane is read only while it is on, and switching agents, leaving Herd or the agent leaving the board ends it with nothing more typed', async () => {
+  const f = fakeApp({ results: LIVE });
+  const reads = () => f.ops('tmux.captureMany').length;
+  try {
+    await tick();
+    // No pane, no TERMINAL mode: Enter opens its composer, and asking for it says why.
+    f.herd.selectKey('box-a|s-far'); f.frame();
+    assert.ok(!f.herd.pane.tabs().includes('term'));
+    f.app.key(key('enter')); assert.equal(f.herd.mode(), 'PROMPT');
+    assert.equal(f.herd.enterTerminal(), false);
+    assert.equal(f.herd.mode(), 'PROMPT');
+    assert.match(f.app.toastMsg.text, /web-lint has no terminal .*: there is no TERMINAL mode for it/);
+    f.app.key(key('escape'));
+    // The term tab read-only: no live reads.
+    f.herd.selectKey('local|s-work'); f.frame(); f.app.key(key('tab')); f.frame();
+    await tick(600);
+    assert.equal(reads(), 0, 'not in TERMINAL mode: no live reads');
+    f.app.key(key('enter')); await tick(600);
+    const on = reads();
+    assert.ok(on >= 2 && on <= 4, `about 4 a second while on (${on} in 0.6 s)`);
+    f.app.key({ name: '\\', id: 'C-\\', ctrl: true, alt: false, shift: false }); f.app.key(key('escape'));
+    const off = reads(); await tick(600);
+    assert.equal(reads(), off, 'left: no more reads');
+    // Switching agents ends it (a click on another agent in the sidebar).
+    f.app.key(key('enter')); await tick(20); assert.equal(f.herd.mode(), 'TERMINAL');
+    f.herd.setCursor(f.herd.rows().find((r) => r.kind === 'agent' && r.key === 'local|s-done').id);
+    assert.notEqual(f.herd.mode(), 'TERMINAL');
+    assert.equal(f.herd.pane.live.active, false);
+    // Leaving Herd ends it.
+    f.herd.selectKey('local|s-work'); f.frame(); f.app.key(key('tab')); f.app.key(key('enter')); await tick(20);
+    assert.equal(f.herd.mode(), 'TERMINAL');
+    f.app.go('find/events');
+    assert.equal(f.herd.pane.live.active, false); assert.notEqual(f.herd.focus, 'terminal');
+    const gone = reads(); await tick(400); assert.equal(reads(), gone, 'Herd hidden: no reads');
+    // The agent leaves the board with a key still being batched: TERMINAL ends and that key is never typed.
+    f.app.go('agents/herd'); f.herd.selectKey('local|s-work'); f.frame(); f.app.key(key('enter')); await tick(20);
+    assert.equal(f.herd.mode(), 'TERMINAL');
+    const sent = f.ops('agents.keys').length;
+    f.app.key(ch('z'));
+    f.app.setBoard({ ...f.app.board, strips: f.app.board.strips.filter((s) => s.id !== 's-work') });
+    await tick(60);
+    assert.notEqual(f.herd.mode(), 'TERMINAL');
+    assert.equal(f.ops('agents.keys').length, sent, 'nothing typed once the agent was lost');
+  } finally { f.stop(); }
+});
+
+test('TERMINAL on a phone (60 columns): full screen with the same prefix to leave, back on the agent', async () => {
+  const f = fakeApp({ cols: 60, rows: 30, results: LIVE });
+  try {
+    await tick();
+    f.herd.selectKey('local|s-work'); f.frame();
+    f.app.key(key('enter')); f.frame();
+    assert.equal(f.herd.mode(), 'PROMPT');
+    f.app.key(key('tab')); assert.equal(f.herd.pane.tab, 'term');
+    f.app.key(key('enter')); await tick(20);
+    const fr = f.frame(); const t = text(fr).split('\n');
+    assert.equal(f.herd.mode(), 'TERMINAL');
+    for (const r of fr.slice(2, -1)) assert.equal(rowWidth(r), 60, rowText(r));
+    assert.ok(!text(fr).includes('ATTENTION'), 'full screen: no list');
+    assert.match(text(fr), /live line of work:2/);
+    assert.match(t.at(-2), /‹ leave \(C-\\ Esc\)/);
+    f.app.key(ch('q')); await tick(40);
+    assert.deepEqual(f.ops('agents.keys').at(-1)[1], { id: 's-work', keys: ['q'] }, 'q is the pane\'s');
+    f.app.key({ name: '\\', id: 'C-\\', ctrl: true, alt: false, shift: false }); f.app.key(key('escape'));
+    assert.equal(f.herd.mode(), 'PROMPT', 'left: the agent stays open full screen');
+    assert.match(text(f.frame()), /‹ back/);
+  } finally { f.stop(); }
+});
+
 // ------------------------------------------------------------ the real TUI
 describe('the real `drover tui` lands on the agent frame (private tmux, fake daemon)', { skip: hasTmux ? false : 'tmux is not installed here' }, () => {
   let s, daemon, tmux;
@@ -712,6 +887,43 @@ describe('the real `drover tui` lands on the agent frame (private tmux, fake dae
     const r = tmux.run(['new-session', '-d', '-s', 'v', '-x', '120', '-y', '40', process.execPath, BIN, 'tui', '--view', 'agents']);
     assert.equal(r.status, 0, r.stderr);
     await waitFor(() => { const x = tmux.capture('v'); return x.includes('NAVIGATE') && x.includes('ATTENTION') ? x : null; }, { what: `Herd from --view agents\n${tmux.capture('v')}` });
+  });
+});
+
+describe('the real `drover tui` types into an agent\'s terminal in TERMINAL mode (private tmux, fake daemon)', { skip: hasTmux ? false : 'tmux is not installed here' }, () => {
+  let s, daemon, tmux;
+  before(async () => {
+    s = scratch();
+    daemon = await startFakeDaemon({ herd: true });
+    daemon.writeState(s.p('state'));
+    tmux = server(`drover-tui-test-${process.pid}-terminal`, testEnv(s));
+    const r = tmux.run(['-f', '/dev/null', 'new-session', '-d', '-s', 't', '-x', '120', '-y', '40', process.execPath, BIN, 'tui']);
+    assert.equal(r.status, 0, r.stderr);
+  });
+  after(async () => { tmux?.kill(); await daemon?.close(); s?.rm(); });
+  const until = (pred, what) => waitFor(() => { const x = tmux.capture('t'); return pred(x) ? x : null; }, { what: `${what}\n--- screen ---\n${tmux.capture('t')}` });
+
+  test('Enter on the term tab, typed keys reach the pane through agents.keys and show live; a held dialog refuses them; Ctrl-\\ then Esc leaves', async () => {
+    await until((y) => y.includes('NAVIGATE') && y.includes('demo-work'), 'the frame');
+    tmux.keys('t', 'C-g'); await until((y) => y.includes('Go to an agent'), 'the go-to picker');
+    tmux.type('t', 'demo-work'); tmux.keys('t', 'Enter');
+    await until((y) => y.includes('PROMPT') && y.includes('to demo-work'), 'demo-work open');
+    tmux.keys('t', 'Escape'); await until((y) => y.includes('NAVIGATE'), 'NAVIGATE');
+    tmux.keys('t', 'Tab');
+    await until((y) => y.includes('Enter its terminal'), 'the term tab');
+    tmux.keys('t', 'Enter');
+    await until((y) => y.includes('TERMINAL') && y.includes('live · work:2'), 'TERMINAL mode');
+    tmux.type('t', 'ls -la'); tmux.keys('t', 'Enter');
+    await until((y) => y.includes('› ls -la'), 'the typing, read back live from its pane');
+    const keys = daemon.callsOf('agents.keys').map((c) => c.args);
+    assert.deepEqual(keys.at(-1), { id: 's-work', keys: ['Enter'] });
+    assert.deepEqual(keys.flatMap((a) => a.keys).join('|'), 'l|s|Space|-|l|a|Enter');
+    daemon.held('s-work');
+    tmux.type('t', 'y');
+    await until((y) => y.includes("not typed: refused: this dialog is with the owner's delegate"), 'the refusal in the footer');
+    assert.match(tmux.capture('t'), /TERMINAL/);
+    tmux.keys('t', 'C-\\'); tmux.keys('t', 'Escape');
+    await until((y) => y.includes('NAVIGATE') && !y.includes('typing into its terminal'), 'back to NAVIGATE');
   });
 });
 

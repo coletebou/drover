@@ -8,13 +8,16 @@
 // question's options with their digits and Esc to dismiss it, answered by the request's id (agents.answer request). A message sent to an agent that
 // turned out to be blocked is delivered the same way: the receipt says so and the ask comes back in its place. chat
 // reuses the session view's transcript (views/session.js), term reads its terminal (agents.read source screen, every
-// 1.5 s while shown; tmux.capture on an older daemon), info shows agents.explain as lines a person reads.
+// 1.5 s while shown; tmux.capture on an older daemon), info shows agents.explain as lines a person reads. In TERMINAL
+// mode (the frame's, views/herd.js) the term tab is the live pane instead, typed into directly (live-term.js), and the
+// composer and the ask make way for one row that says how to leave.
 import { SessionView } from './session.js';
 import { Composer } from '../composer.js';
 import { stripKey, notSentText } from '../board.js';
 import { sendToAgent, answerAgent, answerRequest, readScreen, explainAgent, markSeen, seeFinish } from '../agent-send.js';
 import { requestKey, requestToast } from '../../ui/answer-model.js';
-import { agentStateOf, stateCell, STATE_STYLE, paneTabs, defaultTab, showWhy, askOf, explainLines, stripInfoLines, hasTerm, finishKey, ASK_DETAIL_LINES } from '../herd-model.js';
+import { agentStateOf, stateCell, STATE_STYLE, paneTabs, defaultTab, showWhy, askOf, explainLines, stripInfoLines, hasTerm, finishKey, nowLine, resumeCommand, ASK_DETAIL_LINES } from '../herd-model.js';
+import { LiveTerm, PREFIX_LABEL } from '../live-term.js';
 import { stateLabel } from '../../ui/agents.js';
 import { block, rule, ago, tilde, hitAt, spansOf } from '../ui.js';
 import { strWidth, truncate, oneLine, sanitize, wrap } from '../width.js';
@@ -50,7 +53,10 @@ export class AgentPane {
     this.composer = new Composer({ history: app.history('session') }); this.drafts = new Map();
     this.receipt = null; this.writing = false; this.override = null; this.drawnAsk = null;
     this.explain = null; this.explainError = null; this.opened = false; this.finish = { key: null }; this.hits = null;
+    this.live = new LiveTerm(app);
   }
+  /** TERMINAL mode: the term tab is the live pane and every key goes to it. */
+  terminal() { return this.herd.focus === 'terminal' && this.live.active; }
 
   // ------------------------------------------------------------ which agent
   /** The agent shown: the board's strip now, a refused send's ask laid over it, else the last one seen. */
@@ -79,6 +85,8 @@ export class AgentPane {
   show(s, { open = false } = {}) {
     const k = s ? stripKey(s) : null;
     if (k !== this.sk) {
+      // Another agent: TERMINAL mode ends (what was typed goes to the agent it was typed for).
+      if (this.live.active) this.herd.leaveTerminal({ rearm: false });
       if (this.sk) this.drafts.set(this.sk, this.composer.value);
       this.sv?.hide(); this.sv = null;
       this.sk = k; this.last = s; this.writing = false; this.override = null; this.receipt = null; this.drawnAsk = null; this.answered = null;
@@ -106,6 +114,8 @@ export class AgentPane {
     this.visible = on;
     if (on) this.#arm(); else this.sv?.hide();
   }
+  /** The read-only reads of its tab again (after TERMINAL mode, whose live reads replaced them). */
+  rearm() { if (this.visible) this.#arm(); }
   #arm() {
     if (!this.sv) return;
     this.sv.tab = SV_TAB[this.tab];
@@ -117,6 +127,7 @@ export class AgentPane {
   tabs() { const s = this.strip(); return s ? paneTabs(s) : []; }
   setTab(tab) {
     if (!this.tabs().includes(tab)) return;
+    if (tab !== 'term' && this.live.active) this.herd.leaveTerminal();
     this.tab = tab;
     if (this.sv) { this.sv.setTab(SV_TAB[tab]); if (tab === 'term') this.sv.sFollow = true; }
     if (tab === 'info') this.loadExplain();
@@ -219,6 +230,7 @@ export class AgentPane {
     if (this.asking()) {
       if (this.answerKey(ev)) return true;
       if (ev.id === 'm') { this.writing = true; return true; }
+      if (ev.id === 'i' && this.tab === 'term') { this.herd.enterTerminal(); return true; }
       if (ev.id === 'tab' || ev.id === 'S-tab') { this.cycleTab(ev.id === 'tab' ? 1 : -1); return true; }
       if (ev.id === 'C-t') { this.flipTerm(); return true; }
       if (ev.id === 'h' || ev.id === 'left' || ev.id === 'escape') { this.herd.focusSide(); return true; }
@@ -230,6 +242,8 @@ export class AgentPane {
     if (ev.id === 'C-t') { this.flipTerm(); return true; }
     if (ev.id === 'tab' || ev.id === 'S-tab') { this.cycleTab(ev.id === 'tab' ? 1 : -1); return true; }
     if (ev.id === 'pgup' || ev.id === 'pgdn') return this.scroll(ev);
+    // On the term tab an empty composer's Enter types into the terminal itself: TERMINAL mode.
+    if (ev.id === 'enter' && this.tab === 'term' && !this.composer.value.trim() && !(this.writing && this.ask())) { this.herd.enterTerminal(); return true; }
     const r = this.composer.handle(ev, this.inputW ?? 60);
     if (r === 'submit') { this.send(); return true; }
     return r;
@@ -252,6 +266,13 @@ export class AgentPane {
   /** A click in the pane at (x, y) from its top-left: a tab, an option of the ask, the composer, a phone button. */
   mouse(ev) {
     const H = this.hits; if (!H) return false;
+    // TERMINAL mode: a tab or a button still works; a click or the wheel on the terminal stays in it (nothing is sent).
+    if (this.terminal()) {
+      if (ev.kind !== 'down' || ev.button !== 0) return ev.kind === 'wheel';
+      if (ev.y === H.tabsY) { const t = hitAt(H.tabs, ev.x); if (t) this.setTab(t.id); return true; }
+      if (ev.y === H.buttonsY) { const b = hitAt(H.buttons, ev.x); if (b) b.run(); return true; }
+      return true;
+    }
     if (ev.kind === 'wheel') { if (ev.y >= H.bodyY && ev.y < H.bodyY + H.bodyH) { this.wheel(ev.wheel); return true; } return false; }
     if (ev.kind !== 'down' || ev.button !== 0) return false;
     if (ev.y === H.tabsY) { const t = hitAt(H.tabs, ev.x); if (t) { this.setTab(t.id); return true; } return false; }
@@ -293,16 +314,23 @@ export class AgentPane {
       const parts = [s.engine, host, win, s.project].filter(Boolean).join(' · ');
       out.push([[' ', null], [g, gs], [` ${stateLabel(st)}`, STATE_STYLE[st] === 'dim' ? 'dim' : STATE_STYLE[st]], ['  ', null], [oneLine(s.name ?? s.id ?? ''), 'bold'], [`  ${parts}`, 'dim']]);
       if (showWhy(s)) out.push([[`   ${s.stateWhy}${s.stateSource ? `  (decided by its ${s.stateSource})` : ''}`, 'dim']]);
+      const doing = nowLine(s);
+      if (doing) out.push([['   ', null], [truncate(doing, Math.max(4, width - 4)), STATE_STYLE[st] === 'dim' ? 'dim' : STATE_STYLE[st] ?? 'dim']]);
       out.push(tabSegs);
       tabsY = out.length - 1;
     }
-    // The bottom: the ask (BLOCKED) or the composer, the receipt, and on a phone the button bar.
+    // The bottom: the ask (BLOCKED) or the composer (in TERMINAL mode one row instead), the receipt, and on a phone the
+    // button bar.
+    const live = this.terminal();
     const ask = this.ask();
-    const showAsk = ask && !this.writing;
+    const showAsk = ask && !this.writing && !live;
     const bottom = [];
     let inStart = null, inTop = 0, inRows = 0, askOptions = null;
     const receipt = this.receipt && this.receipt.until > Date.now() ? this.receipt : null;
-    if (showAsk) {
+    if (live) {
+      this.drawnAsk = null;
+      if (!phone) bottom.push(rule(width, `typing into its terminal · ${PREFIX_LABEL} then Esc leaves`, 'accent'));
+    } else if (showAsk) {
       const rows = askRows(ask, s, width, { armed: focused, set, kept: Boolean(this.composer.value.trim()) });
       const cap = Math.max(3, Math.floor(height / 2));
       const shown = rows.rows.length > cap ? [...rows.rows.slice(0, cap - 1), rows.rows.at(-1)] : rows.rows;
@@ -321,7 +349,7 @@ export class AgentPane {
       bottom.push(rule(width, label, typing ? 'accent' : 'dim'));
       inRows = rows.length;
       rows.forEach((r, i) => bottom.push([[i === 0 && inTop === 0 ? '› ' : '  ', typing ? 'accent' : 'dim'], [r, null]]));
-      if (!this.composer.value) bottom[bottom.length - 1] = [['› ', typing ? 'accent' : 'dim'], [typing ? `message ${oneLine(s.name ?? '')}` : 'Enter or l to type here', 'dim']];
+      if (!this.composer.value) bottom[bottom.length - 1] = [['› ', typing ? 'accent' : 'dim'], [typing ? `message ${oneLine(s.name ?? '')}${this.tab === 'term' ? ' (Enter on an empty line: type into its terminal)' : ''}` : this.tab === 'term' && hasTerm(s) ? 'Enter types into its terminal · l writes a message here' : 'Enter or l to type here', 'dim']];
       inStart = true;   // where it starts is known once the body is laid out
       this.layout = { L, inTop };
     }
@@ -330,11 +358,12 @@ export class AgentPane {
     if (phone) {
       const b = []; const segs = [];
       const put = (text, run, style = 'tab') => { b.push({ text, run }); segs.push([text, style], [' ', null]); };
-      put(' ‹ back ', () => this.herd.back());
-      if (tabs.includes('chat') && tabs.includes('term')) put(this.tab === 'term' ? ' chat ' : ' term ', () => this.flipTerm());
+      if (live) put(` ‹ leave (${PREFIX_LABEL} Esc) `, () => this.herd.leaveTerminal(), 'barKey');
+      else put(' ‹ back ', () => this.herd.back());
+      if (!live && tabs.includes('chat') && tabs.includes('term')) put(this.tab === 'term' ? ' chat ' : ' term ', () => this.flipTerm());
       // A button presses only on the ask this frame drew armed (the pane has focus on a phone once it is open).
       if (showAsk) for (const k of ask.keys) put(` ${ask.request && !/^[1-9]$/.test(k.key) ? k.label : k.key === 'Escape' ? 'Esc' : k.key} `, () => this.answerKey({ id: k.key === 'Enter' ? 'enter' : k.key === 'Escape' ? 'escape' : k.key, ch: k.key }), 'barKey');
-      else put(' type ', () => this.herd.focusMain());
+      else if (!live) put(' type ', () => this.herd.focusMain());
       buttons = { segs, b };
       bottom.push(segs);
     }
@@ -361,7 +390,7 @@ export class AgentPane {
   body(s, width, h, set) {
     if (!this.sv) return block([], h);
     if (this.tab === 'chat') { this.sv.bodyH = h; return this.sv.chatBody(width, h); }
-    if (this.tab === 'term') return this.term(width, h, set);
+    if (this.tab === 'term') return this.terminal() ? this.live.render(width, h, { glyph: stateCell(agentStateOf(s), set) }) : this.term(width, h, set);
     return this.info(s, width, h);
   }
   term(width, h, set) {
@@ -384,6 +413,10 @@ export class AgentPane {
     const rows = [];
     const x = this.explain;
     const lines = x && !x.legacy ? explainLines(x) : stripInfoLines(s, { hostLabel: (hh) => this.app.hostLabel?.(hh) ?? hh });
+    // Where it runs and how to pick it up in a terminal of your own (the one-session TUI's details).
+    if (x && !x.legacy) { if (s.tmux) lines.push(['tmux', s.tmux]); const sid = s.sessionId ?? (s.kind === 'session' ? s.id : null); if (sid) lines.push(['session', sid]); }
+    const resume = resumeCommand(s);
+    if (resume) lines.push(['resume', resume, 'code']);
     const kw = Math.min(14, Math.max(6, ...lines.map(([k]) => strWidth(k))) + 2);
     for (const [k, v, st] of lines) {
       const parts = wrap(oneLine(String(v)), Math.max(8, width - kw - 2));

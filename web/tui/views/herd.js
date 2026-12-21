@@ -15,11 +15,16 @@
 //             last frame drew, with its screen hash; a request its hook holds by the request's id: y allow, n deny, a
 //             question's digits, Esc dismiss), m writes a message instead, h or Left back to the sidebar
 //   FILTER    typing the sidebar's filter
+//   TERMINAL  the term tab live, typed into directly (live-term.js): Enter on the term tab (an empty composer's Enter,
+//             or i on an ask) enters it; every key, Ctrl-C included, goes to the agent's pane through agents.keys, which
+//             the daemon refuses on a dialog the owner's delegate holds (the reason in the footer, still TERMINAL);
+//             Ctrl-\ then Esc leaves. Switching agents, leaving Herd or the agent leaving the board ends it.
 // A phone (64 columns or fewer) shows the list or the agent, never both: Enter opens the agent full screen, Esc or the
 // back button returns. Mouse: a click on a row selects and opens it, on a group folds it, on a tab switches it; the
 // wheel scrolls what is under it; hover only highlights.
 import { AgentPane } from './agent-pane.js';
-import { sidebarRows, sidebarRow, summarySegs, keepCursor, moveCursor, selectable, herdLayout, glyphSet, nextGrouping, STATE_KEYS, GROUP_TITLE, agentStateOf } from '../herd-model.js';
+import { sidebarRows, sidebarRow, summarySegs, keepCursor, moveCursor, selectable, herdLayout, glyphSet, nextGrouping, STATE_KEYS, GROUP_TITLE, agentStateOf, hasTerm } from '../herd-model.js';
+import { PREFIX_LABEL } from '../live-term.js';
 import { keysToAgent, markSeen, attachInfo } from '../agent-send.js';
 import { jumpPlan } from '../jump.js';
 import { stripKey } from '../board.js';
@@ -28,7 +33,7 @@ import { rowWidth } from '../screen.js';
 import { strWidth, truncate, oneLine } from '../width.js';
 import { stateGlyph } from '../../ui/agents.js';
 
-const BADGE = { NAVIGATE: 'modeNav', PROMPT: 'modePrompt', BLOCKED: 'modeBlocked', FILTER: 'modeFilter' };
+const BADGE = { NAVIGATE: 'modeNav', PROMPT: 'modePrompt', BLOCKED: 'modeBlocked', FILTER: 'modeFilter', TERMINAL: 'modeTerm' };
 const segsOf = (r) => (Array.isArray(r) ? r : r?.segs ?? []);
 /** Segments cut to w columns, padded to exactly w, each carrying the row's background. */
 function fitRow(r, w) {
@@ -58,8 +63,10 @@ export class HerdView {
   }
 
   // ------------------------------------------------------------ state
-  get inputActive() { return this.focus === 'filter' || this.focus === 'main'; }
-  mode() { return this.focus === 'filter' ? 'FILTER' : this.focus === 'main' ? (this.pane.asking() ? 'BLOCKED' : 'PROMPT') : 'NAVIGATE'; }
+  get inputActive() { return this.focus === 'filter' || this.focus === 'main' || this.focus === 'terminal'; }
+  /** TERMINAL mode: the App hands every key here, its own global keys included. */
+  get rawKeys() { return this.focus === 'terminal'; }
+  mode() { return this.focus === 'terminal' ? 'TERMINAL' : this.focus === 'filter' ? 'FILTER' : this.focus === 'main' ? (this.pane.asking() ? 'BLOCKED' : 'PROMPT') : 'NAVIGATE'; }
   rows() {
     return sidebarRows(this.app.board.strips, { manager: this.app.board.manager, groupBy: this.groupBy, collapsed: this.collapsed, query: this.query, states: this.states });
   }
@@ -101,8 +108,11 @@ export class HerdView {
     this.setCursor(r.id, { open });
     return true;
   }
-  /** Open the agent under the cursor: shown in the pane, marked seen, the composer (or its ask) focused. */
-  open() {
+  /**
+   * Open the agent under the cursor: shown in the pane, marked seen, the composer (or its ask) focused. terminal (Enter
+   * in NAVIGATE): on the term tab, its terminal itself (TERMINAL mode) instead of the composer, which l still opens.
+   */
+  open({ terminal = false } = {}) {
     const r = this.cursorRow();
     if (!r) return;
     if (r.kind === 'manager') { this.app.go('manager'); return; }
@@ -111,12 +121,40 @@ export class HerdView {
     this.pane.show(r.strip, { open: true });
     this.app.selectAgent?.(r.key);
     this.phoneOpen = true;
+    // On the term tab the terminal itself is what Enter opens (TERMINAL mode); a blocked agent opens on its ask.
+    if (terminal && this.pane.tab === 'term' && hasTerm(r.strip) && !this.pane.ask()) { this.enterTerminal(); return; }
     this.focusMain();
   }
-  focusMain() { if (this.pane.strip()) { this.focus = 'main'; if (this.layout?.phone) this.phoneOpen = true; } this.app.invalidate(); }
-  focusSide() { this.focus = 'side'; this.app.invalidate(); }
+  focusMain() { if (this.focus === 'terminal') this.leaveTerminal(); if (this.pane.strip()) { this.focus = 'main'; if (this.layout?.phone) this.phoneOpen = true; } this.app.invalidate(); }
+  focusSide() { if (this.focus === 'terminal') this.leaveTerminal(); this.focus = 'side'; this.app.invalidate(); }
   /** Back to the list (a phone's back button and Esc). */
-  back() { this.focus = 'side'; this.phoneOpen = false; this.app.invalidate(); }
+  back() { if (this.focus === 'terminal') this.leaveTerminal(); this.focus = 'side'; this.phoneOpen = false; this.app.invalidate(); }
+
+  /** TERMINAL mode on the pane's agent: its term tab, live, every key to its pane. False for an agent with no terminal. */
+  enterTerminal() {
+    const s = this.pane.strip();
+    if (!s) return false;
+    if (!hasTerm(s)) { this.app.toast(`${oneLine(s.name ?? '')} has no terminal (it runs without a tmux pane): there is no TERMINAL mode for it`, 'wait', 4000); return false; }
+    if (this.pane.tab !== 'term') this.pane.setTab('term');
+    this.confirmX = null;
+    this.focus = 'terminal';
+    if (this.layout?.phone) this.phoneOpen = true;
+    this.pane.sv?.hide();   // its read-only reads stop: the live ones take over
+    this.pane.live.start(s);
+    this.app.invalidate();
+    return true;
+  }
+  /**
+   * TERMINAL mode off: no more reads, no more keys. flush: what was typed just before still goes to the agent it was
+   * typed for (dropped when that agent left the board). Back to the sidebar (on a phone: the agent, full screen).
+   */
+  leaveTerminal({ flush = true, rearm = true } = {}) {
+    const was = this.focus === 'terminal' || this.pane.live.active;
+    this.pane.live.stop({ flush });
+    if (this.focus === 'terminal') this.focus = this.layout?.phone ? 'main' : 'side';
+    if (was && rearm) this.pane.rearm();
+    this.app.invalidate();
+  }
   toggleGroup(r, shut = !r.collapsed) {
     if (shut) this.collapsed.add(r.gid); else this.collapsed.delete(r.gid);
     this.atRow = r.id; this.#saveView(); this.app.invalidate();
@@ -130,9 +168,14 @@ export class HerdView {
     else { const cur = this.selectedStrip(); if (cur) this.pane.show(cur); }
     this.app.refreshBoardSoon?.(0);
   }
-  hide() { this.pane.setVisible(false); if (this.focus === 'filter') this.focus = 'side'; }
+  hide() { if (this.focus === 'terminal') this.leaveTerminal({ rearm: false }); this.pane.setVisible(false); if (this.focus === 'filter') this.focus = 'side'; }
   onEvent(type, d) { this.pane.onEvent(type, d); }
   onBoard() {
+    // TERMINAL mode ends when its agent leaves the board or loses its terminal: nothing more is typed.
+    if (this.focus === 'terminal') {
+      const t = this.app.board.strips.find((x) => stripKey(x) === this.pane.live.sk);
+      if (!t || !hasTerm(t)) { const name = oneLine(this.pane.live.last?.name ?? 'the agent'); this.leaveTerminal({ flush: false }); this.app.toast(`${name} ${t ? 'has no terminal now' : 'left the board'}: TERMINAL mode ended, nothing more is typed`, 'wait', 6000); }
+    }
     // The pane follows the cursor's agent; a re-sort never moves the cursor off it.
     const s = this.selectedStrip();
     if (s && stripKey(s) !== this.pane.sk) this.pane.show(s);
@@ -159,6 +202,7 @@ export class HerdView {
 
   // ------------------------------------------------------------ keys
   key(ev) {
+    if (this.focus === 'terminal') return this.#terminalKey(ev);
     // A pending interrupt is confirmed by x and dropped by anything else.
     if (this.confirmX && ev.id !== 'x') { this.confirmX = null; this.app.toast('not interrupted', 'dim', 1200); }
     if (this.focus === 'filter') return this.#filterKey(ev);
@@ -177,7 +221,7 @@ export class HerdView {
       case 'end': case 'G': this.setCursor(moveCursor(rows, this.atRow, 1e6)); return true;
       case 'enter': case 'l': case 'right': case 'o':
         if (r?.kind === 'group' && (ev.id === 'l' || ev.id === 'right')) { if (r.collapsed) this.toggleGroup(r, false); else this.setCursor(moveCursor(rows, this.atRow, 1)); return true; }
-        this.open(); return true;
+        this.open({ terminal: ev.id === 'enter' }); return true;
       case 'h': case 'left': {
         if (r?.kind === 'group') { if (!r.collapsed) this.toggleGroup(r, true); return true; }
         if (r?.kind === 'agent' && r.gid) { const g = rows.find((x) => x.kind === 'group' && x.gid === r.gid); if (g) { this.atRow = g.id; this.toggleGroup(g, true); } }
@@ -200,6 +244,14 @@ export class HerdView {
         return false;
       default: return false;
     }
+  }
+  /** TERMINAL: every key to the pane (live-term.js); after the prefix, Esc or q leaves and a jumps to the real pane. */
+  #terminalKey(ev) {
+    const r = this.pane.live.key(ev);
+    if (r === 'leave') this.leaveTerminal();
+    else if (r === 'jump') { const s = this.pane.strip(); this.leaveTerminal(); if (s) this.jump(s); }
+    else if (r === 'cancel') this.app.toast(`${PREFIX_LABEL} then Esc leaves, a jumps to its pane, ${PREFIX_LABEL} sends ${PREFIX_LABEL}: nothing sent`, 'dim', 3000);
+    return true;
   }
   #filterKey(ev) {
     if (ev.id === 'enter') { this.focus = 'side'; return true; }
@@ -286,18 +338,25 @@ export class HerdView {
     const m = this.mode();
     const badge = [[` ${m} `, BADGE[m]], ['  ', 'bar']];
     if (m === 'FILTER') return [...badge, ...hints([['type', 'to filter'], ['Enter', 'keep'], ['Esc', 'clear']])];
+    if (m === 'TERMINAL') {
+      const live = this.pane.live;
+      if (live.prefix) return [...badge, [`${PREFIX_LABEL} `, 'barKey'], ...hints([['Esc', 'leave'], ['a', 'jump to its pane'], [PREFIX_LABEL, `send ${PREFIX_LABEL}`], ['other', 'cancel']])];
+      const no = live.refused();
+      if (no) return [...badge, [`not typed: ${no}`, 'barErr'], ['  ', 'barDim'], ...hints([[`${PREFIX_LABEL} Esc`, 'leave']])];
+      return [...badge, ...hints([['keys', 'go to its terminal'], [`${PREFIX_LABEL} Esc`, 'leave'], [`${PREFIX_LABEL} a`, 'jump to its pane']])];
+    }
     if (m === 'BLOCKED') {
       const ask = this.pane.ask();
       const digits = ask.keys.filter((k) => /^[1-9]$/.test(k.key));
       const pairs = [];
       if (digits.length) pairs.push([digits.length > 1 ? `${digits[0].key}-${digits.at(-1).key}` : digits[0].key, 'pick']);
       for (const k of ask.keys) if (!/^[1-9]$/.test(k.key)) pairs.push([k.key === 'Escape' ? 'Esc' : k.key, k.hint ?? k.label]);
-      pairs.push(['m', 'message'], ['h', this.layout?.phone ? 'back' : 'list']);
+      pairs.push(['m', 'message'], ...(this.pane.tab === 'term' ? [['i', 'type in its terminal']] : []), ['h', this.layout?.phone ? 'back' : 'list']);
       return [...badge, ...hints(pairs)];
     }
-    if (m === 'PROMPT') return [...badge, ...hints([['Enter', this.pane.writing && this.pane.ask() ? 'send after the dialog' : 'send'], ['S-Enter', 'new line'], ['Esc', this.layout?.phone ? 'back' : 'navigate'], ['C-t', this.pane.tab === 'term' ? 'chat' : 'term'], ['PgUp/PgDn', 'scroll']])];
+    if (m === 'PROMPT') return [...badge, ...hints([['Enter', this.pane.writing && this.pane.ask() ? 'send after the dialog' : this.pane.tab === 'term' && !this.pane.composer.value.trim() ? 'type in its terminal' : 'send'], ['S-Enter', 'new line'], ['Esc', this.layout?.phone ? 'back' : 'navigate'], ['C-t', this.pane.tab === 'term' ? 'chat' : 'term'], ['PgUp/PgDn', 'scroll']])];
     const r = this.cursorRow();
-    const pairs = r?.kind === 'group' ? [['j/k', 'move'], ['Enter', r.collapsed ? 'unfold' : 'fold']] : r?.kind === 'manager' ? [['j/k', 'move'], ['Enter', 'talk to the manager']] : [['j/k', 'move'], ['Enter', 'open']];
+    const pairs = r?.kind === 'group' ? [['j/k', 'move'], ['Enter', r.collapsed ? 'unfold' : 'fold']] : r?.kind === 'manager' ? [['j/k', 'move'], ['Enter', 'talk to the manager']] : [['j/k', 'move'], ['Enter', this.pane.tab === 'term' && hasTerm(r?.strip) && !this.pane.ask() ? 'its terminal' : 'open']];
     pairs.push(['/', 'filter'], ['b/w/d/i', 'states'], ['g', 'group']);
     if (r?.kind === 'agent') pairs.push(['a', 'jump'], ['x', 'stop'], ['Tab', this.pane.tab]);
     pairs.push(['C-g', 'go to']);
@@ -317,6 +376,7 @@ export class HerdView {
         this.mainAt = { x: 0, y: 0 };
         return block(this.pane.render(width, height, { phone: true, set: this.set, focused: this.focus === 'main' }), height).map((r) => fitRow(r, width));
       }
+      if (this.focus === 'terminal') this.leaveTerminal();
       this.phoneOpen = false; if (this.focus === 'main') this.focus = 'side';
       return this.#sidebar(rows, width, height, L).map((r) => fitRow(r, width));
     }

@@ -110,6 +110,19 @@ export async function keysToAgent(app, s, keys) {
   return app.client.call('tmux.keys', { target: s.tmux, keys, ...hostArg(s.host) });
 }
 
+/** The tmux target of its terminal (a window agent is its own), or null. */
+export const termTargetOf = (s) => s?.tmux ?? s?.pane ?? (s?.kind === 'window' ? s.id : null);
+
+/**
+ * A paste typed into its terminal as one bracketed paste, no Enter (TERMINAL mode): tmux.send with force, which the
+ * daemon guards as it guards keys (a dialog the owner's delegate holds refuses it); a dialog that is not held does not.
+ */
+export async function pasteToAgent(app, s, text) {
+  const target = termTargetOf(s);
+  if (!target) throw new Error('this agent has no terminal: a paste cannot reach it');
+  return app.client.call('tmux.send', { target, text, enter: false, force: true, ...hostArg(s.host) });
+}
+
 /** Its terminal as text: { text, screen } (agents.read source screen, else tmux.capture). Does not mark it seen. */
 export async function readScreen(app, s, lines = 400) {
   const r = await viaAgents(app, 'agents.read', { id: agentIdOf(s), source: 'screen', lines, mark: false, ...hostArg(s.host) });

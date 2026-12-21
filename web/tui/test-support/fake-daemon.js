@@ -4,7 +4,11 @@
 // and manager replies returned by the call itself. herd: a bigger fleet for the agent frame (a done agent, idle and
 // working agents on a second host that is up), as the real-flow captures use. requests: demo-build's dialog is a
 // request its hook holds (core/requests.js), answered by its id (agents.answer request) once; a second answer is refused.
-//   node web/tui/test-support/fake-daemon.js --state DIR [--port N] [--old] [--herd] [--requests]   (writes DIR/daemon.json and DIR/token)
+// Raw keys (agents.keys, tmux.keys) and a forced paste are typed into a pretend pane: its captures end with what was
+// typed (`› hi`), so a live terminal shows its own typing; held(id) makes the owner's delegate hold that agent's dialog,
+// and its keys are refused as core/api.js refuses them.
+//   node web/tui/test-support/fake-daemon.js --state DIR [--port N] [--old] [--herd] [--requests] [--log FILE]
+//   (writes DIR/daemon.json and DIR/token; --log keeps FILE as every call so far, one JSON line each)
 import { createServer } from 'node:http';
 import { writeFileSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
@@ -108,6 +112,7 @@ export async function startFakeDaemon({ token = 'test-token', mode = 'new', port
   for (const k of Object.keys(world)) delete world[k];
   if (herd) world.herd = true;
   if (requests) { world.requests = true; world.answered = new Set(); }
+  world.typed = new Map(); world.held = new Set();
   const unknown = new Set(old ? ['agents.send', 'agents.answer', 'agents.keys', 'agents.read', 'agents.seen', 'agents.explain', 'agents.attach', 'agents.get', 'focus.set', 'focus.get', 'native.board', 'sessions.answer', 'openclaw.threads', 'prompts.list', 'tmux.captureMany', 'openclaw.settings', 'openclaw.settings.set', 'openclaw.settings.reset'] : []);
   const prompts = promptRecords();
   const marks = new Map();   // id -> true | false, from prompts.mark; absent = automatic (MINE_VIA)
@@ -174,6 +179,14 @@ export async function startFakeDaemon({ token = 'test-token', mode = 'new', port
 
   // The agents.* ops of core/agents.js in miniature: one id (session id, name or tmux target) for every agent.
   const agentOf = (id) => board().strips.find((s) => (s.sessionId ?? s.id) === id || s.id === id || s.name === id || s.tmux === id) ?? null;
+  // The pretend pane: what raw keys typed into it, by tmux target. Enter ends a line; BSpace takes a character back.
+  const typeInto = (target, keys) => {
+    let t = world.typed.get(target) ?? '';
+    for (const k of keys) t = k === 'Space' ? `${t} ` : k === 'BSpace' ? t.slice(0, -1) : k === 'Enter' ? `${t}\n` : [...k].length === 1 ? t + k : t;
+    world.typed.set(target, t.split('\n').slice(-3).join('\n'));
+  };
+  const typedLines = (target) => { const t = world.typed.get(target); return t == null ? '' : `\n${t.split('\n').map((l) => `› ${l}`).join('\n')}`; };
+  const HELD = (id) => `refused: this dialog is with the owner's delegate (dg_${id}), which answers it first`;
   const askOf = (s) => ({ ask: s.ask ?? null, answer: s.answer ?? null, keys: s.keys ?? null, hash: s.hash ?? null, dialog: s.dialog ?? null });
   const agentOps = {
     // As sendPlan: past a dialog a message waits in the inbox (blocked, with the ask); what would be typed is refused.
@@ -197,8 +210,13 @@ export async function startFakeDaemon({ token = 'test-token', mode = 'new', port
       }
       return expect && expect !== HASH ? { ok: false, refused: true, reason: 'the screen changed since you read it; read it again', hash: HASH } : { ok: true, key, agent: agentOf(id)?.id ?? id, hash: HASH };
     },
-    'agents.keys': ({ id, keys }) => ({ ok: true, agent: agentOf(id)?.id ?? id, keys }),
-    'agents.read': ({ id, source = 'chat' }) => (source === 'screen' ? { ok: true, agent: agentOf(id)?.id ?? id, source, text: CAPTURE, screen: { state: agentOf(id)?.state === 'blocked' ? 'dialog' : 'idle', reason: 'claude prompt footer visible' } } : { ok: true, source, turns: SESSION_TURNS }),
+    'agents.keys': ({ id, keys }) => {
+      const s = agentOf(id); const aid = s?.id ?? id;
+      if (world.held.has(aid)) return { ok: false, refused: true, reason: HELD(aid), agent: { id: aid } };
+      if (s?.tmux) typeInto(s.tmux, keys);
+      return { ok: true, agent: aid, keys };
+    },
+    'agents.read': ({ id, source = 'chat' }) => (source === 'screen' ? { ok: true, agent: agentOf(id)?.id ?? id, source, text: CAPTURE + typedLines(agentOf(id)?.tmux), screen: { state: agentOf(id)?.state === 'blocked' ? 'dialog' : 'idle', reason: 'claude prompt footer visible' } } : { ok: true, source, turns: SESSION_TURNS }),
     'agents.seen': ({ id }) => ({ ok: true, agent: agentOf(id)?.id ?? id }),
     'agents.get': ({ id }) => agentOf(id),
     'agents.explain': ({ id }) => {
@@ -229,9 +247,10 @@ export async function startFakeDaemon({ token = 'test-token', mode = 'new', port
     'tmux.answer': ({ target, key, expect }) => (expect && expect !== HASH ? { ok: false, refused: true, reason: 'the screen changed since you read it; read it again', hash: HASH } : { ok: true, key, target, dialog: board().strips[0].dialog, hash: HASH }),
     'tmux.capture': ({ target }) => ({ target, text: CAPTURE, screen: { state: 'idle', reason: 'claude prompt footer visible' } }),
     'tmux.windows': () => fleet().hosts[0].windows.map((w) => ({ ...w, index: Number(w.target.split(':')[1]), cmd: 'claude', cwd: '/home/demo/code/demo', panes: 1, activityTs: Date.now() - 5000 })),
-    'tmux.send': () => ({ ok: true }), 'tmux.keys': () => ({ ok: true }),
+    'tmux.send': ({ target, text, force }) => { const s = agentOf(target); if (force && s && world.held.has(s.id)) return { ok: false, refused: true, reason: HELD(s.id) }; if (force) typeInto(target, [...String(text ?? '')].map((c) => (c === ' ' ? 'Space' : c === '\n' ? 'Enter' : c))); return { ok: true }; },
+    'tmux.keys': ({ target, keys }) => { const s = agentOf(target); if (s && world.held.has(s.id)) return { ok: false, refused: true, reason: HELD(s.id) }; typeInto(target, keys ?? []); return { ok: true }; },
     'sessions.lastReply': ({ id }) => (id === 's-idle' ? { id, name: 'demo-idle', engine: 'codex', text: 'Done. The parser **keeps line numbers** now, and the three suites pass.', line: 'Done.', ts: ago(600), ask: null } : { id, name: null, engine: 'claude', text: null, line: null, ask: null }),
-    'tmux.captureMany': ({ targets = [], escapes = true }) => ({ captures: targets.slice(0, 64).map((target) => (target === 'gone:9' ? { target, ok: false, error: "can't find window: gone" } : { target, ok: true, text: escapes ? `${COLOR_PANE}\x1b[2m${target}\x1b[0m` : `${CAPTURE}\n${target}`, hash: `h-${target}` })) }),
+    'tmux.captureMany': ({ targets = [], escapes = true }) => ({ captures: targets.slice(0, 64).map((target) => (target === 'gone:9' ? { target, ok: false, error: "can't find window: gone" } : { target, ok: true, text: escapes ? `${COLOR_PANE}\x1b[2m${target}\x1b[0m${typedLines(target)}` : `${CAPTURE}\n${target}${typedLines(target)}`, hash: `h-${target}` })) }),
     'prompts.list': (a) => listPrompts(a),
     'prompts.status': () => ({ files: 2, records: prompts.length, oldest: prompts.at(-1).ts, newest: prompts[0].ts, lastScan: now(), scanning: false, sinks: [] }),
     'prompts.mark': (a) => markPrompts(a),
@@ -293,6 +312,9 @@ export async function startFakeDaemon({ token = 'test-token', mode = 'new', port
   return {
     url, token, calls, emit, prompts, world,
     callsOf: (op) => calls.filter((c) => c.op === op),
+    /** The owner's delegate holds (on: true) or lets go of this agent's dialog: its raw keys are refused meanwhile. */
+    held: (id, on = true) => { if (on) world.held.add(id); else world.held.delete(id); },
+    typed: (target) => world.typed.get(target) ?? null,
     /** Write daemon.json and the token into a state dir, as `drover serve` would. */
     writeState(dir) { mkdirSync(dir, { recursive: true, mode: 0o700 }); writeFileSync(path.join(dir, 'daemon.json'), JSON.stringify({ pid: process.pid, url })); writeFileSync(path.join(dir, 'token'), `${token}\n`, { mode: 0o600 }); },
     close: () => new Promise((resolve) => { for (const c of streams) c.res.end(); server.close(() => resolve()); }),
@@ -304,5 +326,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   const dir = arg('state'); if (!dir) { process.stderr.write('usage: fake-daemon.js --state DIR [--port N] [--old]\n'); process.exit(2); }
   const d = await startFakeDaemon({ mode: process.argv.includes('--old') ? 'old' : 'new', port: Number(arg('port') ?? 0), herd: process.argv.includes('--herd'), requests: process.argv.includes('--requests') });
   d.writeState(dir);
+  const log = arg('log');
+  if (log) setInterval(() => writeFileSync(log, d.calls.map((c) => JSON.stringify(c)).join('\n') + '\n'), 200);
   process.stdout.write(`fake daemon on ${d.url} (state ${dir})\n`);
 }

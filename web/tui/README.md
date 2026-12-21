@@ -127,12 +127,15 @@ that leaves ATTENTION takes the cursor to its row under GROUPS, one folded away 
 host, project, engine or window, `b` `w` `d` `i` show only blocked, working, done, idle (toggles); a filter opens every
 group.
 
-**The main pane** (`views/agent-pane.js`): a header (glyph and word, name, engine, host, tmux window, project, and the
-one-line why when the state is not plain working or idle from the engine), the tabs chat | term | info (chat only
+**The main pane** (`views/agent-pane.js`): a header (glyph and word, name, engine, host, tmux window, project, the
+one-line why when the state is not plain working or idle from the engine, and what it is doing now: a working agent's
+tool in flight where the board carries it, else the board's own line for it, and for how long; `herd-model.js`
+`nowLine`), the tabs chat | term | info (chat only
 with a transcript, term only with a terminal; a window with no transcript opens on term), and ONE composer. chat is
 the session view's transcript, term reads the terminal (`agents.read {source: "screen", mark: false}` every 1.5 s
 while shown), info is `agents.explain` as lines (which signal decided the state and why, what the transcript, the
-screen and the engine say, and where a message and a `/command` would go). Opening an agent calls `agents.seen` once.
+screen and the engine say, and where a message and a `/command` would go, then its tmux pane, its session and the command
+that resumes it in a terminal of your own, `herd-model.js` `resumeCommand`). Opening an agent calls `agents.seen` once.
 Done is news only for agents the owner is not looking at: while an agent is on screen (the pane with Herd in front, the
 phone's full-screen agent, a session view in front), a turn it finishes calls `agents.seen` once for that finish (its
 key and when it finished: `herd-model.js` `finishKey`, `agent-send.js` `seeFinish`), not on every board, so it settles
@@ -181,10 +184,36 @@ words, is the browser's too.
 
 | Badge | Keys |
 |---|---|
-| NAVIGATE (the sidebar) | `j` `k` ↑ ↓ move, Home, End/`G`; Enter, `l`, → or `o` open and type to it (a group: fold or unfold); `h` ← fold the group; `/` filter; `b` `w` `d` `i` state toggles; `g` grouping; `a` jump to its tmux pane; `x` then `x` within 4 s interrupts (`agents.keys` Escape); `s` marks it seen; `r` refreshes; Tab / Shift-Tab chat, term, info; Ctrl-T chat and term; PgUp/PgDn scroll the pane; Esc clears the filters (on a phone: back to the list); the digits and the other global keys as everywhere |
-| PROMPT (the composer) | Enter sends; Shift-Enter or Ctrl-J a new line; the composer's editing keys; Esc back to NAVIGATE (out of a queued message: back to the ask); Tab, Ctrl-T, PgUp/PgDn as above |
-| BLOCKED (the ask) | the ask's keys (digits, `y` `n`, Enter, Esc; a request: `y` allow, `n` deny, a question's digits, Esc dismiss); `m` a message for after it; `h` ← back to the sidebar; Tab, Ctrl-T, PgUp/PgDn. Nothing else types or switches: a stray digit never changes the workspace |
+| NAVIGATE (the sidebar) | `j` `k` ↑ ↓ move, Home, End/`G`; Enter, `l`, → or `o` open and type to it (a group: fold or unfold; on the term tab Enter is TERMINAL); `h` ← fold the group; `/` filter; `b` `w` `d` `i` state toggles; `g` grouping; `a` jump to its tmux pane; `x` then `x` within 4 s interrupts (`agents.keys` Escape); `s` marks it seen; `r` refreshes; Tab / Shift-Tab chat, term, info; Ctrl-T chat and term; PgUp/PgDn scroll the pane; Esc clears the filters (on a phone: back to the list); the digits and the other global keys as everywhere |
+| PROMPT (the composer) | Enter sends (on the term tab, Enter on an empty composer is TERMINAL); Shift-Enter or Ctrl-J a new line; the composer's editing keys; Esc back to NAVIGATE (out of a queued message: back to the ask); Tab, Ctrl-T, PgUp/PgDn as above |
+| BLOCKED (the ask) | the ask's keys (digits, `y` `n`, Enter, Esc; a request: `y` allow, `n` deny, a question's digits, Esc dismiss); `m` a message for after it; `i` on the term tab: TERMINAL; `h` ← back to the sidebar; Tab, Ctrl-T, PgUp/PgDn. Nothing else types or switches: a stray digit never changes the workspace |
 | FILTER (the sidebar's `/`) | type; Backspace; Enter keeps it; Esc drops it; ↑ ↓ back to the list |
+| TERMINAL (the term tab, live) | every key goes to the agent's pane, Ctrl-C, Ctrl-G, Esc, Tab and the digits included; Ctrl-\\ is the prefix: then Esc (or `q`) leaves, `a` jumps to its tmux pane, Ctrl-\\ sends one Ctrl-\\ |
+
+**TERMINAL: the term tab, live** (`live-term.js`, Herdr's terminal mode). On the term tab Enter (from the sidebar, or
+an empty composer's Enter; on a blocked agent, whose Enter opens its ask, `i` there) makes the tab the agent's real pane,
+shown live and typed into directly; `l` still opens the composer. Every key goes to the pane through `agents.keys`
+(`tmux.keys` on an older daemon). Typed characters are batched, one call per pause in the typing, as one tmux key per
+character, so a typed word such as `Enter` or `Up` is typed and never pressed (the daemon's raw-keys op has no `-l`);
+a named key (Enter, an arrow, Ctrl-C, Esc) goes in a call of its own, in order; a paste goes as one bracketed paste
+(`tmux.send {enter: false, force: true}`). While the mode is on the pane is read about 4 times a second
+(`tmux.captureMany` with its colours, else `agents.read`), its bottom shown as it is; off, the term tab reads as before
+(every 1.5 s, plain) and nothing else is read. The composer and the ask make way for one row that says how to leave.
+
+The daemon guards these keys as it guards every key: a dialog the owner's delegate holds refuses them. The refusal is
+shown in the footer (`not typed: refused: this dialog is with the owner's delegate …`), the frame stays in TERMINAL,
+nothing is retried or sent another way, and what was typed before the refusal came back is dropped rather than typed
+after it. A dialog that is not held takes the keys, as tmux would: the ask's hash-guarded answer is the BLOCKED mode's.
+An agent with no pane has no term tab and no TERMINAL mode. Switching agents (a click in the sidebar), another tab,
+leaving Herd and the agent leaving the board (or losing its pane) all end it; every call names the agent it was typed
+for and is dropped once that agent is gone, so nothing is typed into another agent or into nothing. Ctrl-\\ then Esc
+leaves to the sidebar; on a phone the agent stays open full screen (PROMPT), and the mode works there the same, full
+screen, with a `‹ leave` button.
+
+Limits: the pane keeps its own size (it is not resized to the frame), so wider lines are cut and a taller pane shows
+its bottom; the cursor is not drawn; the scrollback is not scrolled (Ctrl-\\ then `a` jumps to the real pane for
+that); a key the terminal sends that `keys.js` does not name (some function and media keys) is not sent; the mouse is
+not passed to the pane.
 
 **Go to: Ctrl-G anywhere** (`views/goto.js`) opens a box over the screen listing every agent on every host but the
 manager, most urgent first; typing ranks them by name, host, project and engine (the palette's fuzzy score). Tab and
@@ -262,7 +291,7 @@ rest scroll (the wheel, or the arrows); `+`/`-` step from 1x1 to 6x5.
 | Agents › Lanes | `j`/`k` select; on a strip that needs you selected here, digits, Enter and Esc answer it (a strip carried from another view: Enter picks it here first); Enter or `o` opens; `r` replies with a message; `/` filters |
 | Agents › Wall | arrows or `h` `j` `k` `l` move; `f` `F` the scope (Active, Live, All); `/` filters; `+` `-` density; `z` or a second click zooms the tile to the whole view, Esc unzooms; `c` the panes as they are, and back; Enter or `o` opens; `r` replies; `R` refreshes |
 | Prompts | `/` words (the daemon matches them); Enter or `o` opens the session; `y` copies; `l` launches a new agent with the prompt; `v` Mine / All; `[` `]` host; `j` past the end reads older ones |
-| Agents › Herd | see [the modes](#agents--herd-the-agent-frame): NAVIGATE, PROMPT, BLOCKED, FILTER |
+| Agents › Herd | see [the modes](#agents--herd-the-agent-frame): NAVIGATE, PROMPT, BLOCKED, FILTER, TERMINAL (Ctrl-\\ then Esc leaves) |
 | Go to (Ctrl-G anywhere) | type to rank; Tab / Shift-Tab the state filter; ↑ ↓ choose; Enter opens it in Herd; Esc closes |
 | Session | Tab cycles Chat, Screen, Info; `j`/`k` select, Enter expands a tool group (again: all output); `a` jumps to the answer card, whose keys answer; `r` or `i` types (through the one send helper: the daemon picks inbox or terminal, the toast is the receipt); `t` or Ctrl-T switches Chat and Screen; `K` then a key sends that key to the pane. The inbox/pane toggle and `F` (force a paste a dialog refused) are gone: a refused send says why, and the text stays |
 | Mouse | a click on a workspace tab goes there (" drover " opens the palette, the count Agents › Herd on the first agent that needs you), on a sub-tab to that sub-view; on a key hint in the bottom bar presses that key (not a range like `j/k` or `1-7`); on a row, a strip, a tile, a chat item or Chat/Screen/Info selects it, a second click opens it (Enter; on a tile: zooms); on a composer types there, the cursor where you clicked; on a palette entry runs it, outside the palette or help closes it. The wheel scrolls. Shift-drag still selects text in most terminals; `--no-mouse`, `DROVER_TUI_MOUSE=0` or the palette's "Mouse: off" leave the mouse to the terminal |
@@ -312,6 +341,7 @@ host only, by the session first and by its window second.
 | `herd-model.js` | pure: the glyph set, a strip's one state, the sidebar rows, cursor, filters, groupings and row drawing, the layout at a width, the tabs, the ask, explain as lines, the go-to ranking |
 | `agent-send.js` | the one send helper (`agents.send`, else the same rule here through `sessions.message` or `tmux.send`), its receipt words, and answer, keys, screen, seen, explain, attach with their older-daemon fallbacks |
 | `jump.js` | pure: the tmux steps for `a`, and which client a popup was opened from |
+| `live-term.js` | TERMINAL mode: a key event as what goes to the pane (`paneKey`, pure), the batching and the send queue, the live reads |
 | `term.js` | raw mode, the alternate screen, bracketed paste, no autowrap, the mouse (SGR, modes 1000, 1003 and 1006: clicks, the wheel and motion), OSC 52, resize, suspend, a restore on every exit path |
 | `keys.js` | the streaming key decoder (CSI, SS3, xterm modifiers, CSI u, Alt, bracketed paste, SGR mouse reports including motion, sequences split across reads; a lone ESC is final after 40 ms) |
 | `width.js` | display width per grapheme cluster (CJK, emoji, ZWJ, flags, VS16, combining marks), truncate, fit, wrap, sanitize |
@@ -450,8 +480,9 @@ stream merge, the composer, the client and SSE parser, the popup plan and the bi
 (`tui-workspaces.test.js`), Prompts and the Wall against the fake daemon (`tui-prompts.test.js`, `tui-wall.test.js`),
 the agent frame (`tui-herd.test.js`: the sidebar model at every width with wide names, the send helper and its
 receipts on a current and an older daemon, the jump plan, the modes, BLOCKED with its hash, a refused send turning into
-the ask, go-to, the phone layout and the mouse in a stub app, and the real `drover tui` landing on Herd in a private
-tmux).
+the ask, go-to, the phone layout and the mouse in a stub app, TERMINAL mode (the keys and their batching, a held dialog's
+refusal, no mode without a pane, the live reads only while it is on, the phone), and the real `drover tui` landing on
+Herd and typing into a pane in TERMINAL mode in a private tmux).
 End to end
 (`tui-e2e.test.js`, `tui-popup.test.js`): the real TUI at 160x45 in a private tmux server (its own socket
 directory, `-f /dev/null`, a scratch HOME) against the fake daemon in `test-support/`; the popup with nested
@@ -460,4 +491,5 @@ private servers, an outer pane holding a client of the inner one. Mouse reports 
 as its client's mouse and passes them through the popup to the TUI. Nothing in them reaches the user's tmux server
 or a real daemon. `node web/tui/test-support/fake-daemon.js --state DIR [--old] [--herd]` serves the same synthetic
 world for trying the TUI by hand (`DROVER_STATE=DIR drover tui`); `--herd` adds a done agent and agents on a second
-host (box-a), `--old` makes it a daemon from before the `agents.*` ops.
+host (box-a), `--old` makes it a daemon from before the `agents.*` ops, `--log FILE` keeps every call in FILE. Its
+raw keys type into a pretend pane that its captures show, and a test can make it hold an agent's dialog (`held(id)`).
