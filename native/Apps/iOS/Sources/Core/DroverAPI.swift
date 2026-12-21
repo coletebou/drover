@@ -18,6 +18,9 @@ protocol DroverAPI: PromptsAPI {
     /// is the `hash` of the dialog the owner saw, so a screen that changed meanwhile is refused (`refused`, `reason`),
     /// which is a normal answer. Never answer a dialog with `message`: that types into the inbox.
     func answer(id: String, host: String?, key: String, expect: String?) async throws -> SessionAnswerResult
+    /// A request a session's hook holds, answered by its id (`agents.answer {id, request, decision | key}`): `allow` and
+    /// `deny` are decisions, a digit is that option of a question. A refusal is a result, not an error.
+    func answerRequest(id: String, host: String?, request: String, choice: String) async throws -> SessionAnswerResult
     func sendToPane(host: String?, target: String, text: String, enter: Bool) async throws -> PaneSendResult
     /// One send for every agent (`agents.send`, CONTRACT.md "Agents"): its inbox when it has one, else its terminal; a
     /// slash command is typed into the terminal. A dialog on its screen refuses (`isBlockedRefusal`, with what it asks);
@@ -42,6 +45,10 @@ protocol DroverAPI: PromptsAPI {
 }
 
 extension DroverAPI {
+    /// A service that answers no requests (an unconfigured app, a test double): it says so.
+    func answerRequest(id: String, host: String?, request: String, choice: String) async throws -> SessionAnswerResult {
+        throw DroverError.notConfigured
+    }
     func sendToAgent(_ ref: SessionRef, text: String, queue: Bool, force: Bool, via: String?, pane: String?) async throws -> AgentSendResult {
         try await legacySend(ref, text: text, force: force, via: via, pane: pane)
     }
@@ -350,6 +357,21 @@ struct HTTPDroverAPI: DroverAPI {
 
     func answer(id: String, host: String?, key: String, expect: String?) async throws -> SessionAnswerResult {
         try await op("sessions.answer", Self.answerArgs(id: id, host: host, key: key, expect: expect))
+    }
+
+    /// What `agents.answer` is sent for a request: the session id, `host` when it is not local, the request id, and
+    /// `decision` (allow, deny) or the option's `key`, with the app's actor.
+    static func answerRequestArgs(id: String, host: String?, request: String, choice: String) -> [String: JSONValue] {
+        var args = merge(hostArgs(host), ["id": .string(id), "request": .string(request), "actor": .string(DroverIDs.actor)])
+        if choice == "allow" || choice == "deny" { args["decision"] = .string(choice) } else { args["key"] = .string(choice) }
+        return args
+    }
+
+    /// `agents.answer` by request id; a daemon from before it gets `sessions.answer` with the same fields.
+    func answerRequest(id: String, host: String?, request: String, choice: String) async throws -> SessionAnswerResult {
+        let args = Self.answerRequestArgs(id: id, host: host, request: request, choice: choice)
+        do { return try await op("agents.answer", args) }
+        catch DroverError.server(let m) where m.hasPrefix("unknown op agents.") { return try await op("sessions.answer", args) }
     }
 
     func sendToPane(host: String?, target: String, text: String, enter: Bool) async throws -> PaneSendResult {

@@ -266,7 +266,14 @@ final class AppModel {
         guard answeringDialogs[sessionKey] == nil else { return }
         answeringDialogs[sessionKey] = key
         let result: Result<SessionAnswerResult, Error>
-        do { result = .success(try await api.answer(id: item.id, host: item.ref.hostArg, key: key, expect: item.hash)) }
+        do {
+            // A request its hook holds goes by its id; a screen dialog by its key and hash.
+            if let r = item.request {
+                result = .success(try await api.answerRequest(id: item.id, host: item.ref.hostArg, request: r.id, choice: key))
+            } else {
+                result = .success(try await api.answer(id: item.id, host: item.ref.hostArg, key: key, expect: item.hash))
+            }
+        }
         catch { result = .failure(error) }
         answeringDialogs[sessionKey] = nil
         let o = DialogAnswer.outcome(result, key: key, dialog: item.dialog)

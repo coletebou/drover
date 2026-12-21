@@ -124,6 +124,9 @@ struct NativeSummary: Codable, Sendable, Hashable {
         /// The session reports this dialog itself (a Hermes approval or question its gateway holds): answer it with
         /// `sessions.answer` like any other, but never read or drive the pane for it.
         var reported: Bool? = nil
+        /// A request its hook holds (CONTRACT "Agents"), as the summary carries it: answered by its id (Allow and Deny,
+        /// or the question's option), never with the dialog's keys. Absent on an older daemon: the keys answer, as before.
+        var request: RequestBrief? = nil
         var ref: SessionRef { SessionRef(id: id, host: host) }
         var title: String { name?.isEmpty == false ? name! : id }
         /// The bot's name for "Asked by Alpha, a Grok bot".
@@ -172,7 +175,21 @@ extension NativeSummary.WaitingItem {
         hash = c.lenient(String.self, forKey: .hash)
         keys = c.lenient([String].self, forKey: .keys)
         reported = c.lenient(Bool.self, forKey: .reported)
+        request = c.lenient(RequestBrief.self, forKey: .request).flatMap { $0.isAnswerable ? $0 : nil }
     }
+}
+
+/// A request a session's hook holds, as the widget-sized summary carries it: `{ id, kind, tool, summary }` (the summary
+/// at most 140 characters, no paths). Answered by its id with `agents.answer`; only an approval or a question is.
+struct RequestBrief: Codable, Sendable, Hashable {
+    var id: String
+    var kind: String?
+    var tool: String?
+    var summary: String?
+
+    var isApproval: Bool { kind == "approval" }
+    var isQuestion: Bool { kind == "question" }
+    var isAnswerable: Bool { !id.isEmpty && (isApproval || isQuestion) }
 }
 
 // MARK: dialogs (sessions.answer)

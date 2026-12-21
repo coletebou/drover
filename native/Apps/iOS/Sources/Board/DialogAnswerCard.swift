@@ -12,7 +12,8 @@ struct DialogAnswerCard: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dynamicTypeSize) private var typeSize
 
-    private var buttons: [DialogAnswer.Button] { DialogAnswer.buttons(dialog: item.dialog, keys: item.keys) }
+    /// A request its hook holds: Allow and Deny, or its options, answered by its id; else the dialog's keys.
+    private var buttons: [DialogAnswer.Button] { DialogAnswer.buttons(for: item) }
     private var pressing: String? { model.answeringDialogs[item.ref.key] }
     private var horizontal: Bool { !typeSize.isAccessibilitySize && DialogAnswer.prefersHorizontalLayout(buttons) }
 
