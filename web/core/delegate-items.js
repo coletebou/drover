@@ -110,10 +110,19 @@ export function dialogRule(screen, key, policy = {}) {
 
 // ------------------------------------------------------------------ items
 const newId = () => `dn_${randomBytes(5).toString('hex')}`;
-const isLocal = (h) => !h || h === hosts.LOCAL || h === hosts.localShortName();
+const lower = (h) => String(h).toLowerCase();
+/** This machine: no host, `local`, or one of its own names (its short name, its fleet alias), in any case. */
+const isLocal = (h) => !h || h === hosts.LOCAL || h === hosts.localShortName() || hosts.selfNames().includes(lower(h));
 const onHost = (h, args) => (isLocal(h) ? args : { ...args, host: h });
-/** Whether an item is about a pane on host: this machine's when no host (or this machine) is named, else that host's (by name, in any case). */
-const onThat = (it, host) => (host == null || isLocal(host) ? isLocal(it.host) : !isLocal(it.host) && String(it.host).toLowerCase() === String(host).toLowerCase());
+/**
+ * Whether an item is about a pane on host: this machine's when no host (or this machine) is named, else that host's (by
+ * name, in any case). host may be every name one other machine goes by (core/api.js remoteHold: the ssh aliases the
+ * fleet ties to it, and the names it gives itself), so a hold filed under one of them holds a key sent through another.
+ */
+const onThat = (it, host) => {
+  if (host == null || (!Array.isArray(host) && isLocal(host))) return isLocal(it.host);
+  return !isLocal(it.host) && (Array.isArray(host) ? host.map(lower) : [lower(host)]).includes(lower(it.host));
+};
 
 /** The delegate's view of an item: what came in, the screen, and what it may do. */
 export function view(it) {
@@ -233,13 +242,20 @@ const OWNERS = new Set(['escalated', 'timeout']);
 const escalatedLately = (it, now) => OWNERS.has(it.state) && !it.released && now - Date.parse(it.closedAt ?? it.createdAt) < ESCALATED_HOLD_MS;
 
 /**
- * Whether any dialog on this host is held now, or on host when one is named (the hub, about to send a key there):
- * when none is, no key needs a lookup to be let through.
+ * Whether any dialog on this host is held now, or on host when one is named (the hub, about to send a key there; a
+ * name, or every name of that machine): when none is, no key needs a lookup to be let through.
  */
 export function holding(host) {
   const now = _deps.now();
   for (const it of loadItems().values()) if (onThat(it, host) && holdsDialog(it) && (it.state === 'open' || escalatedLately(it, now))) return true;
   return false;
+}
+
+/** The other hosts a dialog is held on now, as their holds name them (lower case): none means no key sent elsewhere needs a lookup. */
+export function heldHosts() {
+  const now = _deps.now(), out = new Set();
+  for (const it of loadItems().values()) if (!isLocal(it.host) && holdsDialog(it) && (it.state === 'open' || escalatedLately(it, now))) out.add(lower(it.host));
+  return [...out];
 }
 
 /** The ids of the prompts sessions reported on host that are held now (no pane: their hash is the prompt's id), so that host can say which are still asked. */
@@ -270,8 +286,8 @@ function sameDialog(it, { expect, dialog, asked }) {
  * A hold is found under the pane (target, or any spelling of it in targets) or the session (sessionId, or any in
  * sessionIds: a prompt a session reports itself names no pane). unplaced: the session's pane cannot be found, so a hold
  * filed under a pane no session was tied to may be this one. since leaves out holds filed before a request's dialog
- * came up; expect and dialog are the screen the answer acts on (sameDialog). host: the pane is on that host (the hub
- * checks a key it sends there, core/api.js remoteHold); else on this one.
+ * came up; expect and dialog are the screen the answer acts on (sameDialog). host: the pane is on that host, a name or
+ * every name of that machine (the hub checks a key it sends there, core/api.js remoteHold); else on this one.
  */
 export function answerBlock(target, actor, expect, { host, since, sessionId, targets = [], sessionIds = [], dialog, unplaced = false, asked } = {}) {
   if (isReservedActor(actor)) return null;

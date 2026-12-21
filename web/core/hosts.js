@@ -1,7 +1,7 @@
 // Fleet host list and read-only probes. Hosts come from fleet-hosts.txt and
 // ~/.ssh/config (names only); anything else is refused as a target.
 import { readFile, readdir } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { hostname, homedir } from 'node:os';
 import path from 'node:path';
 import { envvar } from './envvars.js';
@@ -68,6 +68,21 @@ export async function fleetHosts() {
   if (!existsSync(FLEET_FILE)) return [];
   const text = await readFile(FLEET_FILE, 'utf8');
   return text.split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#') && HOST_RE.test(l));
+}
+
+/**
+ * This machine's own names, lower case: its short host name and its fleet alias (DF_MACHINE from ~/.df-profile). What
+ * it answers to whichever ssh alias another machine reached it by (core/api.js remoteHold matches holds on them). Read
+ * at most once a minute.
+ */
+let selfMemo = null;
+export function selfNames() {
+  const home = process.env.HOME ?? '', short = localShortName().toLowerCase(), now = Date.now();
+  if (selfMemo && selfMemo.home === home && selfMemo.short === short && now - selfMemo.at < 60_000) return selfMemo.names;
+  const names = new Set([short]);
+  try { const m = readFileSync(path.join(home, '.df-profile'), 'utf8').match(/^(?:export\s+)?DF_MACHINE=["']?([A-Za-z0-9_.-]+)["']?\s*$/m); if (m) names.add(m[1].toLowerCase()); } catch { /* no profile */ }
+  selfMemo = { home, short, at: now, names: [...names] };
+  return selfMemo.names;
 }
 
 /** This machine's fleet alias (DF_MACHINE from ~/.df-profile), so it is not listed as a remote. */

@@ -22,6 +22,11 @@ Object.assign(process.env, {
 });
 await mkdir(path.join(tmp, 'dotfiles', 'claude'), { recursive: true });
 await writeFile(path.join(tmp, 'dotfiles', 'claude', 'fleet-hosts.txt'), 'box-a\nold-box\n');
+// Two more routes, each to a machine of its own: ssh aliases no fleet list places (callOn takes any ssh alias). And
+// this machine's fleet alias, another name of the hub.
+await mkdir(path.join(tmp, '.ssh'));
+await writeFile(path.join(tmp, '.ssh', 'config'), 'Host box-a-public\n  HostName 192.0.2.10\nHost box-c-public\n  HostName 192.0.2.30\n');
+await writeFile(path.join(tmp, '.df-profile'), 'export DF_MACHINE=hub-mac\n');
 await mkdir(path.join(tmp, 'claude', 'sessions'), { recursive: true });
 // `claude agents --json` is part of the session list: a stand-in that lists nothing.
 const bin = path.join(tmp, 'bin');
@@ -53,7 +58,7 @@ const held = (over) => ({ id: 'dn_r1', host: 'box-a', state: 'open', kind: 'dial
 function peers({ facts } = {}) {
   const spawned = fakePeer(remote, ({ host, op, args }) => {
     if (op === 'delegates.holdFacts' && host === 'old-box') return `ERR:unknown op ${op}`;
-    if (op === 'delegates.holdFacts' && facts) return facts(args);
+    if (op === 'delegates.holdFacts' && facts) return facts(args, host);
     if (host === 'old-box') return { ok: true, pressed: op };
     return dispatchLocal(op, args);
   });
@@ -187,6 +192,55 @@ describe('real tmux: a key the hub sends to another host waits on the hub\'s hol
     still = false;
     const after = await dispatch('agents.answer', { host: 'box-a', id: SID, key: '1', actor: 'mcp' });
     assert.equal(after.ok, true, JSON.stringify(after));
+    assert.equal(await p.keys(), '1');
+  });
+
+  test('a hold is the machine\'s: filed under one name, it holds a key sent through another alias of that machine, and not a key to another machine', async () => {
+    const p = await pane('alias', bashDialog('npm run deploy'), { sid: SID });
+    items._reset([held({ target: p.byIndex, hash: p.hash, screen: p.text })]);   // filed under box-a
+    // Each alias reaches a machine that names itself: box-a-public is box-a, box-c-public is box-c.
+    const own = { 'box-a-public': ['box-a'], 'box-c-public': ['box-c'] };
+    const calls = peers({ facts: async (a, host) => ({ ...(await dispatchLocal('delegates.holdFacts', a)), machine: own[host] ?? [host] }) });
+    for (const [op, args] of [['tmux.answer', { target: p.window, key: '1' }], ['tmux.keys', { target: p.paneId, keys: ['1'] }], ['agents.answer', { id: SID, key: '1' }]]) {
+      const r = await dispatch(op, { host: 'box-a-public', ...args, actor: 'manager' });
+      assert.deepEqual([r.ok, r.refused, r.host], [false, true, 'box-a-public'], `${op}: ${JSON.stringify(r)}`);
+      assert.match(r.reason, /with the owner's delegate \(dn_r1\)/, op);
+    }
+    assert.ok(calls.every((c) => c.host === 'box-a-public'), 'asked where each would land, on that alias');
+    assert.deepEqual(pressed(calls), [], 'nothing sent');
+    assert.equal(await p.keys(), '', 'nothing typed');
+    // Another machine reached through an alias of its own: asked (the hold could have been its), and let through.
+    calls.length = 0;
+    const other = await dispatch('tmux.answer', { host: 'box-c-public', target: p.window, key: '1', actor: 'manager' });
+    assert.equal(other.ok, true, JSON.stringify(other));
+    assert.deepEqual(calls.map((c) => [c.host, c.op]), [['box-c-public', 'delegates.holdFacts'], ['box-c-public', 'tmux.answer']]);
+    assert.equal(await p.keys(), '1');
+    // The fleet catalog ties an alias to its machine on its own, whatever names the machine gives itself.
+    await writeFile(process.env.DROVER_FLEET_CATALOG, JSON.stringify({ hosts: [{ name: 'box-a', ssh: 'box-a', aliases: ['box-a-public'] }] }));
+    try {
+      remote.stopAll();
+      peers({ facts: async (a) => ({ ...(await dispatchLocal('delegates.holdFacts', a)), machine: ['ip-10-0-0-5'] }) });
+      const r = await dispatch('tmux.keys', { host: 'box-a-public', target: p.window, keys: ['2'], actor: 'manager' });
+      assert.equal(r.refused, true, JSON.stringify(r)); assert.match(r.reason, /dn_r1/);
+      // A hold filed under the name the machine gives itself (a hook's event names its own host) holds a key sent by its fleet name.
+      items._reset([held({ host: 'ip-10-0-0-5', target: p.byIndex, hash: p.hash, screen: p.text })]);
+      const byName = await dispatch('tmux.keys', { host: 'box-a', target: p.window, keys: ['2'], actor: 'manager' });
+      assert.equal(byName.refused, true, JSON.stringify(byName)); assert.match(byName.reason, /dn_r1/);
+    } finally { await rm(process.env.DROVER_FLEET_CATALOG, { force: true }); }
+    assert.equal(await p.keys(), '1', 'nothing more typed');
+  });
+
+  test('a hold on this machine holds nothing sent to another: no host is asked, and the key goes', async () => {
+    const p = await pane('local', bashDialog('npm run deploy'), { sid: SID });
+    const calls = peers();
+    for (const host of [null, 'hub', 'HUB-MAC']) {
+      items._reset([held({ host, target: 'work:@99' })]);
+      assert.deepEqual(items.heldHosts(), [], `${host}: this machine's own`);
+      assert.equal(items.holding(), true, `${host}: held here`);
+    }
+    const r = await dispatch('tmux.answer', { host: 'box-a-public', target: p.window, key: '1', actor: 'manager' });
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.equal(asked(calls), 0, 'nothing asked first');
     assert.equal(await p.keys(), '1');
   });
 

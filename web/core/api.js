@@ -631,7 +631,8 @@ const HOLD_KINDS = new Set(['none', 'screen', 'request']);
  * sessions in it; screen: screenFacts, null when it cannot be read). kind request: an answer by request id (the
  * request's session and pane; since: when it was asked, less 5 s; unplaced: its pane cannot be found). kind none: the
  * act presses nothing a hold covers here (a paste that refuses a dialog, an agent or session with no pane, which then
- * fails there too). asked: of the prompt ids given (ids), whether each is still asked. Read only.
+ * fails there too). asked: of the prompt ids given (ids), whether each is still asked. The op adds machine: this
+ * machine's own names (hosts.selfNames). Read only.
  */
 async function holdFacts({ op, args = {}, ids = [] } = {}) {
   const a = args && typeof args === 'object' ? args : {};
@@ -681,29 +682,61 @@ async function holdFacts({ op, args = {}, ids = [] } = {}) {
 }
 
 /**
+ * Which machine each name in this machine's lists is (lower case name -> that machine's fleet name): a fleet-hosts.txt
+ * line is a machine of its own, and a fleet catalog entry ties its name, ssh alias and aliases to one. Any other ssh
+ * alias (one more route to a fleet machine, a one-off) and a name a machine gives itself are placed by nothing here.
+ */
+async function fleetPlaces() {
+  const [fleet, cat] = await Promise.all([hosts.fleetHosts().catch(() => []), placement.loadCatalog().catch(() => ({ hosts: [] }))]);
+  const place = new Map(fleet.map((n) => [n.toLowerCase(), n.toLowerCase()]));
+  for (const h of cat.hosts ?? []) { const names = placement.hostNames(h); for (const n of names) place.set(n, names[0]); }
+  return place;
+}
+
+/** Every name of the machine host reaches: host, the names that machine gives itself (own), and every name the fleet's lists place on the same machine as any of them. */
+function machineNames(host, own, place) {
+  const names = new Set([host, ...(Array.isArray(own) ? own.slice(0, 16) : [])].filter((n) => typeof n === 'string' && n && n.length <= 80).map((n) => n.toLowerCase()));
+  const machines = new Set([...names].map((n) => place.get(n)).filter(Boolean));
+  for (const [n, m] of place) if (machines.has(m)) names.add(n);
+  return [...names];
+}
+
+/**
  * Why actor may not do op on host now, or null: the hub's check of its delegate's holds for that host, on what that
- * host says the act would land on (holdFacts). Nothing is asked of the host while the hub holds nothing there. A host
- * that cannot say (its Drover predates holdFacts, or it does not answer) is refused while a hold is filed there.
+ * host says the act would land on (holdFacts). A hold is the machine's, whatever name it was filed under: the host is
+ * asked while the hub holds a dialog under a name that may be that machine's, and its holds are matched on every name
+ * of it (machineNames: the names it gives itself in its reply, and the ones the fleet's lists tie to them). Two names
+ * the fleet's lists place on different machines are never one machine, so nothing is asked of a host while every hold
+ * is placed on another one, and nothing at all while the hub holds nothing elsewhere. A host that cannot say (its
+ * Drover predates holdFacts, or it does not answer) is refused while a hold may be on it.
  */
 async function remoteHold(host, op, args = {}) {
   const actor = args.actor ?? OWNER;
-  if (!HELD_ACTS.has(op) || isReservedActor(actor) || !delegateItems.holding(host)) return null;
+  if (!HELD_ACTS.has(op) || isReservedActor(actor)) return null;
+  const held = delegateItems.heldHosts();
+  if (!held.length) return null;
   // An unforced paste or send never types over a dialog there: nothing to ask.
   if ((op === 'tmux.send' && !args.force) || (op === 'agents.send' && !(args.force === true || args.force === 'true'))) return null;
+  const place = await fleetPlaces();
+  const key = String(host).toLowerCase(), mine = place.get(key);
+  const maybe = held.filter((h) => h === key || !mine || !place.has(h) || place.get(h) === mine);
+  if (!maybe.length) return null;
+  const on = maybe.every((h) => h === key || (mine && place.get(h) === mine)) ? `on ${host}` : `that may be on ${host} (held under ${maybe.join(', ')})`;
   const { host: _h, ...rest } = args;
   let f;
-  try { f = await callOn(host, 'delegates.holdFacts', { op, args: rest, ids: delegateItems.heldPrompts(host) }, dispatchLocal, { timeoutMs: 25_000 }); }
+  try { f = await callOn(host, 'delegates.holdFacts', { op, args: rest, ids: delegateItems.heldPrompts(maybe) }, dispatchLocal, { timeoutMs: 25_000 }); }
   catch (e) {
     const why = /unknown op delegates\.holdFacts/.test(e?.message ?? '') ? `its Drover predates delegates.holdFacts: update Drover there (${UPDATE_HINT})` : String(e?.message ?? e).slice(0, 160);
-    return `refused: the owner's delegate holds a dialog on ${host}, and ${host} cannot say which pane this would act on (${why}); until it can, only the owner acts on its dialogs`;
+    return `refused: the owner's delegate holds a dialog ${on}, and ${host} cannot say which pane this would act on (${why}); until it can, only the owner acts on its dialogs`;
   }
-  if (!f || typeof f !== 'object' || !HOLD_KINDS.has(f.kind)) return `refused: the owner's delegate holds a dialog on ${host}, and ${host} did not say which pane this would act on; only the owner acts on its dialogs`;
+  if (!f || typeof f !== 'object' || !HOLD_KINDS.has(f.kind)) return `refused: the owner's delegate holds a dialog ${on}, and ${host} did not say which pane this would act on; only the owner acts on its dialogs`;
   if (f.kind === 'none') return null;
+  const names = machineNames(host, f.machine, place);
   const asked = (id) => (f.asked && Object.hasOwn(f.asked, id) ? f.asked[id] !== false : true);
   const targets = Array.isArray(f.targets) ? f.targets.map(String) : [], sessionIds = Array.isArray(f.sessionIds) ? f.sessionIds.map(String) : [];
-  if (f.kind === 'request') return delegateItems.answerBlock(null, actor, undefined, { host, targets, sessionIds, since: Number.isFinite(f.since) ? f.since : undefined, unplaced: Boolean(f.unplaced), asked });
+  if (f.kind === 'request') return delegateItems.answerBlock(null, actor, undefined, { host: names, targets, sessionIds, since: Number.isFinite(f.since) ? f.since : undefined, unplaced: Boolean(f.unplaced), asked });
   if (f.screen?.none) return null;
-  return delegateItems.answerBlock(null, actor, f.screen?.expect, { host, targets, sessionIds, dialog: f.screen?.dialog, asked });
+  return delegateItems.answerBlock(null, actor, f.screen?.expect, { host: names, targets, sessionIds, dialog: f.screen?.dialog, asked });
 }
 
 const NO_PANE = 'this session has no tmux pane; reply with a message instead';
@@ -1099,8 +1132,11 @@ export const local = {
   },
   /** Where an act another host's daemon is about to send here would land, for its delegate's holds (holdFacts): asked of this machine's daemon, which holds its requests. */
   async 'delegates.holdFacts'(args = {}) {
-    if (!requests.heldHere()) return preferDaemon('delegates.holdFacts', args, () => holdFacts(args));
-    return holdFacts(args);
+    // With this machine's own names (machine), whichever of its ssh aliases the hub reached it by: the hub matches its
+    // holds on them (remoteHold).
+    const own = (f) => (f && typeof f === 'object' ? { ...f, machine: hosts.selfNames() } : f);
+    if (!requests.heldHere()) return own(await preferDaemon('delegates.holdFacts', args, () => holdFacts(args)));
+    return own(await holdFacts(args));
   },
   /** The requests this machine's hooks handed to the daemon (core/requests.js): { requests: { <session>: { request, open, history } } }. */
   async 'requests.list'() {
