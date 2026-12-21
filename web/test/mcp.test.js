@@ -503,6 +503,20 @@ describe('the agent tools are one dispatch each, to the agents.* ops', () => {
       { op: 'agents.keys', args: { id: 'reviewer', keys: ['Escape'], actor: 'mcp' } },
     ]);
   });
+  test('drover_answer prefers a request by its id: the fields pass through with the server\'s actor, and the tools say so', async () => {
+    const dispatch = fakeDispatch();
+    const s = createServer({ dispatch, log: quiet });
+    await s.handleMessage(req('a', 'tools/call', { name: 'drover_answer', arguments: { id: 'reviewer', request: 'rq_0a1b2c3d', answers: { 'Which fruit?': 'Pear' }, host: 'devbox' } }));
+    await s.handleMessage(req('b', 'tools/call', { name: 'drover_answer', arguments: { id: 'reviewer', request: 'rq_0a1b2c3d', decision: 'deny', message: 'not now' } }));
+    assert.deepEqual(dispatch.calls, [
+      { op: 'agents.answer', args: { id: 'reviewer', request: 'rq_0a1b2c3d', answers: { 'Which fruit?': 'Pear' }, host: 'devbox', actor: 'mcp' } },
+      { op: 'agents.answer', args: { id: 'reviewer', request: 'rq_0a1b2c3d', decision: 'deny', message: 'not now', actor: 'mcp' } },
+    ]);
+    const desc = (name) => TOOLS.find((t) => t.name === name).description;
+    assert.match(desc('drover_answer'), /carries request, prefer answering by its id over any key/);
+    assert.match(desc('drover_answer'), /only the owner answers in their own words/);
+    assert.match(desc('drover_agents'), /also carries request .*answer that by its id \(drover_answer request\), not with keys/);
+  });
   test('every tool that types into a pane or presses its keys carries the server\'s actor, never one a call names', async () => {
     // tmux.send defaults to the owner: a tool that left the actor out ran an agent's forced paste as the owner, past
     // the delegate's hold on a dialog (Enter answers it).
