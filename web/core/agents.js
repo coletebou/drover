@@ -170,9 +170,10 @@ export function agentOps(deps) {
   }
 
   const brief = (row) => ({ id: row.id, name: row.name, host: row.host, engine: row.engine, state: row.state, ...(row.tmux ? { tmux: row.tmux } : {}) });
-  /** What a caller needs to answer a blocked agent: the ask and how it is answered. */
+  /** What a caller needs to answer a blocked agent: the ask and how it is answered (by its request's id, when a hook holds it). */
   const blockedFields = (row) => ({
     ...(row.ask ? { ask: row.ask } : {}), ...(row.answer ? { answer: row.answer } : {}), ...(row.dialog ? { dialog: row.dialog } : {}), ...(row.hash ? { hash: row.hash } : {}), ...(row.keys ? { keys: row.keys } : {}),
+    ...(row.request ? { request: row.request } : {}),
   });
 
   // ---------------------------------------------------------------- sending

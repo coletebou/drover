@@ -400,6 +400,7 @@ describe('real tmux: agents.* reach an agent by one rule set, whatever names it 
       const asked = requests.ingest('claude', { session_id: a.sid, hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'npm test' }, cwd: a.cwd }, { wait: true });
       const no = await dispatch('agents.interrupt', { id: a.sid });
       assert.deepEqual([no.refused, no.interrupted, no.agent.state], [true, false, 'blocked'], 'blocked: answer it, unless forced');
+      assert.deepEqual([no.request?.id, no.request?.kind, no.hash], [asked.request.id, 'approval', asked.request.id], 'the refusal carries the request, so a client draws its card');
       const r = await dispatch('agents.interrupt', { id: a.sid, force: true });
       assert.deepEqual([r.ok, r.interrupted, r.via, r.how, r.request], [true, true, 'engine', 'hook', asked.request.id], JSON.stringify(r));
       const said = JSON.parse(await asked.output).hookSpecificOutput.decision;
