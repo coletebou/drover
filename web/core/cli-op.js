@@ -35,11 +35,12 @@ const SEEN_BY = new Set(['sessions.transcript', 'sessions.lastReply']);
 /** Run one op for the CLI; its result, as dispatch returns it. */
 export async function cliOp(op, args = {}) {
   if (HUB_ONLY_OPS.has(op)) throw hubOnlyRefusal(op);
-  const refused = reservedActorRefusal(args);
-  if (refused) throw refused;
   if (CALLER_CWD.has(op)) args = { remote: true, ...args, callerCwd: process.cwd() };
   if (SEEN_BY.has(op)) args = { ...args, seenBy: 'cli' };
   if (op === 'sessions.seen') args = { ...args, actor: 'cli' };
+  // After the CLI's own overrides: an actor this command always replaces (sessions.seen) is never the caller's to name.
+  const refused = reservedActorRefusal(args);
+  if (refused) throw refused;
   const ep = isWrite(op) ? await _deps.daemonEndpoint() : null;
   if (!ep) return _deps.dispatchRecorded(op, args, { actor: 'cli' });
   // A daemon call that fails is not retried here: the write may already have run there.
