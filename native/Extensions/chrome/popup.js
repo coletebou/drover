@@ -336,11 +336,13 @@ function waitingRow(s) {
         h('span', { class: 'dot waiting', 'aria-hidden': 'true' }),
         h('span', { class: 'title' }, who.primary),
         h('span', { class: 'row-meta' }, `${who.secondary}${s.ago ? ` · ${s.ago}` : ''}`), stateWord(s, 'blocked'), sessionBadges(s)),
-      s.approval ? approvalFor(s) : h('div', { class: 'row-q' }, plan.question || s.headline || s.kindLabel),
-      plan.mode === 'keys' && !s.approval ? answerButtons(plan, { disabled: blocked, busy: st?.pressing ?? null, onPress: (k) => press(s, k) }) : null,
+      s.approval ? approvalFor(s) : h('div', { class: 'row-q' }, s.request ? `${s.request.title}: ${s.request.summary}` : plan.question || s.headline || s.kindLabel),
+      // A request its hook holds is answered by its id on its card in the side panel (Answer), never with keys here.
+      plan.mode === 'keys' && !s.approval && !s.request ? answerButtons(plan, { disabled: blocked, busy: st?.pressing ?? null, onPress: (k) => press(s, k) }) : null,
       answerStatus(st),
       h('div', { class: 'row-actions' },
-        plan.mode !== 'keys' && !s.approval ? h('button', { type: 'button', 'aria-expanded': open ? 'true' : 'false', onclick: () => toggle(s.key) }, open ? 'Cancel' : 'Reply') : null,
+        s.request ? h('button', { type: 'button', class: 'primary', title: 'Read it whole and answer it in the side panel', onclick: () => panelFor(s) }, 'Answer') : null,
+        plan.mode !== 'keys' && !s.approval && !s.request ? h('button', { type: 'button', 'aria-expanded': open ? 'true' : 'false', onclick: () => toggle(s.key) }, open ? 'Cancel' : 'Reply') : null,
         h('button', { type: 'button', onclick: () => panelFor(s) }, 'Open'),
         hasPanel ? h('button', { type: 'button', class: 'ghost', onclick: () => openWeb(s) }, 'Open in Drover') : null)),
     open ? replyBox(s) : null);

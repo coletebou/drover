@@ -9,6 +9,7 @@
 // Waiting items may also carry the dialog answer fields (answer, dialog, hash, keys: lib/answer.js).
 import { dialogFields } from './answer.js';
 import { normalizeApproval } from './approval.js';
+import { requestFields } from './request.js';
 import { normalizeIdentity } from './identity.js';
 import { normalizeAttention } from './attention.js';
 import { agentState } from './agents.js';
@@ -134,7 +135,9 @@ function session(raw, state) {
     since: state === 'waiting' ? time(raw.since) : null,
     ...sessionFlags(raw),
   };
-  return state === 'waiting' ? { ...s, ...dialogFields(raw) } : s;
+  // A request its hook holds: here only its id and one line (native.summary is widget-token readable).
+  const req = state === 'waiting' ? requestFields(raw.request) : null;
+  return state === 'waiting' ? { ...s, ...dialogFields(raw), ...(req ? { request: req } : {}) } : s;
 }
 
 /** @param {any} raw @returns {NormalizedSummary} */
@@ -197,6 +200,8 @@ export function normalizeBoard(raw) {
       ...(x.entrypoint ? { entrypoint: str(x.entrypoint, 40) } : {}),
       finished: x.finished && typeof x.finished === 'object' ? { text: str(x.finished.text, 400), ts: time(x.finished.ts) } : null,
       ...dialogFields(x),
+      // A request its hook holds, whole: the side panel's request card answers it by its id (lib/request.js).
+      ...(requestFields(x.request) ? { request: requestFields(x.request) } : {}),
       ...sessionFlags(x),
     };
   }).filter(Boolean);

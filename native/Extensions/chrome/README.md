@@ -9,7 +9,8 @@ A Manifest V3 extension for Drover, the local daemon that controls Claude Code a
   dialog's own keys as buttons ("1 Yes", "2 Yes, don't ask again", "3 No", Enter, Esc; the highlighted option
   marked), Reply for a question asked in text, then what works and idle totals. Keys go through
   `sessions.answer` with the screen hash the popup showed: a dialog that changed since refuses, and the popup
-  says why.
+  says why. A session whose hook holds its dialog as a request (`drover integration answers on`) has no keys here:
+  Answer opens it in the side panel, whose request card answers it by its id.
 - Toolbar badge: the number of sessions waiting for you.
 - Notifications: a desktop notification when a session needs a decision or asks a question. A dialog alert
   has Approve (Enter) and Deny (Esc) (Deliver and Drop for a held peer message), answered on the screen the
@@ -22,7 +23,12 @@ A Manifest V3 extension for Drover, the local daemon that controls Claude Code a
   (`#/prompts/mine`, with the search). Pure half: `lib/prompts.js`; drawn by `ui/prompts.js`.
 - Side panel chat: the manager is pinned first and is the default when nothing waits. A session's transcript
   shows its messages, its tool calls grouped with their results ("Ran 3 commands, read 2 files", expandable,
-  errors marked) and Markdown text; a session on a dialog gets an answer card with its keys.
+  errors marked) and Markdown text; a session on a dialog gets an answer card with its keys. A request its hook
+  holds gets a request card instead (`lib/request.js`, `ui/request.js`): an approval's tool, summary and detail
+  (folded past 15 lines) with Allow, Deny and Deny with a note; a question's options with their descriptions, an
+  answer in your own words and Dismiss. It is answered by its id (`agents.answer {id, host, request, decision |
+  answers, message?, actor}`, `sessions.answer` on an older daemon); a refusal keeps its reason on the card and the
+  board is read again.
 - Context menus: send the selected text or the current page URL to a session.
 - Omnibox: type `drover <session> <text>` in the address bar to message a session.
 

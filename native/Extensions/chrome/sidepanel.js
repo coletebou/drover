@@ -33,6 +33,8 @@ import { readSummary, onSummary, requestRefresh } from './ext/summary-store.js';
 import { chatNodes } from './ui/chat.js';
 import { answerButtons, answerStatus } from './ui/answer.js';
 import { approvalControls } from './ui/approval.js';
+import { requestCard } from './ui/request.js';
+import { requestPlan, answerRequest } from './lib/request.js';
 import { followSession } from './ext/follow.js';
 import { promptsSection } from './ui/prompts.js';
 
@@ -70,6 +72,7 @@ let connectionGen = 0;
 const follower = followSession();
 let blockedHash = null;
 let approvalCard = null;
+let reqCard = null;          // { id, el }: the request card shown for the target's request, kept while it is the same request
 let lastPoll = 0;
 let lastBoard = 0;          // when the board was last read or pushed
 let boardFailedAt = 0;      // when reading it last failed
@@ -392,6 +395,7 @@ function setTarget(t, via = 'boot', { restore = null } = {}) {
   answer = null;
   blockedHash = null;
   approvalCard = null;
+  reqCard = null;
   mgrSentAt = null;
   flashNote = null;
   chatState.open.clear();
@@ -606,6 +610,26 @@ function renderCard() {
   const strip = targetStrip();
   if (strip?.hash !== blockedHash) blockedHash = null;
   if (strip?.approval?.id !== approvalCard?.id) approvalCard = null;
+  // A request its hook holds: its card, answered by its id; never the key buttons for the same dialog.
+  const plan0 = mode === 'chat' && strip ? requestPlan(strip) : null;
+  if (plan0?.id !== reqCard?.id) reqCard = null;
+  if (plan0) {
+    const myGen = gen;
+    if (!reqCard) reqCard = { id: plan0.id, el: requestCard(plan0, {
+      onAnswer: async (choice, opts) => {
+        const { client, settings } = await getTracked();
+        if (myGen !== gen) return null;
+        const out = await answerRequest(client, plan0, choice, { ...opts, actor: settings.actor });
+        // What it waits on now comes from the next board read; a refused card keeps its reason until then.
+        if (out.ok) setTimeout(() => { if (myGen === gen) { reqCard = null; loadBoard(); } }, 800);
+        else loadBoard();
+        return out;
+      },
+    }) };
+    card.hidden = false;
+    if (card.firstChild !== reqCard.el) render(card, reqCard.el);
+    return;
+  }
   if (mode === 'chat' && strip?.approval) {
     const id = strip.approval.id;
     const myGen = gen;
