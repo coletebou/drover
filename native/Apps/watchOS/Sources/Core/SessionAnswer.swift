@@ -27,6 +27,8 @@ enum AnswerFormat {
         case reply
         /// A dialog: answered with one key, for the screen the daemon showed (`hash`).
         case keys(choices: [AnswerChoice], hash: String)
+        /// A request the session's hook holds, answered by its id: Allow and Deny, or a question's options.
+        case request(choices: [AnswerChoice], request: RequestBrief)
         /// No buttons, and why: no main token, no screen to answer for, nothing to press.
         case blocked(String)
     }
@@ -34,6 +36,13 @@ enum AnswerFormat {
     /// `answer == "keys"` answers with `sessions.answer`; everything else (`reply`, none, an unknown value) replies.
     /// An approval request has its own card and never comes here.
     static func mode(for item: WaitingItem, canAnswer: Bool) -> Mode {
+        // A request the hook holds comes first (the strip keeps answer "keys" for older watches).
+        if let r = item.request, r.isAnswerable {
+            if !canAnswer { return .blocked("Answer on your iPhone") }
+            let list = requestChoices(for: item, request: r)
+            if list.isEmpty { return .blocked("Answer this one on your iPhone: its options are not shown here.") }
+            return .request(choices: list, request: r)
+        }
         guard item.answer == "keys" else { return .reply }
         if !canAnswer { return .blocked("Answer on your iPhone") }
         guard let hash = item.hash, !hash.isEmpty else { return .blocked("Answer this one on your iPhone: its screen is not known here.") }
@@ -69,6 +78,26 @@ enum AnswerFormat {
             default: return AnswerChoice(key: key, label: key, selected: false)
             }
         }
+    }
+
+    /// An approval: Allow, Deny (sent as `decision`). A question: its options by number (sent as the option's digit, which
+    /// the daemon reads as that option of the request); the watch offers no free text, the iPhone does.
+    static func requestChoices(for item: WaitingItem, request r: RequestBrief) -> [AnswerChoice] {
+        if r.isApproval {
+            return [AnswerChoice(key: "allow", label: "Allow", selected: true), AnswerChoice(key: "deny", label: "Deny", selected: false)]
+        }
+        return (item.dialog?.options ?? []).compactMap { o in
+            let label = o.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard (1...9).contains(o.n), !label.isEmpty else { return nil }
+            return AnswerChoice(key: String(o.n), label: label, selected: false)
+        }
+    }
+
+    /// What a request asks, in one line: "Bash: rm -rf dist", or the question.
+    static func requestLine(_ r: RequestBrief, item: WaitingItem) -> String {
+        if r.isQuestion { return (r.summary?.isEmpty == false ? r.summary : nil) ?? question(of: item) }
+        let tool = r.tool ?? "A tool"
+        return r.summary.map { "\(tool): \($0)" } ?? tool
     }
 
     /// The dialog's own question, else the headline: what the buttons answer.
