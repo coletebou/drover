@@ -200,10 +200,12 @@ a named key (Enter, an arrow, Ctrl-C, Esc) goes in a call of its own, in order; 
 (`tmux.captureMany` with its colours, else `agents.read`), its bottom shown as it is; off, the term tab reads as before
 (every 1.5 s, plain) and nothing else is read. The composer and the ask make way for one row that says how to leave.
 
-The daemon guards these keys as it guards every key: a dialog the owner's delegate holds refuses them. The refusal is
-shown in the footer (`not typed: refused: this dialog is with the owner's delegate …`), the frame stays in TERMINAL,
-nothing is retried or sent another way, and what was typed before the refusal came back is dropped rather than typed
-after it. A dialog that is not held takes the keys, as tmux would: the ask's hash-guarded answer is the BLOCKED mode's.
+These keys are the owner's own: the terminal UI names no actor, so the daemon takes them as the owner's, and a dialog
+the owner's delegate holds takes them as it takes any of the owner's keys (the hold guards agents, the manager and MCP
+callers, never the owner). Any dialog takes the keys, as tmux would: the ask's hash-guarded answer is the BLOCKED
+mode's. A call the daemon refuses all the same (an older daemon, a pane that is gone) is shown in the footer (`not
+typed: …`), the frame stays in TERMINAL, nothing is retried or sent another way, and what was typed before the refusal
+came back is dropped rather than typed after it.
 An agent with no pane has no term tab and no TERMINAL mode. Switching agents (a click in the sidebar), another tab,
 leaving Herd and the agent leaving the board (or losing its pane) all end it; every call names the agent it was typed
 for and is dropped once that agent is gone, so nothing is typed into another agent or into nothing. Ctrl-\\ then Esc

@@ -114,8 +114,8 @@ export async function keysToAgent(app, s, keys) {
 export const termTargetOf = (s) => s?.tmux ?? s?.pane ?? (s?.kind === 'window' ? s.id : null);
 
 /**
- * A paste typed into its terminal as one bracketed paste, no Enter (TERMINAL mode): tmux.send with force, which the
- * daemon guards as it guards keys (a dialog the owner's delegate holds refuses it); a dialog that is not held does not.
+ * A paste typed into its terminal as one bracketed paste, no Enter (TERMINAL mode): tmux.send with force, as the
+ * owner's own (no actor), so a dialog takes it, held by the owner's delegate or not: the hold guards agents.
  */
 export async function pasteToAgent(app, s, text) {
   const target = termTargetOf(s);

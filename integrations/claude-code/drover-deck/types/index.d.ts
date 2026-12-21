@@ -140,10 +140,10 @@ export type Extras = {
   error?: string
 }
 
-/** One session of the whole roster (`native.board`), cut to what a row shows. */
 /** The one state word every Drover surface shows for an agent (native/CONTRACT.md "Agents"). */
 export type AgentState = 'blocked' | 'error' | 'done' | 'working' | 'idle' | 'unknown' | 'ended'
 
+/** One session of the whole roster (`native.board`), cut to what a row shows. */
 export type Session = {
   key: string
   id: string

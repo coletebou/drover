@@ -1218,7 +1218,8 @@ host directly is not checked against the hub's holds.
 
 The hold guards what agents do through Drover's tools; it is not a sandbox. A process running as the same account can
 read the daemon's token file (mode 0600, the account's own) and act as the owner over HTTP, as it can type into tmux
-itself.
+itself, or run `drover rpc` (the ssh peer's entry point), which takes each op's arguments as given, an actor left out
+being the owner.
 
 **Limits.** Per delegate, sliding windows. Passing one refuses that call. Twenty refusals in an hour, or two
 different limits passed within an hour, suspends the delegate until the owner resumes it.

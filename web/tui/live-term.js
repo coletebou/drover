@@ -1,7 +1,8 @@
 // TERMINAL mode of Agents › Herd (views/herd.js): the agent's real tmux pane shown live and typed into directly, Herdr
 // style, inside the frame's term tab. Every key goes to its terminal through agents.keys (agent-send.js keysToAgent:
-// tmux.keys on an older daemon), which the daemon guards like any other key: a dialog the owner's delegate holds refuses
-// them. A refusal is shown and never retried, and what was typed before it came back is dropped, not sent after it.
+// tmux.keys on an older daemon) as the owner's own keys (the terminal UI names no actor), which a dialog the owner's
+// delegate holds takes like any of the owner's: the hold guards agents, not the owner. A refusal for any other reason
+// is shown and never retried, and what was typed before it came back is dropped, not sent after it.
 // Typed characters are batched, one call per pause in the typing, as one tmux key per character, so a typed word such as
 // "Enter" or "Up" is typed and never pressed (tmux.keys has no -l); a named key (Enter, Up, C-c ...) goes in a call of
 // its own, in order after the text before it; a paste goes as one bracketed paste (tmux.send, enter false, force: past
