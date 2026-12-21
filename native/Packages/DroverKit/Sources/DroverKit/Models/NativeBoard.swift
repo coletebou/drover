@@ -148,6 +148,9 @@ public struct NativeBoard: Sendable, Hashable, Codable {
         public var pane: String?
         /// The folder it works in.
         public var project: String?
+        /// A request its hook holds, whole: draw a request card (Allow / Deny, or the question's options) answered by
+        /// its id (`DroverClient.answer(id:request:choice:)`), in place of the keys. Absent on an older daemon.
+        public var request: AgentRequest?
 
         public init(key: String? = nil, id: String, name: String, host: String, engine: Engine, lane: BoardLane, status: String? = nil, headline: String = "", tmux: String? = nil, reported: Bool? = nil, answer: AnswerMode? = nil, dialog: DialogInfo? = nil, hash: String? = nil, keys: [String]? = nil) {
             self.key = key ?? "\(host)|\(id)"; self.id = id; self.name = name; self.host = host; self.engine = engine; self.lane = lane; self.status = status
@@ -157,7 +160,7 @@ public struct NativeBoard: Sendable, Hashable, Codable {
         private enum CodingKeys: String, CodingKey {
             case key, id, sessionId, name, host, engine, lane, status, kind, headline, screen, tmux, windowName, cwd, since, tail, ask, held, heldFrom, finished
             case entrypoint, faded, reported, unread, statusStale, statusReconciled, answer, dialog, hash, keys, approval, moreApprovals
-            case stale, identity, state, stateSource, stateWhy, verified, channels, pane, project
+            case stale, identity, state, stateSource, stateWhy, verified, channels, pane, project, request
         }
 
         public init(from decoder: any Decoder) throws {
@@ -204,6 +207,7 @@ public struct NativeBoard: Sendable, Hashable, Codable {
             channels = try? c.decodeIfPresent([String].self, forKey: .channels)
             pane = try? c.decodeIfPresent(String.self, forKey: .pane)
             project = try? c.decodeIfPresent(String.self, forKey: .project)
+            request = try? c.decodeIfPresent(AgentRequest.self, forKey: .request)
         }
 
         /// The state to draw: the daemon's word, else what the lane says (wait blocked, work working, else idle).

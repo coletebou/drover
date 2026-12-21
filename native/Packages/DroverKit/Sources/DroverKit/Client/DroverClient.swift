@@ -195,6 +195,22 @@ public struct DroverClient: Sendable {
         return try await call("sessions.answer", args, as: AnswerResult.self)
     }
 
+    /// `agents.answer` by request id: one choice on a request its hook holds (a strip's or an agent's `request`): Allow,
+    /// Deny (with an optional message), an option, or the owner's own words. `id` is the agent (its session id). The
+    /// dialog closes by itself. A refusal (`ok: false, refused: true` with a reason: answered in the pane, gone, held by
+    /// the owner's delegate) is a normal answer: show it and read the board again. An older daemon without
+    /// `agents.answer` gets `sessions.answer` with the same fields.
+    public func answer(id: String, request: AgentRequest, choice: RequestChoice, host: String? = nil) async throws -> AnswerResult {
+        try requireMain("agents.answer")
+        var args = try RequestAnswer.args(id: id, request: request, choice: choice, host: nil, actor: actor)
+        Self.put(&args, host: host)
+        do {
+            return try await call("agents.answer", args, as: AnswerResult.self)
+        } catch let e as DroverError where e.isUnknownAgentsOp {
+            return try await call("sessions.answer", args, as: AnswerResult.self)
+        }
+    }
+
     public func fleetSummary() async throws -> JSONValue {
         try await call("fleet.summary", as: JSONValue.self)
     }

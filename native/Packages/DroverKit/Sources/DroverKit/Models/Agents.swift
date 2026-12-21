@@ -133,6 +133,8 @@ public struct AgentSendResult: Sendable, Hashable, Codable {
     public var keys: [String]?
     public var hash: String?
     public var dialog: DialogInfo?
+    /// The request its hook holds, when the dialog it waits on is one: answer that by its id, not with the keys.
+    public var request: AgentRequest?
     public var hint: String?
     /// Something to say beside a delivered message (a command that went through the inbox as plain words).
     public var note: String?
@@ -155,7 +157,7 @@ public struct AgentSendResult: Sendable, Hashable, Codable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case ok, refused, blocked, via, agent, queued, command, fallback, routedTo, reason, ask, answer, keys, hash, dialog, hint, note, warning, duplicate
+        case ok, refused, blocked, via, agent, queued, command, fallback, routedTo, reason, ask, answer, keys, hash, dialog, hint, note, warning, duplicate, request
     }
 
     /// Lenient: only `ok` matters; a malformed optional field reads as absent.
@@ -176,6 +178,7 @@ public struct AgentSendResult: Sendable, Hashable, Codable {
         keys = try? c.decodeIfPresent([String].self, forKey: .keys)
         hash = try? c.decodeIfPresent(String.self, forKey: .hash)
         dialog = try? c.decodeIfPresent(DialogInfo.self, forKey: .dialog)
+        request = try? c.decodeIfPresent(AgentRequest.self, forKey: .request)
         hint = try? c.decodeIfPresent(String.self, forKey: .hint)
         note = try? c.decodeIfPresent(String.self, forKey: .note)
         warning = try? c.decodeIfPresent(String.self, forKey: .warning)
