@@ -26,7 +26,8 @@ await writeFile(path.join(bin, 'claude'), '#!/bin/sh\necho "[]"\n');
 await chmod(path.join(bin, 'claude'), 0o755);
 process.env.PATH = `${bin}:${process.env.PATH}`;
 
-const { dispatch, targetSpellings } = await import('../core/api.js');
+const api = await import('../core/api.js');
+const { dispatch, targetSpellings, _sessionLookup } = api;
 const tmuxMod = await import('../core/tmux.js');
 const claude = await import('../core/claude.js');
 const reports = await import('../core/agent-reports.js');
@@ -296,6 +297,107 @@ describe('real tmux: agents.* reach an agent by one rule set, whatever names it 
       assert.match(gone.reason ?? '', /with the owner's delegate/, JSON.stringify(gone));
       assert.equal(await dlg.typed(), '2', 'and nothing more reached the dialog');
     } finally { items._reset(); }
+  });
+
+  /**
+   * A headless Claude session as core/launch.js holds one: the real HeadlessClaude (stream-json both ways) over a stand-in
+   * claude that writes every line it is sent to a file. lookup: what the session lookup gives for its id (as
+   * core/api.js sessionById does for a headless id), with `extra` over it.
+   */
+  const headlessClaude = async ({ status = 'busy', extra = {} } = {}) => {
+    const launch = await import('../core/launch.js');
+    const name = `h${++n}`;
+    const log = path.join(tdir, `${name}.stdin`), script = path.join(tdir, `${name}.cjs`);
+    await writeFile(log, '');
+    await writeFile(script, `const fs = require('node:fs'); process.stdin.on('data', (b) => fs.appendFileSync(${JSON.stringify(log)}, b)); process.stdin.on('end', () => process.exit(0)); setInterval(() => {}, 1000);`);
+    const handle = new claude.HeadlessClaude({ cwd: tdir, profile: { command: [process.execPath, script] } });
+    const id = `hl-${name}-0000`;
+    launch.headless.set(id, { id, engine: 'claude', name, cwd: tdir, profile: 'test', model: null, status, startedAt: new Date().toISOString(), events: [], subscribers: new Set(), sessionId: handle.sessionId, handle, failovers: 0 });
+    return {
+      id, sessionId: handle.sessionId,
+      lookup: (want) => (want === id ? { engine: 'claude', headless: true, ...launch.headlessGet(id), ...extra } : null),
+      sent: async () => { await sleep(300); return readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); },
+      close: () => { handle.stop(); launch.headless.delete(id); },
+    };
+  };
+
+  test('interrupt goes through the engine where it has one: a headless Claude session gets a stream-json control request', async () => {
+    const busy = await headlessClaude();
+    const idle = await headlessClaude({ status: 'idle' });
+    _sessionLookup.override = async (want) => busy.lookup(want) ?? idle.lookup(want);
+    try {
+      const r = await dispatch('agents.interrupt', { id: busy.id });
+      assert.deepEqual([r.ok, r.interrupted, r.via, r.how, r.agent.state, r.agent.engine], [true, true, 'engine', 'control_request', 'working', 'claude'], JSON.stringify(r));
+      const sent = await busy.sent();
+      assert.equal(sent.length, 1, JSON.stringify(sent));
+      assert.deepEqual([sent[0].type, sent[0].request], ['control_request', { subtype: 'interrupt' }]);
+      assert.match(sent[0].request_id, /^drover-/);
+      // Not working: refused as a terminal's would be, and nothing reaches the engine.
+      const no = await dispatch('agents.interrupt', { id: idle.id });
+      assert.deepEqual([no.ok, no.refused, no.interrupted, no.agent.state], [false, true, false, 'idle'], JSON.stringify(no));
+      assert.match(no.reason, /not working/);
+      assert.deepEqual(await idle.sent(), []);
+      // Forced, it goes; headless.interrupt is the same call by headless id.
+      assert.deepEqual([(await dispatch('agents.interrupt', { id: idle.id, force: true })).via, (await dispatch('headless.interrupt', { id: idle.id })).how], ['engine', 'control_request']);
+      assert.equal((await idle.sent()).filter((m) => m.type === 'control_request').length, 2);
+    } finally { _sessionLookup.override = null; busy.close(); idle.close(); }
+  });
+
+  test('an engine call that fails before anything reached the engine falls back to Escape in the pane, and says so; one that reached it does not', async () => {
+    const { agentOps } = await import('../core/agents.js');
+    const a = await agent({ sid: uuid('f').replace(/^f/, 'a'), status: 'busy', screen: BUSY });
+    let next;
+    // The real ops and lookup of a Claude session in tmux, with its engine's interrupt stood in for.
+    const ops = agentOps({
+      local: api.local, dispatch, sessionById: async (id) => { const s = await claude.findSession(id); return s ? { engine: 'claude', ...s } : null; },
+      engineInterrupt: () => ({ how: 'stand-in', run: async () => next() }), waitLimits: () => ({ timeoutSec: 1 }),
+    }).local;
+    next = () => { throw Object.assign(new Error('no gateway runs it'), { unsent: true }); };
+    const fell = await ops['agents.interrupt']({ id: a.sid });
+    assert.deepEqual([fell.ok, fell.interrupted, fell.via, fell.fallback], [true, true, 'pane', { from: 'engine', how: 'stand-in', why: 'no gateway runs it' }], JSON.stringify(fell));
+    assert.match(await a.typed(), /^\x1b$/, 'Escape, once');
+    next = () => { throw new Error('turn/interrupt timed out'); };
+    await assert.rejects(ops['agents.interrupt']({ id: a.sid }), /timed out/, 'it may have got there: no second stop through the pane');
+    next = () => ({ ok: true, how: 'stand-in' });
+    const took = await ops['agents.interrupt']({ id: a.sid });
+    assert.deepEqual([took.ok, took.interrupted, took.via, took.how], [true, true, 'engine', 'stand-in']);
+    assert.equal(await a.typed(), '\x1b', 'nothing more was pressed in its pane');
+  });
+
+  test('a Claude Code session forced off the dialog its hook holds: the request is denied with interrupt, no key is pressed', async () => {
+    const requests = await import('../core/requests.js');
+    const a = await agent({ sid: uuid('b').replace(/^b/, 'a'), status: 'busy', screen: PERMISSION });
+    requests.markHeld();
+    try {
+      const asked = requests.ingest('claude', { session_id: a.sid, hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'npm test' }, cwd: a.cwd }, { wait: true });
+      const no = await dispatch('agents.interrupt', { id: a.sid });
+      assert.deepEqual([no.refused, no.interrupted, no.agent.state], [true, false, 'blocked'], 'blocked: answer it, unless forced');
+      const r = await dispatch('agents.interrupt', { id: a.sid, force: true });
+      assert.deepEqual([r.ok, r.interrupted, r.via, r.how, r.request], [true, true, 'engine', 'hook', asked.request.id], JSON.stringify(r));
+      const said = JSON.parse(await asked.output).hookSpecificOutput.decision;
+      assert.deepEqual([said.behavior, said.interrupt], ['deny', true]);
+      assert.equal(await a.typed(), '', 'the hook answered it: nothing was typed into the dialog');
+    } finally { requests._reset(); }
+  });
+
+  test('the delegate hold covers a forced interrupt through the engine too: by the session the agent waits in, here and at the hub', async () => {
+    const items = await import('../core/delegate-items.js');
+    const h = await headlessClaude({ status: 'waiting', extra: { waitingFor: 'approve Bash(npm test)' } });
+    const at = new Date().toISOString(), until = new Date(Date.now() + 600_000).toISOString();
+    _sessionLookup.override = async (want) => h.lookup(want);
+    try {
+      items._reset([{ id: 'dn_hl1', kind: 'dialog', target: null, sessionId: h.sessionId, host: null, state: 'open', createdAt: at, holdUntil: until }]);
+      const r = await dispatch('agents.interrupt', { id: h.id, force: true, actor: 'mcp' });
+      assert.deepEqual([r.ok, r.refused, r.interrupted, r.via, r.agent.state], [false, true, false, 'engine', 'blocked'], JSON.stringify(r));
+      assert.match(r.reason, /with the owner's delegate/);
+      assert.deepEqual(await h.sent(), [], 'nothing reached the engine');
+      // The hub asks where it would land: on no pane, by the session.
+      const f = await dispatch('delegates.holdFacts', { op: 'agents.interrupt', args: { id: h.id, force: true } });
+      assert.deepEqual([f.kind, f.targets, f.sessionIds], ['request', [], [h.sessionId]]);
+      // The owner is never held.
+      assert.equal((await dispatch('agents.interrupt', { id: h.id, force: true })).via, 'engine');
+      assert.equal((await h.sent()).length, 1);
+    } finally { items._reset(); _sessionLookup.override = null; h.close(); }
   });
 
   test('the same key is one message', async () => {

@@ -75,6 +75,22 @@ test('answer, keys, interrupt, wait, read, get, seen ask the matching op', async
   io = fake({ 'agents.interrupt': { ok: true, agent: SENT.agent } });
   await agentCli('agent', ['interrupt', 'reviewer', '--force'], io);
   assert.deepEqual(io.calls[0][1], { id: 'reviewer', force: true });
+  // Which way it went: through the agent's engine, or Escape in its terminal (after an engine that did not take it).
+  io = fake({ 'agents.interrupt': { ok: true, interrupted: true, via: 'engine', how: 'turn/interrupt', agent: SENT.agent } });
+  assert.equal(await agentCli('agent', ['interrupt', 'reviewer'], io), 0);
+  assert.equal(io.text, 'interrupted reviewer@box-a through its engine (turn/interrupt)\n');
+  io = fake({ 'agents.interrupt': { ok: true, interrupted: true, via: 'pane', agent: SENT.agent } });
+  await agentCli('agent', ['interrupt', 'reviewer'], io);
+  assert.equal(io.text, 'interrupted reviewer@box-a: Escape in its terminal\n');
+  io = fake({ 'agents.interrupt': { ok: true, interrupted: true, via: 'pane', fallback: { from: 'engine', how: 'session.interrupt', why: 'no Hermes gateway runs this session' }, agent: SENT.agent } });
+  await agentCli('agent', ['interrupt', 'reviewer'], io);
+  assert.equal(io.text, 'interrupted reviewer@box-a: Escape in its terminal (its engine did not take it: no Hermes gateway runs this session)\n');
+  io = fake({ 'agents.interrupt': { ok: false, refused: true, interrupted: false, via: 'engine', how: 'control_request', reason: 'refused: this dialog is with the owner\'s delegate (dn_1), which answers it first', agent: SENT.agent } });
+  assert.equal(await agentCli('agent', ['interrupt', 'reviewer', '--force'], io), 3);
+  assert.match(io.text, /^not interrupted: refused: this dialog is with the owner's delegate/);
+  io = fake({ 'agents.interrupt': { ok: true, interrupted: true, via: 'engine', how: 'hook', agent: SENT.agent } });
+  await agentCli('agent', ['interrupt', 'reviewer', '--json'], io);
+  assert.deepEqual([JSON.parse(io.text).via, JSON.parse(io.text).how], ['engine', 'hook'], '--json gives the path as the op said it');
   io = fake({ 'agents.wait': { done: true, state: 'blocked', agent: BLOCKED.agent, ask: BLOCKED.ask, dialog: BLOCKED.dialog, keys: BLOCKED.keys } });
   assert.equal(await agentCli('agent', ['wait', 'reviewer', '--until', 'idle,blocked', '--timeout', '90'], io), 0);
   assert.deepEqual(io.calls[0][1], { id: 'reviewer', timeoutSec: 90, until: 'idle,blocked' });

@@ -497,6 +497,31 @@ export function headlessStop(id) {
   return { ok: true };
 }
 
+/**
+ * End a headless session's running turn and keep the session, through its engine: a stream-json control request
+ * (Claude), the gateway's session.interrupt (Hermes), turn/interrupt on the app-server (Codex). how names the path.
+ * Throws when the engine has no turn to reach (a Hermes conversation no gateway runs) or the call fails.
+ */
+export async function headlessInterrupt(id) {
+  const e = headless.get(id); if (!e) throw new Error('no such headless session');
+  if (e.status === 'stopped' || e.status === 'exited') throw new Error(`this headless session has ${e.status}: there is no turn to stop`);
+  if (e.engine === 'claude') {
+    if (typeof e.handle?.interrupt !== 'function') throw new Error('this headless session cannot be interrupted; stop it with headless.stop');
+    e.handle.interrupt();
+    return { ok: true, how: 'control_request' };
+  }
+  if (e.engine === 'hermes') {
+    // A Hermes turn belongs to the gateway, which runs it on with its client gone: it is stopped there.
+    const s = e.sessionId ? await hermes.findSession(e.sessionId).catch(() => null) : null;
+    if (!s?.live) throw new Error('no Hermes gateway runs this session\'s turn: stop it with headless.stop');
+    await hermes.interrupt(s);
+    return { ok: true, how: 'session.interrupt' };
+  }
+  if (!e.threadId) throw new Error('this headless Codex session has no thread yet');
+  await codex.interruptTurn(e.threadId);
+  return { ok: true, how: 'turn/interrupt' };
+}
+
 export function headlessList() {
   return [...headless.values()].map((e) => ({ id: e.id, engine: e.engine, name: e.name, cwd: e.cwd, profile: e.profile, model: e.model, ...(e.effort ? { effort: e.effort } : {}), status: e.status, ...(e.engine === 'hermes' ? { running: Boolean(e.handle?.child) } : {}), exitCode: e.exitCode ?? null, startedAt: e.startedAt, sessionId: e.sessionId ?? null, threadId: e.threadId ?? null, eventCount: e.events.length, credential: e.credential ?? null, failovers: e.failovers ?? 0 }));
 }

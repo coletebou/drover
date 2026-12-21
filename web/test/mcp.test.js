@@ -112,8 +112,9 @@ describe('tools/call', () => {
     const dispatch = fakeDispatch();
     const s = createServer({ dispatch, log: quiet });
     await s.handleMessage(req(1, 'tools/call', { name: 'drover_headless', arguments: { action: 'send', id: 'h1', text: 'more' } }));
+    await s.handleMessage(req(2, 'tools/call', { name: 'drover_headless', arguments: { action: 'interrupt', id: 'h1' } }));
     await s.handleMessage(req(4, 'tools/call', { name: 'drover_terminals', arguments: { action: 'open', target: 'main:1' } }));
-    assert.deepEqual(dispatch.calls.map((c) => c.op), ['headless.send', 'terminals.open']);
+    assert.deepEqual(dispatch.calls.map((c) => c.op), ['headless.send', 'headless.interrupt', 'terminals.open']);
   });
 
   test('drover_reflections: every action maps onto its op; writes carry actor mcp, reads do not', async () => {
@@ -263,7 +264,7 @@ describe('tools/call', () => {
     const badType = await s.handleMessage(req(2, 'tools/call', { name: 'drover_capture', arguments: { target: 'main:1', lines: 'many' } }));
     assert.match(badType.result.content[0].text, /"lines" must be a number/);
     const badEnum = await s.handleMessage(req(3, 'tools/call', { name: 'drover_headless', arguments: { action: 'kill' } }));
-    assert.match(badEnum.result.content[0].text, /must be one of list, get, send, stop/);
+    assert.match(badEnum.result.content[0].text, /must be one of list, get, send, interrupt, stop/);
     const unknownKey = await s.handleMessage(req(4, 'tools/call', { name: 'drover_tmux_windows', arguments: { sessionId: 'x' } }));
     assert.match(unknownKey.result.content[0].text, /unknown argument "sessionId"/);
     const actionNeed = await s.handleMessage(req(5, 'tools/call', { name: 'drover_headless', arguments: { action: 'send', id: 'h1' } }));

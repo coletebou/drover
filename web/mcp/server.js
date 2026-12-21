@@ -238,7 +238,7 @@ export const TOOLS = [
   {
     name: 'drover_keys',
     title: 'Keys to an agent\'s terminal',
-    description: 'Send raw keys to an agent\'s terminal, in order, with tmux key names: Escape, C-c, Enter, Up, BSpace ... To stop a running turn use drover_agents_interrupt, which presses Escape only while the agent is working; for a dialog use drover_answer, which checks the screen first; for text use drover_send.',
+    description: 'Send raw keys to an agent\'s terminal, in order, with tmux key names: Escape, C-c, Enter, Up, BSpace ... To stop a running turn use drover_agents_interrupt, which stops it through the agent\'s engine where it can (else Escape in its terminal) and only while it is working; for a dialog use drover_answer, which checks the screen first; for text use drover_send.',
     inputSchema: schema({
       id: { type: 'string', description: 'The agent: its id, an id prefix (4 or more characters), its name, or the tmux window or pane it runs in (work:3, work:@12, %40). From drover_agents.' },
       keys: { type: 'array', items: { type: 'string' }, description: 'tmux key names, e.g. ["Escape"].' },
@@ -340,10 +340,10 @@ export const TOOLS = [
   {
     name: 'drover_headless',
     title: 'Headless agents',
-    description: 'Manage headless agents started with drover_launch mode "headless" (held by the daemon on this host, or by this process when no daemon runs): "list" them, "get" one (status, cwd, recent events), "send" a follow-up prompt (text required), or "stop" it. id is the headlessId returned by drover_launch.',
+    description: 'Manage headless agents started with drover_launch mode "headless" (held by the daemon on this host, or by this process when no daemon runs): "list" them, "get" one (status, cwd, recent events), "send" a follow-up prompt (text required), "interrupt" its running turn and keep it (through its engine: a control request, the Hermes gateway, turn/interrupt), or "stop" it. id is the headlessId returned by drover_launch.',
     inputSchema: schema({
-      action: { type: 'string', enum: ['list', 'get', 'send', 'stop'], description: 'What to do.' },
-      id: { type: 'string', description: 'headlessId (required for get, send, stop).' },
+      action: { type: 'string', enum: ['list', 'get', 'send', 'interrupt', 'stop'], description: 'What to do.' },
+      id: { type: 'string', description: 'headlessId (required for get, send, interrupt, stop).' },
       text: { type: 'string', description: 'Prompt to send (required for send).' },
     }, ['action']),
     run(dispatch, args) {
@@ -351,6 +351,7 @@ export const TOOLS = [
         case 'list': return dispatch('headless.list', pick(args, ['host']));
         case 'get': return dispatch('headless.get', need(args, ['id'], ['id', 'host']));
         case 'send': return dispatch('headless.send', need(args, ['id', 'text'], ['id', 'text', 'host']));
+        case 'interrupt': return dispatch('headless.interrupt', need(args, ['id'], ['id', 'host']));
         case 'stop': return dispatch('headless.stop', need(args, ['id'], ['id', 'host']));
         default: throw new Error(`unknown action ${JSON.stringify(args.action)}`);
       }

@@ -757,6 +757,11 @@ export class HeadlessClaude {
     const msg = { type: 'user', message: { role: 'user', content: text } };
     this.child.stdin.write(JSON.stringify(msg) + '\n');
   }
+  /** End the running turn and keep the session (the stream-json control protocol's interrupt, as the Agent SDK sends it). */
+  interrupt() {
+    const msg = { type: 'control_request', request_id: `drover-${Date.now().toString(36)}`, request: { subtype: 'interrupt' } };
+    this.child.stdin.write(JSON.stringify(msg) + '\n');
+  }
   stop() { try { this.child.stdin.end(); } catch { /* already closed */ } setTimeout(() => this.child.kill('SIGTERM'), 2000).unref(); }
 }
 

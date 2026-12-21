@@ -156,6 +156,8 @@ const sendHeadless = (id, text) => (isOwnHeadless(id) ? launchMod.headlessSend(i
   : preferDaemon('headless.send', { id, text }, () => launchMod.headlessSend(id, text)));
 const stopHeadless = (id) => (isOwnHeadless(id) ? launchMod.headlessStop(id)
   : preferDaemon('headless.stop', { id }, () => launchMod.headlessStop(id)));
+const interruptHeadless = (id) => (isOwnHeadless(id) ? launchMod.headlessInterrupt(id)
+  : preferDaemon('headless.interrupt', { id }, () => launchMod.headlessInterrupt(id)));
 
 /** Merge Claude registry, Codex threads, headless sessions, the OpenClaw manager, the Grok bots, Hermes and Antigravity sessions into one list. */
 async function listSessionsLocal({ includeRecent = true } = {}) {
@@ -663,6 +665,9 @@ async function holdFacts({ op, args = {}, ids = [] } = {}) {
       const h = await agentsApi.find(a.id).catch(() => null);
       if (!h) return none;   // not here: the act fails there too
       if (op === 'agents.send') return a.force === true || a.force === 'true' ? onPane(h.target) : none;
+      // An interrupt of an agent with no pane goes through its engine (headless, Hermes, a Codex thread): it presses
+      // nothing on a pane, and a hold filed under its session holds it (engineInterrupt).
+      if (op === 'agents.interrupt' && !h.target) return h.sessionId ? { kind: 'request', targets: [], sessionIds: [h.sessionId], unplaced: false, asked } : none;
       if (op !== 'agents.answer') return onPane(h.target);
       // As agents.answer goes: by request id through sessions.answer; a key on a session with no pane, or on a
       // prompt its engine holds, through sessions.answer too; else tmux.answer on its pane.
@@ -728,7 +733,7 @@ async function answerRequest(sid, { key, expect, request, decision, message, ans
   // from before was about another dialog), under its pane or the session. When its pane cannot be found, a hold
   // filed under a pane no session was tied to may be this one: only the owner (or the delegate) answers then.
   const blocked = await delegateHold(target, actor, { since: r.askedAt - 5000, sessionId, unplaced: !target });
-  if (blocked) return { ok: false, refused: true, request: r.id, reason: target ? blocked : `${blocked} (this session's pane cannot be found, so a dialog the delegate holds on a pane no session was tied to may be this one)` };
+  if (blocked) return { ok: false, refused: true, held: true, request: r.id, reason: target ? blocked : `${blocked} (this session's pane cannot be found, so a dialog the delegate holds on a pane no session was tied to may be this one)` };
   const d = decision || answers != null ? { decision, message, answers, interrupt } : requests.decisionForKey(r, String(key ?? ''));
   if (!d) return { ok: false, refused: true, request: r.id, reason: `${key} does not answer this request: ${r.kind === 'question' ? 'a digit picks an option, Escape dismisses it' : '1, y or Enter allows; 2, n or Escape denies'}` };
   const res = requests.answer(sessionId, r.id, { ...d, by: actor });
@@ -781,6 +786,57 @@ async function answerTarget(id) {
   if (a) { const target = await antigravity.verifiedPane(a).catch(() => null); if (!target) throw new Error(NO_PANE); return target; }
   if (await sessionById(id)) throw new Error(NO_PANE);
   throw new Error('session not found');
+}
+
+/** An engine call that failed before anything reached the engine: agents.interrupt presses Escape in the pane instead. */
+const unsent = (message) => Object.assign(new Error(message), { unsent: true });
+/** What stops a headless session's turn, by engine (core/launch.js headlessInterrupt). */
+const HEADLESS_HOW = { claude: 'control_request', hermes: 'session.interrupt', codex: 'turn/interrupt' };
+
+/**
+ * How the engine that runs agent h (a handle of core/agents.js) stops its turn, when it has a way this process reaches,
+ * else null, and agents.interrupt presses Escape in its pane where it has one. A request its hook holds is denied with
+ * interrupt, which ends the turn (a Claude Code session, while that request is open); a headless session gets its
+ * engine's own interrupt (core/launch.js headlessInterrupt); a Hermes session its gateway's session.interrupt; a Codex
+ * thread this process's app-server runs, turn/interrupt. A Codex TUI in tmux is none of these: its pane is how it is
+ * stopped. { how, run({ actor, blocked }) }: run resolves { ok: true, how } once the engine took it, and { ok: false,
+ * refused: true, held: true, reason } when the owner's delegate holds the prompt the agent waits on (blocked: it waits
+ * on one); it throws when the engine call failed, with unsent set when nothing reached the engine.
+ */
+function engineInterrupt(h) {
+  const s = h?.session;
+  if (!s || s.live === false || s.alive === false) return null;
+  // A forced interrupt of an agent that waits on a prompt ends that prompt too: held as a key on it would be.
+  const guarded = (how, fn) => ({
+    how,
+    async run({ actor = OWNER, blocked = false } = {}) {
+      const why = blocked ? await delegateHold(h.target, actor, { sessionId: h.sessionId }) : null;
+      if (why) return { ok: false, refused: true, held: true, reason: why };
+      return { ok: true, how, ...(await fn()) };
+    },
+  });
+  const engine = s.engine ?? 'claude';
+  if (s.headless) return guarded(HEADLESS_HOW[engine] ?? 'headless', async () => ({ how: (await interruptHeadless(s.id))?.how ?? HEADLESS_HOW[engine] ?? 'headless' }));
+  if (engine === 'claude' && s.request?.id && h.sessionId) {
+    return {
+      how: 'hook',
+      async run({ actor = OWNER } = {}) {
+        const res = await answerRequest(h.sessionId, { request: s.request.id, decision: 'deny', message: 'Stopped from Drover', interrupt: true, actor });
+        if (res?.ok) return { ok: true, how: 'hook', request: s.request.id };
+        if (res?.held) return { ok: false, refused: true, held: true, request: s.request.id, reason: res.reason };
+        throw unsent(res?.reason ?? 'its hook did not take the answer');
+      },
+    };
+  }
+  if (engine === hermes.ENGINE) {
+    return guarded('session.interrupt', async () => {
+      if (!(await hermes.gatewayFor(s.home ?? hermes.rootHome()).catch(() => null))) throw unsent('no Hermes gateway runs this session');
+      await hermes.interrupt(s);
+      return {};
+    });
+  }
+  if (engine === 'codex' && s.threadId && codex.ownsThread(s.threadId)) return guarded('turn/interrupt', async () => { await codex.interruptTurn(s.threadId); return {}; });
+  return null;
 }
 
 /**
@@ -1198,6 +1254,7 @@ export const local = {
   async 'headless.get'({ id }) { return readHeadless(str(id, 'id')); },
   async 'headless.send'({ id, text }) { return sendHeadless(str(id, 'id'), str(text, 'text')); },
   async 'headless.stop'({ id }) { return stopHeadless(str(id, 'id')); },
+  async 'headless.interrupt'({ id }) { return interruptHeadless(str(id, 'id')); },
 
   // ---- truth file
   async 'events.state'({ keys, ...featureArgs } = {}) {
@@ -2357,11 +2414,11 @@ export const CACHE_POLICY = {
   'docker.stacks': 30_000, 'hermes.status': 10_000,
 };
 const INVALIDATES = {
-  'agents.send': ['events.', 'tmux.', 'openclaw.threads', 'native.'], 'agents.answer': ['tmux.', 'fleet.', 'events.', 'native.', 'sessions.', 'agents.'], 'agents.keys': ['tmux.'], 'agents.interrupt': ['tmux.', 'fleet.', 'native.'],
+  'agents.send': ['events.', 'tmux.', 'openclaw.threads', 'native.'], 'agents.answer': ['tmux.', 'fleet.', 'events.', 'native.', 'sessions.', 'agents.'], 'agents.keys': ['tmux.'], 'agents.interrupt': ['tmux.', 'fleet.', 'native.', 'sessions.', 'headless.'],
   'agents.seen': ['sessions.', 'fleet.', 'native.', 'agents.'], 'agents.report': ['sessions.', 'tmux.', 'fleet.', 'native.', 'agents.'], 'agents.release': ['sessions.', 'tmux.', 'fleet.', 'native.', 'agents.'],
   'tmux.send': ['tmux.'], 'tmux.keys': ['tmux.'], 'tmux.new': ['tmux.', 'fleet.', 'native.'], 'tmux.kill': ['tmux.', 'fleet.', 'native.'], 'tmux.rename': ['tmux.', 'fleet.'],
   'sessions.message': ['events.', 'openclaw.threads'], 'launch.start': ['sessions.', 'tmux.', 'fleet.', 'events.', 'headless.', 'credentials.', 'native.'],
-  'headless.send': ['headless.', 'events.'], 'headless.stop': ['headless.', 'sessions.', 'fleet.', 'native.'],
+  'headless.send': ['headless.', 'events.'], 'headless.stop': ['headless.', 'sessions.', 'fleet.', 'native.'], 'headless.interrupt': ['headless.', 'sessions.', 'native.'],
   'events.append': ['events.', 'features.'], 'events.importLegacy': ['events.', 'features.'], 'features.upsert': ['events.', 'features.'],
   'memory.handoff.write': ['memory.', 'events.'], 'reflections.add': ['reflections.', 'memory.'], 'reflections.mark': ['reflections.', 'memory.'],
   'reflections.edit': ['reflections.', 'memory.'], 'reflections.apply': ['reflections.', 'memory.'],
@@ -2518,6 +2575,7 @@ const agentsApi = agentOps({
   successor: (id) => handoffSuccessor(id, null),
   // An Antigravity session names no pane in its record: the one its own process holds, verified by pid.
   panelessTarget: async (s) => (s?.engine === antigravity.ENGINE && antigravity.configured() ? antigravity.verifiedPane(s) : null),
+  engineInterrupt: (h) => engineInterrupt(h),
   waitLimits: waitReplyLimits, now: () => _waitReply.now(), sleep: (ms) => _waitReply.sleep(ms),
 });
 Object.assign(local, agentsApi.local);

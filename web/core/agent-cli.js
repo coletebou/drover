@@ -18,7 +18,8 @@ export const USAGE = `  drover agents [--state S,..] [--host H] [--engine E] [--
                                                             command is typed into its terminal (// sends the words). A dialog on its screen
                                                             refuses (exit 3) with what it asks. - reads the text from stdin. Alias: prompt
   drover agent answer <agent> <key> [--expect HASH]           one key for the dialog it shows: Enter, Escape, 1..9, y, n
-  drover agent interrupt <agent> [--force]                    stop the turn it is running (refused, exit 3, when it is not working)
+  drover agent interrupt <agent> [--force]                    stop the turn it is running, through its engine where Drover reaches it,
+                                                            else Escape in its terminal (refused, exit 3, when it is not working)
   drover agent keys <agent> <key...>                          raw keys to its terminal (Escape, C-c, Up ...)
   drover agent read <agent> [--screen | --chat] [--turns N] [--lines N] [--json]
                                                             what it last said, or what its terminal shows
@@ -336,7 +337,7 @@ export async function agentCli(cmd, args, io) {
   }
   if (verb === 'interrupt') {
     const r = await io.run('agents.interrupt', { id, ...host, ...(flags.force ? { force: true } : {}) });
-    if (flags.json) json(r); else io.out(r.ok ? `interrupted ${who(r.agent)}\n` : `not interrupted: ${r.reason ?? 'refused'}\n${formatAsk(r, { color }).join('\n')}${r.ask || r.dialog ? '\n' : ''}`);
+    if (flags.json) json(r); else io.out(r.ok ? `interrupted ${who(r.agent)}${interruptPath(r)}\n` : `not interrupted: ${r.reason ?? 'refused'}\n${formatAsk(r, { color }).join('\n')}${r.ask || r.dialog ? '\n' : ''}`);
     return r.ok ? 0 : 3;
   }
   if (verb === 'keys') {
@@ -395,6 +396,13 @@ export async function agentCli(cmd, args, io) {
     return 0;
   }
   return usage('drover agent <verb> <agent>');
+}
+
+/** How an interrupt went, after the agent's name: through its engine (and which call), or Escape in its terminal. Nothing for a host that does not say. */
+export function interruptPath(r) {
+  if (r?.via === 'engine') return ` through its engine (${r.how ?? 'its own interrupt'})`;
+  if (r?.via === 'pane') return `: Escape in its terminal${r.fallback ? ` (its engine did not take it: ${r.fallback.why})` : ''}`;
+  return '';
 }
 
 const WRITES = new Set(['agents.send', 'agents.answer', 'agents.keys', 'agents.interrupt', 'agents.seen', 'agents.report', 'agents.release']);
