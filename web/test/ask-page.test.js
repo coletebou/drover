@@ -4,7 +4,7 @@
 import { test, describe, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { Router, _deps } from '../core/ask/router.js';
-import { foldAsks, validateAskEvent, pageText } from '../core/ask/model.js';
+import { foldAsks, validateAskEvent, pageText, directPageText, sniffType } from '../core/ask/model.js';
 import { readConfig } from '../core/ask/policy.js';
 import * as delegates from '../core/delegates.js';
 import { mkdtempSync } from 'node:fs';
@@ -199,5 +199,137 @@ describe('page events and text', () => {
     assert.equal(c.pageGapMs, 600_000);
     assert.equal(c.pageStaleMs, 12 * 3_600_000);
     assert.equal(c.pages, true);
+  });
+});
+
+// Direct pages (ask.page): a message someone wrote to the owner on purpose, with files. The same router and fake
+// channels; Telegram here carries files, SMS does not.
+describe('direct pages', () => {
+  let r, removed, tgFiles, failTgFile;
+  const file = (name, type = 'image/png') => ({ name, path: `/hub/state/ask/files/x/${name}`, bytes: 10, sha256: 'a'.repeat(64), type });
+  const direct = (over = {}) => r.page({ source: 'board:laptop', key: `direct|${Math.random()}`, title: 'Build finished', body: 'all green\nsee picture', direct: true, files: [file('chart.png')], ...over });
+  beforeEach(() => {
+    r = setup();
+    removed = []; tgFiles = []; failTgFile = false;
+    _deps.removeFiles = async (files) => { removed.push(...files.map((f) => f.name)); };
+    _deps.channels.telegram = {
+      configured: () => true, carriesFiles: true,
+      send: async ({ text, files = [] }) => { texts.push({ channel: 'telegram', text }); tgFiles.push(...files.map((f) => f.name)); return { providerId: `TG${texts.length}`, ...(files.length ? { fileErrors: failTgFile ? [{ name: files[0].name, error: 'telegram sendPhoto: too big' }] : [] } : {}) }; },
+    };
+    _deps.channels.sms = { ...fakeSms, carriesFiles: false };
+  });
+
+  test('goes on a channel that carries files though the page channel is SMS, in a text of its own with its lines', async () => {
+    const res = await direct();
+    assert.equal(res.sent, true);
+    assert.equal(res.channel, 'telegram');
+    assert.deepEqual(tgFiles, ['chart.png']);
+    assert.match(texts[0].text, /^Drover: Build finished\nall green\nsee picture\n/);
+    assert.deepEqual(removed, ['chart.png'], 'the hub\'s copies go once the page is out');
+  });
+
+  test('never merged with bot pages, and no per-source gap: each message is its own text', async () => {
+    now = Date.parse('2026-11-10T04:00:00Z');   // quiet hours: everything waits
+    await page(r);
+    await direct({ title: 'First' });
+    await direct({ title: 'Second' });
+    assert.equal(texts.length, 0);
+    now = Date.parse('2026-11-10T13:01:00Z');
+    await r.tick();
+    assert.equal(texts.length, 3, 'the bot page, then each direct page on its own');
+    assert.match(texts.find((t) => t.channel === 'sms').text, /Izzy needs you/);
+    assert.deepEqual(texts.filter((t) => t.channel === 'telegram').map((t) => t.text.split('\n')[0]), ['Drover: First', 'Drover: Second']);
+  });
+
+  test('urgent skips quiet hours; the hourly limit holds a normal one', async () => {
+    now = Date.parse('2026-11-10T04:00:00Z');
+    assert.equal((await direct({ urgent: true })).sent, true);
+    assert.match(texts[0].text, /^Drover: URGENT Build finished/);
+    r = setup({ DROVER_ASK_RATE: '1' });
+    _deps.channels.telegram = { configured: () => true, carriesFiles: true, send: async ({ text }) => { texts.push({ channel: 'telegram', text }); return { providerId: 'T' }; } };
+    assert.equal((await direct({ title: 'one' })).sent, true);
+    const held = await direct({ title: 'two' });
+    assert.equal(held.sent, false);
+    assert.equal(held.held.why, 'rate limit');
+  });
+
+  test('with SMS alone the text names the files it could not carry', async () => {
+    _deps.channels.telegram = { configured: () => false };
+    const res = await direct({ files: [file('a.png'), file('b.pdf', 'application/pdf')] });
+    assert.equal(res.channel, 'sms');
+    assert.deepEqual(res.unsentFiles, ['a.png', 'b.pdf']);
+    assert.match(texts[0].text, /\(2 files not sent by sms: a\.png, b\.pdf\)/);
+  });
+
+  test('a file that fails after the text is reported and never makes the text go twice', async () => {
+    failTgFile = true;
+    const res = await direct();
+    assert.equal(res.sent, true);
+    assert.deepEqual(res.fileErrors, [{ name: 'chart.png', error: 'telegram sendPhoto: too big' }]);
+    now += 5 * 60_000;
+    await r.tick();
+    assert.equal(texts.length, 1);
+    const sent = events.find((e) => e.phase === 'sent' && e.kind === 'page');
+    assert.deepEqual(sent.files, ['chart.png']);
+    assert.equal(sent.fileErrors[0].name, 'chart.png');
+  });
+
+  test('a stale or withdrawn one has its copies removed without being sent', async () => {
+    r = setup({ DROVER_ASK_PAGE_STALE_HOURS: '1' });
+    _deps.removeFiles = async (files) => { removed.push(...files.map((f) => f.name)); };
+    now = Date.parse('2026-11-10T04:00:00Z');
+    await direct({ files: [file('late.png')] });
+    now = Date.parse('2026-11-10T13:01:00Z');
+    await r.tick();
+    assert.equal(texts.length, 0);
+    assert.deepEqual(removed, ['late.png']);
+  });
+
+  test('recorded only (send: false) when the router runs in another process: the daemon\'s tick sends it', async () => {
+    const res = await direct({ send: false });
+    assert.deepEqual([res.sent, res.queued], [false, true]);
+    assert.equal(texts.length, 0);
+    await r.tick();
+    assert.equal(texts.length, 1);
+  });
+});
+
+describe('direct page events, files and text', () => {
+  const ok = { type: 'ask', phase: 'page', pageId: 'p', source: 'board:x', key: 'k', title: 't', direct: true };
+  const f = { name: 'a.png', path: '/s/a.png', bytes: 3, sha256: 'b'.repeat(64), type: 'image/png' };
+  test('validation of files', () => {
+    assert.doesNotThrow(() => validateAskEvent({ ...ok, files: [f] }));
+    assert.throws(() => validateAskEvent({ ...ok, files: [{ ...f, sha256: 'x' }] }), /sha256/);
+    assert.throws(() => validateAskEvent({ ...ok, files: [{ ...f, type: 'text/x-shellscript' }] }), /type/);
+    assert.throws(() => validateAskEvent({ ...ok, files: [f, f, f, f, f] }), /at most 4/);
+    assert.throws(() => validateAskEvent({ ...ok, direct: 'yes' }), /direct/);
+  });
+  test('the fold keeps direct and files', () => {
+    const st = foldAsks([{ ...ok, files: [f], ts: '2026-11-10T15:00:00Z' }]);
+    assert.equal(st.pages.get('p').direct, true);
+    assert.deepEqual(st.pages.get('p').files, [f]);
+  });
+  test('sniffType reads the first bytes, never the name', () => {
+    const b = (...xs) => Uint8Array.from(xs);
+    const s = (t) => Uint8Array.from([...t].map((c) => c.charCodeAt(0)));
+    assert.equal(sniffType(b(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0)), 'image/png');
+    assert.equal(sniffType(b(0xff, 0xd8, 0xff, 0xe0)), 'image/jpeg');
+    assert.equal(sniffType(s('GIF89a....')), 'image/gif');
+    assert.equal(sniffType(s('RIFF\0\0\0\0WEBPVP8 ')), 'image/webp');
+    assert.equal(sniffType(s('%PDF-1.7')), 'application/pdf');
+    assert.equal(sniffType(s('\0\0\0\x18ftypheic\0\0')), 'image/heic');
+    assert.equal(sniffType(s('#!/bin/sh')), null);
+    assert.equal(sniffType(undefined), null);
+  });
+  test('directPageText keeps lines, fits the channel and names unsent files', () => {
+    const t = directPageText({ title: 'Hello', body: 'a\r\nb\n\n\n\nc', urgent: false }, { channel: 'telegram' });
+    assert.match(t, /^Drover: Hello\na\nb\n\nc\n\(No reply needed/);
+    const long = directPageText({ title: 'T', body: 'x'.repeat(5000) }, { channel: 'sms', unsent: [{ name: 'p.png' }] });
+    assert.ok(long.length <= 1600);
+    assert.match(long, /\(1 file not sent by sms: p\.png\)/);
+  });
+  test('DROVER_ASK_WORK_PAGES is off unless on', () => {
+    assert.equal(readConfig({}).workPages, false);
+    assert.equal(readConfig({ DROVER_ASK_WORK_PAGES: 'on' }).workPages, true);
   });
 });

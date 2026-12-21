@@ -14,6 +14,7 @@ import type { Io } from './io'
 import {
   alertWhere,
   bandNeeds,
+  bandRows,
   approvalIn,
   attachLine,
   clean,
@@ -947,6 +948,6 @@ export function createDeck(options: Options) {
       unfollow()
       await io.close()
     },
-    hideBand: (io: Io) => patch(io, core => ({ quiet: signature(core.fleet?.waiting ?? []) })),
+    hideBand: (io: Io) => patch(io, core => ({ quiet: core.fleet === null ? '' : signature(bandRows(core.fleet, core.self)) })),
   }
 }

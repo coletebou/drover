@@ -209,6 +209,26 @@ describe('model identity and fleet routing', () => {
       assert.deepEqual({ hits: r.perHost[0].hits, matched: r.perHost[0].matched, skipped: r.perHost[0].skipped }, { hits: 1, matched: 11, skipped });
     } finally { api.local['search.grep'] = real; }
   });
+  test('search.grepFleet with live or tmux leaves out a host that answered every transcript (Drover from before them)', async () => {
+    const api = await import('../core/api.js');
+    const real = api.local['search.grep'];
+    const hit = { kind: 'claude', sessionId: 's1', role: 'user', ts: '2026-05-01T00:00:00Z', snippet: 'turbo' };
+    try {
+      // An older host ignores tmux and sends no scope: its hits would pass for running agents' hits.
+      api.local['search.grep'] = async () => ({ host: 'h', results: [hit], matched: 1, truncated: true, notes: [] });
+      const old = await api.front['search.grepFleet']({ pattern: 'turbo', hosts: ['local'], tmux: true });
+      assert.deepEqual(old.results, []);
+      assert.deepEqual({ hits: old.perHost[0].hits, unfiltered: old.perHost[0].unfiltered, truncated: old.perHost[0].truncated }, { hits: 0, unfiltered: true, truncated: false });
+      assert.equal(old.notes[0], `not searched for running agents (Drover there predates live and tmux; update it): ${old.perHost[0].host}`);
+      // The same answer to a plain grep is fine; a current host says which scope it applied.
+      assert.equal((await api.front['search.grepFleet']({ pattern: 'turbo', hosts: ['local'] })).results.length, 1);
+      api.local['search.grep'] = async () => ({ host: 'h', scope: 'tmux', liveAgents: 3, results: [{ ...hit, live: { tmux: 'main:@1.%1' } }], matched: 1, notes: [] });
+      const cur = await api.front['search.grepFleet']({ pattern: 'turbo', hosts: ['local'], tmux: true });
+      assert.equal(cur.results[0].live.tmux, 'main:@1.%1');
+      assert.deepEqual({ scope: cur.perHost[0].scope, liveAgents: cur.perHost[0].liveAgents }, { scope: 'tmux', liveAgents: 3 });
+      assert.equal(cur.notes, undefined);
+    } finally { api.local['search.grep'] = real; }
+  });
   test('fleet searches report each host\'s own search time next to the round trip', async () => {
     const api = await import('../core/api.js');
     const sem = api.local['search.semantic'], grep = api.local['search.grep'];

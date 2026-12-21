@@ -9,6 +9,7 @@ the **hub** (`DROVER_ASK_HUB`, a host alias), sends every text and reads every r
 |---|---|
 | `ask.create` (`drover_ask`, `drover ask "…" --options a,b`) | `{question, options?}` or `questions: [{question, options?}]`, `sessionId` (MCP and the CLI default to the calling Claude Code session), `urgency: normal\|urgent`, `expiresAt` or `ttlMinutes` (default 24 h, at most 14 days), `channels?`. Returns at once: `askId`, `status`, and on the hub the `code` (`K7`). |
 | `ask.get` / `ask.list` / `ask.cancel` / `ask.status` | One ask with its answer and provenance; asks on a host; withdraw one; settings, hub and each channel's state (missing setting names, never values). |
+| `ask.page` (`drover_ask_page`) | On the hub: a message that needs no answer, with up to four pictures or PDFs (below, "Direct pages"). Returns `pageId`, `sent`, the `channel`, `held` (why and until when), `fileErrors` and `unsentFiles`. |
 | `ask.deliver`, `ask.mark` | The hub's own calls to the asking host, over the ssh rpc peer it holds. Refused by MCP, `drover op` and the HTTP API; a `drover rpc` serves them only with the hub's signature, checked against `DROVER_ASK_HUB_KEY` (see trust, below). |
 
 The answer arrives in the asking session as a message: `[Owner via telegram, verified] K7 → b (no)`, the question,
@@ -62,6 +63,34 @@ On top:
   off. A bot the owner muted in Drover's settings (needs-you alerts) is not texted either.
 
 Pages are made only on the hub, where the bot gateway runs; elsewhere the screen alert alone goes out.
+
+## Direct pages: a message with pictures
+
+`ask.page` (`drover_ask_page`, `drover op ask.page '{"title": "…", "body": "…", "files": ["/abs/chart.png"]}'`) texts
+the owner a message that needs no answer, with up to four pictures or PDFs. It runs on the hub only. A relay such as a
+message board between machines that cannot reach the hub calls it there on their behalf.
+
+- **Files:** png, jpg, gif, webp, heic and pdf, at most 10 MB each and 20 MB together. A file is taken only when its
+  name and its first bytes agree, and only if it is a regular file (a link or a folder is refused). The hub copies each
+  file to `<state>/ask/files/<id>/` (folders 0700, files 0600) and removes the copy once the page is sent, withdrawn
+  or stale. The caller's file is never touched. The truth file records each file's name, size, sha256 and type, never
+  its bytes.
+- **Channels:** the page channels, then the ask channels, in their order. A page with files goes first on a channel
+  that carries files: Telegram (`sendPhoto` for png, jpg and webp, `sendDocument` for the rest) or iMessage (imsg
+  `send` with `file`, one attachment per file). On SMS the text names the files instead, since an MMS needs the
+  picture at a public URL.
+- **Text:** the title, then the body as written (lines kept, 1500 characters at most), cut to the channel's limit.
+  Secret-shaped strings are redacted.
+- **Rules:** the owner's quiet hours, pause, stop and the hourly limit apply as for any page, and urgent skips all
+  but a stop. A direct page differs from a bot's page in three ways: it has no per-source gap, it is never merged
+  with other pages, and it is not held for a delegate, since someone wrote it to the owner on purpose. The same
+  title, body and files inside the cooldown are one page.
+- **Delivery:** once the text is out, a file that fails is reported (`fileErrors`) and never retried, so the owner
+  never gets the same text twice. iMessage's no-receipt error (-32001) is reported as "may have arrived". A call
+  through `drover op` when no daemon answers records the page, and the daemon's next tick sends it.
+- **Work:** a work-identity machine never calls it (it refuses), and work-looking words (`DROVER_WORK_CONTEXT`) are
+  refused unless the hub sets `DROVER_ASK_WORK_PAGES=on`. That setting is the owner's yes to work messages reaching
+  their phone. Asks stay fenced either way.
 
 ## Channels (each: send, verify inbound, health)
 

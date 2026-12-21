@@ -253,10 +253,15 @@ This section is what each adapter does underneath.
   never one process per file and never "the file is open" (an open fd is not a lock). The holder's pid is used to match
   the tmux window. A conversation is **busy** while its status is `CASCADE_RUN_STATUS_RUNNING` or `not_fully_idle` is set
   (a background command can still be running inside an otherwise idle turn), **idle** while live and not busy, and
-  `stored` or `ended` once the process is gone. Its tmux window comes from that pid, or a lone `agy` pane in its cwd. Its
+  `stored` or `ended` once the process is gone. Its tmux window is the pane whose own process is that pid (agy started
+  as the window's command, as `launch.start` does), or the pane that pid runs under as its terminal's foreground job
+  while the pane shows agy (agy typed into the pane's shell, or started by a launcher), else a lone `agy` pane in its
+  cwd. A stopped or background agy job, or an agy started under another program's pane (a coding agent's tool, a
+  daemon started from tmux), is in no pane. Its
   transcript is `brain/<id>/.system_generated/logs/transcript.jsonl`, read as turns, or as messages/calls/full/raw like
   any other engine; `sessions.lastReply` reads it too. `sessions.message` pastes into the tmux pane the session's
-  process holds — a live session only, resolved by that process's pid to a pane id so a focus change cannot redirect it,
+  process runs in — a live session only, resolved by that process's pid to a pane id (the same two rules, so the pane's
+  keystrokes reach that agy) so a focus change cannot redirect it,
   never by cwd — guarded so an on-screen dialog is not answered by accident; `sessions.answer` presses a key on the
   pane's dialog. Both say so cleanly when the session is not running or in no pane. Everything fails soft: a missing or locked database, an unknown schema or a
   missing presence dir lists nothing and never breaks the rest of the list. The binary is `agy` on the PATH, or
@@ -833,7 +838,8 @@ an item stays with the owner, or with the agent reading the summary.
 
 Each item: `kind, host, id, sessionId, name, engine, tmux, since, minutes, text`, and `why` (owner-ask: question,
 handoff or go), `done`, `ended`, `launchedAt` (unfinished). `fleet.summary({ stalls: { inputMinutes, askMinutes,
-unfinishedMinutes } })` changes the thresholds for that call. `native.summary({ stalled: true })` lists them without
+unfinishedMinutes } })` changes the thresholds for that call. An item counts for 3 days after it began (`since`);
+past that the session is only left open, and nobody is waiting on an answer from it. `native.summary({ stalled: true })` lists them without
 windows or paths, and `survey.run` items carry theirs.
 
 - **The completion text.** `launch.start` takes `done`: the text the session's final reply holds when its work is
@@ -1088,6 +1094,9 @@ Pages: a Grok bot's `needs-owner` or `blocked` status and its urgent alert are a
 `DROVER_ASK_PAGE_CHANNELS` says otherwise) under the same quiet hours, pause and hourly limit, once per same status per
 `DROVER_ASK_PAGE_COOLDOWN_MINUTES` (60), at most one text per bot per `DROVER_ASK_PAGE_GAP_MINUTES` (10); a later status
 that needs nobody withdraws what has not gone out. `DROVER_ASK_PAGES=off` turns them off. See docs/ask.md, "Pages".
+`ask.page` (on the hub) texts the owner a message of its own with up to four pictures or PDFs, by Telegram or
+iMessage (SMS names the files instead); work-looking words go only with `DROVER_ASK_WORK_PAGES=on`. See docs/ask.md,
+"Direct pages".
 
 Only a reply its channel authenticated (the webhook's secret or signature, or the Messages database) and that comes
 from the owner's own id counts as an answer; anything else is recorded as an untrusted `inbound` and never delivered
@@ -1409,6 +1418,7 @@ drover embed setup [--from HOST]      # once per host: build llama-server, insta
 drover search why does the breaker trip
 drover search '!4469' --here
 drover grep turbo.json --roles tool_result   # raw transcripts on every machine, tool output included
+drover grep 'breaker timeout' --tmux          # only agents running in a tmux pane now, each hit naming its pane
 drover embed status
 ```
 
@@ -1426,6 +1436,20 @@ index never holds the event loop that serves every other op (`DROVER_SEARCH_WORK
 as before). In `~/.local/state/drover/env`: `DROVER_SEARCH=off` turns indexing off on a host;
 `DROVER_SEARCH_DAYS=N` limits it; `DROVER_SEARCH_KINDS=claude,subagent` indexes only those kinds (an archive
 host); `DROVER_SEARCH_DOCS` replaces the document patterns (`|`-separated, `off` for none).
+
+`drover grep` (`search.grep`, `search.grepFleet`) reads Claude Code, Codex and Antigravity CLI (agy) transcripts,
+including the rollouts Codex 0.17x compresses in place (`rollout-*.jsonl.zst`, read through ripgrep's `--search-zip`
+where `zstd` is installed), one ripgrep per transcript root at once. A hit whose agent runs on its host right now
+carries `live` (`engine`, `status`, `name`, `tmux` as `session:@window.%pane`, `pid`, `via`), and the CLI prints
+`● running` with the pane instead of a resume command; a hit without it comes from a session that has ended, even when
+its words still show in a pane's scrollback or in another session's transcript. Running means: a Claude Code session
+whose registry process is alive (`via: registry`; background agents only `claude agents` knows are left out, that
+listing can take 15 s), an agy conversation holding its presence lock (`lock`), or a Codex TUI in a tmux pane, tied to
+its thread by the `resume <id>` on its command line (`args`) or else by the newest thread Codex's state database has
+for the pane's directory (`cwd`, a guess). `live: true` (`--live`) reads only those agents' transcripts and `tmux: true`
+(`--tmux`) only those in a pane; the answer's `scope` says which was applied and `liveAgents` how many agents it
+covered (`core/search/live.js`). A host on Drover from before these answers with no `scope`: `search.grepFleet` leaves
+its hits out and names it in `notes`, since they would pass for running agents' hits.
 
 The local embedder is one loopback `llama-server` started with `--parallel 2` (`core/search/embed.js`). A
 backfill request on Linux sends a single input, so the second slot stays free for `search.semantic` or

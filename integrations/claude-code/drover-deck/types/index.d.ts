@@ -24,6 +24,11 @@ export type Attention = {
   order: string[]
   /** Whether `order` may be cut (the daemon lists at most 50). */
   isCut?: boolean
+  /**
+   * The stalled items of `order` as rows (no window: the summary is path-free), so the band can name one without
+   * the pane's stall read. Absent in state an older deck kept.
+   */
+  stalls?: Need[]
 }
 
 /** One choice of a dialog a session shows. */

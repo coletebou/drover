@@ -98,6 +98,17 @@ jobs:
       - name: Install tmux
         run: command -v tmux || { sudo apt-get update -qq && sudo apt-get install -y -qq tmux; }
 
+      # ripgrep, and zstd for the Codex rollouts compressed in place, so the transcript grep tests (search-grep*.test.js)
+      # run instead of skipping: the image has no ripgrep. A runner that lacks them and has no sudo warns, and those skip.
+      - name: Install ripgrep
+        run: |
+          missing=
+          command -v rg >/dev/null || missing="$missing ripgrep"
+          command -v zstd >/dev/null || missing="$missing zstd"
+          [ -z "$missing" ] && exit 0
+          if sudo -n true 2>/dev/null; then sudo apt-get update -qq && sudo apt-get install -y -qq $missing
+          else echo "::warning::no sudo to install$missing: the transcript grep tests skip"; fi
+
       - name: Drover tests
         working-directory: web
         run: node --test test/*.test.js

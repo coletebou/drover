@@ -14,6 +14,8 @@
 //   page       a heads-up for the owner that is not a question: a bot needs them or is blocked, or raised an urgent
 //              alert (pageId, source, key, title, body, urgent); or withdraw: true, which drops the source's pages
 //              not texted yet (the bot moved on). Texted by the hub like an ask (kind page), never answered.
+//              direct: true marks a message someone sent the owner on purpose (ask.page): it goes as its own text,
+//              with its files (name, path of the hub's copy, bytes, sha256, type) where the channel carries them.
 import { OWNER_NAME } from '../owner.js';
 
 export const PHASES = ['created', 'routed', 'sent', 'answered', 'delivered', 'cancelled', 'expired', 'inbound', 'control', 'page', 'escalated'];
@@ -26,6 +28,27 @@ export const TERMINAL = new Set(['answered', 'cancelled', 'expired']);
 export const LIMITS = Object.freeze({ questions: 9, options: 9, question: 600, option: 80, raw: 2000, answer: 2000, total: 1200 });
 // What one text may hold on each channel (Twilio refuses a body over 1600 characters, Telegram a message over 4096).
 export const TEXT_LIMITS = Object.freeze({ sms: 1600, telegram: 4096, imessage: 4000 });
+// A direct page's files (ask.page): pictures and PDFs only, each at most 10 MB (Telegram's photo limit), 20 MB together.
+export const FILE_TYPES = Object.freeze({ png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', heic: 'image/heic', pdf: 'application/pdf' });
+export const FILE_LIMITS = Object.freeze({ files: 4, bytes: 10 * 1024 * 1024, total: 20 * 1024 * 1024, name: 120, body: 1500 });
+const MIMES = new Set(Object.values(FILE_TYPES));
+
+/**
+ * The type a file's first bytes show, as one of FILE_TYPES' values, or null. A file is sent only when its name and its
+ * bytes agree, so a renamed archive or script never goes out as a picture.
+ */
+export function sniffType(head) {
+  const b = head instanceof Uint8Array ? head : new Uint8Array(0);
+  const at = (i, ...xs) => xs.every((x, j) => b[i + j] === x);
+  const ascii = (i, s) => at(i, ...[...s].map((c) => c.charCodeAt(0)));
+  if (at(0, 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return 'image/png';
+  if (at(0, 0xff, 0xd8, 0xff)) return 'image/jpeg';
+  if (ascii(0, 'GIF87a') || ascii(0, 'GIF89a')) return 'image/gif';
+  if (ascii(0, 'RIFF') && ascii(8, 'WEBP')) return 'image/webp';
+  if (ascii(0, '%PDF-')) return 'application/pdf';
+  if (ascii(4, 'ftyp') && ['heic', 'heix', 'heim', 'heis', 'mif1', 'msf1'].some((brand) => ascii(8, brand))) return 'image/heic';
+  return null;
+}
 
 // Codes are one letter and a number: K7. The letter rotates so a code is not reused for 24 asks; the number is the
 // smallest one no open ask holds and no ask closed in the last REUSE_MS held, so "7b" (number only) cannot land on a
@@ -113,6 +136,16 @@ export function validateAskEvent(ev) {
       if (ev.handled === true || ev.escalate === true) { if (!isStr(ev.by)) throw new Error('a delegate\'s page event needs by'); break; }
       if (!isStr(ev.key) || !ev.key) throw new Error('ask page needs key');
       if (!isStr(ev.title) || !ev.title.trim()) throw new Error('ask page needs a title');
+      if (ev.direct !== undefined && typeof ev.direct !== 'boolean') throw new Error('ask page direct must be true or false');
+      if (ev.files !== undefined) {
+        if (!Array.isArray(ev.files) || ev.files.length > FILE_LIMITS.files) throw new Error(`ask page files must be a list of at most ${FILE_LIMITS.files}`);
+        for (const f of ev.files) {
+          if (!f || typeof f !== 'object' || !isStr(f.name) || !f.name || f.name.length > FILE_LIMITS.name || !isStr(f.path) || !f.path) throw new Error('an ask page file needs a name and a path');
+          if (!Number.isInteger(f.bytes) || f.bytes < 0 || f.bytes > FILE_LIMITS.bytes) throw new Error(`an ask page file needs its size in bytes, at most ${FILE_LIMITS.bytes}`);
+          if (!isStr(f.sha256) || !/^[0-9a-f]{64}$/.test(f.sha256)) throw new Error('an ask page file needs its sha256');
+          if (!MIMES.has(f.type)) throw new Error(`an ask page file's type must be one of ${[...MIMES].join(', ')}`);
+        }
+      }
       break;
     default: break;
   }
@@ -198,7 +231,7 @@ export function foldAsks(events = []) {
         if (e.withdraw === true) { withdrawals.push({ source: e.source, ts: e.ts }); break; }
         if (e.handled === true) { const p = pages.get(e.pageId); if (p && !p.withdrawnAt && !p.sentAt) { p.withdrawnAt = e.ts; p.handledBy = e.by; if (isStr(e.coveredBy)) p.coveredBy = e.coveredBy; } break; }
         if (e.escalate === true) { const p = pages.get(e.pageId); if (p) p.escalatedBy ??= e.by; break; }
-        if (!pages.has(e.pageId)) pages.set(e.pageId, { pageId: e.pageId, source: e.source, key: e.key, title: e.title, body: e.body ?? '', urgent: e.urgent === true, ts: e.ts, sentAt: null, withdrawnAt: null, failures: [], escalatedBy: e.escalatedBy ?? null });
+        if (!pages.has(e.pageId)) pages.set(e.pageId, { pageId: e.pageId, source: e.source, key: e.key, title: e.title, body: e.body ?? '', urgent: e.urgent === true, direct: e.direct === true, files: Array.isArray(e.files) ? e.files : [], ts: e.ts, sentAt: null, withdrawnAt: null, failures: [], escalatedBy: e.escalatedBy ?? null });
         break;
       }
       default: break;
@@ -356,4 +389,17 @@ export function pageText(pages, { channel = 'sms' } = {}) {   // the channel's f
   const lines = pages.map((p) => clip(oneLine(`${p.urgent ? 'URGENT ' : ''}${p.title}${p.body ? `: ${p.body}` : ''}`), pages.length > 1 ? 300 : 900));
   const body = clip(lines.length > 1 ? lines.map((l) => `- ${l}`).join('\n') : lines[0] ?? '', limit);
   return `${head}${body}${foot}`;
+}
+
+/**
+ * The text of one direct page (ask.page): its title, then its body as written (lines kept), cut to the channel's
+ * limit. unsent: its files this channel cannot carry, named so the owner knows they exist.
+ */
+export function directPageText(p, { channel = 'sms', unsent = [] } = {}) {
+  const head = `Drover: ${p.urgent ? 'URGENT ' : ''}${oneLine(p.title)}`;
+  const note = unsent.length ? `\n(${unsent.length} file${unsent.length > 1 ? 's' : ''} not sent by ${channel}: ${unsent.map((f) => f.name).join(', ')})` : '';
+  const foot = '\n(No reply needed. Reply pause asks 2h or stop to quiet texts.)';
+  const room = (TEXT_LIMITS[channel] ?? 1600) - head.length - note.length - foot.length - 1;
+  const body = String(p.body ?? '').replace(/\r\n?/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  return `${head}${body ? `\n${clip(body, Math.max(0, room))}` : ''}${note}${foot}`;
 }

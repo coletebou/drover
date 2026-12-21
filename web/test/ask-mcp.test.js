@@ -16,9 +16,9 @@ function fakeDispatch() {
 }
 
 describe('drover_ask', () => {
-  test('the tools: drover_ask, and get, list, cancel, status from the op table; never ask.deliver or ask.mark', () => {
+  test('the tools: drover_ask, and get, list, cancel, page, status from the op table; never ask.deliver or ask.mark', () => {
     const names = allTools().map((t) => t.name).filter((n) => n.startsWith('drover_ask'));
-    assert.deepEqual(names.sort(), ['drover_ask', 'drover_ask_cancel', 'drover_ask_get', 'drover_ask_list', 'drover_ask_status']);
+    assert.deepEqual(names.sort(), ['drover_ask', 'drover_ask_cancel', 'drover_ask_get', 'drover_ask_list', 'drover_ask_page', 'drover_ask_status']);
   });
   test('the answer goes to the session that runs the MCP server, unless sessionId says another', async () => {
     const real = { ...callerDeps };

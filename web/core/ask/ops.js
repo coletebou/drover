@@ -1,14 +1,20 @@
 // The ask ops (docs/ask.md). ask.create records a question where it is asked; the hub (DROVER_ASK_HUB) texts it and
 // routes the answer back (core/ask/router.js). ask.deliver and ask.mark are the hub's calls to the asking host, over
 // the ssh rpc peer it already holds; agents use ask.create, ask.get, ask.list, ask.cancel and ask.status.
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import path from 'node:path';
 import * as events from '../events.js';
 import * as hosts from '../hosts.js';
 import * as placement from '../placement.js';
 import { envvar } from '../envvars.js';
 import { uuidv7 } from '../ids.js';
+import { stateDir } from '../paths.js';
+import { redactSecrets } from '../redact.js';
 import { publicBase } from '../bots/oauth.js';
 import { workPattern, workIdentity } from '../search/remote.js';
-import { foldAsks, normalizeQuestions, URGENCY, CHANNELS, deliveryText, closedText, clip } from './model.js';
+import { foldAsks, normalizeQuestions, URGENCY, CHANNELS, deliveryText, closedText, clip, FILE_TYPES, FILE_LIMITS, sniffType } from './model.js';
 import { readConfig, pauseState } from './policy.js';
 import { router, _deps as routerDeps } from './router.js';
 import { ADAPTERS } from './channels/index.js';
@@ -51,13 +57,78 @@ export const _deps = {
   now: () => Date.now(),
   hostName: () => hosts.localShortName().toLowerCase(),
   env: process.env,
+  stateDir: () => stateDir(_deps.env),
 };
+
+/** Where the hub keeps its copies of direct pages' files until they are sent (0700 folders, 0600 files). */
+const filesRoot = () => path.join(_deps.stateDir(), 'ask', 'files');
+const inside = (root, p) => { const r = path.resolve(root); const x = path.resolve(p); return x.startsWith(r + path.sep); };
+/** A file name fit to show and keep: no folders, no control characters, at most FILE_LIMITS.name characters. */
+const safeName = (p) => {
+  const base = path.basename(String(p)).replace(/[\u0000-\u001f\u007f/\\]/g, '_').trim() || 'file';
+  if (base.length <= FILE_LIMITS.name) return base;
+  const ext = path.extname(base);
+  return base.slice(0, FILE_LIMITS.name - ext.length) + ext;
+};
+
+/**
+ * Copy a direct page's files into the hub's own folder (they may be sent later: quiet hours, a pause), each checked
+ * first: a regular file (a link or a folder is refused), a picture or a PDF by its name and by its bytes, within the
+ * size limits. Returns the copies as the page event records them.
+ */
+async function stageFiles(list) {
+  const dir = path.join(filesRoot(), uuidv7());
+  const copies = [];
+  let total = 0;
+  try {
+    for (const f of list) {
+      const name = safeName(f);
+      const st = await lstat(f).catch(() => null);
+      if (!st?.isFile()) throw new Error(`${name}: not a file (a link or a folder is not sent)`);
+      const ext = path.extname(name).slice(1).toLowerCase();
+      const type = FILE_TYPES[ext];
+      if (!type) throw new Error(`${name}: only ${Object.keys(FILE_TYPES).join(', ')} files are sent`);
+      if (st.size > FILE_LIMITS.bytes) throw new Error(`${name}: ${st.size} bytes, over the ${FILE_LIMITS.bytes / 1024 / 1024} MB a file may have`);
+      total += st.size;
+      if (total > FILE_LIMITS.total) throw new Error(`the files come to over ${FILE_LIMITS.total / 1024 / 1024} MB together`);
+      const bytes = await readFile(f);
+      if (bytes.length > FILE_LIMITS.bytes) throw new Error(`${name}: it grew past the size limit while it was read`);
+      if (sniffType(bytes.subarray(0, 32)) !== type) throw new Error(`${name}: its contents are not a ${ext} file`);
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+      const to = path.join(dir, `${copies.length + 1}-${name}`);
+      await writeFile(to, bytes, { mode: 0o600, flag: 'wx' });
+      copies.push({ name, path: to, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), type });
+    }
+  } catch (e) {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+    throw e;
+  }
+  return { dir, copies };
+}
+
+/** Whether a Drover daemon other than this process runs on this host (its daemon.json names a live pid). */
+function daemonRunning() {
+  try {
+    const pid = JSON.parse(readFileSync(path.join(_deps.stateDir(), 'daemon.json'), 'utf8'))?.pid;
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
+    try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; }
+  } catch { return false; }
+}
+
+/** The hub's copies, once a direct page went out, was withdrawn or went stale. Only under filesRoot, never elsewhere. */
+async function removeStaged(files = []) {
+  const root = filesRoot();
+  for (const d of new Set(files.map((f) => path.dirname(String(f?.path ?? ''))))) {
+    if (inside(root, d)) await rm(d, { recursive: true, force: true });
+  }
+}
 
 const sameHost = (a, b) => String(a ?? '').toLowerCase() === String(b ?? '').toLowerCase();
 const config = () => readConfig(_deps.env);
 export const isHub = () => { const h = config().hub; return Boolean(h) && (sameHost(h, _deps.hostName()) || sameHost(h, hosts.localShortName()) || h === 'local'); };
 const state = async () => foldAsks(await _deps.readEvents());
 const str = (v, name, max = 200) => { if (v === undefined || v === null || v === '') return null; if (typeof v !== 'string' || v.length > max) throw new Error(`${name} must be a string of at most ${max} characters`); return v; };
+const oneLineTitle = (s) => String(s).replace(/\s+/g, ' ').trim();
 
 /** The hosts the hub reads asks from: DROVER_ASK_HOSTS, else the fleet hosts of this machine's identity. */
 export async function askHosts() {
@@ -83,6 +154,7 @@ Object.assign(routerDeps, {
   hostName: () => _deps.hostName(),
   now: () => _deps.now(),
   publicBase: () => { try { return publicBase(_deps.env); } catch { return null; } },
+  removeFiles: (files) => removeStaged(files),
 });
 
 /**
@@ -232,6 +304,49 @@ export const ops = {
     await _deps.append({ type: 'ask', phase: 'cancelled', askId: a.askId, reason: clip(String(reason ?? 'withdrawn'), 200) }, actor);
     if (isHub() && router.running) await router.cancelled(a.askId).catch(() => {});
     return { ok: true, askId: a.askId, status: 'cancelled' };
+  },
+
+  /**
+   * Text the owner a message that needs no answer, with up to four pictures or PDFs (a direct page): on the hub only,
+   * under the quiet hours, a pause, a stop and the hourly limit (urgent skips all but a stop), as a text of its own.
+   * The files are copied to the hub's state folder first and removed once the page went out. Work-looking words are
+   * refused unless the hub has DROVER_ASK_WORK_PAGES=on; secret-shaped strings are redacted from the text.
+   */
+  async 'ask.page'(args = {}) {
+    const { title, body, urgent = false, source, key, actor = 'mcp' } = args;
+    const t = typeof title === 'string' ? oneLineTitle(title) : '';
+    if (!t) throw new Error('title is required');
+    if (t.length > 200) throw new Error('title must be at most 200 characters');
+    if (body !== undefined && body !== null && typeof body !== 'string') throw new Error('body must be a string');
+    const text = String(body ?? '');
+    if (text.length > FILE_LIMITS.body) throw new Error(`body must be at most ${FILE_LIMITS.body} characters`);
+    let list = args.files ?? [];
+    if (typeof list === 'string') list = list.split(',').map((s) => s.trim()).filter(Boolean);
+    if (!Array.isArray(list) || list.length > FILE_LIMITS.files || list.some((f) => typeof f !== 'string' || !path.isAbsolute(f))) throw new Error(`files must be a list of at most ${FILE_LIMITS.files} absolute paths`);
+    const src = str(source, 'source', 120) ?? String(actor || 'mcp').slice(0, 120);
+    str(key, 'key', 300);
+    if (workIdentity()) throw new Error('this machine\'s identity is work: it does not text the owner; send the message to the hub through a relay the owner set up');
+    if (!isHub()) throw new Error(`pages are texted by the ask hub (${config().hub ?? 'DROVER_ASK_HUB is not set'}); call ask.page there`);
+    if (!config().pages) throw new Error('pages are off on this hub (DROVER_ASK_PAGES)');
+    if (!config().workPages) {
+      const { re } = workPattern();
+      if (re && [t, text, src, ...list.map((f) => path.basename(f))].some((v) => re.test(v))) throw new Error('this page looks like work (DROVER_WORK_CONTEXT), so it is not texted; the hub texts work messages only with DROVER_ASK_WORK_PAGES=on');
+    }
+    const { dir, copies } = await stageFiles(list);
+    const clean = (s) => redactSecrets(s, { hexSafe: true });
+    const k = key ?? `direct|${src}|${createHash('sha256').update(JSON.stringify([t, text, copies.map((c) => c.sha256)])).digest('hex').slice(0, 32)}`;
+    // In the hub's daemon the page goes out now (or is held); recorded anywhere else on the hub (drover op with no
+    // daemon answering), the daemon's next tick sends it. A daemon that runs but did not take the op is older code
+    // (drover op falls back to this process on its "unknown op"): it would text a direct page as a bot's page, so
+    // nothing is recorded until it restarts, and the caller hears "unknown op" and tries again later.
+    const live = router.running;
+    if (!live && daemonRunning()) throw new Error('unknown op ask.page in the daemon here: it runs older code and takes direct pages once it restarts');
+    let r;
+    try { r = await router.page({ source: src, key: k, title: clean(t), body: clean(text), urgent: urgent === true || urgent === 'true', direct: true, files: copies, send: live }); }
+    catch (e) { await rm(dir, { recursive: true, force: true }).catch(() => {}); throw e; }
+    // Nothing new was recorded (the same page inside the cooldown, or pages are off): the copies are not needed.
+    if (!r?.pageId || r.deduped) await rm(dir, { recursive: true, force: true }).catch(() => {});
+    return { ...r, files: copies.map(({ name, bytes, sha256, type }) => ({ name, bytes, sha256, type })), ...(r?.queued ? { note: 'recorded; the hub\'s daemon texts it on its next tick (about 15 s) once it runs' } : {}) };
   },
 
   /** The ask settings, the hub, each channel (names of what is missing, never values) and the owner's pause/stop. */

@@ -625,6 +625,51 @@ test("the band's Open opens the session its row names, also when more than one w
   await ui.unmount()
 })
 
+test('with nobody waiting, the band names the stalled work the meter counts; Hide holds until it changes, Open opens it', async ($, on) => {
+  const stall = (id: string, name: string, kind: string, since: string, headline: string) => ({ id, name, host: 'local', engine: 'claude', kind, since, headline })
+  let items = [
+    // This session's own stall is counted by the daemon, never put on its own band.
+    stall('self-session', 'me', 'owner-ask', '2026-01-01T00:00:00.000Z', 'Ship it?'),
+    stall('s-3', 'web-a', 'owner-ask', '2026-01-01T00:01:00.000Z', 'Say go and I merge it.'),
+    stall('s-4', 'web-b', 'unsent-input', '2026-01-01T00:04:00.000Z', 'fix the flaky test'),
+  ]
+  const summary = () => ({
+    ...SUMMARY,
+    totals: { ...SUMMARY.totals, waiting: 0 },
+    waiting: [],
+    attention: { count: items.length, waiting: 0, stalled: items.length, items },
+  })
+  const daemon = world(on, { isPaneUp: false, routes: { 'op/native.summary': () => ok(summary()) } })
+
+  await $.session.start(START)
+  await daemon.clock.advance(20_000)
+  const meter = await $.ui.mount({ ...METER, surface: 'terminal' })
+
+  expect((await meter.find({ type: 'Text', text: /◆/ }))?.text).toBe('◆2')
+  await meter.unmount()
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+
+  expect((await band.find({ type: 'Text', text: /stalled/ }))?.text).toBe('◇ 2 stalled')
+  expect(await band.find({ type: 'Text', text: /^web-a · asked you: Say go and I merge it\.$/ })).toBeDefined()
+  // The stalls came with the summary the deck polls anyway: no other read was made for the band.
+  expect(daemon.calls.some(call => call.path === 'op/native.summary' && call.body.stalled === true)).toBe(false)
+  await band.press({ key: 'hide' })
+  expect(await band.find({ key: 'open' })).toBeUndefined()
+  await daemon.clock.advance(20_000)
+  expect(await band.find({ key: 'open' })).toBeUndefined()
+
+  items = [...items, stall('s-5', 'web-c', 'unfinished', '2026-01-01T00:06:00.000Z', 'ended without "DONE"')]
+  await daemon.clock.advance(20_000)
+  expect((await band.find({ type: 'Text', text: /stalled/ }))?.text).toBe('◇ 3 stalled')
+  await band.press({ key: 'open' })
+  await band.unmount()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+
+  expect(daemon.calls.find(call => call.path === 'op/sessions.lastReply')?.body).toEqual({ id: 's-3' })
+  expect(await ui.find({ type: 'Text', text: /web-a/ })).toBeDefined()
+  await ui.unmount()
+})
+
 test('with the daemon down the pane says so and the rest stays quiet', async ($, on) => {
   const daemon = world(on, { isDown: true })
 

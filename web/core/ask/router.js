@@ -15,7 +15,7 @@
 //
 // One in-process mutex orders every change (a tick, a reply, a create, a cancel), so an ask is never coded, sent or
 // answered twice by this daemon. Network pulls run outside it.
-import { foldAsks, normalizeQuestions, nextCode, askText, batchText, answerWords, whoLabel, forChannel, clip, oneLine, pageText, TERMINAL, TEXT_LIMITS } from './model.js';
+import { foldAsks, normalizeQuestions, nextCode, askText, batchText, answerWords, whoLabel, forChannel, clip, oneLine, pageText, directPageText, TERMINAL, TEXT_LIMITS, FILE_LIMITS } from './model.js';
 import { uuidv7 } from '../ids.js';
 import { readConfig, mayText, channelOrder, reminderAt, pauseState, rateState } from './policy.js';
 import { parseReply } from './parse.js';
@@ -42,6 +42,7 @@ export const _deps = {
   channels: ADAPTERS,
   log: (...a) => console.error('[ask]', ...a),
   publicBase: () => null,
+  removeFiles: async () => {},   // (files) => delete the hub's copies of a direct page's files (core/ask/ops.js)
 };
 
 const sourceFor = (channel) => `${OWNER}:${channel}`;
@@ -72,6 +73,7 @@ export class Router {
     this.tickSends = [];              // texts sent since the last fold was read: they count against the rate limit at once
     this.backAt = new Map();          // channel -> when it came back (an SMS opt-in): its failures before then are forgiven
     this.webhook = null;              // Telegram by webhook: { url, ok, tries, at } until Telegram has taken it
+    this.cleaned = new Set();         // direct pages whose file copies this process removed (or tried to)
   }
 
   /** Run fn with the router's lock held; returns its result. */
@@ -233,16 +235,21 @@ export class Router {
     return { sent, held };
   }
 
-  /** One text on one channel for these asks; records it either way. */
-  async sendOn(channel, asks, { kind = 'ask', text = null, extra = null } = {}) {
+  /**
+   * One text on one channel for these asks; records it either way. files (a direct page's, on a channel that carries
+   * them) go after the text; once the text is out, a file that fails is reported (fileErrors), not retried, so the
+   * owner never gets the same text twice.
+   */
+  async sendOn(channel, asks, { kind = 'ask', text = null, extra = null, files = [] } = {}) {
     const adapter = _deps.channels[channel];
     // Every text goes through the channel's form (SMS: the GSM alphabet when the text fits it), acknowledgements and notices included.
     const body = text !== null ? forChannel(text, channel) : (kind === 'reminder' || kind === 'escalation' ? askText(asks[0], { channel, reminder: kind === 'reminder', escalation: kind === 'escalation' }) : asks.length > 1 ? batchText(asks, { channel }) : askText(asks[0], { channel }));
     try {
-      const r = await adapter.send({ text: body, asks: kind === 'ack' || kind === 'notice' || kind === 'page' ? [] : asks, kind }, { env: _deps.env });
-      await _deps.append({ type: 'ask', phase: 'sent', askIds: asks.map((a) => a.askId), ...(asks.length === 1 ? { askId: asks[0].askId } : {}), ...(extra ?? {}), channel, kind, ok: true, providerId: r.providerId ?? null, messageIds: r.messageIds ?? [], text: clip(body, 1500) });
+      const r = await adapter.send({ text: body, asks: kind === 'ack' || kind === 'notice' || kind === 'page' ? [] : asks, kind, ...(files.length ? { files } : {}) }, { env: _deps.env });
+      const fileRecord = files.length ? { files: files.map((f) => f.name), fileErrors: (r.fileErrors ?? []).map((x) => ({ name: String(x.name ?? ''), error: clip(String(x.error ?? ''), 200) })) } : {};
+      await _deps.append({ type: 'ask', phase: 'sent', askIds: asks.map((a) => a.askId), ...(asks.length === 1 ? { askId: asks[0].askId } : {}), ...(extra ?? {}), ...fileRecord, channel, kind, ok: true, providerId: r.providerId ?? null, messageIds: r.messageIds ?? [], text: clip(body, 1500) });
       this.tickSends.push({ ts: new Date(_deps.now()).toISOString(), kind, ok: true });
-      return { ok: true, providerId: r.providerId };
+      return { ok: true, providerId: r.providerId, ...(files.length ? { fileErrors: fileRecord.fileErrors } : {}) };
     } catch (e) {
       _deps.log(`send ${channel} failed`, e.message);
       // Twilio 21610: the owner texted STOP, and the carrier opt-out blocks every text until they text START.
@@ -652,7 +659,7 @@ export class Router {
    * pages that may go), urgent skips them, nothing skips a stop. The same key within the cooldown is the same page.
    * source: who it is about (a bot's id); key: what makes two pages the same (source, state, summary).
    */
-  page({ source, key, title, body = '', urgent = false, byDelegate = null, covers = null }) {
+  page({ source, key, title, body = '', urgent = false, byDelegate = null, covers = null, direct = false, files = [], send = true }) {
     return this.exclusive(async () => {
       const cfg = this.config();
       if (!cfg.pages) return { skipped: 'pages are off (DROVER_ASK_PAGES)' };
@@ -667,7 +674,9 @@ export class Router {
       const told = about && [...st.pages.values()].find((p) => p.source === about && p.sentAt && now - Date.parse(p.sentAt) < cfg.pageCooldownMs);
       if (told) return { deduped: true, pageId: told.pageId, sentAt: told.sentAt, covered: true };
       const pageId = uuidv7();
-      await _deps.append({ type: 'ask', phase: 'page', pageId, source: String(source).slice(0, 120), key: k, title: clip(oneLine(title), 200), body: clip(oneLine(body), 600), urgent: urgent === true, ...(byDelegate ? { escalatedBy: delegates.actorOf(byDelegate) } : {}) });
+      // A direct page keeps its lines and says more (ask.page); a bot's page is one line.
+      const text = direct ? clip(String(body ?? '').replace(/\r\n?/g, '\n').trim(), FILE_LIMITS.body) : clip(oneLine(body), 600);
+      await _deps.append({ type: 'ask', phase: 'page', pageId, source: String(source).slice(0, 120), key: k, title: clip(oneLine(title), 200), body: text, urgent: urgent === true, ...(direct ? { direct: true } : {}), ...(direct && files.length ? { files } : {}), ...(byDelegate ? { escalatedBy: delegates.actorOf(byDelegate) } : {}) });
       // ...and the source's pages still held go with this text instead of after it.
       if (about) {
         for (const p of st.pages.values()) {
@@ -677,15 +686,19 @@ export class Router {
       }
       // What a delegate sends on also reaches the owner's devices: the one alert they still show (core/delegates.js).
       if (byDelegate) delegates.emitEscalation({ delegate: byDelegate, key: k, title: clip(oneLine(title), 200), body: clip(oneLine(body), 600), urgent: urgent === true });
-      // A delegate sees the page first (it may handle it or send it on); its own escalations go straight out.
-      const h = byDelegate ? null : delegates.holdFor(urgent ? 'urgent' : 'normal');
+      // A delegate sees the page first (it may handle it or send it on); its own escalations go straight out, and so
+      // does a direct page: someone wrote it to the owner on purpose.
+      const h = byDelegate || direct ? null : delegates.holdFor(urgent ? 'urgent' : 'normal');
       if (h) {
         const holdUntil = new Date(_deps.now() + h.ms).toISOString();
         delegates.emitItem({ type: 'page', delegate: h.delegate, pageId, source: String(source).slice(0, 120), title: clip(oneLine(title), 200), body: clip(oneLine(body), 600), urgent: urgent === true, holdUntil });
         delegates.audit(h.delegate, 'notice', { item: `page:${pageId}`, kind: 'page', source: String(source).slice(0, 120), title: clip(oneLine(title), 200), holdUntil }).catch(() => {});
       }
+      // Recorded by a process the router does not run in (drover op with no daemon): the daemon's tick sends it.
+      if (!send) return { pageId, sent: false, queued: true, held: null };
       const r = await this.#sendPages();
-      return { pageId, sent: r.sent.some((x) => x.pageIds.includes(pageId)), held: r.held.find((x) => x.pageId === pageId) ?? null };
+      const out = r.sent.find((x) => x.pageIds.includes(pageId));
+      return { pageId, sent: Boolean(out), ...(out ? { channel: out.channel } : {}), ...(out?.fileErrors?.length ? { fileErrors: out.fileErrors } : {}), ...(out?.unsentFiles?.length ? { unsentFiles: out.unsentFiles } : {}), held: r.held.find((x) => x.pageId === pageId) ?? null };
     });
   }
 
@@ -718,7 +731,10 @@ export class Router {
     });
   }
 
-  /** Text the pages that may go now, together in one text per urgency (called with the lock held). */
+  /**
+   * Text the pages that may go now (called with the lock held): the bots' pages together in one text per urgency,
+   * each direct page (ask.page) in a text of its own, with its files on a channel that carries them.
+   */
   async #sendPages() {
     const cfg = this.config();
     const st = await this.state();
@@ -726,17 +742,24 @@ export class Router {
     const out = { sent: [], held: [] };
     if (!cfg.pages) return out;
     const all = [...st.pages.values()];
+    await this.#dropFiles(all, now, cfg);
     const pending = all.filter((p) => !p.sentAt && !p.withdrawnAt && now - Date.parse(p.ts) < cfg.pageStaleMs && retryDue(p.failures.length, p.failures.at(-1), now));
-    // A page a delegate holds waits until it is sent on or its hold is over (core/delegates.js).
+    // A page a delegate holds waits until it is sent on or its hold is over (core/delegates.js). A direct page is
+    // never held for one: someone wrote it to the owner on purpose.
     for (let i = pending.length - 1; i >= 0; i--) {
       const p = pending[i];
-      if (p.escalatedBy) continue;
+      if (p.escalatedBy || p.direct) continue;
       const h = delegates.holdFor(p.urgent ? 'urgent' : 'normal');
       if (h && now < Date.parse(p.ts) + h.ms) { out.held.push({ pageId: p.pageId, why: `with ${h.delegate}`, until: Date.parse(p.ts) + h.ms }); pending.splice(i, 1); }
     }
     if (!pending.length) return out;
     const usable = this.usable(cfg);
     const chans = cfg.pageChannels.filter((c) => usable.includes(c));
+    // A direct page goes on the page channels, then the ask channels, in their order; one with files goes first on
+    // those that carry files. With none of those working it goes as a text that names its files.
+    const askChans = cfg.order.filter((c) => usable.includes(c));
+    const fileChans = [...new Set([...chans, ...askChans])].filter((c) => _deps.channels[c]?.carriesFiles === true);
+    const channelsFor = (p) => (!p.direct ? chans : [...new Set([...(p.files.length ? fileChans : []), ...chans, ...askChans])]);
     // One text per source per gap: the source's last texted page holds the next one back until then.
     const lastSent = new Map();
     for (const p of all) if (p.sentAt) lastSent.set(p.source, Math.max(lastSent.get(p.source) ?? 0, Date.parse(p.sentAt)));
@@ -746,31 +769,58 @@ export class Router {
       const may = mayText({ urgency: p.urgent ? 'urgent' : 'normal' }, { now, config: unlimited, sends: [], controls: st.controls });
       if (!may.send) { out.held.push({ pageId: p.pageId, why: may.why, until: may.until }); continue; }
       // A delegate's escalation is its own decision that the owner is needed now: never held for the gap (the
-      // delegate's escalation limit, core/delegates.js LIMITS, is what keeps those few).
-      const gapEnds = p.escalatedBy ? -Infinity : (lastSent.get(p.source) ?? -Infinity) + cfg.pageGapMs;
+      // delegate's escalation limit, core/delegates.js LIMITS, is what keeps those few). A direct page is not a
+      // status that churns either; the hourly limit is what keeps those few.
+      const gapEnds = p.escalatedBy || p.direct ? -Infinity : (lastSent.get(p.source) ?? -Infinity) + cfg.pageGapMs;
       if (gapEnds > now) { out.held.push({ pageId: p.pageId, why: 'one text per source per gap', until: gapEnds }); continue; }
-      if (!chans.length) { out.held.push({ pageId: p.pageId, why: 'no page channel is configured on the hub', until: null }); continue; }
+      if (!channelsFor(p).length) { out.held.push({ pageId: p.pageId, why: 'no page channel is configured on the hub', until: null }); continue; }
       go[p.urgent ? 'urgent' : 'normal'].push(p);
     }
     for (const [kind, group] of Object.entries(go)) {
       if (!group.length) continue;
-      // Several pages of one source in one batch: only its newest goes, the board has the rest.
-      const bySource = new Map();
-      for (const p of group) bySource.set(p.escalatedBy ? p.pageId : p.source, p);   // each escalation is its own need
-      const pages = [...bySource.values()];
-      const covered = group.map((p) => p.pageId);
-      if (kind === 'normal') {
-        const rate = rateState(this.sendsSoFar(st), now, cfg);
-        if (!rate.allowed) { for (const p of group) out.held.push({ pageId: p.pageId, why: 'rate limit', until: rate.nextAt }); continue; }
+      const bots = group.filter((p) => !p.direct);
+      const units = [...(bots.length ? [bots] : []), ...group.filter((p) => p.direct).map((p) => [p])];
+      for (const unit of units) {
+        const covered = unit.map((p) => p.pageId);
+        if (kind === 'normal') {
+          const rate = rateState(this.sendsSoFar(st), now, cfg);
+          if (!rate.allowed) { for (const p of unit) out.held.push({ pageId: p.pageId, why: 'rate limit', until: rate.nextAt }); continue; }
+        }
+        const direct = unit[0].direct ? unit[0] : null;
+        // Several pages of one source in one batch: only its newest goes, the board has the rest.
+        const bySource = new Map();
+        if (!direct) for (const p of unit) bySource.set(p.escalatedBy ? p.pageId : p.source, p);   // each escalation is its own need
+        let done = false;
+        for (const ch of channelsFor(unit[0]).filter((c) => !this.disabled.has(c))) {
+          const carries = Boolean(direct) && _deps.channels[ch]?.carriesFiles === true;
+          const files = carries ? direct.files : [];
+          const unsent = direct && !carries ? direct.files : [];
+          const text = direct ? directPageText(direct, { channel: ch, unsent }) : pageText([...bySource.values()], { channel: ch });
+          const r = await this.sendOn(ch, [], { kind: 'page', text, files, extra: { pageIds: covered } });
+          if (!r.ok) continue;
+          out.sent.push({ channel: ch, pageIds: covered, ...(r.fileErrors?.length ? { fileErrors: r.fileErrors } : {}), ...(unsent.length ? { unsentFiles: unsent.map((f) => f.name) } : {}) });
+          if (direct?.files.length) await this.#removeFiles(direct);
+          done = true;
+          break;
+        }
+        if (!done) for (const p of unit) out.held.push({ pageId: p.pageId, why: 'every channel failed', until: now + RETRY_MS });
       }
-      let done = false;
-      for (const ch of chans.filter((c) => !this.disabled.has(c))) {
-        const r = await this.sendOn(ch, [], { kind: 'page', text: pageText(pages, { channel: ch }), extra: { pageIds: covered } });
-        if (r.ok) { out.sent.push({ channel: ch, pageIds: covered }); done = true; break; }
-      }
-      if (!done) for (const p of group) out.held.push({ pageId: p.pageId, why: 'every channel failed', until: now + RETRY_MS });
     }
     return out;
+  }
+
+  /** The hub's copies of a direct page's files go once the page went out, was withdrawn or went stale. */
+  async #removeFiles(p) {
+    if (this.cleaned.has(p.pageId)) return;
+    this.cleaned.add(p.pageId);
+    try { await _deps.removeFiles(p.files); } catch (e) { _deps.log('page files', e.message); }
+  }
+
+  async #dropFiles(all, now, cfg) {
+    for (const p of all) {
+      if (!p.direct || !p.files.length || this.cleaned.has(p.pageId)) continue;
+      if (p.sentAt || p.withdrawnAt || now - Date.parse(p.ts) >= cfg.pageStaleMs) await this.#removeFiles(p);
+    }
   }
 
   // ------------------------------------------------------------ withdrawals

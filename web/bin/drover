@@ -69,9 +69,10 @@ ${AGENT_USAGE}
   drover search <words...> [--here | --host H] [--limit N] [--mode hybrid|keyword|semantic]
               [--kinds claude,codex,...] [--days N] [--project P] [--json]
                                                             search every session on every machine (by meaning and exact words)
-  drover grep <pattern> [--here | --host H] [--regex] [--case] [--limit N] [--roles tool_result,...]
-              [--kinds claude,subagent,codex] [--days N] [--project P] [--json]
-                                                            grep the raw transcripts on every machine (tool output included)
+  drover grep <pattern> [--here | --host H] [--live | --tmux] [--regex] [--case] [--limit N] [--roles tool_result,...]
+              [--kinds claude,subagent,codex,antigravity] [--days N] [--project P] [--json]
+                                                            grep the raw transcripts on every machine (tool output included);
+                                                            --live: only agents running now, --tmux: only those in a tmux pane
   drover transcript <id | file.jsonl> [--format messages|calls|full|raw|turns] [--brief] [--host H] [--thread T]
                     [--json] [--out FILE]
                                                             one session's whole transcript: messages (what was said), calls (plus every tool
@@ -403,9 +404,9 @@ async function main() {
       const words = []; const valued = new Set(['host', 'limit', 'kinds', 'roles', 'days', 'project', 'per-session']);
       for (let i = 1; i < argv.length; i++) { if (argv[i].startsWith('--')) { if (valued.has(argv[i].slice(2))) i++; continue; } words.push(argv[i]); }
       const pattern = words.join(' ').trim();
-      if (!pattern) throw new Error('usage: drover grep <pattern> [--here | --host H] [--regex] [--case] [--limit N] [--kinds claude,subagent,codex] [--roles tool_result,...] [--days N] [--project P] [--json]');
+      if (!pattern) throw new Error('usage: drover grep <pattern> [--here | --host H] [--live | --tmux] [--regex] [--case] [--limit N] [--kinds claude,subagent,codex,antigravity] [--roles tool_result,...] [--days N] [--project P] [--json]');
       const { dispatch } = await import(path.join(ROOT, 'core', 'api.js'));
-      const args = { pattern, limit: Number(flag('limit', 30)), ...(has('regex') ? { regex: true } : {}), ...(has('case') ? { caseSensitive: true } : {}) };
+      const args = { pattern, limit: Number(flag('limit', 30)), ...(has('regex') ? { regex: true } : {}), ...(has('case') ? { caseSensitive: true } : {}), ...(has('tmux') ? { tmux: true } : has('live') ? { live: true } : {}) };
       if (flag('days')) args.days = Number(flag('days'));
       if (flag('project')) args.project = flag('project');
       if (flag('per-session')) args.perSession = Number(flag('per-session'));
