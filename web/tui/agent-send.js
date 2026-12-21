@@ -7,6 +7,7 @@
 // tests in test/tui-herd.test.js.
 import { sendPlan } from '../ui/agents.js';
 import { pressKey } from './board.js';
+import { requestAnswer } from '../ui/answer-model.js';
 import { oneLine } from './width.js';
 import { finishKey } from './herd-model.js';
 
@@ -87,6 +88,18 @@ export async function answerAgent(app, s, key) {
   const r = await viaAgents(app, 'agents.answer', { id: agentIdOf(s), key, ...(s.hash ? { expect: s.hash } : {}), ...hostArg(s.host) });
   if (r !== undefined) return { ...r, via: 'agents.answer' };
   return pressKey(app.client, s, key, app.caps ?? {});
+}
+
+/**
+ * Answer a request its hook holds by its id (m: ui/answer-model.js requestModel; choice: 'allow', 'deny' or { n }):
+ * agents.answer { id, request, decision | answers }, sessions.answer on a daemon from before it. Returns the daemon's
+ * answer: { ok, via: 'hook' | 'keys' } or a refusal { refused, reason }.
+ */
+export async function answerRequest(app, s, m, choice) {
+  const args = { ...requestAnswer(m, choice), ...hostArg(s.host) };
+  const r = await viaAgents(app, 'agents.answer', args);
+  if (r !== undefined) return r;
+  return app.client.call('sessions.answer', args);
 }
 
 /** Raw keys to its terminal (Escape interrupts a turn): agents.keys, else tmux.keys on its window. */

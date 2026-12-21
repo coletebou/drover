@@ -2,8 +2,9 @@
 // ?topics=, a manager whose replies stream (start, deltas, done, turn events), and a record of every call. mode
 // 'old' is a daemon from before the UX overhaul: no native.board, sessions.answer, agents.* or threads, topics ignored,
 // and manager replies returned by the call itself. herd: a bigger fleet for the agent frame (a done agent, idle and
-// working agents on a second host that is up), as the real-flow captures use.
-//   node web/tui/test-support/fake-daemon.js --state DIR [--port N] [--old] [--herd]   (writes DIR/daemon.json and DIR/token)
+// working agents on a second host that is up), as the real-flow captures use. requests: demo-build's dialog is a
+// request its hook holds (core/requests.js), answered by its id (agents.answer request) once; a second answer is refused.
+//   node web/tui/test-support/fake-daemon.js --state DIR [--port N] [--old] [--herd] [--requests]   (writes DIR/daemon.json and DIR/token)
 import { createServer } from 'node:http';
 import { writeFileSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
@@ -13,6 +14,8 @@ const now = () => new Date().toISOString();
 const ago = (s) => new Date(Date.now() - s * 1000).toISOString();
 
 export const HASH = 'feedc0de12345678';
+/** demo-build's request (requests: true), as native.board carries it (native.js requestFields). */
+export const REQUEST = { id: 'rq_0a1b2c3d', kind: 'approval', tool: 'Bash', title: 'Run a command', summary: 'npm test', detail: 'npm test\n# Run the suite once', choices: [{ id: 'allow', label: 'Allow' }, { id: 'deny', label: 'Deny' }], answer: 'hook' };
 export const REPLY = 'Two sessions are waiting on you: demo-build wants to run the tests and demo-review asked about fixtures.';
 export const CAPTURE = 'synthetic pane line one\nsynthetic pane line two\n$ npm test\n3 passing';
 // The owner actor a current daemon names in GET /api/ops and records on the owner's own turns (core/owner.js OWNER).
@@ -42,6 +45,8 @@ function board() {
   if (world.hosts) b.hosts = world.hosts;
   if (world.strips) { b.strips = world.strips; b.totals = { waiting: world.strips.filter((x) => x.lane === 'wait').length, working: world.strips.filter((x) => x.lane === 'work').length, idle: world.strips.filter((x) => x.lane === 'idle').length, hosts: 2 }; }
   if (world.manager) b.manager = { ...b.manager, ...world.manager };
+  // A request its hook holds: on demo-build until it is answered; its keys press the request's card on older clients.
+  if (world.requests && !world.answered?.has(REQUEST.id)) b.strips = b.strips.map((s) => (s.id === 's-build' ? { ...s, stateSource: 'report', stateWhy: 'it asks to run a command: npm test', reported: true, request: REQUEST, hash: REQUEST.id, keys: ['1', '2', 'Enter', 'Escape'], dialog: { question: 'Run a command: npm test', options: [{ n: 1, label: 'Allow' }, { n: 2, label: 'Deny' }] } } : s));
   return b;
 }
 function boardBase() {
@@ -94,7 +99,7 @@ const SESSION_TURNS = [
   { role: 'tool_result', ts: ago(269), uuid: 'r2', results: [{ toolUseId: 't2', isError: true, text: '1 failing: parser keeps line numbers' }] },
 ];
 
-export async function startFakeDaemon({ token = 'test-token', mode = 'new', port = 0, replyDelayMs = 120, herd = false } = {}) {
+export async function startFakeDaemon({ token = 'test-token', mode = 'new', port = 0, replyDelayMs = 120, herd = false, requests = false } = {}) {
   const calls = [], streams = [];
   const old = mode === 'old';
   const manager = { main: [] };
@@ -102,6 +107,7 @@ export async function startFakeDaemon({ token = 'test-token', mode = 'new', port
   const emit = (type, data) => { for (const c of streams) if (!c.topics || c.topics.has(type)) c.res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`); };
   for (const k of Object.keys(world)) delete world[k];
   if (herd) world.herd = true;
+  if (requests) { world.requests = true; world.answered = new Set(); }
   const unknown = new Set(old ? ['agents.send', 'agents.answer', 'agents.keys', 'agents.read', 'agents.seen', 'agents.explain', 'agents.attach', 'agents.get', 'focus.set', 'focus.get', 'native.board', 'sessions.answer', 'openclaw.threads', 'prompts.list', 'tmux.captureMany', 'openclaw.settings', 'openclaw.settings.set', 'openclaw.settings.reset'] : []);
   const prompts = promptRecords();
   const marks = new Map();   // id -> true | false, from prompts.mark; absent = automatic (MINE_VIA)
@@ -181,7 +187,16 @@ export async function startFakeDaemon({ token = 'test-token', mode = 'new', port
       if (command && (s.channels ?? []).includes('pane') && via !== 'inbox') return { ok: true, via: 'pane', agent: s.id, command };
       return { ok: true, via: inbox && via !== 'pane' ? 'inbox' : 'pane', agent: s.id, ...(s.state === 'working' || queue ? { queued: true } : {}) };
     },
-    'agents.answer': ({ id, key, expect }) => (expect && expect !== HASH ? { ok: false, refused: true, reason: 'the screen changed since you read it; read it again', hash: HASH } : { ok: true, key, agent: agentOf(id)?.id ?? id, hash: HASH }),
+    'agents.answer': ({ id, key, expect, request, decision, answers }) => {
+      // By request id (core/requests.js answer): once; a request already answered, or one it never held, is refused.
+      if (request || decision || answers != null) {
+        if (request !== REQUEST.id || !world.requests) return { ok: false, refused: true, reason: 'no such request: it was answered, or the session moved on' };
+        if (world.answered.has(request)) return { ok: false, refused: true, reason: 'that request was already settled (answered)' };
+        world.answered.add(request); emit('board', board());
+        return { ok: true, via: 'hook', request, decision: decision ?? 'allow', agent: agentOf(id)?.id ?? id };
+      }
+      return expect && expect !== HASH ? { ok: false, refused: true, reason: 'the screen changed since you read it; read it again', hash: HASH } : { ok: true, key, agent: agentOf(id)?.id ?? id, hash: HASH };
+    },
     'agents.keys': ({ id, keys }) => ({ ok: true, agent: agentOf(id)?.id ?? id, keys }),
     'agents.read': ({ id, source = 'chat' }) => (source === 'screen' ? { ok: true, agent: agentOf(id)?.id ?? id, source, text: CAPTURE, screen: { state: agentOf(id)?.state === 'blocked' ? 'dialog' : 'idle', reason: 'claude prompt footer visible' } } : { ok: true, source, turns: SESSION_TURNS }),
     'agents.seen': ({ id }) => ({ ok: true, agent: agentOf(id)?.id ?? id }),
@@ -287,7 +302,7 @@ export async function startFakeDaemon({ token = 'test-token', mode = 'new', port
 if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
   const arg = (k) => { const i = process.argv.indexOf(`--${k}`); return i >= 0 ? process.argv[i + 1] : undefined; };
   const dir = arg('state'); if (!dir) { process.stderr.write('usage: fake-daemon.js --state DIR [--port N] [--old]\n'); process.exit(2); }
-  const d = await startFakeDaemon({ mode: process.argv.includes('--old') ? 'old' : 'new', port: Number(arg('port') ?? 0), herd: process.argv.includes('--herd') });
+  const d = await startFakeDaemon({ mode: process.argv.includes('--old') ? 'old' : 'new', port: Number(arg('port') ?? 0), herd: process.argv.includes('--herd'), requests: process.argv.includes('--requests') });
   d.writeState(dir);
   process.stdout.write(`fake daemon on ${d.url} (state ${dir})\n`);
 }

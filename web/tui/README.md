@@ -168,13 +168,22 @@ still refused the inbox needs). A message to an agent that turned out to be bloc
 and its ask takes the composer's place again. A send refused because a dialog came up (a `/command`, or an agent with
 no inbox) switches the pane to that ask at once and keeps the typed text (`m` then sends it after the dialog).
 
+A dialog its hook holds (a **request**, where `drover integration answers on`) is shown as the request instead of the
+dialog's keys: an approval's tool, summary and detail (the whole command or diff, eight lines and then how many more)
+with `y` allow and `n` deny, a question's options with their digits and Esc to dismiss it. It goes out as
+`agents.answer {id, request, decision | answers}`, answered by the request's id, never by a key, and the receipt line
+says what was done (`allowed Bash`, `answered: Pear`) or why it was refused (`not answered: that request was already
+settled`), after which the board is read again. A question that takes several answers (several questions, or boxes to
+tick) is answered on its card in the browser or in its terminal (Ctrl-T); a deny with a note, or an answer in your own
+words, is the browser's too.
+
 **Modes**, named by a coloured badge at the left of the footer:
 
 | Badge | Keys |
 |---|---|
 | NAVIGATE (the sidebar) | `j` `k` ↑ ↓ move, Home, End/`G`; Enter, `l`, → or `o` open and type to it (a group: fold or unfold); `h` ← fold the group; `/` filter; `b` `w` `d` `i` state toggles; `g` grouping; `a` jump to its tmux pane; `x` then `x` within 4 s interrupts (`agents.keys` Escape); `s` marks it seen; `r` refreshes; Tab / Shift-Tab chat, term, info; Ctrl-T chat and term; PgUp/PgDn scroll the pane; Esc clears the filters (on a phone: back to the list); the digits and the other global keys as everywhere |
 | PROMPT (the composer) | Enter sends; Shift-Enter or Ctrl-J a new line; the composer's editing keys; Esc back to NAVIGATE (out of a queued message: back to the ask); Tab, Ctrl-T, PgUp/PgDn as above |
-| BLOCKED (the ask) | the ask's keys (digits, `y` `n`, Enter, Esc); `m` a message for after it; `h` ← back to the sidebar; Tab, Ctrl-T, PgUp/PgDn. Nothing else types or switches: a stray digit never changes the workspace |
+| BLOCKED (the ask) | the ask's keys (digits, `y` `n`, Enter, Esc; a request: `y` allow, `n` deny, a question's digits, Esc dismiss); `m` a message for after it; `h` ← back to the sidebar; Tab, Ctrl-T, PgUp/PgDn. Nothing else types or switches: a stray digit never changes the workspace |
 | FILTER (the sidebar's `/`) | type; Backspace; Enter keeps it; Esc drops it; ↑ ↓ back to the list |
 
 **Go to: Ctrl-G anywhere** (`views/goto.js`) opens a box over the screen listing every agent on every host but the

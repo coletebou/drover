@@ -20,7 +20,7 @@ import { App } from '../tui/app.js';
 import { OpError } from '../tui/client.js';
 import { rowText, rowWidth } from '../tui/screen.js';
 import { strWidth } from '../tui/width.js';
-import { startFakeDaemon, HASH } from '../tui/test-support/fake-daemon.js';
+import { startFakeDaemon, HASH, REQUEST } from '../tui/test-support/fake-daemon.js';
 import { hasTmux, scratch, testEnv, server, waitFor } from '../tui/test-support/tmux-harness.js';
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'drover');
@@ -604,6 +604,64 @@ test('Lanes and the manager answer through the same helper as the frame: agents.
   } finally { o.stop(); }
 });
 
+// ------------------------------------------------------------ a request its hook holds: answered by its id
+const QREQ = { id: 'rq_99aa88bb', kind: 'question', tool: 'AskUserQuestion', title: 'Fruit', summary: 'Which fruit?', questions: [{ question: 'Which fruit?', header: 'Fruit', multiSelect: false, options: [{ label: 'Apple', description: 'red' }, { label: 'Pear' }] }], answer: 'hook' };
+// As native.board has it: the request, and the keys that press its card on a client that does not know requests.
+const asking = (request, extra = {}) => ({ ...BUILD, stateSource: 'report', reported: true, request, hash: request.id, keys: ['1', '2', 'Enter', 'Escape'], dialog: { question: `${request.title}: ${request.summary}`, options: [{ n: 1, label: 'Allow' }, { n: 2, label: 'Deny' }] }, ...extra });
+
+test('a request is the ask: y allows and n denies an approval, a question\'s digits pick; one with several answers only dismisses here', () => {
+  const a = askOf(asking(REQUEST));
+  assert.deepEqual([a.label, a.question, a.detail, a.options, a.keys.map((k) => [k.key, k.hint]), a.request.id], ['asks to run a command', 'Bash: npm test', ['npm test', '# Run the suite once'], [], [['y', 'allow'], ['n', 'deny']], 'rq_0a1b2c3d']);
+  const q = askOf(asking(QREQ));
+  assert.deepEqual([q.label, q.question, q.options.map((o) => [o.n, o.label]), q.keys.map((k) => k.key)], ['asks you', 'Which fruit?', [[1, 'Apple (red)'], [2, 'Pear']], ['1', '2', 'Escape']]);
+  const many = askOf(asking({ ...QREQ, questions: [{ ...QREQ.questions[0], multiSelect: true }] }));
+  assert.deepEqual(many.keys.map((k) => k.key), ['Escape']);
+  assert.match(many.note, /answer it on its card in the browser, or in its terminal/);
+  // No request: the dialog's own keys, as before.
+  assert.deepEqual(askOf(BUILD).keys.map((k) => k.key), ['1', '2', '3', 'Enter', 'Escape']);
+  assert.equal(askOf(BUILD).request, undefined);
+});
+
+test('BLOCKED on a request: its detail in place of the composer, y answers it by its id (no key, no hash), a refusal says why', async () => {
+  const replies = [{ ok: false, refused: true, reason: 'that request was already settled (answered in the pane)' }, { ok: true, via: 'hook', decision: 'allow' }];
+  const f = fakeApp({ strips: [asking(REQUEST), WORK, DONE], results: { 'agents.answer': () => replies.shift() } });
+  try {
+    await tick();
+    f.app.key(key('enter')); await tick();
+    let fr = f.frame();
+    assert.match(footer(fr), /BLOCKED {3}y allow {2}n deny {2}m message {2}h list/);
+    assert.match(text(fr), /asks to run a command/);
+    assert.match(text(fr), /│ Bash: npm test/);
+    assert.match(text(fr), /│ {3}# Run the suite once/, 'the whole command, not only its summary');
+    f.app.key(key('2')); await tick();
+    assert.deepEqual(f.ops('agents.answer'), [], 'a digit is not an answer to a request: only y and n');
+    f.app.key(key('y')); await tick(20);
+    assert.deepEqual(f.ops('agents.answer'), [['agents.answer', { id: 's-build', request: 'rq_0a1b2c3d', decision: 'allow' }]]);
+    fr = f.frame();
+    assert.match(text(fr), /not answered: that request was already settled \(answered in the pane\)/);
+    assert.match(footer(fr), /BLOCKED/, 'the board still shows it: it can be answered again');
+    f.app.key(key('y')); await tick(20);
+    assert.equal(f.ops('agents.answer').length, 2);
+    fr = f.frame();
+    assert.match(text(fr), /allowed Bash/);
+    assert.doesNotMatch(footer(fr), /BLOCKED/, 'answered: the ask goes while the board catches up');
+  } finally { f.stop(); }
+});
+
+test('BLOCKED on a question request: a digit answers with its label; Esc dismisses it', async () => {
+  const f = fakeApp({ strips: [asking(QREQ), WORK], results: { 'agents.answer': { ok: true, via: 'keys', decision: 'allow' } } });
+  try {
+    await tick();
+    f.app.key(key('enter')); await tick();
+    const fr = f.frame();
+    assert.match(footer(fr), /BLOCKED {3}1-2 pick {2}Esc dismiss {2}m message/);
+    assert.match(text(fr), /❯? ?1 Apple \(red\)/);
+    f.app.key(key('2')); await tick(20);
+    assert.deepEqual(f.ops('agents.answer'), [['agents.answer', { id: 's-build', request: 'rq_99aa88bb', answers: { 'Which fruit?': 'Pear' } }]]);
+    assert.match(text(f.frame()), /answered: Pear \(typed into its dialog\)/);
+  } finally { f.stop(); }
+});
+
 test('--view agents (the tmux popup binding) opens Herd whatever Agents showed last; a path still picks its sub-view', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'drover-tui-herd-'));
   try {
@@ -654,5 +712,31 @@ describe('the real `drover tui` lands on the agent frame (private tmux, fake dae
     const r = tmux.run(['new-session', '-d', '-s', 'v', '-x', '120', '-y', '40', process.execPath, BIN, 'tui', '--view', 'agents']);
     assert.equal(r.status, 0, r.stderr);
     await waitFor(() => { const x = tmux.capture('v'); return x.includes('NAVIGATE') && x.includes('ATTENTION') ? x : null; }, { what: `Herd from --view agents\n${tmux.capture('v')}` });
+  });
+});
+
+describe('the real `drover tui` answers a request its hook holds by its id (private tmux, fake daemon)', { skip: hasTmux ? false : 'tmux is not installed here' }, () => {
+  let s, daemon, tmux;
+  before(async () => {
+    s = scratch();
+    daemon = await startFakeDaemon({ herd: true, requests: true });
+    daemon.writeState(s.p('state'));
+    tmux = server(`drover-tui-test-${process.pid}-request`, testEnv(s));
+    const r = tmux.run(['-f', '/dev/null', 'new-session', '-d', '-s', 't', '-x', '120', '-y', '40', process.execPath, BIN, 'tui']);
+    assert.equal(r.status, 0, r.stderr);
+  });
+  after(async () => { tmux?.kill(); await daemon?.close(); s?.rm(); });
+  const until = (pred, what) => waitFor(() => { const x = tmux.capture('t'); return pred(x) ? x : null; }, { what: `${what}\n--- screen ---\n${tmux.capture('t')}` });
+
+  test('BLOCKED shows the request, y allows it by its id, and the board moves on', async () => {
+    await until((y) => y.includes('NAVIGATE') && y.includes('demo-build'), 'the frame');
+    tmux.keys('t', 'Enter');
+    const x = await until((y) => y.includes('BLOCKED') && y.includes('Bash: npm test'), 'the request in place of the composer');
+    assert.match(x, /# Run the suite once/);
+    assert.match(x, /y allow {2}n deny/);
+    tmux.keys('t', 'y');
+    const call = await waitFor(() => daemon.callsOf('agents.answer').at(-1), { what: 'agents.answer' });
+    assert.deepEqual(call.args, { id: 's-build', request: REQUEST.id, decision: 'allow' });
+    await until((y) => y.includes('allowed Bash'), 'the receipt');
   });
 });

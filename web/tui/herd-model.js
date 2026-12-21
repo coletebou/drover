@@ -6,6 +6,7 @@
 // tests in test/tui-herd.test.js.
 import { STATES, isState, stateOf, stateLabel, stateGlyph, rollup, projectOf } from '../ui/agents.js';
 import { answerKeys } from './board.js';
+import { requestModel } from '../ui/answer-model.js';
 import { strWidth, truncate, fit, oneLine } from './width.js';
 import { ago } from './ui.js';
 
@@ -324,12 +325,38 @@ export function showWhy(s) {
   return !((st === 'working' || st === 'idle') && (s.stateSource === 'engine' || !s.stateSource));
 }
 
+/** Lines of an approval's detail the ask shows before "… N more lines". */
+export const ASK_DETAIL_LINES = 8;
+
+/**
+ * A request its hook holds as the inline ask: answered by its id, never with the dialog's keys. An approval takes y
+ * (allow) and n (deny); a question with one answer to pick takes its digits, and Esc dismisses it. A question with
+ * several answers (several questions, or boxes to tick) is answered on its card in the browser or in its terminal:
+ * here only Esc (dismiss). request: the card's model (ui/answer-model.js requestModel).
+ */
+function requestAsk(m, s) {
+  const base = { request: m, hash: m.id, from: m.from };
+  if (m.kind === 'approval') {
+    const detail = String(m.detail ?? '').trim();
+    return { ...base, label: `asks to ${m.title.replace(/^./, (c) => c.toLowerCase())}`, question: oneLine(`${m.tool ?? 'tool'}: ${m.summary}`), detail: detail && detail !== String(m.summary ?? '').trim() ? detail.split('\n') : [], options: [],
+      keys: [{ key: 'y', label: 'allow', hint: 'allow' }, { key: 'n', label: 'deny', hint: 'deny' }] };
+  }
+  const q = m.questions[0];
+  const one = m.questions.length === 1 && q && !q.multiSelect;
+  return { ...base, label: 'asks you', question: oneLine(q?.question ?? m.summary ?? s.ask?.text ?? ''), detail: [], options: (q?.options ?? []).map((o) => ({ n: o.n, label: o.description ? `${o.label} (${o.description})` : o.label })),
+    keys: [...(one ? q.options.map((o) => ({ key: String(o.n), label: o.label, hint: o.label })) : []), { key: 'Escape', label: 'dismiss', hint: 'dismiss' }],
+    ...(one ? {} : { note: 'several answers: answer it on its card in the browser, or in its terminal (C-t)' }) };
+}
+
 /**
  * The inline ask of a blocked agent that keys answer: { question, label, options, keys } or null (it is not blocked,
- * or what it asks is answered with words or elsewhere: a reply, a bot's approval).
+ * or what it asks is answered with words or elsewhere: a reply, a bot's approval). A request its hook holds is the
+ * request's ask instead (requestAsk), answered by its id.
  */
 export function askOf(s) {
   if (!s || agentStateOf(s) !== 'blocked') return null;
+  const req = requestModel(s);
+  if (req) return requestAsk(req, s);
   const keys = answerKeys({ ...s, lane: 'wait' });
   if (!keys.length) return null;
   return { label: s.held ? `held message${s.heldFrom ? ` from ${s.heldFrom}` : ''}` : s.ask?.label ?? 'needs you', question: oneLine(s.dialog?.question ?? s.ask?.text ?? s.headline ?? ''), options: s.dialog?.options ?? s.ask?.options ?? [], keys, hash: s.hash ?? null };

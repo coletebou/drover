@@ -3,15 +3,18 @@
 // and ONE composer: whatever is typed goes through the one send helper (agent-send.js: agents.send, which picks the
 // inbox or the terminal by one rule), with a quiet receipt line under it for a few seconds. A blocked agent that keys
 // answer has its composer replaced by the ask itself: the question, the numbered options and the keys; m writes a
-// message instead, which waits in its inbox and is read once the dialog is answered. A message sent to an agent that
+// message instead, which waits in its inbox and is read once the dialog is answered. A request its hook holds is the
+// request's ask (herd-model.js requestAsk): an approval's tool, summary and detail with y allow and n deny, a
+// question's options with their digits and Esc to dismiss it, answered by the request's id (agents.answer request). A message sent to an agent that
 // turned out to be blocked is delivered the same way: the receipt says so and the ask comes back in its place. chat
 // reuses the session view's transcript (views/session.js), term reads its terminal (agents.read source screen, every
 // 1.5 s while shown; tmux.capture on an older daemon), info shows agents.explain as lines a person reads.
 import { SessionView } from './session.js';
 import { Composer } from '../composer.js';
 import { stripKey, notSentText } from '../board.js';
-import { sendToAgent, answerAgent, readScreen, explainAgent, markSeen, seeFinish } from '../agent-send.js';
-import { agentStateOf, stateCell, STATE_STYLE, paneTabs, defaultTab, showWhy, askOf, explainLines, stripInfoLines, hasTerm, finishKey } from '../herd-model.js';
+import { sendToAgent, answerAgent, answerRequest, readScreen, explainAgent, markSeen, seeFinish } from '../agent-send.js';
+import { requestKey, requestToast } from '../../ui/answer-model.js';
+import { agentStateOf, stateCell, STATE_STYLE, paneTabs, defaultTab, showWhy, askOf, explainLines, stripInfoLines, hasTerm, finishKey, ASK_DETAIL_LINES } from '../herd-model.js';
 import { stateLabel } from '../../ui/agents.js';
 import { block, rule, ago, tilde, hitAt, spansOf } from '../ui.js';
 import { strWidth, truncate, oneLine, sanitize, wrap } from '../width.js';
@@ -61,7 +64,13 @@ export class AgentPane {
     if (o && o.key === this.sk && Date.now() - o.at < 30_000 && agentStateOf(s) !== 'blocked') return { ...s, ...o.fields };
     return s;
   }
-  ask() { return askOf(this.strip()); }
+  ask() {
+    const a = askOf(this.strip());
+    // A request answered here stays on the board until its next read: it is not asked again meanwhile.
+    const x = this.answered;
+    if (a?.request && x && x.key === this.sk && x.id === a.request.id && Date.now() - x.at < 20_000) return null;
+    return a;
+  }
   /** BLOCKED: the ask replaces the composer (until m writes a message instead). */
   asking() { return Boolean(this.ask()) && !this.writing; }
   typing() { return this.herd.focus === 'main' && !this.asking(); }
@@ -72,7 +81,7 @@ export class AgentPane {
     if (k !== this.sk) {
       if (this.sk) this.drafts.set(this.sk, this.composer.value);
       this.sv?.hide(); this.sv = null;
-      this.sk = k; this.last = s; this.writing = false; this.override = null; this.receipt = null; this.drawnAsk = null;
+      this.sk = k; this.last = s; this.writing = false; this.override = null; this.receipt = null; this.drawnAsk = null; this.answered = null;
       this.explain = null; this.explainError = null;
       // A done agent the cursor arrives on stays news; only a turn that finishes while it is on screen is seen.
       this.opened = false; this.finish = { key: finishKey(s) };
@@ -143,7 +152,7 @@ export class AgentPane {
       if (key !== this.sk) { const [t, st] = r.receipt; this.app.toast(`${oneLine(s.name ?? '')}: ${t}`, st); return; }
       if (r.refused && r.blocked) {
         // The dialog came up after the row was drawn: show it here, keep the text for after.
-        if (r.keys || r.dialog || r.ask) this.override = { key, at: Date.now(), fields: { state: 'blocked', lane: 'wait', answer: r.answer ?? 'keys', keys: r.keys, hash: r.hash, dialog: r.dialog ?? null, ask: r.ask ?? s.ask } };
+        if (r.keys || r.dialog || r.ask || r.request) this.override = { key, at: Date.now(), fields: { state: 'blocked', lane: 'wait', answer: r.answer ?? 'keys', keys: r.keys, hash: r.hash, dialog: r.dialog ?? null, ask: r.ask ?? s.ask, request: r.request ?? null } };
         this.writing = false; this.composer.set(text);
         this.setReceipt('a dialog is on its screen: answer it, or m sends your message after it', 'wait', 10_000);
         this.app.refreshBoardSoon(0);
@@ -152,7 +161,7 @@ export class AgentPane {
       } else {
         const [t, st] = r.receipt; this.setReceipt(t, st === 'ok' ? 'dim' : st, r.blocked ? 10_000 : RECEIPT_MS);
         // Delivered to wait behind a dialog the board may not show yet: the ask takes the composer's place again.
-        if (r.blocked && (r.keys || r.dialog || r.ask)) this.override = { key, at: Date.now(), fields: { state: 'blocked', lane: 'wait', answer: r.answer ?? 'keys', keys: r.keys, hash: r.hash, dialog: r.dialog ?? null, ask: r.ask ?? s.ask } };
+        if (r.blocked && (r.keys || r.dialog || r.ask || r.request)) this.override = { key, at: Date.now(), fields: { state: 'blocked', lane: 'wait', answer: r.answer ?? 'keys', keys: r.keys, hash: r.hash, dialog: r.dialog ?? null, ask: r.ask ?? s.ask, request: r.request ?? null } };
         this.writing = false;
         setTimeout(() => this.refresh(), 600);
         this.app.refreshBoardSoon(1000);
@@ -167,9 +176,27 @@ export class AgentPane {
     const k = keyFor(d.ask, ev);
     if (!k) return false;
     const now = this.ask();
-    if (!now || keyFor(now, ev) !== k) { this.setReceipt(now ? 'the screen changed before that key; look again' : 'that dialog is gone; nothing was pressed', 'wait'); return true; }
-    this.press(d.strip, k);
+    if (!now || keyFor(now, ev) !== k || (d.ask.request?.id ?? null) !== (now.request?.id ?? null)) { this.setReceipt(now ? 'the screen changed before that key; look again' : 'that dialog is gone; nothing was pressed', 'wait'); return true; }
+    if (d.ask.request) this.answer(d.strip, d.ask.request, k);
+    else this.press(d.strip, k);
     return true;
+  }
+  /** A key on a request's ask: answered by the request's id. A refusal says why, and the board is read again. */
+  async answer(s, m, k) {
+    const choice = requestKey(m, k);
+    if (!choice) return;
+    this.setReceipt(`${choice === 'allow' ? 'allowing' : choice === 'deny' ? (m.kind === 'question' ? 'dismissing' : 'denying') : 'answering'}…`, 'dim', 10_000);
+    this.drawnAsk = null;
+    try {
+      const r = await answerRequest(this.app, s, m, choice);
+      if (!r || r.ok === false || r.refused) { this.setReceipt(`not answered: ${oneLine(r?.reason ?? r?.error ?? 'refused')}`, 'err', 10_000); this.override = null; this.app.refreshBoardSoon(0); this.app.invalidate(); return; }
+      this.override = null;
+      this.answered = { key: this.sk, id: m.id, at: Date.now() };
+      this.setReceipt(requestToast(m, choice, r)[0].replace(/^./, (c) => c.toLowerCase()), 'dim');
+      this.app.refreshBoardSoon(400);
+      setTimeout(() => this.refresh(), 500);
+    } catch (e) { this.setReceipt(`answer: ${oneLine(e.message)}`, 'err', 8000); }
+    this.app.invalidate();
   }
   async press(s, k) {
     const label = k === 'Escape' ? 'Esc' : k;
@@ -306,7 +333,7 @@ export class AgentPane {
       put(' ‹ back ', () => this.herd.back());
       if (tabs.includes('chat') && tabs.includes('term')) put(this.tab === 'term' ? ' chat ' : ' term ', () => this.flipTerm());
       // A button presses only on the ask this frame drew armed (the pane has focus on a phone once it is open).
-      if (showAsk) for (const k of ask.keys) put(` ${k.key === 'Escape' ? 'Esc' : k.key} `, () => this.answerKey({ id: k.key === 'Enter' ? 'enter' : k.key === 'Escape' ? 'escape' : k.key, ch: k.key }), 'barKey');
+      if (showAsk) for (const k of ask.keys) put(` ${ask.request && !/^[1-9]$/.test(k.key) ? k.label : k.key === 'Escape' ? 'Esc' : k.key} `, () => this.answerKey({ id: k.key === 'Enter' ? 'enter' : k.key === 'Escape' ? 'escape' : k.key, ch: k.key }), 'barKey');
       else put(' type ', () => this.herd.focusMain());
       buttons = { segs, b };
       bottom.push(segs);
@@ -386,6 +413,11 @@ export function askRows(ask, s, width, { armed = false, set = 'unicode', kept = 
   const rows = []; const options = [];
   rows.push([[set === 'ascii' ? ' + ' : ' ┌ ', 'wait'], [ask.label, 'waitBold'], [s.since ? ` · ${ago(s.since)}` : '', 'dim'], [armed ? '' : '   Enter or l, then its keys answer', 'dim']]);
   if (ask.question) for (const r of wrapSegs([[ask.question, 'bold']], W, { first: [[` ${bar} `, 'wait']], rest: [[` ${bar} `, 'wait']] })) rows.push(r);
+  // A request's detail (the whole command, the diff, the plan), as many lines as fit; the rest in its terminal.
+  const detail = ask.detail ?? [];
+  for (const l of detail.slice(0, ASK_DETAIL_LINES)) rows.push([[` ${bar}   `, 'wait'], [truncate(l.replace(/\t/g, '  '), Math.max(4, W - 5)), 'dim']]);
+  if (detail.length > ASK_DETAIL_LINES) rows.push([[` ${bar}   `, 'wait'], [`… ${detail.length - ASK_DETAIL_LINES} more lines (C-t its terminal)`, 'dim']]);
+  if (ask.note) rows.push([[` ${bar} `, 'wait'], [ask.note, 'dim']]);
   for (const o of ask.options) {
     const at = rows.length;
     rows.push(...wrapSegs([[oneLine(o.label), o.selected ? 'bold' : null]], W, { first: [[` ${bar} `, 'wait'], [o.selected ? (set === 'ascii' ? '> ' : '❯ ') : '  ', 'accent'], [`${o.n} `, 'key']], rest: [[` ${bar}     `, 'wait']] }));

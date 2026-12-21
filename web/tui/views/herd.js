@@ -12,7 +12,8 @@
 //             r refreshes, Tab chat/term/info, digits and the other global keys still switch workspaces
 //   PROMPT    typing to the agent: Enter sends, Shift-Enter or Ctrl-J a new line, Esc back to NAVIGATE, PgUp/PgDn scroll
 //   BLOCKED   the agent's ask in place of the composer: its digits, y/n, Enter and Escape answer it (only the ask the
-//             last frame drew, with its screen hash), m writes a message instead, h or Left back to the sidebar
+//             last frame drew, with its screen hash; a request its hook holds by the request's id: y allow, n deny, a
+//             question's digits, Esc dismiss), m writes a message instead, h or Left back to the sidebar
 //   FILTER    typing the sidebar's filter
 // A phone (64 columns or fewer) shows the list or the agent, never both: Enter opens the agent full screen, Esc or the
 // back button returns. Mouse: a click on a row selects and opens it, on a group folds it, on a tab switches it; the
