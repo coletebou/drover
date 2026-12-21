@@ -204,6 +204,9 @@ struct WaitingItem: Codable, Sendable, Hashable, Identifiable {
     var reported: Bool? = nil
     /// Title, folder, host and window as the daemon names them; nil on an older daemon (CONTRACT "identity").
     var identity: SessionIdentity? = nil
+    /// A request its hook holds (CONTRACT "Agents"), as native.summary carries it: `{ id, kind, tool, summary }`.
+    /// Answered by its id (`agents.answer`), never with the dialog's keys; those stay for older clients.
+    var request: AgentRequest? = nil
 
     /// The two lines every surface shows for a session: its title (else its name), then `folder · host`.
     var label: SessionLabel { SessionLabel.session(name: name, identity: identity, host: host) }
@@ -239,6 +242,7 @@ extension WaitingItem {
         moreApprovals = try? c.decodeIfPresent(Int.self, forKey: .moreApprovals)
         reported = try? c.decodeIfPresent(Bool.self, forKey: .reported)
         identity = try? c.decodeIfPresent(SessionIdentity.self, forKey: .identity)
+        request = try? c.decodeIfPresent(AgentRequest.self, forKey: .request)
     }
 }
 
