@@ -232,7 +232,29 @@ title, summary, detail?, questions? | choices?, answer: hook | keys, from?}`) is
 question (the owner's clients may answer in their own words; any other actor answers with one of its option labels,
 and its deny `message` is cut to 300 characters and names it); its `hash` is the request id, so a key pressed with that `expect` is the request's card (1 allows, 2 denies,
 a digit picks an option). A client that does not know `request` keeps working: it shows the dialog and presses keys. `sessions.answer` stays and
-does the same; clients that already use it need not change. `agents.keys {id, keys[]}` sends raw tmux keys
+does the same; clients that already use it need not change.
+
+**Request cards.** `native.board` strips carry `request` whole (`detail` up to 4,000 characters, a question's
+`questions` with their options and descriptions, an approval's `choices`); `native.summary` waiting items carry only
+`{id, kind, tool, summary}` (widget-token readable); a refused or queued `agents.send` and a refused `agents.interrupt`
+carry it beside the ask. A client that knows `request` draws a request card for it, in place of the dialog's key
+buttons, never beside them: two ways to answer one dialog is one too many.
+- An approval: its tool, its summary and its detail (fold a long one), **Allow** and **Deny**; Deny may carry the
+  owner's note (`message`). A question: its question and one button per option (with its description), and on the
+  owner's own clients a field to answer in their own words (`answers: {"<question>": "<words>"}`). Several questions or
+  boxes to tick (`multiSelect`) need a card that can submit them all; a compact surface sends those to one that can.
+- A press is `agents.answer {id: <the agent's session id>, request: <request id>, decision | answers, message?, host,
+  actor}` with the client's own actor (`web`, `tui`, `chrome`, `mac`, `ios`, `watch`, `menubar`). A surface that only
+  has the summary's line answers an approval with `decision` and a question with its option's digit as `key` beside
+  `request` (the daemon maps it to that option of this request, never to a screen). On "unknown op agents.answer" send
+  the same fields to `sessions.answer`.
+- A refusal (`ok:false, refused:true, reason`: answered in the pane, gone, held by the owner's delegate) is an answer:
+  show the reason on the card and read the board again. After an answer that went through, do not show the same
+  request again until the board has moved on (it may lag a second).
+- A compact surface (a board row, the menu bar, a notification, the watch) answers in one tap only what it shows whole
+  (an approval whose detail fits, one question to pick from); anything else opens the full card.
+- A strip with no `request` (answers off on that machine, an older daemon, another engine) keeps its key buttons
+  exactly as before. `agents.keys {id, keys[]}` sends raw tmux keys
 (`Escape` interrupts a turn). `agents.read` and `agents.wait` read what it said and wait for it to settle.
 `agents.seen {id, host?}`: call it when the owner opens an agent's detail, so a finished turn stops showing as
 `done`; ignore its errors. `agents.send` and `agents.read` mark the agent seen too.
