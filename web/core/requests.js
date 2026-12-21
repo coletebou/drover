@@ -229,17 +229,21 @@ function release(e, why, which = () => true) {
  * Release soon, unless a dialog says it is still up: a turn that ended or a status that went idle is not proof that a
  * dialog went. Background agents (Agent tool subagents) ask on after their parent's turn stopped: their hooks fire,
  * the parent stops (its status goes idle a moment), and their dialog is drawn after (the status says waiting). So such
- * a request is marked, and released SETTLE_MS later only if the registry does not say waiting by then. Returns how
+ * a request is marked, and released SETTLE_MS later only if the registry does not say waiting by then. One the screen
+ * marked (screen) goes then only if the screen showed no dialog at two reads in a row by then (screenSure). Returns how
  * many were marked.
  */
-function releaseSoon(e, why, which = () => true) {
+function releaseSoon(e, why, which = () => true, { screen = false } = {}) {
   let n = 0;
-  for (const r of pending(e)) { if (!which(r) || r.ending) continue; r.ending = { why, at: _deps.now() }; n++; }
+  for (const r of pending(e)) { if (!which(r) || r.ending) continue; r.ending = { why, at: _deps.now(), ...(screen ? { screen: true } : {}) }; n++; }
   if (n && !settleTimers.has(e.sessionId)) {
     const t = _deps.setTimeout(() => {
       settleTimers.delete(e.sessionId);
       const marked = (r) => Boolean(r.ending);
       if (rows.get(e.sessionId)?.status === 'waiting') { for (const r of pending(e)) delete r.ending; return; }
+      // One read without a dialog (a redraw, copy mode, an overlay over it) is not the screen's word yet: such a mark
+      // goes, and the next read that shows none marks it again.
+      if (!screenSure(e)) for (const r of pending(e)) if (r.ending?.screen) delete r.ending;
       const byWhy = new Map();
       for (const r of pending(e)) if (marked(r)) byWhy.set(r.ending.why, [...(byWhy.get(r.ending.why) ?? []), r]);
       let k = 0;
@@ -251,6 +255,8 @@ function releaseSoon(e, why, which = () => true) {
   }
   return n;
 }
+/** The screen showed no dialog at two reads in a row, a check apart (the screen check counts them in e.screenMiss). */
+const screenSure = (e) => Boolean(e.screenMiss) && e.screenMiss.reads >= 2 && e.screenMiss.last - e.screenMiss.first >= SCREEN_EVERY_MS;
 /** A dialog is up (the registry says waiting): nothing marked to go is released. */
 function keepMarked(e) { for (const r of pending(e)) delete r.ending; }
 
@@ -302,6 +308,7 @@ export function ingest(engine, payload, { wait = false, waitSec = WAIT_DEFAULT_S
           release(e, 'too many open requests: the oldest was let go (its dialog is answered in the pane)', (x) => old.has(x));
         }
         e.requests.push(r);
+        delete e.screenMiss;   // a new dialog: what the screen showed before it says nothing of this one
       }
       // A subagent's dialog is drawn only after its hook returns: never held (see the top of this file).
       if (wait && r.agent) out.output = Promise.resolve('');
@@ -662,7 +669,9 @@ export function requestById(requestId) {
 
 /**
  * Every 2 s while a request waits past its grace: read its pane; a pane that shows no dialog any more (busy, or the
- * idle prompt) settles it: it was answered there. A screen Drover cannot read (unknown) changes nothing.
+ * idle prompt) at two reads in a row, a check apart, settles it: it was answered there. One such read alone (a redraw,
+ * copy mode, a brief overlay) does not: a read that shows a dialog again starts the count over. A screen Drover cannot
+ * read (unknown) changes nothing. The settling goes through the same grace as a turn that ended (releaseSoon).
  */
 function scheduleScreenCheck() {
   if (screenTimer || !_deps.capture || !_deps.classify) return;
@@ -671,14 +680,19 @@ function scheduleScreenCheck() {
     let waiting = false;
     for (const e of entries.values()) {
       const open = pending(e);
-      if (!open.length) continue;
+      if (!open.length) { delete e.screenMiss; continue; }
       waiting = true;
       const pane = rows.get(e.sessionId)?.tmux;
       if (!pane || open.every((r) => _deps.now() - r.askedAt < GRACE_MS)) continue;
       try {
         const state = _deps.classify(await _deps.capture(pane))?.state;
-        // Through the same grace as a turn that ended: a background agent's dialog may not be drawn yet.
-        if (state === 'busy' || state === 'idle') releaseSoon(e, 'answered in the pane', (r) => _deps.now() - r.askedAt >= GRACE_MS);
+        const t = _deps.now();
+        if (state === 'dialog') { delete e.screenMiss; for (const r of open) if (r.ending?.screen) delete r.ending; }
+        else if (state === 'busy' || state === 'idle') {
+          if (e.screenMiss) { e.screenMiss.last = t; e.screenMiss.reads++; } else e.screenMiss = { first: t, last: t, reads: 1 };
+          // Through the same grace as a turn that ended: a background agent's dialog may not be drawn yet.
+          releaseSoon(e, 'answered in the pane', (r) => t - r.askedAt >= GRACE_MS, { screen: true });
+        }
       } catch { /* the pane is gone: the registry will say so */ }
     }
     if (waiting) scheduleScreenCheck();

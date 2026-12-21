@@ -504,6 +504,57 @@ describe('the screen backstop', () => {
     assert.equal(await r.output, '');
     assert.equal(rq.openRequest(SID), null);
   });
+
+  // The screen as it reads at each check (every 2 s), from the first one past the grace (4 s after the ask).
+  const screens = (...states) => { const left = [...states]; rq._deps.capture = async () => 'screen'; rq._deps.classify = () => ({ state: left.length > 1 ? left.shift() : left[0] }); };
+  const asked = () => {
+    rq.noteRow({ sessionId: SID, status: 'busy', alive: true, statusUpdatedAt: now - 10_000, tmux: 'work:@3.%7' });
+    return rq.ingest('claude', perm('Bash', { command: 'npm test' }), { wait: true });
+  };
+
+  test('one read without a dialog between reads that show it (a redraw, copy mode, an overlay) leaves the request open', async () => {
+    screens('dialog', 'busy', 'dialog');
+    asked();
+    await tick(30_000);
+    assert.ok(rq.openRequest(SID), 'still open');
+    rq._reset(); fakeTime();
+    // Nor one such read and then screens it cannot read: the count waits for a second read that shows no dialog.
+    screens('dialog', 'idle', 'unknown');
+    asked();
+    await tick(30_000);
+    assert.ok(rq.openRequest(SID), 'still open');
+    rq._reset(); fakeTime();
+    // Nor reads that alternate: each one that shows the dialog starts the count over.
+    screens('dialog', 'busy', 'dialog', 'busy', 'dialog');
+    asked();
+    await tick(30_000);
+    assert.ok(rq.openRequest(SID), 'still open');
+  });
+
+  test('two reads in a row without a dialog, a check apart, settle it through the same grace', async () => {
+    screens('dialog', 'busy', 'idle');
+    const r = asked();
+    await tick(6000 + rq.SETTLE_MS - 1);   // the first such read at 6 s, the second at 8 s
+    assert.ok(rq.openRequest(SID), 'not before the grace from the first');
+    await tick(1);
+    assert.equal(await r.output, '');
+    assert.equal(rq.list()[SID].history.at(-1).how, 'answered in the pane');
+    rq._reset(); fakeTime();
+    // A screen it cannot read between them does not break the run.
+    screens('dialog', 'busy', 'unknown', 'busy');
+    const again = asked();
+    await tick(30_000);
+    assert.equal(await again.output, '');
+  });
+
+  test('the registry saying waiting still keeps a request the screen marked to go', async () => {
+    screens('dialog', 'busy');
+    asked();
+    await tick(8000);   // two reads without a dialog: marked
+    rq.noteRow({ sessionId: SID, status: 'waiting', alive: true, statusUpdatedAt: now, tmux: 'work:@3.%7' });
+    await tick(rq.SETTLE_MS);
+    assert.ok(rq.openRequest(SID), 'the registry says a dialog is up');
+  });
 });
 
 test('changes are announced once per burst, a new request and an answer at once', async () => {
