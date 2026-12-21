@@ -62,6 +62,8 @@ enum DialogResolver {
     static let liveFor: TimeInterval = 20
 
     static func state(board s: SessionItem, live: LiveDialog?, now: Date = Date()) -> DialogState? {
+        // A request its hook holds is answered on its request card, by its id: never keys for the same dialog.
+        if s.request != nil { return nil }
         if let live, !live.boardDecides, now.timeIntervalSince(live.at) < liveFor {
             guard let r = live.reading else { return nil }
             if let p = live.pressed, p == r.hash { return nil }

@@ -29,6 +29,10 @@ protocol DroverService: Sendable {
     /// (`sessions.answer`, falling back to `tmux.answer` on the window `target` for daemons that predate it, unless
     /// `allowTmuxFallback` is false: a dialog the session reports itself is not on any pane).
     func answer(id: String, host: String, target: String?, key: String, expect: String?, allowTmuxFallback: Bool) async throws -> AnswerResult
+    /// Answer a request a session's hook holds by its id (`agents.answer { id, request, decision | answers, message? }`,
+    /// `sessions.answer` on a daemon from before it): no key is pressed, the dialog closes by itself. A refusal
+    /// (answered in the pane, gone, held by the owner's delegate) is a result with its reason.
+    func answerRequest(id: String, host: String, request: AgentRequest, choice: RequestChoice) async throws -> AnswerResult
     /// Answer a Grok bot's approval request with option `choice` (its `n`): `POST /api/approvals/answer {id, choice,
     /// via: "mac"}`. Not an op. A request no longer pending (409) is a result, not an error.
     func answerApproval(id: String, choice: Int) async throws -> ApprovalAnswerResult
@@ -86,6 +90,9 @@ extension DroverService {
     }
     func answerApproval(id: String, choice: Int) async throws -> ApprovalAnswerResult {
         throw DroverError.unsupported("Answering approval requests")
+    }
+    func answerRequest(id: String, host: String, request: AgentRequest, choice: RequestChoice) async throws -> AnswerResult {
+        throw DroverError.unsupported("Answering requests")
     }
     func approval(id: String) async throws -> ApprovalInfo? { throw DroverError.unsupported("Approval requests") }
     func follow(id: String, host: String, on: Bool) async {}

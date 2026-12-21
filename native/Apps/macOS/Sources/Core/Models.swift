@@ -205,6 +205,8 @@ struct SessionItem: Identifiable, Hashable, Sendable {
     var agentState: AgentState? = nil
     /// Why it is in that state, in the daemon's words (`stateWhy`).
     var stateWhy: String? = nil
+    /// A request its hook holds (`request` on the strip): answered by its id on a request card, never with keys.
+    var request: AgentRequest? = nil
 
     /// Stable key across hosts (ids can collide between machines).
     var key: String { "\(host)|\(id)" }
@@ -218,7 +220,7 @@ struct SessionItem: Identifiable, Hashable, Sendable {
     /// A dialog or held message is up and answers to keys (the answer card and the board buttons show). Never for an
     /// approval request: it is answered by its id.
     var answersWithKeys: Bool {
-        if answerMode == .reply || answerMode == .approval || approval != nil { return false }
+        if answerMode == .reply || answerMode == .approval || approval != nil || request != nil { return false }
         return !keys.isEmpty || dialog != nil || held
     }
     /// Working right now (the chat's "working" line).
@@ -456,6 +458,8 @@ struct AnswerResult: Sendable, Equatable {
     var hash: String?
     var dialog: DialogInfo? = nil
     var keys: [String] = []
+    /// An answer by request id: `hook` (its hook took it) or `keys` (typed into its dialog).
+    var via: String? = nil
 }
 
 /// What a press left to say on its card: a refusal (an error), or a note (the dialog moved on).

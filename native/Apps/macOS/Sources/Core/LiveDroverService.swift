@@ -267,6 +267,18 @@ final class LiveDroverService: DroverService, @unchecked Sendable {
         return Self.answerResult(try await call("tmux.answer", legacy))
     }
 
+    func answerRequest(id: String, host: String, request: AgentRequest, choice: RequestChoice) async throws -> AnswerResult {
+        // The fields as DroverKit builds them (one rule for every client), in this app's JSON type.
+        let fields = try RequestAnswer.args(id: id, request: request, choice: choice, host: nil, actor: Owner.alias)
+        var args = try JSONDecoder().decode([String: JSONValue].self, from: JSONEncoder().encode(fields))
+        hostArg(host, into: &args)
+        do {
+            return Self.answerResult(try await call("agents.answer", args))
+        } catch let e as DroverError where e.isUnknownOp {
+            return Self.answerResult(try await call("sessions.answer", args))
+        }
+    }
+
     /// `sessions.answer` could not map the session to a window: press the key on the window itself, but never for a
     /// reported dialog (`allowed` false) and never without a window.
     static func fallsBackToTmux(allowed: Bool, target: String?, error: String) -> Bool {
@@ -328,7 +340,7 @@ final class LiveDroverService: DroverService, @unchecked Sendable {
     static func answerResult(_ r: JSONValue) -> AnswerResult {
         let refused = r["refused"]?.bool ?? (r["ok"]?.bool == false)
         return AnswerResult(ok: !refused && r["ok"]?.bool != false, refused: refused, reason: r["reason"]?.text,
-                            hash: r["hash"]?.text, dialog: BoardDecoder.dialogInfo(r["dialog"]), keys: r["keys"]?.strings ?? [])
+                            hash: r["hash"]?.text, dialog: BoardDecoder.dialogInfo(r["dialog"]), keys: r["keys"]?.strings ?? [], via: r["via"]?.text)
     }
 
     // MARK: manager

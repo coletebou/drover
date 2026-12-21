@@ -198,6 +198,16 @@ final class MockDroverService: DroverService, @unchecked Sendable {
         return full
     }
 
+    /// A request its hook holds is answered once; a second answer is refused, as the daemon refuses a settled request.
+    func answerRequest(id: String, host: String, request: AgentRequest, choice: RequestChoice) async throws -> AnswerResult {
+        let first = lock.withLock { () -> Bool in
+            sent.append("answerRequest \(id) \(request.id) \(choice)")
+            return answeredTargets.insert("request:\(request.id)").inserted
+        }
+        return first ? AnswerResult(ok: true, refused: false, reason: nil, via: "hook")
+            : AnswerResult(ok: false, refused: true, reason: "that request was already settled (answered)")
+    }
+
     /// The mock request is decided with the option pressed; any other id was answered elsewhere (409).
     func answerApproval(id: String, choice: Int) async throws -> ApprovalAnswerResult {
         lock.withLock { sent.append("approve \(id) \(choice)") }
