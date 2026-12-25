@@ -148,6 +148,15 @@ test('the tildes that underline an error in a traceback or a compiler message op
   assert.deepEqual([rowsText(rows)[4], ...rowsText(rows).slice(5)], [trace[4], 'ZeroDivisionError', '', 'The fix']);
   assert.ok(!rows.flat().some(([, style]) => style === 'code'), 'nothing in it is code');
   assert.deepEqual(rowsText(renderMarkdown('- step\n\n    ~~~sh\n    # c\n    ~~~\n\nafter **b**', 40)), ['• step', '', '  sh', '  # c', '', 'after b'], 'a one-word tilde fence in a nested block still opens');
+  // At the left margin too: a dedented traceback, a compiler's range underline, one that starts with a caret.
+  for (const [src, mark] of [['  rate(3, 0)', '  ~~~~^^^^^^'], ['  abc = def', '  ~~~ ^ ~~~'], ['  x = y', '  ^~~~~'], ['x', '~~~~^^^^'], ['    a / b', '    ~~~~^^^^']]) {
+    const got = renderMarkdown(`${src}\n${mark}\nErr **b**\n\nAfter **b**`, 60);
+    assert.deepEqual([rowsText(got)[0], ...rowsText(got).slice(2)], [src, 'Err b', '', 'After b'], `${mark}: the text after it is Markdown`);
+    assert.ok(!got.flat().some(([, style]) => style === 'code'), `${mark}: nothing is code`);
+  }
+  // Up to three columns in, any other info string opens a block; from the fourth, one word at most does.
+  assert.deepEqual(rowsText(renderMarkdown('   ~~~js title="a.js"\n   # c\n   ~~~\nafter **b**', 40)), ['  js title="a.js"', '  # c', 'after b']);
+  assert.deepEqual(rowsText(renderMarkdown('    ~~~js title="a.js"\n    x **b**', 40)), ['    ~~~js title="a.js"', '    x b']);
 });
 
 test('a long wrapped paragraph keeps every word once, in order: continuation rows do not share their prefix', () => {

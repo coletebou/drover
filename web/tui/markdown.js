@@ -183,8 +183,9 @@ export function renderMarkdown(text, width, { indent = '', base = null } = {}) {
     // Any info string opens a block ("12:14:src/app.js", `ts title="a.ts"`), but no backtick after backticks: that is inline code.
     const fence = line.match(/^(\s*)(`{3,}(?=[^`]*$)|~{3,})([^]*)$/);
     const info = fence?.[3].trim();
-    // Tildes indented past Markdown's three columns take one word at most: "    ~~~~^^^^" underlines an error in a traceback.
-    if (fence && (fence[2][0] === '`' || fence[1].length <= 3 || /^[\w+#.-]*$/.test(info))) {
+    // Tildes also underline an error ("  ~~~~^^^^", "  ~~~ ^ ~~~"): no info string starts with "^" or "~", and indented past
+    // Markdown's three columns they take one word at most.
+    if (fence && (fence[2][0] === '`' || (fence[1].length <= 3 && !/^[~^]/.test(info)) || /^[\w+#.-]*$/.test(info))) {
       const close = fence[2][0].repeat(fence[2].length);
       const code = [];
       for (i++; i < lines.length && !new RegExp(`^\\s*${close[0] === '`' ? '`' : '~'}{${close.length},}\\s*$`).test(lines[i]); i++) code.push(lines[i].slice(Math.min(fence[1].length, lines[i].length - lines[i].trimStart().length)));
