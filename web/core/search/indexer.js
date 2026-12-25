@@ -206,6 +206,8 @@ const ARCHIVE_HOST = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/;
 const stem = (name) => name.replace(/\.jsonl(\.zst)?$/, '');
 /** Whether this Node reads zstd (22.15+ or 23.8+). Without it compressed transcripts are not listed, and what was indexed of them stays. */
 const hasZstd = () => typeof zlib.createZstdDecompress === 'function';
+/** The other form of a transcript: <name>.jsonl for <name>.jsonl.zst, and the reverse. */
+const twinOf = (file) => (file.endsWith('.zst') ? file.slice(0, -4) : `${file}.zst`);
 const isTranscript = (name, zst) => name.endsWith('.jsonl') || (zst && name.endsWith('.jsonl.zst'));
 
 /**
@@ -499,7 +501,7 @@ export class Indexer {
    */
   #dropTwin(src) {
     if (!TRANSCRIPTS.has(src.kind)) return 0;
-    const twin = src.path.endsWith('.zst') ? src.path.slice(0, -4) : `${src.path}.zst`;
+    const twin = twinOf(src.path);
     if (!this.store.source(twin) || !wasRead(this.store.source(src.path))) return 0;
     this.store.purgeSource(twin);
     return 1;
@@ -541,7 +543,9 @@ export class Indexer {
     // meta.cwd is the session's first working directory (its skip decision and label); last_cwd the one in effect where
     // reading stopped and cwd_state the rest of a Codex reader's attribution state there (extract.js codexAttribute),
     // so the next pass, and the next window, carry on exactly where this one stopped.
-    let meta = { session_id: prev?.session_id ?? src.session_id, title: prev?.title ?? null, cwd: prev?.cwd ?? null, project: prev?.project ?? null, last_cwd: prev?.last_cwd ?? null, cwd_state: prev?.cwd_state ?? null };
+    // The title is taken over from the other form of the file (#dropTwin) when that one is indexed: one found only in a
+    // later window would retitle the first chunks, which drops the vectors both forms share.
+    let meta = { session_id: prev?.session_id ?? src.session_id, title: prev?.title ?? this.store.source(twinOf(src.path))?.title ?? null, cwd: prev?.cwd ?? null, project: prev?.project ?? null, last_cwd: prev?.last_cwd ?? null, cwd_state: prev?.cwd_state ?? null };
     let decided = Boolean(prev?.decided);
     const replaced = Boolean(prev && (src.size < prev.offset || (prev.ino && prev.ino !== src.ino)));
     if (replaced) { this.store.purgeSource(src.path); offset = 0; meta = { session_id: src.session_id, title: null, cwd: null, project: null, last_cwd: null, cwd_state: null }; decided = false; }

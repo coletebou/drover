@@ -98,6 +98,25 @@ describe('Codex rollouts compressed in place', { skip }, () => {
     assert.equal((await idx.tick()).changed, 0);
   });
 
+  test('a session whose first prompt comes after the first window read is not embedded again either, in both directions', async () => {
+    // Its title (the first prompt) is only known a window later than its first chunks.
+    const quiet = j({ type: 'event_msg', timestamp: '2026-12-01T08:00:01Z', payload: { type: 'token_count', pad: 'x'.repeat(4000) } }).repeat(1200);
+    const text = said('2026-12-01T08:00:00Z', 'assistant', 'Starting from the ocelot notes.') + quiet + rollout(SID, 'marmot scheduler');
+    assert.ok(Buffer.byteLength(text) > 4 * 1024 * 1024);
+    await writeFile(fileOf(SID), text);
+    await idx.tick();
+    const before = held();
+    assert.equal(before.embedded, 3);
+    await compress(fileOf(SID), text);
+    await idx.tick();
+    assert.deepEqual(paths(), [`${fileOf(SID)}.zst`]);
+    assert.deepEqual(held(), before);
+    await writeFile(fileOf(SID), text);
+    await idx.tick();
+    assert.deepEqual(paths(), [fileOf(SID)]);
+    assert.deepEqual(held(), before);
+  });
+
   test('a rollout unpacked again for a resumed session replaces the compressed copy while both are there', async () => {
     const text = rollout(SID, 'marmot scheduler');
     await writeFile(`${fileOf(SID)}.zst`, pack(text));
