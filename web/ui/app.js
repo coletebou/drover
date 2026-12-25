@@ -5,7 +5,7 @@
 // Seven workspaces hold them as sub-views (routes.js: the table, the aliases that keep every old hash working).
 import './legacy-storage.js';
 import * as api from './api.js';
-import { h, clear, dot, setHomes } from './dom.js';
+import { h, clear, dot, setHomes, holdFocus } from './dom.js';
 import { Drawer } from './drawer.js';
 import { holdShortcut } from './dictation.js';
 import * as speech from './speech.js';
@@ -82,8 +82,9 @@ function perfMark(name, ms) { const r = perf.renders[name] ??= { n: 0, total: 0,
 
 // ---------------------------------------------------------------- toasts
 function toast(msg, kind = 'info', ms, { onClick } = {}) {
+  const go = onClick ? () => { t.remove(); onClick(); } : null;
   const t = h('div', { class: `toast ${kind}${onClick ? ' clickable' : ''}`, role: kind === 'error' ? 'alert' : 'status' },
-    h('span', { class: 'msg', onclick: onClick ? () => { t.remove(); onClick(); } : null }, msg),
+    h('span', { class: 'msg', ...(go ? { role: 'button', tabindex: 0, onclick: go, onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(); } } } : {}) }, msg),
     h('button', { class: 'btn sm quiet', type: 'button', 'aria-label': 'Dismiss', onclick: () => t.remove() }, '×'));
   toastsEl.append(t);
   setTimeout(() => t.remove(), ms ?? (kind === 'error' ? 10_000 : 3500));
@@ -598,14 +599,17 @@ const SHORTCUTS = [
   ['Drawer', [['r', 'reply (focus the composer)'], ['p', 'pop the drawer out into its own window'], [`${holdShortcut()} (hold)`, 'dictate while held; release to stop'], ['Enter / Shift+Enter', 'send / new line'], ['↑ / ↓', 'message history'], ['paste, drop', 'attach files (sent to the session as paths)']]],
   ['Files', [['⌘S', 'save'], ['Tab', 'indent']]],
 ];
-let sheet = null;
+let sheet = null; let sheetRelease = null;
+function closeShortcuts() { sheet.remove(); sheet = null; sheetRelease(); }
 function showShortcuts() {
-  if (sheet) { sheet.remove(); sheet = null; return; }
-  sheet = h('div', { class: 'palette-bg', onclick: (e) => { if (e.target === sheet) { sheet.remove(); sheet = null; } } },
-    h('div', { class: 'palette sheet', role: 'dialog', 'aria-label': 'Keyboard shortcuts' },
-      h('div', { class: 'sheet-head' }, h('h2', null, 'Keyboard shortcuts'), h('span', { class: 'spacer' }), h('button', { class: 'btn sm quiet', type: 'button', onclick: () => { sheet.remove(); sheet = null; } }, 'Close')),
-      h('div', { class: 'sheet-body' }, ...SHORTCUTS.map(([g, rows]) => h('section', null, h('h3', null, g), h('dl', { class: 'kv' }, ...rows.flatMap(([k, d]) => [h('dt', null, h('kbd', null, k)), h('dd', null, d)])))))));
+  if (sheet) { closeShortcuts(); return; }
+  const close = h('button', { class: 'btn sm quiet', type: 'button', onclick: closeShortcuts }, 'Close');
+  sheet = h('div', { class: 'palette-bg', onclick: (e) => { if (e.target === sheet) closeShortcuts(); } },
+    h('div', { class: 'palette sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Keyboard shortcuts', tabindex: -1 },
+      h('div', { class: 'sheet-head' }, h('h2', null, 'Keyboard shortcuts'), h('span', { class: 'spacer' }), close),
+      h('div', { class: 'sheet-body', tabindex: 0, role: 'group', 'aria-label': 'Shortcuts' }, ...SHORTCUTS.map(([g, rows]) => h('section', null, h('h3', null, g), h('dl', { class: 'kv' }, ...rows.flatMap(([k, d]) => [h('dt', null, h('kbd', null, k)), h('dd', null, d)])))))));
   document.body.append(sheet);
+  sheetRelease = holdFocus(sheet, close);
 }
 
 // ---------------------------------------------------------------- keyboard
@@ -617,12 +621,13 @@ document.addEventListener('keydown', (e) => {
   const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable;
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); palette.open(qInput.value); return; }
   if (e.key === 'Escape') {
-    if (sheet) { sheet.remove(); sheet = null; return; }
+    if (sheet) { closeShortcuts(); return; }
     if (palette.isOpen) { palette.close(); return; }
     if (e.target === qInput) { qInput.value = ''; current?.ctrl?.search?.(''); qInput.blur(); return; }
     if (ctx.manager.isOpen) { ctx.manager.close(); return; }
     if (!typing && drawer.isOpen) { drawer.close(); return; }
   }
+  if (palette.isOpen || (sheet && e.key !== '?')) return;   // a modal is up: the page behind it takes no shortcuts
   // Alt+← → steps through the workspace's views (not while typing: there it moves by word).
   if (e.altKey && !typing && !e.metaKey && !e.ctrlKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) { e.preventDefault(); stepView(e.key === 'ArrowRight' ? 1 : -1); return; }
   if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
@@ -646,8 +651,6 @@ window.addEventListener('blur', () => { if (holdTalk) { holdTalk = false; drawer
 qInput.addEventListener('input', () => current?.ctrl?.search?.(qInput.value));
 qInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); palette.open(qInput.value); } });
 $('cmd').addEventListener('click', (e) => { if (e.target !== qInput) qInput.focus(); });
-// It is a button to the keyboard too: Enter or Space on it goes to the search field, as a click does.
-$('cmd').addEventListener('keydown', (e) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); qInput.focus(); } });
 window.addEventListener('hashchange', route);
 window.addEventListener('error', (e) => console.error('uncaught', e.error ?? e.message));
 

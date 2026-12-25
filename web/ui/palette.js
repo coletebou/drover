@@ -1,6 +1,6 @@
 // Command palette: jump to a session, window, host, workspace or view ("Agents › Wall"); or run a command
 // like "msg webapp-f8 status?" / "ask who is waiting?" (the manager) / "capture work:30" / "launch" / "prompts parser".
-import { h, clear, engine, dot } from './dom.js';
+import { h, clear, engine, dot, holdFocus } from './dom.js';
 import { sendMessage } from './send-message.js';
 
 /**
@@ -28,10 +28,12 @@ export class Palette {
   get isOpen() { return Boolean(this.el); }
   async open(initial = '') {
     if (this.el) { this.input.focus(); return; }
-    this.input = h('input', { type: 'text', placeholder: 'Jump to a session, window or view. Commands: ask <question>, msg <name> <text>, capture <target>, keys <target> <key>, launch, host <name>, prompts <words>', autocomplete: 'off', spellcheck: 'false', value: initial });
-    this.results = h('div', { class: 'results' });
+    this.input = h('input', { type: 'text', placeholder: 'Jump to a session, window or view. Commands: ask <question>, msg <name> <text>, capture <target>, keys <target> <key>, launch, host <name>, prompts <words>', autocomplete: 'off', spellcheck: 'false', value: initial,
+      role: 'combobox', 'aria-label': 'Search or run a command', 'aria-autocomplete': 'list', 'aria-controls': 'palResults', 'aria-expanded': 'false' });
+    this.results = h('div', { class: 'results', id: 'palResults', role: 'listbox', 'aria-label': 'Results' });
+    this.none = h('div', { role: 'status' });   // always in the page: a live region added with its text is often not announced
     this.el = h('div', { class: 'palette-bg', onclick: (e) => { if (e.target === this.el) this.close(); } },
-      h('div', { class: 'palette', role: 'dialog', 'aria-label': 'Command palette' }, this.input, this.results,
+      h('div', { class: 'palette', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Command palette', tabindex: -1 }, this.input, this.results, this.none,
         h('div', { class: 'foot' }, h('span', null, '↑↓ choose'), h('span', null, 'enter run'), h('span', null, 'esc close'))));
     document.body.append(this.el);
     this.input.addEventListener('input', () => this.#update());
@@ -39,13 +41,13 @@ export class Palette {
       if (e.key === 'ArrowDown') { e.preventDefault(); this.#select(Math.min(this.items.length - 1, this.sel + 1), true); }
       else if (e.key === 'ArrowUp') { e.preventDefault(); this.#select(Math.max(0, this.sel - 1), true); }
       else if (e.key === 'Enter') { e.preventDefault(); this.#run(this.items[this.sel]); }
-      else if (e.key === 'Escape') { this.close(); }
+      else if (e.key === 'Escape') { e.stopPropagation(); this.close(); }   // this Escape is the palette's: app.js would close the manager popup too
     });
-    this.input.focus(); this.input.select();
+    this.release = holdFocus(this.el, this.input); this.input.select();
     await this.#loadIndex();
     this.#update();
   }
-  close() { this.el?.remove(); this.el = null; }
+  close() { if (!this.el) return; this.el.remove(); this.el = null; this.release(); }
   async #loadIndex() {
     this.index = paletteIndex(this.ctx.state, this.ctx.strips?.() ?? []);
     // With the compact board, plain windows (no agent) come from the fleet summary, which no longer streams: read it
@@ -108,13 +110,16 @@ export class Palette {
     this.sel = i;
     const row = this.results.children[i];
     row.setAttribute('aria-selected', 'true');
+    this.input.setAttribute('aria-activedescendant', row.getAttribute('id'));
     if (scroll) row.scrollIntoView({ block: 'nearest' });
   }
   #draw() {
-    clear(this.results);
-    if (!this.items.length) { this.results.append(h('div', { class: 'pr' }, h('span', { class: 'kind' }, ''), h('span', { class: 'lbl muted' }, 'Nothing matches'))); return; }
+    clear(this.results); clear(this.none);
+    this.input.setAttribute('aria-expanded', this.items.length ? 'true' : 'false');
+    if (this.items.length) this.input.setAttribute('aria-activedescendant', `palOpt${this.sel}`); else this.input.removeAttribute('aria-activedescendant');
+    if (!this.items.length) { this.none.append(h('div', { class: 'pr' }, h('span', { class: 'kind' }, ''), h('span', { class: 'lbl muted' }, 'Nothing matches'))); return; }
     this.items.forEach((it, i) => {
-      const row = h('div', { class: 'pr', 'aria-selected': i === this.sel ? 'true' : 'false', onclick: () => this.#run(it), onmousemove: () => this.#select(i) },
+      const row = h('div', { class: 'pr', role: 'option', id: `palOpt${i}`, 'aria-selected': i === this.sel ? 'true' : 'false', onclick: () => this.#run(it), onmousemove: () => this.#select(i) },
         h('span', { class: 'kind' }, ['claude', 'codex', 'hermes', 'antigravity', 'headless', 'grok', 'openclaw'].includes(it.kind) ? engine(it.kind) : it.kind),
         h('span', { class: 'lbl' }, it.label, it.small ? h('small', null, it.small) : null),
         it.state ? h('span', { class: 'mark' }, dot(it.state), it.state) : h('span', { class: 'hint' }, it.kind === 'command' ? 'run' : 'open'));

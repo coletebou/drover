@@ -15,7 +15,7 @@
 // usual history / nudges / keys. The head has copy, pop-out, mute and share. Terminal opens a ttyd attached to the
 // window (terminals.open) in the drawer's own Terminal tab when the window is on this machine (ttyd binds loopback),
 // else in a tab of its own.
-import { h, append, clear, btn, engine, dot, statusNote, ago, kv, fmtTime, shortPath, loading, empty, seg, plural } from './dom.js';
+import { h, append, clear, btn, engine, dot, statusNote, ago, kv, fmtTime, shortPath, loading, empty, seg, plural, keepFocus, returnFocus } from './dom.js';
 import { tmuxWindowTarget, isWindow } from './transcript.js';
 import { copyButton, copyText, saveText, canShare, share, fileToBase64 } from './clip.js';
 import { openMenu } from './menu.js';
@@ -94,6 +94,8 @@ export class Drawer {
     this.stage.classList.add('drawer-open');
     requestAnimationFrame(() => this.#placeResizer());
     this.#render();
+    // The keyboard goes with it: the panel takes focus (its title is announced, Tab goes on inside) and close() gives it back.
+    if (!same) { if (!this.el.contains(document.activeElement)) this.opener = document.activeElement; this.el.focus({ preventScroll: true }); }
     if (target.focusComposer) setTimeout(() => this.focusComposer(), 50);
     await this.#load();
     document.dispatchEvent(new CustomEvent('drover:drawer', { detail: this.target }));
@@ -104,7 +106,10 @@ export class Drawer {
     if (this.following) this.ctx.follow(this.following, false).catch(() => {});
     this.ctx.reader?.stop('drawer:'); this.readBtn?.dispose(); this.readBtn = null; this.dict?.abort(); this.dict = null;
     this.#stopTimers(); this.alive = false; this.target = null; this.following = null; this.pushed = false; this.chat = null; this.card.set(null);
+    const at = document.activeElement; const had = !at || at === document.body || this.el.contains(at);   // else the owner is already elsewhere
     this.stage.classList.remove('drawer-open'); clear(this.el); this.#placeResizer();
+    if (had) returnFocus(this.opener);
+    this.opener = null;
     document.dispatchEvent(new CustomEvent('drover:drawer', { detail: null }));
   }
   focusComposer() { this.ta?.focus(); }
@@ -591,8 +596,9 @@ export class Drawer {
   }
 
   // ------------------------------------------------------------ render
-  #render() {
-    const t = this.target; if (!t) return;
+  #render() { if (this.target) keepFocus(this.el, () => this.#draw(), this.el); }
+  #draw() {
+    const t = this.target;
     const keep = this.ta?.value ?? '';
     clear(this.el);
     const s = t.session ?? {}; const w = t.window ?? {};
@@ -603,7 +609,7 @@ export class Drawer {
     const appLink = appUrl(s.sessionId ?? s.threadId ?? t.sessionId ?? (t.kind === 'session' ? t.id : null), t.host, this.ctx.state.frontHost);
     const sid = s.sessionId ?? s.threadId ?? t.sessionId ?? (t.kind === 'session' ? t.id : null);
     const head = h('div', { class: 'drawer-head' },
-      h('div', { class: 'title' }, t.engine ? engine(t.engine) : null, h('h2', { title: idn.tooltip }, idn.primary === 'session' ? (t.name ?? t.id) : idn.primary), h('span', { class: 'mark' }, status ? [dot(status, { pulse: status === 'busy' }), status, this.#statusNote()] : null), s.startedAt ? h('span', { class: 'muted small' }, 'since ', ago(s.startedAt)) : null),
+      h('div', { class: 'title' }, t.engine ? engine(t.engine) : null, h('h2', { id: 'drawerTitle', title: idn.tooltip }, idn.primary === 'session' ? (t.name ?? t.id) : idn.primary), h('span', { class: 'mark' }, status ? [dot(status, { pulse: status === 'busy' }), status, this.#statusNote()] : null), s.startedAt ? h('span', { class: 'muted small' }, 'since ', ago(s.startedAt)) : null),
       h('div', { class: 'actions' },
         sid ? copyButton(sid, 'Copy id', { title: `Copy the session id ${sid}` }) : null,
         appLink && t.engine !== 'openclaw' ? h('a', { class: 'btn sm quiet', href: appLink, title: 'Open this session in the Drover app (drover:// link)' }, 'Open in app') : null,
@@ -651,8 +657,11 @@ export class Drawer {
     this.ctx.notifier.on((kind) => { if (kind === 'settings') again(); });
     window.addEventListener('focus', again);
   }
-  #renderComposer({ keep } = {}) {
-    const foot = this.el.querySelector('.drawer-foot'); if (!foot) return;
+  /** Rebuilt after every send: whoever is typing stays in the box (keys typed on the page would run its shortcuts). */
+  #renderComposer(opts) {
+    const foot = this.el.querySelector('.drawer-foot'); if (foot) keepFocus(foot, () => this.#drawComposer(foot, opts), this.el);
+  }
+  #drawComposer(foot, { keep } = {}) {
     this.#watchDictPlan();
     const prior = keep ?? this.ta?.value ?? '';
     clear(foot);

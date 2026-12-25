@@ -28,6 +28,42 @@ export function append(el, children) {
 export function clear(el) { while (el.firstChild) el.removeChild(el.firstChild); return el; }
 export function frag(...children) { return append(document.createDocumentFragment(), children); }
 
+// ---------------------------------------------------------------- focus
+/** Give focus back to what had it before an overlay; when that is gone (its row was redrawn), to the selected row. */
+export function returnFocus(opener) {
+  const el = opener?.isConnected && opener !== document.body ? opener : document.querySelector('#main [tabindex][aria-selected="true"]');
+  el?.focus({ preventScroll: true });
+}
+/** Make `el` hold the keyboard as a modal dialog: focus `first`, wrap Tab inside. Returns the function that gives focus back. */
+export function holdFocus(el, first) {
+  const opener = document.activeElement;
+  el.addEventListener('keydown', (e) => {
+    if (e.key !== 'Tab') return;
+    const items = [...el.querySelectorAll('button, input, a[href], [tabindex="0"]')];
+    const i = items.indexOf(document.activeElement);
+    if (e.shiftKey ? i > 0 : i >= 0 && i < items.length - 1) return;
+    e.preventDefault();
+    items[e.shiftKey ? items.length - 1 : 0]?.focus();
+  });
+  first.focus();
+  return () => returnFocus(opener);
+}
+/**
+ * Run a redraw that rebuilds the controls in `root` without dropping the keyboard: the control that had focus gets it
+ * back by its tag, name and data-key (and its caret); `fallback` takes it when that control is gone.
+ */
+export function keepFocus(root, redraw, fallback) {
+  const active = () => root.ownerDocument.activeElement;
+  const at = active(); const inside = at && at !== root && root.contains(at);
+  const nameOf = (x) => JSON.stringify([x.tagName, x.getAttribute('aria-label') ?? x.textContent, x.closest('[data-key]')?.getAttribute('data-key') ?? null]);
+  const name = inside ? nameOf(at) : null; const caret = inside ? at.selectionStart ?? null : null; const end = inside ? at.selectionEnd ?? null : null;
+  redraw();
+  if (!inside || active() === at) return;
+  const same = [...root.querySelectorAll(at.tagName.toLowerCase())].find((x) => nameOf(x) === name);
+  (same ?? fallback)?.focus({ preventScroll: true });
+  if (same && caret !== null) same.setSelectionRange?.(caret, end);
+}
+
 // ---------------------------------------------------------------- time
 export function toDate(v) {
   if (v === null || v === undefined || v === '') return null;

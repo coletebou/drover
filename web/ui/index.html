@@ -21,9 +21,9 @@
     <div class="wordmark">Drover</div>
     <nav class="hoststrip" id="hoststrip" aria-label="Hosts"></nav>
     <select class="host-select" id="hostSelect" aria-label="Host"></select>
-    <div class="cmd" id="cmd" role="button" tabindex="0" aria-label="Search or run a command">
+    <div class="cmd" id="cmd" role="search">
       <span aria-hidden="true">/</span>
-      <input id="q" type="search" placeholder="Search this view, or jump to a session, window, host" autocomplete="off" spellcheck="false">
+      <input id="q" type="search" aria-label="Search this view or run a command" placeholder="Search this view, or jump to a session, window, host" autocomplete="off" spellcheck="false">
       <kbd>⌘K</kbd>
     </div>
     <div class="topbar-right">
@@ -38,7 +38,7 @@
   <nav class="subtabs" id="subtabs" aria-label="Views in this workspace" hidden></nav>
   <div class="stage" id="stage">
     <main class="main" id="main" tabindex="-1"></main>
-    <aside class="drawer" id="drawer" aria-label="Details"></aside>
+    <aside class="drawer" id="drawer" tabindex="-1" aria-label="Details" aria-labelledby="drawerTitle"></aside>
   </div>
 </div>
 <div class="toasts" id="toasts" aria-live="polite"></div>

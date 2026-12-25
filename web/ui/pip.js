@@ -7,7 +7,7 @@
 // Opens in a Document Picture-in-Picture window when Chrome has the API (it
 // floats above every app), else in a small popup on #/pip. Either way it is
 // rendered by this module from the same strips the board uses.
-import { h, clear, engine, ago, btn, empty } from './dom.js';
+import { h, clear, engine, ago, btn, empty, keepFocus } from './dom.js';
 import { waitingStrips, finishedStrips } from './strips.js';
 import { identityOf } from './identity.js';
 import { answerModel, pressKey, pressedLabel, announceAnswered, pressApproval, oneTap, approvalToast } from './answer-model.js';
@@ -57,7 +57,7 @@ export function mountWaiting(root, ctx, { compact = true, onOpen } = {}) {
   function item(s) {
     const m = answerModel(s);
     const isDialog = m?.mode === 'keys' && (s.tmux || s.id);
-    const card = h('article', { class: `pip-item strip amber${busy.has(s.key) ? ' faded' : ''}` },
+    const card = h('article', { class: `pip-item strip amber${busy.has(s.key) ? ' faded' : ''}`, 'data-key': s.key },
       h('div', { class: 'title' }, engine(s.engine), h('span', { class: 'name', title: identityOf(s).tooltip }, identityOf(s).primary), h('span', { class: 'muted small' }, identityOf(s).secondary), h('span', { class: 'spacer' }), s.since ? h('span', { class: 'age' }, ago(s.since)) : null),
       h('div', { class: 'where' }, [s.host !== 'local' ? s.host : null, s.tmux].filter(Boolean).join('  ')),
       s.ask ? h('div', { class: 'ask-label' }, s.ask.label) : null,
@@ -81,11 +81,10 @@ export function mountWaiting(root, ctx, { compact = true, onOpen } = {}) {
     return card;
   }
 
-  function paint() {
+  function paint() { keepFocus(list, draw); }   // every board event repaints: the reply box or button in use keeps the keyboard
+  function draw() {
     const ms = (v) => (typeof v === 'number' ? (v < 1e11 ? v * 1000 : v) : Date.parse(v ?? '') || 0);
     const items = waitingStrips(ctx.state).sort((a, b) => ms(b.since) - ms(a.since));
-    const focused = root.ownerDocument.activeElement;
-    const keepFocus = focused?.tagName === 'INPUT' ? focused.getAttribute('aria-label') : null;
     clear(list);
     head.querySelector('.count').textContent = items.length ? String(items.length) : '';
     head.querySelector('.pip-ts').textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -95,12 +94,11 @@ export function mountWaiting(root, ctx, { compact = true, onOpen } = {}) {
     const done = finishedStrips(ctx.state);
     if (done.length) {
       list.append(h('div', { class: 'pip-sub' }, h('h3', null, 'Finished'), h('span', { class: 'muted small' }, 'no question pending')));
-      for (const s of done.slice(0, 12)) list.append(h('article', { class: 'pip-item strip moss quiet' },
+      for (const s of done.slice(0, 12)) list.append(h('article', { class: 'pip-item strip moss quiet', 'data-key': s.key },
         h('div', { class: 'title' }, engine(s.engine), h('span', { class: 'name', title: identityOf(s).tooltip }, identityOf(s).primary), h('span', { class: 'muted small' }, identityOf(s).secondary), h('span', { class: 'spacer' }), h('span', { class: 'age' }, ago(s.finished.ts))),
         h('div', { class: 'tail' }, s.finished.text || 'finished'),
         h('div', { class: 'pip-acts' }, btn('Open', () => onOpen?.(s), { cls: 'sm quiet' }))));
     }
-    if (keepFocus) { const el = [...list.querySelectorAll('input')].find((x) => x.getAttribute('aria-label') === keepFocus); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } }
   }
   paint();
   return { update: paint, destroy() { clear(root); } };
@@ -121,7 +119,7 @@ export async function openWaitingWindow(ctx) {
     pip.document.title = 'Waiting on you';
     pip.document.body.classList.add('pip-body');
     const root = pip.document.createElement('div'); root.className = 'pip-root';
-    pip.document.body.append(root);
+    pip.document.body.append(root, h('div', { class: 'toasts', 'aria-live': 'polite' }));   // there before the first toast, or that one is not announced
     const view = mountWaiting(root, { ...ctx, toast: (m, k) => pipToast(pip, m, k) }, { onOpen: (s) => { try { window.focus(); } catch { /* the opener may refuse focus */ } ctx.open({ kind: s.kind, id: s.id, host: s.host, engine: s.engine, name: s.name, tmux: s.tmux, sessionId: s.sessionId }); } });
     const onFleet = () => view.update();
     window.addEventListener('drover:fleet', onFleet);
@@ -136,7 +134,6 @@ export async function openWaitingWindow(ctx) {
 
 function pipToast(pip, msg, kind = 'info') {
   const d = pip.document;
-  let box = d.querySelector('.toasts'); if (!box) { box = d.createElement('div'); box.className = 'toasts'; d.body.append(box); }
-  const t = d.createElement('div'); t.className = `toast ${kind}`; t.textContent = msg; box.append(t);
+  const t = d.createElement('div'); t.className = `toast ${kind}`; t.setAttribute('role', kind === 'error' ? 'alert' : 'status'); t.textContent = msg; d.querySelector('.toasts').append(t);
   setTimeout(() => t.remove(), kind === 'error' ? 8000 : 3000);
 }
