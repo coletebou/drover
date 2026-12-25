@@ -305,6 +305,20 @@
     const passthrough = (input, init) => realFetch.call(g, input, init);
     const rejectedConnection = () => new Response('{"ok":false}', { status: 401 });
 
+    /** True when a request would reuse the connection the host app retired, not one the user typed in since. */
+    async function usesRetired(url, input, init) {
+      if (proxyReady() && url.origin === nativeCfg.origin) return false;
+      if (url.origin !== retiredOrigin || !rawLocalGet) return false;
+      if (seeding) await seeding; // storage may still hold the retired token until the seed has written
+      const s = cfg.storage;
+      const got = await rawLocalGet(s.key ?? [s.baseUrlField, s.tokenField, 'seededFromNative']);
+      const current = s.key ? got?.[s.key] : got;
+      // Still marked as seeded: the refresh could not write, so this is the retired token itself.
+      if (current?.seededFromNative) return true;
+      const token = current?.[s.tokenField];
+      return !token || originOf(current[s.baseUrlField]) !== url.origin || token !== bearerOf(input, init);
+    }
+
     g.fetch = async function droverSafariFetch(input, init) {
       let url;
       try {
@@ -320,17 +334,7 @@
 
       await ready;
       if (!proxyReady() || url.origin !== nativeCfg.origin) {
-        if (url.origin === retiredOrigin && rawLocalGet) {
-          if (seeding) await seeding; // storage may still hold the retired token until the seed has written
-          const s = cfg.storage;
-          const got = await rawLocalGet(s.key ?? [s.baseUrlField, s.tokenField]);
-          const current = s.key ? got?.[s.key] : got;
-          const token = current?.[s.tokenField];
-          if (!token || originOf(current[s.baseUrlField]) !== url.origin || token !== bearerOf(input, init)) {
-            return rejectedConnection();
-          }
-        }
-        return passthrough(input, init);
+        return await usesRetired(url, input, init) ? rejectedConnection() : passthrough(input, init);
       }
       // A different token (e.g. the options page testing a newly typed one) must really be tested: the
       // native side then uses it instead of the stored one for this request only. Still no host permission.
@@ -388,7 +392,10 @@
         await refreshConfig();
         return rejectedConnection();
       }
-      if (!r.ok && (NOT_SENT.has(r.error) || READ_OPS.has(op) || method === 'GET')) return passthrough(input, init);
+      if (!r.ok && (NOT_SENT.has(r.error) || READ_OPS.has(op) || method === 'GET')) {
+        // The host app may have signed out or changed server while the native call was in flight.
+        return await usesRetired(url, input, init) ? rejectedConnection() : passthrough(input, init);
+      }
       // A mutation may have reached the daemon (timeout, lost answer, network error): never replay it.
       throw new TypeError('Failed to fetch');
     };

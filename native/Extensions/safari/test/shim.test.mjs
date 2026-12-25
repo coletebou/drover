@@ -455,6 +455,85 @@ test('a request made while a sign-out is still being written to storage does not
   assert.equal(t.fetchCalls.length, 0);
 });
 
+test('a server change still being written to storage does not reuse the old connection', async () => {
+  let config = NATIVE_CONFIG;
+  let now = 0;
+  const t = setup({ reply: (m) => m.type === 'config' ? config : { ok: false, error: 'notConfigured' } });
+  t.ctx.Date = { now: () => now };
+  await t.ctx.__droverSafari.ready;
+  const write = t.browser.storage.local.set;
+  let release;
+  const writing = new Promise((started) => {
+    t.browser.storage.local.set = async (obj) => {
+      started();
+      await new Promise((r) => { release = r; });
+      return write(obj);
+    };
+  });
+  config = { ok: true, result: { baseURL: 'http://box-a:8080', token: 'other-token' } };
+  now += 6000;
+  const read = t.ctx.chrome.storage.local.get('settings');
+  await writing; // the shim knows the new server, storage still holds the old one
+  const sent = t.ctx.fetch(`${BASE}/api/op/sessions.message`, { method: 'POST', headers: { authorization: `Bearer ${TOKEN}` }, body: '{}' });
+  await new Promise((r) => setTimeout(r, 5));
+  release();
+  await read;
+  assert.equal((await sent).status, 401);
+  assert.equal(t.fetchCalls.length, 0);
+  assert.equal(t.store.settings.baseUrl, 'http://box-a:8080');
+});
+
+test('a sign-out or server change that fails to update storage does not reuse the old connection', async () => {
+  for (const result of [{ baseURL: BASE, token: null }, { baseURL: 'http://box-a:8080', token: 'other-token' }]) {
+    for (const failing of ['get', 'set']) {
+      let config = NATIVE_CONFIG;
+      let now = 0;
+      let broken = false;
+      const store = {};
+      const local = {
+        get: async () => {
+          if (broken && failing === 'get') { broken = false; throw new Error('storage failed'); }
+          return structuredClone(store);
+        },
+        set: async (obj) => {
+          if (broken) throw new Error('storage failed');
+          Object.assign(store, structuredClone(obj));
+        },
+      };
+      const t = setup({ reply: (m) => m.type === 'config' ? config : { ok: false, error: 'notConfigured' }, browser: { storage: { local } } });
+      t.ctx.Date = { now: () => now };
+      await t.ctx.__droverSafari.ready;
+      config = { ok: true, result };
+      broken = true;
+      now += 6000;
+      const { settings } = await t.ctx.chrome.storage.local.get('settings');
+      assert.equal(settings.token, TOKEN); // the failed refresh left the retired token behind
+      const old = await t.ctx.fetch(`${BASE}/api/op/sessions.message`, { method: 'POST', headers: { authorization: `Bearer ${TOKEN}` }, body: '{}' });
+      assert.equal(old.status, 401, failing);
+      assert.equal(t.fetchCalls.length, 0, failing);
+    }
+  }
+});
+
+test('a read-only op in flight during a sign-out does not fall back to the old connection', async () => {
+  for (const error of ['native-timeout', 'native-unavailable']) {
+    let config = NATIVE_CONFIG;
+    let now = 0;
+    let answer;
+    const t = setup({ reply: (m) => m.type === 'config' ? config : new Promise((r) => { answer = r; }) });
+    t.ctx.Date = { now: () => now };
+    await t.ctx.__droverSafari.ready;
+    const sent = t.ctx.fetch(`${BASE}/api/op/sessions.list`, { method: 'POST', headers: { authorization: `Bearer ${TOKEN}` }, body: '{}' });
+    await new Promise((r) => setTimeout(r, 5));
+    config = { ok: true, result: { baseURL: BASE, token: null } };
+    now += 6000;
+    await t.ctx.chrome.storage.local.get('settings');
+    answer({ ok: false, error });
+    assert.equal((await sent).status, 401, error);
+    assert.equal(t.fetchCalls.length, 0, error);
+  }
+});
+
 test('a restarted context clears a revoked mirror while preserving a manual connection', async () => {
   const reply = () => ({ ok: true, result: { baseURL: BASE, token: null } });
   for (const seededFromNative of [true, false]) {
