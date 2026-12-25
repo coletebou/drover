@@ -127,6 +127,18 @@ test('Markdown: headings, lists with hanging indents, verbatim code, quotes, inl
   assert.deepEqual(inline('a **b** `c` _d_ snake_case_x [e](http://u)'), [['a ', null], ['b', 'bold'], [' ', null], ['c', 'code'], [' ', null], ['d', 'italic'], [' snake_case_x ', null], ['e', 'link'], [' (http://u)', 'dim']]);
 });
 
+test('a code fence opens whatever its info string says, so the text after the block is not swallowed as code', () => {
+  for (const [open, label] of [['```12:14:src/app.js', '12:14:src/app.js'], ['```ts title="a.ts"', 'ts title="a.ts"'], ['``` js {1,3}', 'js {1,3}'], ['~~~sh `x`', 'sh `x`']]) {
+    const rows = renderMarkdown(`Before\n\n${open}\n# a comment\nconst a = b * c * d;\n${open.slice(0, 3)}\n\nAfter **bold**\n\n- item`, 40);
+    assert.deepEqual(rowsText(rows), ['Before', '', `  ${label}`, '  # a comment', '  const a = b * c * d;', '', 'After bold', '', '• item'], open);
+    assert.deepEqual(rows[3].at(-1), ['# a comment', 'code'], `${open}: the block is code`);
+    assert.deepEqual(rows[6].at(-1), ['bold', 'bold'], `${open}: the text after it is Markdown again`);
+  }
+  const long = renderMarkdown(`\`\`\`1:9:${'src/deep/'.repeat(9)}app.js\nx\n\`\`\``, 24);
+  assert.ok(long.every((r) => r.reduce((w, [t]) => w + strWidth(t), 0) <= 24), 'a long label is cut to the width');
+  assert.deepEqual(rowsText(renderMarkdown('```npm test``` runs it\n\nAfter **bold**', 40)), ['npm test runs it', '', 'After bold'], 'backticks closed on the same line are inline code, not a fence');
+});
+
 test('a long wrapped paragraph keeps every word once, in order: continuation rows do not share their prefix', () => {
   const words = Array.from({ length: 120 }, (_, i) => `w${i}`);
   for (const md of [`- ${words.join(' ')}`, `  ${words.join(' ')}`, `> ${words.join(' ')}`, words.join(' ')]) {
