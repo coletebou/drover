@@ -53,26 +53,27 @@ function spawnError(e) {
 export function run(file, argv = [], { input, timeoutMs = 30_000, env, cwd, okCodes = [0], group = false } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(file, argv, { stdio: ['pipe', 'pipe', 'pipe'], env: env ?? process.env, cwd, detached: group });
+    // Before anything else: out of file descriptors (EMFILE) the child comes without pipes and with only this event.
+    child.on('error', (e) => { clearTimeout(timer); reject(spawnError(e)); });
     let stdout = '', stderr = '';
     const timer = setTimeout(() => {
       if (group) { try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); } } else child.kill('SIGKILL');
       // What the child started can outlive it and hold these pipes: left open, they would be read into memory for as
       // long as it runs, for a call that has already been answered.
-      for (const pipe of [child.stdin, child.stdout, child.stderr]) pipe.destroy();
+      for (const pipe of [child.stdin, child.stdout, child.stderr]) pipe?.destroy();
       reject(Object.assign(new Error(`${file} timed out after ${timeoutMs}ms`), { timedOut: true }));
     }, timeoutMs);
-    child.stdout.setEncoding('utf8').on('data', (d) => { stdout += d; });
-    child.stderr.setEncoding('utf8').on('data', (d) => { stderr += d; });
+    child.stdout?.setEncoding('utf8').on('data', (d) => { stdout += d; });
+    child.stderr?.setEncoding('utf8').on('data', (d) => { stderr += d; });
     // A child that exits before reading its input (EPIPE): unheard, this event would end the whole process.
-    child.stdin.on('error', () => { /* the child's own exit code or error settles the call */ });
-    child.on('error', (e) => { clearTimeout(timer); reject(spawnError(e)); });
+    child.stdin?.on('error', () => { /* the child's own exit code or error settles the call */ });
     child.on('close', (code) => {
       clearTimeout(timer);
       if (okCodes.includes(code)) resolve({ code, stdout, stderr });
       else reject(new ProcError(file, argv, code, stderr));
     });
-    if (input !== undefined) child.stdin.end(input);
-    else child.stdin.end();
+    if (input !== undefined) child.stdin?.end(input);
+    else child.stdin?.end();
   });
 }
 
