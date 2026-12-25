@@ -282,9 +282,15 @@ export function speechFor(group) {
 // Only decision and question belong in "Waiting on you".
 export const ASK_LABELS = { decision: 'needs a decision', question: 'asked you a question', finished: 'finished, no question pending' };
 
-/** About `max` chars from the end of a reply (where the question or the result is), cut on a word. */
+// Markdown's marks: those that open a line (quote, heading, star bullet, rule), then the pairs inside it (code, whose
+// text stays as written, bold, italic). Spans are bounded, so a mark without its pair costs one short scan.
+const LINE_MARKS = /^[ \t]*(?:>[ \t]*)*(?:#{1,6}[ \t]+|\*[ \t]+|[*_]{3,}[ \t]*$)?/gm;
+const PAIR_MARKS = /(`{1,3})([^`]{1,500})\1|(?<![\w/*])\*\*(?=\S)(.{0,500}?\S)\*\*(?!\*)|(?<![\w/*])\*(?=[^\s*])([^*]{0,500}?[^\s*])\*(?![\w*])|(?<![\w/])(_{1,2})(?=[^\s_])(.{0,500}?[^\s_])\5(?!\.?\w)|`+|(?<![^\s([{"'])\*\*(?=\w)/g;
+const unmark = (s) => s.replace(PAIR_MARKS, (_m, _tick, code, bold, star, _under, under) => code ?? unmark(bold ?? star ?? under ?? ''));
+
+/** About `max` chars from the end of a reply (where the question or the result is), cut on a word. Its marks go; foo_bar.js, #12 and a > b stay. */
 export function excerpt(text, max = 200) {
-  const t = String(text ?? '').replace(/```[\s\S]*?```/g, ' [code] ').replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim();
+  const t = unmark(String(text ?? '').replace(/```[\s\S]*?```/g, ' [code] ').replace(LINE_MARKS, '').replace(/\s+/g, ' ')).replace(/\s+/g, ' ').trim();
   if (t.length <= max) return t;
   const tail = t.slice(-max);
   const sp = tail.indexOf(' ');

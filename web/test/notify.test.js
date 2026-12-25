@@ -234,6 +234,20 @@ describe('classifyAsk', () => {
     assert.equal(excerpt('use `x` in **bold**'), 'use x in bold');
     assert.deepEqual(classifyAsk({}), { kind: 'finished', label: 'finished, no question pending', text: '', options: [] });
   });
+  test('an excerpt loses its Markdown marks and nothing else: names, numbers and commands read as written', () => {
+    const q = 'Should I delete web/test/foo_bar.test.js?';
+    assert.equal(classifyAsk({ text: q }).text, q);
+    assert.equal(excerpt('Rename `max_turns` to `__MAX__`, or merge #117 first?'), 'Rename max_turns to __MAX__, or merge #117 first?');
+    assert.equal(excerpt('Run `npm test > out.log`, 2 * 3 -> 6, src/*.js and lib/*.js'), 'Run npm test > out.log, 2 * 3 -> 6, src/*.js and lib/*.js');
+    assert.equal(excerpt('Keep __init__.py and pkg/__main__.py?'), 'Keep __init__.py and pkg/__main__.py?');
+    assert.equal(excerpt('## Done\n\n> **bold `a_b` and *it*** and _em_, ***both***\n* one\n- two\n***\nend'), 'Done bold a_b and it and em, both one - two end');
+    assert.equal(excerpt('cut **mid mark and `mid code'), 'cut mid mark and mid code', 'a mark without its pair goes too');
+    assert.equal(excerpt('see\n```js\nx_y\n```\nok'), 'see [code] ok');
+    for (const s of ['`', '*', '_', '**a ', '__a ', '> ', '# ', '* ', ' ']) {
+      const t0 = performance.now(); excerpt(s.repeat(Math.ceil(50_000 / s.length))); const ms = performance.now() - t0;
+      assert.ok(ms < 400, `${JSON.stringify(s)} repeated took ${ms.toFixed(0)} ms`);
+    }
+  });
   test('askFromLines finds the last reply and a still-pending AskUserQuestion; an answer clears it', () => {
     const L = (o) => JSON.stringify(o);
     const ask = { type: 'assistant', timestamp: 't2', message: { content: [{ type: 'text', text: 'One question first.' }, { type: 'tool_use', id: 'tu1', name: 'AskUserQuestion', input: { questions: [{ question: 'Ship to dev?', options: [{ label: 'Yes' }, { label: 'No' }] }] } }] } };
