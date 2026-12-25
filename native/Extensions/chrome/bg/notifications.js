@@ -8,13 +8,24 @@ import { openPanelWindow } from '../ext/panel.js';
 
 const OVERFLOW_ID = 'drover|overflow';
 let generation = 0;
+let tail = Promise.resolve();
 
 // The containing Apple app owns notifications for its shared connection.
 export const notificationsEnabled = (settings) => settings.notify.enabled && !settings.seededFromNative;
 
+/**
+ * One check at a time: the alarm's poll and the stream's alerts event can overlap, and two checks from the same
+ * cursor would both raise its alerts and overwrite each other's cursor and seen list.
+ */
 export async function pollNotifications(client, settings) {
   if (!notificationsEnabled(settings)) return null;
   const mine = generation;
+  const poll = tail.then(() => (mine === generation ? pollNow(client, settings, mine) : null));
+  tail = poll.catch(() => {});
+  return poll;
+}
+
+async function pollNow(client, settings, mine) {
   const got = await chrome.storage.session.get([SESSION.NOTIF_CURSOR, SESSION.NOTIF_SEEN]);
   const cursor = typeof got[SESSION.NOTIF_CURSOR] === 'string' ? got[SESSION.NOTIF_CURSOR] : null;
   const seen = Array.isArray(got[SESSION.NOTIF_SEEN]) ? got[SESSION.NOTIF_SEEN] : [];
@@ -70,6 +81,7 @@ function toast(message) {
 
 export function resetNotificationCursor() {
   generation++;
+  tail = Promise.resolve(); // the new connection does not wait for the old one's request
   return chrome.storage.session.remove([SESSION.NOTIF_CURSOR, SESSION.NOTIF_SEEN, SESSION.NOTIF_DIALOGS, SESSION.NOTIF_ERROR]);
 }
 

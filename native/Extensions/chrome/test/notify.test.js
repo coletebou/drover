@@ -2,6 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { encodeNotificationId, decodeNotificationId, shouldShow, planNotifications, notificationOptions, overflowOptions } from '../lib/notify.js';
+import { pollNotifications, resetNotificationCursor } from '../bg/notifications.js';
+import { SESSION } from '../lib/settings.js';
 
 const fx = JSON.parse(readFileSync(new URL('./fixtures/native-notifications.json', import.meta.url), 'utf8'));
 const fxResp = fx.result ?? fx;
@@ -103,4 +105,57 @@ test('overflowOptions', () => {
   assert.equal(overflowOptions(4, { iconUrl: 'u' }).message, '4 more alerts. Open the popup to see them.');
   assert.match(overflowOptions(1, { iconUrl: 'u' }).message, /^1 more alert\./);
   assert.equal(overflowOptions(2, { iconUrl: 'u' }).priority, 0);
+});
+
+test('a cut title or message never ends in half an emoji', () => {
+  const o = notificationOptions({ id: 'n', title: `${'a'.repeat(78)}\u{1F680}bc`, body: `${'b'.repeat(198)}\u{1F680}cd` }, { iconUrl: 'i' });
+  assert.equal(o.title, `${'a'.repeat(78)}…`);
+  assert.equal(o.message, `${'b'.repeat(198)}…`);
+});
+
+function pollHarness(t) {
+  const data = { [SESSION.NOTIF_CURSOR]: 'c1', [SESSION.NOTIF_SEEN]: [] };
+  const created = [];
+  globalThis.chrome = {
+    runtime: { getURL: (p) => p },
+    notifications: { create: async (id) => { created.push(id); } },
+    storage: { session: {
+      get: async (keys) => Object.fromEntries([keys].flat().map((k) => [k, data[k]])),
+      set: async (writes) => { Object.assign(data, writes); },
+      remove: async (keys) => { for (const k of [keys].flat()) delete data[k]; },
+    } },
+  };
+  t.after(async () => { await resetNotificationCursor(); delete globalThis.chrome; });
+  return { data, created };
+}
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+const item = (id) => ({ id, kind: 'decision', title: id, host: 'local', sessionId: 's' });
+
+test('a stream check during an alarm poll neither repeats an alert nor moves the cursor back', async (t) => {
+  const { data, created } = pollHarness(t);
+  const feed = { c1: { cursor: 'c2', items: [item('n1')] }, c2: { cursor: 'c2', items: [] } };
+  const client = { origin: 'http://box-a:7337', op: async (_name, { since }) => { await tick(); return feed[since]; } };
+  await Promise.all([pollNotifications(client, { notify: ALL }), pollNotifications(client, { notify: ALL })]);
+  assert.deepEqual(created, ['drover|local|s|n1']);
+  assert.equal(data[SESSION.NOTIF_CURSOR], 'c2');
+});
+
+test('a failed poll does not block the next, and a reset does not wait for a hung one', async (t) => {
+  const { created } = pollHarness(t);
+  const origin = 'http://box-a:7337';
+  const good = { origin, op: async () => ({ cursor: 'c2', items: [item('n1')] }) };
+  const failed = pollNotifications({ origin, op: async () => { throw new Error('offline'); } }, { notify: ALL });
+  const next = pollNotifications(good, { notify: ALL });
+  await assert.rejects(failed, /offline/);
+  await next;
+  assert.equal(created.length, 1);
+  let release;
+  const hung = pollNotifications({ origin, op: () => new Promise((resolve) => { release = resolve; }) }, { notify: ALL });
+  await tick();
+  const queued = pollNotifications(good, { notify: ALL });
+  await resetNotificationCursor();
+  assert.equal((await pollNotifications(good, { notify: ALL })).cursor, 'c2');
+  release({ cursor: 'old', items: [] });
+  assert.equal(await hung, null);
+  assert.equal(await queued, null);
 });
