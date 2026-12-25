@@ -59,7 +59,7 @@ export const REUSE_MS = 30 * 60_000;
 export const MAX_NUMBER = 99;
 
 const isStr = (v) => typeof v === 'string';
-const clip = (s, n) => { const t = String(s ?? ''); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
+const clip = (s, n) => { const t = String(s ?? ''); return t.length > n ? `${t.slice(0, n - 1).replace(/[\ud800-\udbff]$/, '')}…` : t; };   // never half an emoji
 const oneLine = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
 
 /** The questions of a create call: {question, options} or questions: [{question, options}]. Throws on bad input. */
@@ -304,12 +304,42 @@ export function whoLabel(a) {
   return name && a.origin ? `${name} on ${a.origin}` : name || a.origin || 'an agent';
 }
 
-/** One ask as a text. */
+// The least of a session's name kept in an ask's text while a delegate's reason can still give way, and after it.
+const NAME_FIRST = 60, NAME_LEAST = 8;
+/** words cut (to `least` characters at the least) until make(words), a text in the form its channel sends, fits limit. */
+function cutToFit(words, least, limit, make) {
+  let n = words.length;
+  const cut = () => (n ? clip(words, n) : '');
+  for (;;) {
+    const over = make(cut()).length - limit;
+    if (over <= 0 || n <= least) return cut();
+    n = Math.max(least, n - over);
+  }
+}
+
+/**
+ * One ask as a text. The words around the question give way when the text is over the channel's limit as sent: a long
+ * session name, then a delegate's reason, then the rest of the name. The questions, their options, the code and the
+ * reply line are never cut (normalizeQuestions bounds them, counted as written).
+ */
 export function askText(a, { channel = 'telegram', reminder = false, escalation = false } = {}) {
+  const limit = TEXT_LIMITS[channel] ?? 1600;
+  let name = a.sessionName ? String(a.sessionName) : '';
+  let reason = a.escalation ? clip(oneLine(a.escalation.reason), 200) : '';
+  const text = () => askLines(name ? { ...a, sessionName: name } : a, reason, { channel, reminder, escalation });
+  if (text().length <= limit) return text();
+  const fitName = (least) => { name = cutToFit(name, least, limit, (x) => { name = x; return text(); }); };
+  fitName(NAME_FIRST);
+  reason = cutToFit(reason, 0, limit, (x) => { reason = x; return text(); });
+  fitName(NAME_LEAST);
+  return text();
+}
+
+function askLines(a, reason, { channel, reminder, escalation }) {
   const head = `${reminder ? 'Reminder: ' : escalation ? 'Still waiting: ' : ''}Drover ask ${a.code} · ${whoLabel(a)}${a.urgency === 'urgent' ? ' (urgent)' : ''}${a.questions.length > 1 ? ` · ${a.questions.length} questions` : ''}`;
   const lines = [head];
   // Sent on by a delegate: its reason first (its own words, so marked as the delegate's).
-  if (a.escalation) lines.push(`(${String(a.escalation.by).replace(/^delegate:/, '')} sends this to you: ${clip(oneLine(a.escalation.reason), 200)})`);
+  if (a.escalation) lines.push(`(${String(a.escalation.by).replace(/^delegate:/, '')} sends this to you${reason ? `: ${reason}` : ''})`);
   if (a.questions.length === 1) {
     const q = a.questions[0];
     lines.push(q.question);
@@ -317,9 +347,9 @@ export function askText(a, { channel = 'telegram', reminder = false, escalation 
     lines.push(q.options.length ? `Reply: ${a.code} ${letter(0)}${channel === 'telegram' ? ', tap a button,' : ''} or any text` : `Reply: ${a.code} <your answer>`);
   } else {
     a.questions.forEach((q, i) => lines.push(`${i + 1}) ${q.question}${q.options.length ? `  ${optionLine(q.options)}` : ''}`));
-    const sample = a.questions.map((q, i) => `${i + 1}${q.options.length ? letter(Math.min(1, q.options.length - 1)) : ' yes'}`).join(' ');
+    const sample = a.questions.map((q, i) => `${i + 1}${q.options.length ? letter(Math.min(1, q.options.length - 1)) : ' yes'}`).join('; ');
     // A ; or a line break splits one answer from the next, so a free-text answer does not swallow a later question.
-    lines.push(`Reply like: ${a.code} ${sample} (; or a new line splits answers)`);
+    lines.push(`Reply like: ${a.code} ${sample} (or as numbered lines)`);
   }
   if (a.expiresAt && !reminder) lines.push(`Expires ${shortTime(a.expiresAt)}`);
   return forChannel(lines.join('\n'), channel);
@@ -335,8 +365,13 @@ export function batchText(list, { channel = 'telegram' } = {}) {
     lines.push(first);
     a.questions.slice(1).forEach((x, i) => lines.push(`   ${i + 2}) ${x.question}${x.options.length ? `  ${optionLine(x.options)}` : ''}`));
   }
-  lines.push(`Reply like: ${list.slice(0, 2).map((a) => `${a.code} ${a.questions[0].options.length ? 'a' : 'yes'}`).join(' ')}`);
+  lines.push(`Reply like: ${list.slice(0, 2).map((a) => `${a.code} ${a.questions[0].options.length ? 'a' : 'yes'}`).join('; ')}`);
   return forChannel(lines.join('\n'), channel);
+}
+
+/** The answer to help: how to reply. An SMS acknowledgement is cut at 300 characters (core/ask/router.js ack). */
+export function helpText({ channel = 'telegram', open = 0 } = {}) {
+  return `Drover texts you agents' questions here, each with a code like K7. Answer with the code and a letter (K7 b, or 7b), any words (K7 after lunch), several at once (1a; 2b; 3 yes), or a button. Also: status, pause asks 2h, stop, resume${channel === 'sms' ? ' (after STOP on SMS: START)' : ''}.${open ? ` ${open} open now: reply status.` : ''}`;
 }
 
 /** "14:05 ET"-style time for texts, in the owner's zone. */
@@ -379,16 +414,29 @@ export function closedText(a, why) {
 export { clip, oneLine, letter };
 
 /**
+ * head, body and foot as one text, the body cut so that the text fits the channel in the form it is sent in: SMS writes
+ * some marks longer (the cut's own … is three characters there), and Twilio refuses a text one character over.
+ */
+function fitText(head, body, foot, channel) {
+  const limit = TEXT_LIMITS[channel] ?? 1600;
+  let room = Math.max(0, limit - head.length - foot.length);
+  for (;;) {
+    const text = `${head}${room ? clip(body, room) : ''}${foot}`;
+    const over = forChannel(text, channel).length - limit;
+    if (over <= 0 || !room) return text;
+    room = Math.max(0, Math.min(room, body.length) - over);
+  }
+}
+
+/**
  * One text for the owner's pending pages (heads-ups, not questions): one line each, newest last, cut to fit the
  * smallest channel. Never carries a code: nothing in it is answered.
  */
 export function pageText(pages, { channel = 'sms' } = {}) {   // the channel's form (GSM for SMS) is applied as it is sent
   const head = `Drover: ${pages.length > 1 ? `${pages.length} updates\n` : ''}`;
   const foot = '\n(No reply needed. Reply pause asks 2h or stop to quiet texts.)';
-  const limit = (TEXT_LIMITS[channel] ?? 1600) - head.length - foot.length;
   const lines = pages.map((p) => clip(oneLine(`${p.urgent ? 'URGENT ' : ''}${p.title}${p.body ? `: ${p.body}` : ''}`), pages.length > 1 ? 300 : 900));
-  const body = clip(lines.length > 1 ? lines.map((l) => `- ${l}`).join('\n') : lines[0] ?? '', limit);
-  return `${head}${body}${foot}`;
+  return fitText(head, lines.length > 1 ? lines.map((l) => `- ${l}`).join('\n') : lines[0] ?? '', foot, channel);
 }
 
 /**
@@ -399,7 +447,6 @@ export function directPageText(p, { channel = 'sms', unsent = [] } = {}) {
   const head = `Drover: ${p.urgent ? 'URGENT ' : ''}${oneLine(p.title)}`;
   const note = unsent.length ? `\n(${unsent.length} file${unsent.length > 1 ? 's' : ''} not sent by ${channel}: ${unsent.map((f) => f.name).join(', ')})` : '';
   const foot = '\n(No reply needed. Reply pause asks 2h or stop to quiet texts.)';
-  const room = (TEXT_LIMITS[channel] ?? 1600) - head.length - note.length - foot.length - 1;
   const body = String(p.body ?? '').replace(/\r\n?/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
-  return `${head}${body ? `\n${clip(body, Math.max(0, room))}` : ''}${note}${foot}`;
+  return fitText(`${head}${body ? '\n' : ''}`, body, `${note}${foot}`, channel);
 }
