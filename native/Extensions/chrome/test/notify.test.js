@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { encodeNotificationId, decodeNotificationId, shouldShow, planNotifications, notificationOptions, overflowOptions } from '../lib/notify.js';
 import { pollNotifications, resetNotificationCursor } from '../bg/notifications.js';
-import { SESSION } from '../lib/settings.js';
+import { pollOnce, checkNotifications } from '../bg/poll.js';
+import { LOCAL, SESSION } from '../lib/settings.js';
 
 const fx = JSON.parse(readFileSync(new URL('./fixtures/native-notifications.json', import.meta.url), 'utf8'));
 const fxResp = fx.result ?? fx;
@@ -160,7 +161,7 @@ test('a failed poll does not block the next, and a reset does not wait for a hun
   assert.equal(await queued, null);
 });
 
-test('checks asked for while one runs share the next one, which uses the newest settings', async (t) => {
+test('checks asked for while one runs share the next one, which uses the last caller\'s settings', async (t) => {
   const { data, created } = pollHarness(t);
   const origin = 'http://box-a:7337';
   let asked = 0, release;
@@ -176,3 +177,71 @@ test('checks asked for while one runs share the next one, which uses the newest 
   assert.deepEqual(created, ['drover|local|s|n1', 'drover|local|s|n2']);
   assert.equal(data[SESSION.NOTIF_CURSOR], 'c3');
 });
+
+for (const point of ['reply', 'write', 'create', 'settled', 'next check']) {
+  test(`an alert that lands after a check has read the feed is raised once by the next check (${point})`, async (t) => {
+    const { data, created } = pollHarness(t);
+    data[SESSION.NOTIF_CURSOR] = '0';
+    const feed = [item('n1')];
+    let asked = 0, late = null;
+    const land = (at) => {
+      if (at !== point || late) return;
+      feed.push(item('late'));
+      late = pollNotifications(client, { notify: ALL });
+    };
+    const client = { origin: 'http://box-a:7337', op: async (_name, { since }) => {
+      const mine = ++asked;
+      const reply = { cursor: String(feed.length), items: feed.slice(Number(since)) };
+      await tick();
+      land(mine === 1 ? 'reply' : 'next check');
+      return reply;
+    } };
+    const { set } = chrome.storage.session, { create } = chrome.notifications;
+    chrome.storage.session.set = async (writes) => { land('write'); return set(writes); };
+    chrome.notifications.create = async (id) => { land('create'); return create(id); };
+    const first = pollNotifications(client, { notify: ALL });
+    const second = point === 'next check' ? pollNotifications(client, { notify: ALL }) : null;
+    await Promise.all([first, second]);
+    land('settled');
+    assert.ok(late, 'the alert landed');
+    await late;
+    assert.deepEqual(created, ['drover|local|s|n1', 'drover|local|s|late']);
+    assert.equal(data[SESSION.NOTIF_CURSOR], '2');
+  });
+}
+
+for (const finished of [true, false]) {
+  test(`"finished" switched ${finished ? 'on' : 'off'} while the alarm's poll waits for the summary holds for the check it joins`, async (t) => {
+    const { data, created } = pollHarness(t);
+    data[SESSION.NOTIF_CURSOR] = '0';
+    const stored = (on) => ({ baseUrl: 'http://box-a:7337', token: 'test-token', notify: { ...ALL, finished: on } });
+    let settings = stored(!finished);
+    chrome.storage.local = { get: async () => ({ [LOCAL.SETTINGS]: settings }) };
+    const oldFetch = globalThis.fetch;
+    t.after(() => { globalThis.fetch = oldFetch; });
+    const feed = [], held = {};
+    globalThis.fetch = async (url, init) => {
+      const name = url.split('/').pop();
+      const result = name === 'native.summary' ? { waiting: [] }
+        : { cursor: String(feed.length), items: feed.slice(Number(JSON.parse(init.body).since)) };
+      if (!(name in held)) await new Promise((resolve) => { held[name] = resolve; }); // the first of each waits
+      return Response.json({ ok: true, result });
+    };
+    const settle = async () => { for (let i = 0; i < 20; i++) await tick(); };
+
+    const alarm = pollOnce(); // reads the settings, then waits for the summary
+    await settle();
+    settings = stored(finished);
+    feed.push(item('n1'));
+    const running = checkNotifications();
+    await settle();
+    feed.push({ ...item('f1'), kind: 'finished' });
+    const waiting = checkNotifications();
+    await settle();
+    held['native.summary'](); // the alarm's poll joins the waiting check
+    await settle();
+    held['native.notifications']();
+    await Promise.all([alarm, running, waiting]);
+    assert.deepEqual(created, ['drover|local|s|n1', ...(finished ? ['drover|local|s|f1'] : [])]);
+  });
+}
