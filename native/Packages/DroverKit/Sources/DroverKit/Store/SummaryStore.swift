@@ -17,6 +17,8 @@ public final class SummaryStore {
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var followTask: Task<Void, Never>?
     @ObservationIgnored private var debounceTask: Task<Void, Never>?
+    /// Bumped by apply(), so a fetch can tell that a summary arrived while it was in flight.
+    @ObservationIgnored private var applied = 0
 
     public init(fetch: @escaping @Sendable () async throws -> NativeSummary, cache: SummaryCache? = nil,
                 onSave: (@MainActor @Sendable () -> Void)? = nil) {
@@ -39,8 +41,11 @@ public final class SummaryStore {
         if isRefreshing { return }
         isRefreshing = true
         defer { isRefreshing = false }
+        let before = applied
         do {
             let fresh = try await fetch()
+            // An event delivered a newer summary during the fetch: keep it.
+            if applied != before, let current = summary, fresh.generatedAt < current.generatedAt { return }
             summary = fresh
             fetchedAt = Date()
             lastError = nil
@@ -59,6 +64,7 @@ public final class SummaryStore {
     public func apply(_ fresh: NativeSummary) {
         debounceTask?.cancel()
         debounceTask = nil
+        applied += 1
         summary = fresh
         fetchedAt = Date()
         lastError = nil

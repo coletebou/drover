@@ -103,6 +103,30 @@ struct SummaryStoreTests {
         store.stopFollowing()
     }
 
+    @Test func olderFetchDoesNotReplaceASummaryAppliedMeanwhile() async throws {
+        let (cache, dir) = tempCache()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let old = try TestFixtures.summary()
+        var pushed = old
+        pushed.owner = "pushed-owner"
+        pushed.generatedAt = DroverTimestamp(old.generatedAt.date.addingTimeInterval(5))
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let calls = Counter()
+        let store = SummaryStore(fetch: {
+            calls.increment()
+            for await _ in gate { break }
+            return old
+        }, cache: cache)
+        let refreshing = Task { await store.refresh() }
+        await waitUntil { calls.value == 1 }
+        store.apply(pushed)
+        release.finish()
+        await refreshing.value
+        #expect(store.summary == pushed)
+        #expect(cache.load()?.summary == pushed)
+        #expect(!store.isRefreshing)
+    }
+
     @Test func irrelevantEventDoesNotRefreshAfterOpen() async throws {
         let summary = try TestFixtures.summary()
         let calls = Counter()
