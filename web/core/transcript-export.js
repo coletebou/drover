@@ -279,6 +279,7 @@ export async function readRaw(file, { since = 0, maxBytes = PAGE_BYTES } = {}) {
 export async function sniffEngine(file) {
   for await (const { line } of jsonlLines(file, 0)) {
     let d; try { d = JSON.parse(line); } catch { continue; }
+    if (!d) continue;   // null: JSON, but no record
     if (d.type === 'session_meta' || (d.type === 'response_item' && d.payload)) return 'codex';
     if (d.type === 'PLANNER_RESPONSE' || d.type === 'USER_INPUT' || d.type === 'SYSTEM_MESSAGE') return 'antigravity';
     if (d.type === 'user' || d.type === 'assistant' || d.sessionId) return 'claude';
@@ -485,7 +486,7 @@ export async function claudeHead(file, { bytes = 4 * 1024 * 1024 } = {}) {
 export async function codexHead(file) {
   for await (const { line } of jsonlLines(file, 0)) {
     let d; try { d = JSON.parse(line); } catch { continue; }
-    if (d.type !== 'session_meta') continue;
+    if (d?.type !== 'session_meta') continue;
     const p = d.payload ?? {};
     return { cwd: p.cwd ?? null, originator: p.originator ?? null, kind: /exec/i.test(String(p.originator ?? '')) ? 'exec' : 'session' };
   }
