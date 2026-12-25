@@ -121,9 +121,10 @@ post it yourself with `drover_post` instead of asking another agent to relay it:
   written for them, in plain text (no tool talk, no secrets; invisible characters are removed). Drover puts your name in
   front ("<you> (the owner's bot): ...").
 - Every post is an approval request: nothing is sent until the owner picks "Post it". Their answer comes back as a
-  Drover message carrying `approval`; `drover_approvals` (`show`) then says whether it was posted (`outcome`: `ok`,
-  or `running` while Drover sends it, or `unknown` when it may have gone out). Drover never sends a post twice: if it
-  is unknown, do not ask to post it again unless the owner tells you to.
+  Drover message carrying `approval`; `drover_approvals` (`show`) then says whether it was posted (`outcome`: `ok: true`
+  posted; `ok: false` not posted, `error` says why, and you may ask again; `running` while Drover sends it; `unknown`
+  when it may have gone out). Drover never sends a post twice: if it is unknown, do not ask to post it again unless the
+  owner tells you to.
 - If a request asked you to tell someone, answer that request too (with `messageId` on the post, and `drover_reply`).
 
 If you were set up with an earlier version of this skill, the names it taught still work: the state

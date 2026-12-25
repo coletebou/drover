@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 root="$(cd ../.. && pwd)"
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 
-# Apple app icons (iOS, watch, macOS, menu bar, Safari container apps) from the full-bleed master.
+# Apple app icons (iOS, watch, macOS, menu bar) from the full-bleed master.
 rsvg-convert -w 1024 -h 1024 mark.svg -o "$tmp/master.png"
 uv run -q --with pillow python "$root/native/script/app-icons.py" "$tmp/master.png"
 

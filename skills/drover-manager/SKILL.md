@@ -29,13 +29,21 @@ dialog for the user through it.
 | The full TUI in this terminal | `drover tui` (`--thread T`, `--view board`, `--url http://127.0.0.1:7338`) |
 
 Run `drover manager popup` from a tmux pane (your Bash tool runs in the user's pane, so the popup opens on the client
-showing it). It returns at once and the popup stays up; the user closes it with `q` (or `prefix + g`).
+showing it). It returns at once and the popup stays up; the user closes it with Ctrl-C (again if
+the first one only cleared or cancelled something, such as text in the composer), or with `prefix + g` where that
+binding is installed (below), except in a `--fresh` popup, where those keys go to the TUI.
+If the `?` help is open, Ctrl-C does nothing: press `q`, which closes only the help, then Ctrl-C. Otherwise `q` closes
+the popup too, but not in a text box such as the composer: there it is a letter, and Esc leaves the box first. With a
+waiting agent selected, or after `K` in a session view, use only Ctrl-C: Esc goes to that agent, and after `K` so does
+`q`.
 
 ## Shared or independent
 
 - Shared (default): a persistent tmux session `drover-manager` runs `drover tui --manager` on thread `main`, the
   conversation every client (web UI, Mac app, menu bar) shares. The popup attaches to it, so its scrollback and a
-  half-typed draft are there on every window. `q` or Ctrl-C in it hides it (the session keeps running).
+  half-typed draft are there on every window. Closing it with the keys above only hides it
+  (the session keeps running). In the composer, Ctrl-C first clears the text, and a window attached with `/look` is
+  dropped before it hides.
 - Independent: thread `win-<window id>` (`win-@12`) in session `drover-manager-win-12-<hash>`: a separate gateway
   conversation for that window, as persistent as the shared one. `--thread <name>` does the same for any name
   (`[A-Za-z0-9_.:@%-]`, up to 64).
