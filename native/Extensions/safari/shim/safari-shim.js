@@ -199,9 +199,11 @@
     const keys = s.key ? [s.key] : [s.baseUrlField, s.tokenField, s.actorField, 'seededFromNative'];
     const got = (await rawLocalGet(keys)) || {};
     const cur = s.key ? (got[s.key] ?? {}) : got;
+    // A restarted context has no nativeCfg to compare with: the mirrored settings name the retired server.
+    const seededOrigin = cur.seededFromNative ? originOf(cur[s.baseUrlField]) : null;
+    if (seededOrigin && seededOrigin !== origin) retiredOrigin = seededOrigin;
     if (!origin) {
       if (cur.seededFromNative) {
-        retiredOrigin = originOf(cur[s.baseUrlField]);
         const next = { ...cur, [s.tokenField]: '', seededFromNative: false };
         await area.set(s.key ? { [s.key]: next } : next);
       }
@@ -311,8 +313,16 @@
       if (url.origin !== retiredOrigin || !rawLocalGet) return false;
       if (seeding) await seeding; // storage may still hold the retired token until the seed has written
       const s = cfg.storage;
-      const got = await rawLocalGet(s.key ?? [s.baseUrlField, s.tokenField, 'seededFromNative']);
-      const current = s.key ? got?.[s.key] : got;
+      const read = async () => {
+        const got = await rawLocalGet(s.key ?? [s.baseUrlField, s.tokenField, 'seededFromNative']);
+        return s.key ? got?.[s.key] : got;
+      };
+      let current = await read();
+      if (current?.seededFromNative) {
+        await refreshConfig(); // another context may have seeded a new sign-in
+        if (proxyReady() && url.origin === nativeCfg.origin) return false;
+        current = await read();
+      }
       // Still marked as seeded: the refresh could not write, so this is the retired token itself.
       if (current?.seededFromNative) return true;
       const token = current?.[s.tokenField];

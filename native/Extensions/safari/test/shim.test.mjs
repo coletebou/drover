@@ -534,6 +534,39 @@ test('a read-only op in flight during a sign-out does not fall back to the old c
   }
 });
 
+test('a context that saw a sign-out accepts a new sign-in to the same server seeded by another context', async () => {
+  let config = NATIVE_CONFIG;
+  let now = 0;
+  const t = setup({ reply: (m) => m.type === 'config' ? config : { ok: false, error: 'notConfigured' } });
+  t.ctx.Date = { now: () => now };
+  await t.ctx.__droverSafari.ready;
+  config = { ok: true, result: { baseURL: BASE, token: null } };
+  now += 6000;
+  await t.ctx.chrome.storage.local.get('settings'); // this context now holds the server as retired
+  config = { ok: true, result: { baseURL: BASE, token: 'new-token' } };
+  t.store.settings = { baseUrl: BASE, token: 'new-token', actor: 'safari', seededFromNative: true }; // written by the other context
+  now += 1000; // too soon for the settings read to refresh
+  const { settings } = await t.ctx.chrome.storage.local.get('settings');
+  assert.equal(settings.token, 'new-token');
+  const res = await t.ctx.fetch(`${BASE}/api/op/sessions.list`, { method: 'POST', headers: { authorization: 'Bearer new-token' }, body: '{}' });
+  assert.equal(await res.text(), 'real');
+  assert.equal(t.fetchCalls.length, 1);
+});
+
+test('a restarted context that cannot store a server change does not reuse the old connection', async () => {
+  const settings = { baseUrl: BASE, token: TOKEN, actor: 'safari', seededFromNative: true };
+  const local = {
+    get: async () => structuredClone({ settings }),
+    set: async () => { throw new Error('storage failed'); },
+  };
+  const reply = (m) => m.type === 'config' ? { ok: true, result: { baseURL: 'http://box-a:8080', token: 'other-token' } } : { ok: false, error: 'notConfigured' };
+  const t = setup({ reply, browser: { storage: { local } } });
+  await t.ctx.__droverSafari.ready;
+  const old = await t.ctx.fetch(`${BASE}/api/op/sessions.list`, { method: 'POST', headers: { authorization: `Bearer ${TOKEN}` }, body: '{}' });
+  assert.equal(old.status, 401);
+  assert.equal(t.fetchCalls.length, 0);
+});
+
 test('a restarted context clears a revoked mirror while preserving a manual connection', async () => {
   const reply = () => ({ ok: true, result: { baseURL: BASE, token: null } });
   for (const seededFromNative of [true, false]) {
