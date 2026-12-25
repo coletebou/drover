@@ -648,6 +648,10 @@ const COMMIT_RE = /^[0-9a-f]{7,64}$/;   // a commit label value: a commit sha, f
 /** True when a commit label value names the HEAD sha (either one may be the abbreviation of the other). */
 const sameCommit = (head, value) => Boolean(head) && (head.startsWith(value) || value.startsWith(head));
 
+// A container that ended is a leftover when its service has another one in use (a crash loop is in use).
+const ENDED = new Set(['exited', 'dead']);
+const IN_USE = new Set(['running', 'restarting']);
+
 /** The first n of list joined by sep, then an ellipsis when there are more. */
 const firstOf = (list, n, sep) => `${list.slice(0, n).join(sep)}${list.length > n ? `${sep}...` : ''}`;
 
@@ -659,12 +663,12 @@ function staleTags(stale) {
 }
 
 /**
- * What brings stale images to HEAD. A tag under which another container (built: every built image) has an image newer
- * than HEAD is rebuilt already, and building it again changes nothing: its old containers only need recreating.
+ * What brings stale images to HEAD. A tag in newer (some container, whatever its state, has an image of that name built
+ * since HEAD) is rebuilt already, and building it again changes nothing: its old containers only need recreating.
  */
-function remedy(stale, built) {
+function remedy(stale, newer) {
   const tags = [...new Set(stale.map((x) => x.image))];
-  const rebuilt = tags.filter((t) => built.some((x) => x.image === t && !x.stale));
+  const rebuilt = tags.filter((t) => newer.has(t));
   if (rebuilt.length === tags.length) return 'already rebuilt: recreate to run HEAD';
   return `rebuild and recreate to run HEAD${rebuilt.length ? ` (${firstOf(rebuilt, 5, ', ')} ${rebuilt.length === 1 ? 'is' : 'are'} already rebuilt: recreate only)` : ''}`;
 }
@@ -741,15 +745,17 @@ async function codeFor(stack, { reader, images, config = dockerConfig() }) {
   const headAt = source?.committedAt ? Date.parse(source.committedAt) : NaN;
   const imageMeta = await images;
   // One entry per image, by name and id: after a rebuild the tag names the new image, and a container not recreated since
-  // (another service on that tag, another replica) keeps the old one under the same name. An exited container counts only
-  // when its service has none running (a one-shot job, a stopped service): beside a running one it is a leftover.
+  // (another service on that tag, another replica) keeps the old one under the same name. A container that ended is
+  // judged only when its service has none in use (a one-shot job, a stopped service), but its image still shows a rebuild.
   const builtImages = new Map();   // image name and id -> { image, id, created, stale, unmounted: services that run it without the source }
+  const newer = new Set();   // names of images a container has in a build newer than HEAD
   for (const s of stack.services) for (const c of s.containers) {
-    if (c.status === 'exited' && s.containers.some((x) => x.status === 'running')) continue;
     const full = stack.raw?.get(c.id);
     const img = imageMeta.get(full?.imageId);
     if (!img || !builtImage(img, full.image, stack.project)) continue;
     const created = Date.parse(img.created ?? '');
+    if (created >= headAt) newer.add(full.image);   // never true of an unknown date (NaN)
+    if (ENDED.has(c.status) && s.containers.some((x) => IN_USE.has(x.status))) continue;
     const k = `${full.image}\0${full.imageId}`;
     if (!builtImages.has(k)) builtImages.set(k, { image: full.image, id: full.imageId, created: img.created ?? null, unmounted: [], stale: Number.isFinite(headAt) && Number.isFinite(created) && created < headAt });
     const { unmounted } = builtImages.get(k);
@@ -767,7 +773,7 @@ async function codeFor(stack, { reader, images, config = dockerConfig() }) {
     const n = stale.length, m = staleNotMounted.length;
     notes.push(m === 0
       ? `${n} built image${n === 1 ? ' predates' : 's predate'} HEAD ${source.short}; ${n === 1 ? 'its services bind-mount' : 'their services bind-mount'} the working tree, so the running code is the working tree and the images mostly hold dependencies`
-      : `${m} built image${m === 1 ? ' predates' : 's predate'} HEAD ${source.short} without mounting the source (${staleTags(staleNotMounted)}): likely stale, ${remedy(staleNotMounted, built)}${n > m ? `; ${n - m} more run the bind-mounted working tree` : ''}`);
+      : `${m} built image${m === 1 ? ' predates' : 's predate'} HEAD ${source.short} without mounting the source (${staleTags(staleNotMounted)}): likely stale, ${remedy(staleNotMounted, newer)}${n > m ? `; ${n - m} more run the bind-mounted working tree` : ''}`);
   }
   return { dir, sources, source: source ? { toplevel: source.toplevel, head: source.head, short: source.short } : null, fromTree: fromTree.size, services: stack.services.length, commitLabel, images: imageSummary, notes };
 }
