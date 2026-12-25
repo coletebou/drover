@@ -10,6 +10,8 @@
 // A number is a sub-question when the ask in hand has several questions and the number is one of them, else the
 // number of an open ask. A letter is an option when the question in hand has that many options and none chosen yet;
 // anything else is the answer's text. A word equal to an option's label (yes, no, go) picks that option.
+// Right after a bare sub-question number a number is that question's words ("1 2 days; 2 b"), unless it reads as well as
+// another reference with an option of its own ("1 2b", "1 2 yes"): then the reply is unclear. A comma ends the first ("1, 2 b").
 import { CODE_RE, numberOf } from './model.js';
 import { load as loadDelegates } from '../delegates.js';
 
@@ -43,6 +45,9 @@ export function parseCommand(text) {
   }
   return null;
 }
+
+// A token that looks like a reference: K7, K7b, 7, 7b.
+const REF = /^(?:[a-z]\d{1,2}[a-z]?|\d{1,2}[a-z]?)$/i;
 
 const optionByLabel = (q, text) => {
   const t = String(text ?? '').trim().toLowerCase().replace(TRIM, '');
@@ -96,6 +101,8 @@ export function parseReply(text, { asks = [], target = null } = {}) {
   // number with a letter ("K7 b M8 a", "7b 8a"); by a bare number only after a comma ("7a, 8 Drover"): else the number
   // is the answer's words ("K7 b 2 tomorrow"), since numbers in a note are common and another ask's answer must be meant.
   let picked = null, curTok = '';
+  // The bare number that just named a sub-question ("1" in "1 2 days"): what follows is its answer, numbers included.
+  let asked = null;
   const loose = [];   // words before any ask is in hand, when none is implied
   let unknown = null; // a reference to an ask that is not there ("K9 b", "8a" with no ask 8): the reply is unclear
   const pickOption = (c, letterChar) => {
@@ -121,10 +128,21 @@ export function parseReply(text, { asks = [], target = null } = {}) {
   // the start of a reply ("K7 1 Lantern; 2 tomorrow", or one answer per line).
   const SEP = '\0';
   const toks = raw.replace(/;/g, ` ${SEP} `).replace(/\r?\n+/g, ` ${SEP} `).split(/\s+/).filter(Boolean);
+  /** Whether a number naming question q would choose one of its options: a letter glued on or alone after it, or a label. */
+  const namesOption = (q, glued, rest) => {
+    const isOption = (c) => c.toLowerCase().charCodeAt(0) - 97 < (q.options?.length ?? 0);
+    if (glued) return isOption(glued);
+    const end = rest.indexOf(SEP);
+    const words = end < 0 ? rest : rest.slice(0, end);
+    const first = (words[0] ?? '').replace(TRIM, '');
+    if (/^[a-z]$/i.test(first) && isOption(first) && (words.length === 1 || REF.test(words[1].replace(TRIM, '')))) return true;
+    return optionByLabel(q, words.join(' ')) !== null;
+  };
   let sepAfter = null;   // the answer a separator ended: if its words simply go on, the separator stays in them
   for (let ti = 0; ti < toks.length; ti++) {
     const tok = toks[ti];
     const afterOption = picked; picked = null; curTok = tok;
+    const afterNumber = asked; asked = null;
     if (tok === SEP) { canSwitch = canSub = true; sepAfter = cur ? results.get(cur.ask.askId)?.per.get(cur.q) ?? null : null; continue; }
     const sep = sepAfter; sepAfter = null;
     const clean = tok.replace(TRIM, '');
@@ -149,7 +167,16 @@ export function parseReply(text, { asks = [], target = null } = {}) {
       if (m) {
         const n = Number(m[1]);
         const inHand = cur?.ask;
-        if (canSub && inHand && inHand.questions.length > 1 && n >= 1 && n <= inHand.questions.length) { take({ ask: inHand, q: n - 1 }, m[2]); continue; }
+        if (canSub && inHand && inHand.questions.length > 1 && n >= 1 && n <= inHand.questions.length) {
+          const names = afterNumber !== null && namesOption(inHand.questions[n - 1], m[2], toks.slice(ti + 1));
+          // The same number twice with an option ("1 1a": ask A1, its question 1) means one thing either way.
+          if (afterNumber === null || afterNumber.endsWith(',') || (names && n - 1 === cur.q)) { take({ ask: inHand, q: n - 1 }, m[2]); if (!m[2]) asked = tok; continue; }
+          if (names) {
+            out.ambiguous = { why: `${afterNumber} ${tok} may be the answer to question ${cur.q + 1} or name question ${n}; put a ; between answers`, codes: open.map((a) => a.code) };
+            return out;
+          }
+          // Words of the question just named, below.
+        }
         if (canSwitch) {
           // A letter may be glued ("8b") or, at a position a reference may start, sit in the next token alone
           // ("8 b"): the two read the same, so a late reply need not remember to glue it on.
@@ -160,7 +187,7 @@ export function parseReply(text, { asks = [], target = null } = {}) {
             // Only when nothing but the reply's end, a separator or another reference follows the letter: "8 b" and
             // "8 b M9 a" are references, "2 a day" is words ("a" is also a word).
             const after = toks[ti + 2];
-            const refAfter = after === undefined || after === SEP || /^(?:[a-z]\d{1,2}[a-z]?|\d{1,2}[a-z]?)$/i.test(after.replace(TRIM, ''));
+            const refAfter = after === undefined || after === SEP || REF.test(after.replace(TRIM, ''));
             if (nextClean && /^[a-z]$/i.test(nextClean)) { if (refAfter) { letterTok = nextClean; tookNext = true; } else prose = true; }
           }
           // A bare number right after a chosen option, or before a lone letter that is a word here ("2 a week": the

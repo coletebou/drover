@@ -379,16 +379,29 @@ export function closedText(a, why) {
 export { clip, oneLine, letter };
 
 /**
+ * head, body and foot as one text, the body cut so that the text fits the channel in the form it is sent in: SMS writes
+ * some marks longer (the cut's own … is three characters there), and Twilio refuses a text one character over.
+ */
+function fitText(head, body, foot, channel) {
+  const limit = TEXT_LIMITS[channel] ?? 1600;
+  let room = Math.max(0, limit - head.length - foot.length);
+  for (;;) {
+    const text = `${head}${room ? clip(body, room) : ''}${foot}`;
+    const over = forChannel(text, channel).length - limit;
+    if (over <= 0 || !room) return text;
+    room = Math.max(0, Math.min(room, body.length) - over);
+  }
+}
+
+/**
  * One text for the owner's pending pages (heads-ups, not questions): one line each, newest last, cut to fit the
  * smallest channel. Never carries a code: nothing in it is answered.
  */
 export function pageText(pages, { channel = 'sms' } = {}) {   // the channel's form (GSM for SMS) is applied as it is sent
   const head = `Drover: ${pages.length > 1 ? `${pages.length} updates\n` : ''}`;
   const foot = '\n(No reply needed. Reply pause asks 2h or stop to quiet texts.)';
-  const limit = (TEXT_LIMITS[channel] ?? 1600) - head.length - foot.length;
   const lines = pages.map((p) => clip(oneLine(`${p.urgent ? 'URGENT ' : ''}${p.title}${p.body ? `: ${p.body}` : ''}`), pages.length > 1 ? 300 : 900));
-  const body = clip(lines.length > 1 ? lines.map((l) => `- ${l}`).join('\n') : lines[0] ?? '', limit);
-  return `${head}${body}${foot}`;
+  return fitText(head, lines.length > 1 ? lines.map((l) => `- ${l}`).join('\n') : lines[0] ?? '', foot, channel);
 }
 
 /**
@@ -399,7 +412,6 @@ export function directPageText(p, { channel = 'sms', unsent = [] } = {}) {
   const head = `Drover: ${p.urgent ? 'URGENT ' : ''}${oneLine(p.title)}`;
   const note = unsent.length ? `\n(${unsent.length} file${unsent.length > 1 ? 's' : ''} not sent by ${channel}: ${unsent.map((f) => f.name).join(', ')})` : '';
   const foot = '\n(No reply needed. Reply pause asks 2h or stop to quiet texts.)';
-  const room = (TEXT_LIMITS[channel] ?? 1600) - head.length - note.length - foot.length - 1;
   const body = String(p.body ?? '').replace(/\r\n?/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
-  return `${head}${body ? `\n${clip(body, Math.max(0, room))}` : ''}${note}${foot}`;
+  return fitText(`${head}${body ? '\n' : ''}`, body, `${note}${foot}`, channel);
 }
