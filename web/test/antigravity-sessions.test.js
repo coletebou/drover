@@ -12,7 +12,7 @@ import { writeFileSync, mkdirSync, rmSync, realpathSync, utimesSync, openSync, c
 import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, StatementSync } from 'node:sqlite';
 
 const tmp = realpathSync(await mkdtemp(path.join(tmpdir(), 'droveragy-sess-')));
 const HOME = path.join(tmp, 'home');
@@ -194,6 +194,32 @@ describe('state: listSessions, findSession, live locks, tmux match', () => {
     assert.deepEqual(live.map((s) => s.id).sort(), [A.bg, A.idle, A.running].sort());
     const fresh = await antigravity.listSessions({ days: 2 });
     assert.equal(fresh.find((s) => s.id === A.stored), undefined, '5 days old, past the 2-day window');
+  });
+
+  test('includeRecent false reads only the live conversations\' rows, and lists what the full listing calls live', async () => {
+    const stored = Array.from({ length: 300 }, (_, i) => ({ conversation_id: id(1000 + i), title: `stored ${i}`, last_modified_time: NOW_MS - 10_000 - i }));
+    makeDb(DIR, [
+      { conversation_id: A.running, title: 'running one', status: 'CASCADE_RUN_STATUS_RUNNING', last_modified_time: NOW_MS - 1_000 },
+      { conversation_id: A.idle, title: 'idle live', last_modified_time: NOW_MS - 2_000 },
+      { conversation_id: A.stored, title: 'live, untouched for 5 days', last_modified_time: NOW_MS - 5 * 86400_000 },
+      { conversation_id: A.sub, title: 'a subagent', parent_conversation_id: A.running, last_modified_time: NOW_MS - 3_000 },
+      ...stored,
+    ]);
+    locks = new Map();
+    for (const [n, pid] of [[A.running, 5001], [A.idle, 5002], [A.stored, 5003], [A.sub, 5004]]) writeLock(n, pid);
+    const full = (await antigravity.listSessions({ limit: 1000 })).filter((s) => s.live);
+    let read = 0;
+    const all = StatementSync.prototype.all;
+    StatementSync.prototype.all = function (...args) { const r = all.apply(this, args); if (/FROM conversation_summaries/.test(this.sourceSQL)) read += r.length; return r; };
+    try {
+      const live = await antigravity.listSessions({ includeRecent: false });
+      assert.equal(live.length, 4);
+      assert.deepEqual(live, full, 'the same items, in the same order');
+      assert.ok(read <= 4, `${read} rows read for 4 live conversations`);
+      antigravity.clearCaches(); locks = new Map(); read = 0;
+      assert.deepEqual(await antigravity.listSessions({ includeRecent: false }), []);
+      assert.equal(read, 0, 'nothing is live: no row is read');
+    } finally { StatementSync.prototype.all = all; }
   });
 
   test('findSession resolves by id and by exact title; unknown is null', async () => {

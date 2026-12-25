@@ -118,6 +118,31 @@ describe('classify: mine and marked', () => {
   });
 });
 
+describe('TruthIndex.refresh', () => {
+  test('an append tidies the new event only, and the index is what a fresh one builds; a rewritten file is read again', async (t) => {
+    const file = path.join(tmp, 'refresh.jsonl');
+    const msg = (n, text) => J({ id: `r${n}`, ts: `2026-11-21T00:00:0${n}.000Z`, host: 'box-a', actor: 'mcp', type: 'message', to: { kind: 'claude', host: 'box-a', id: 's' }, text, delivery: { ok: true } }) + '\n';
+    const at = Date.parse('2026-11-21T00:00:00.000Z');
+    await writeFile(file, msg(1, 'refresh-probe one') + msg(2, 'refresh-probe two'));
+    const seen = [];
+    const { replace } = String.prototype;
+    t.mock.method(String.prototype, 'replace', function (...a) { const m = /^refresh-probe \w+$/.exec(this); if (m) seen.push(m[0]); return replace.apply(this, a); });
+    const tidied = () => [...new Set(seen.splice(0))].sort();
+    const ix = new P.TruthIndex({ file, host: 'box-a' });
+    await ix.refresh();
+    assert.deepEqual(tidied(), ['refresh-probe one', 'refresh-probe two']);
+    await appendFile(file, msg(3, 'refresh-probe three'));
+    await ix.refresh();
+    assert.deepEqual(tidied(), ['refresh-probe three'], 'only what was appended');
+    const fresh = new P.TruthIndex({ file, host: 'box-a' }); await fresh.refresh();
+    assert.deepEqual([...ix.map], [...fresh.map]);
+    for (const w of ['one', 'two', 'three']) assert.deepEqual(ix.find(`refresh-probe ${w}`, at), { via: 'agent', actor: 'mcp' }, w);
+    await writeFile(file, msg(1, 'refresh-probe changed') + msg(4, 'refresh-probe four'));
+    await ix.refresh();
+    assert.deepEqual([...ix.map.keys()], ['refresh-probe changed', 'refresh-probe four'], 'no key of the old text is kept');
+  });
+});
+
 describe('prompts.mark, who and the fan-out', () => {
   const dir = P.spoolDir();
   const VIAS = ['typed', 'queued', 'drover', 'manager', 'peer', 'agent', 'headless', 'sdk'];

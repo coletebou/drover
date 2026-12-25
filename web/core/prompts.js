@@ -257,6 +257,14 @@ export class Labeler {
 // ---------------------------------------------------------------- what Drover sent (the truth file)
 
 const matchKey = (s) => tidy(String(s ?? '')).replace(/\s+/g, ' ').trim().slice(0, 1500);
+// An event's matchKey, kept per event object: events.readAll hands out the same objects until the file is rewritten,
+// and tidying every message again on each append held the event loop for most of a second on a large truth file.
+const eventKeys = new WeakMap(); // event -> { text, key }
+function eventKey(ev, text) {
+  let k = eventKeys.get(ev);
+  if (!k || k.text !== text) eventKeys.set(ev, (k = { text, key: matchKey(text) }));
+  return k.key;
+}
 
 /**
  * Whether a truth-file actor is a person: none named, one of the owner's clients (the owner, web, tui, the apps and
@@ -285,7 +293,7 @@ export class TruthIndex {
     if (sig === this.sig) return;
     this.sig = sig;
     const map = new Map(), marks = new Map(), manager = [];
-    const add = (text, e) => { const k = matchKey(text); if (!k) return; let l = map.get(k); if (!l) map.set(k, (l = [])); l.push(e); };
+    const add = (ev, text, e) => { const k = eventKey(ev, text); if (!k) return; let l = map.get(k); if (!l) map.set(k, (l = [])); l.push(e); };
     for (const ev of all) {
       if (ev?.type === 'prompt-mark') {
         // all is in ts order: a later mark replaces an earlier one.
@@ -300,9 +308,9 @@ export class TruthIndex {
       if (ev.type === 'message' && typeof ev.text === 'string' && ev.delivery?.ok !== false) {
         const to = ev.to && typeof ev.to === 'object' ? ev.to : null;
         if (to?.kind === 'openclaw') { if (to.host === this.host) manager.push(ev); continue; }
-        if (!to?.host || to.host === this.host) add(ev.text, { ms, via: human ? 'drover' : 'agent', actor, launch: false });
+        if (!to?.host || to.host === this.host) add(ev, ev.text, { ms, via: human ? 'drover' : 'agent', actor, launch: false });
       } else if (ev.type === 'launch' && typeof ev.prompt === 'string' && (!ev.host || ev.host === this.host)) {
-        add(ev.prompt, { ms, via: ev.mode === 'headless' ? 'headless' : human ? 'drover' : 'agent', actor, launch: true });
+        add(ev, ev.prompt, { ms, via: ev.mode === 'headless' ? 'headless' : human ? 'drover' : 'agent', actor, launch: true });
       }
     }
     this.map = map; this.marks = marks; this.manager = manager;

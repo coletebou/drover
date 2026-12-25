@@ -11,6 +11,7 @@ import { mkdtemp, mkdir, writeFile, readFile, chmod, rm } from 'node:fs/promises
 import { chmodSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { makeHome, startFakeHermes, sid } from './fake-hermes.js';
 import { fakePeer } from './fake-peer.js';
 
@@ -204,6 +205,51 @@ describe('state.db: conversations, transcripts, last replies', () => {
     assert.equal(byId.get(S.oneshot).name, 'a one-shot prompt that names the session', 'no title: its first prompt');
     assert.ok(list.every((s) => s.engine === 'hermes' && s.live === false));
     assert.doesNotMatch(JSON.stringify(list), /never-read|SECRET_TOKEN|system prompt/, 'the client environment and system prompts are never read');
+  });
+
+  test('a live-only listing with nothing live reads no stored conversation, and still sees a turn that starts; a listing prepares its parent lookup once, not per row', async (t) => {
+    const sql = [], prepare = DatabaseSync.prototype.prepare;
+    t.mock.method(DatabaseSync.prototype, 'prepare', function (q) { sql.push(q); return prepare.call(this, q); });
+    const storedReads = () => sql.filter((q) => /FROM sessions WHERE .* LIMIT \?/.test(q)).length;
+    reset();
+    assert.deepEqual(await hermes.listSessions({ includeRecent: false }), []);
+    assert.equal(storedReads(), 0);
+    assert.equal(sql.filter((q) => q.includes('$.lineage')).length, 0, 'no lineage scan either');
+    assert.equal((await hermes.listSessions()).length, 7);
+    assert.equal(storedReads(), 1);
+    assert.equal(sql.filter((q) => q.includes('AS parent')).length, 1);
+    const db = new DatabaseSync(path.join(HOME, 'state.db'));
+    try {
+      db.exec(`INSERT INTO session_admissions (admission_id, request_id, principal_id, target_session_id, lineage_json, payload_json, payload_digest, intent, status) VALUES ('a', 'r', 'uid:1', '${S.compChild}', '[]', '{}', 'x', 'queue', 'started')`);
+      hermes.clearCaches();
+      const live = await hermes.listSessions({ includeRecent: false });
+      assert.deepEqual(live.map((s) => [s.id, s.live, s.status, s.cwd, s.messageCount]), [[S.comp, true, 'busy', '/work/b', 4]]);
+    } finally { db.exec('DELETE FROM session_admissions'); db.close(); hermes.clearCaches(); }
+  });
+
+  test('a listing scans the policy rows once, however many sessions are live, and lists each under its conversation', async (t) => {
+    const db = new DatabaseSync(path.join(HOME, 'state.db'));
+    try {
+      const adm = db.prepare("INSERT INTO session_admissions (admission_id, request_id, principal_id, target_session_id, lineage_json, payload_json, payload_digest, intent, status) VALUES (?, ?, 'uid:1', ?, '[]', '{}', 'x', 'queue', 'started')");
+      [S.plain, S.compChild, S.resetNext, S.tui, S.old, S.comp].forEach((id, i) => adm.run(`a${i}`, `r${i}`, id));
+      const sql = [], prepare = DatabaseSync.prototype.prepare;
+      t.mock.method(DatabaseSync.prototype, 'prepare', function (q) { sql.push(q); return prepare.call(this, q); });
+      const scans = () => sql.splice(0).filter((q) => q.includes('$.lineage')).length;
+      reset();
+      const live = await hermes.listSessions({ includeRecent: false });
+      const liveScans = scans();
+      assert.deepEqual(live.map((s) => [s.id, s.gatewayId, s.name, s.status, s.cwd, s.messageCount, s.summary]), [
+        [S.plain, undefined, 'fix the parser', 'busy', '/work/a', 4, 'an old compacted reply'],
+        [S.comp, undefined, 'long job', 'busy', '/work/b', 4, 'long job finished'],
+        [S.reset, undefined, 'reset me', 'busy', '/work/c', 4, 'after the reset'],
+        [S.tui, undefined, 'tui session', 'busy', '/work/tui', 0, undefined],
+        [S.old, undefined, 'last month', 'busy', '/work/e', 0, undefined],
+      ]);
+      const all = await hermes.listSessions();
+      assert.deepEqual(all.slice(0, 5), live);
+      assert.deepEqual(all.slice(5).map((s) => [s.id, s.live]), [[sid(14), false], [S.oneshot, false], [S.ended, false]]);
+      assert.deepEqual([liveScans, scans()], [1, 1]);
+    } finally { db.exec('DELETE FROM session_admissions'); db.close(); hermes.clearCaches(); }
   });
 
   test('a transcript spans the conversation\'s rows, leaves out rewound rows and compression summaries, and reads on from an offset', () => {

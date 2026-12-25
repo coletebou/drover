@@ -273,13 +273,19 @@ function dbError(home, e) {
   process.stderr.write(`[hermes] reading state.db failed: ${msg}\n`);
 }
 
-/** fn(db) on a read-only handle to a home's state.db, closed afterwards; fallback when there is none or the read fails. */
-function withDb(home, fn, fallback) {
+/** fn(at) with one read-only handle, at = { home, db }, that several withDb reads share; closed afterwards. at is the home itself when it cannot be opened. */
+function withHandle(home, fn) {
   const f = path.join(home, 'state.db');
-  if (!existsSync(f)) return fallback;
-  let db;
-  try { db = new DatabaseSync(f, { readOnly: true, timeout: 2_000 }); } catch (e) { dbError(home, e); return fallback; }
-  try { return fn(db); } catch (e) { dbError(home, e); return fallback; } finally { try { db.close(); } catch { /* closed */ } }
+  let db = null;
+  if (existsSync(f)) try { db = new DatabaseSync(f, { readOnly: true, timeout: 2_000 }); } catch (e) { dbError(home, e); }
+  if (!db) return fn(home);
+  try { return fn({ home, db }); } finally { try { db.close(); } catch { /* closed */ } }
+}
+
+/** fn(db, at) on a home's state.db, or on the handle a withHandle caller holds; fallback when there is none or the read fails. */
+function withDb(at, fn, fallback) {
+  if (typeof at === 'string') return withHandle(at, (h) => (typeof h === 'string' ? fallback : withDb(h, fn, fallback)));
+  try { return fn(at.db, at); } catch (e) { dbError(at.home, e); return fallback; }
 }
 
 // The session columns Drover reads, whichever of them this Hermes has: never `SELECT *`, which would pull each
@@ -313,7 +319,7 @@ function lineages(db) {
   try {
     rows = db.prepare(`SELECT json_extract(value, '$.session_id') AS owner, json_extract(value, '$.lineage') AS lineage FROM state_meta
       WHERE key GLOB ? AND json_valid(value) AND json_type(value, '$.lineage') = 'array' AND json_array_length(value, '$.lineage') > 1`).all(`${POLICY_PREFIX}*`);
-  } catch { return { owners, chains }; }
+  } catch { return { owners, chains, failed: true }; }
   for (const r of rows) {
     let ids;
     try { ids = JSON.parse(r.lineage); } catch { continue; }
@@ -323,6 +329,17 @@ function lineages(db) {
     owners.set(r.owner, r.owner);
   }
   return { owners, chains };
+}
+
+/**
+ * The lineages of an open handle, scanned once and gone with it: the scan parses every policy row. A scan whose query
+ * failed is not kept, so the next read on the handle asks again, as each read did when it scanned for itself.
+ */
+function lineagesOf(at) {
+  if (at.lin) return at.lin;
+  const lin = lineages(at.db);
+  if (!lin.failed) at.lin = lin;
+  return lin;
 }
 
 /**
@@ -340,7 +357,8 @@ function policyCwds(db, ids) {
 /** The conversation a row belongs to: its lineage owner, else the root of its compression chain (a compressed session goes on in a child row). */
 function conversationOf(db, id, lin) {
   if (lin.owners.has(id)) return lin.owners.get(id);
-  const parentOf = db.prepare('SELECT s.parent_session_id AS parent, p.end_reason AS reason FROM sessions s LEFT JOIN sessions p ON p.id = s.parent_session_id WHERE s.id = ?');
+  // Prepared once per handle (lin is read from one): a listing resolves every row it shows.
+  const parentOf = lin.parentOf ??= db.prepare('SELECT s.parent_session_id AS parent, p.end_reason AS reason FROM sessions s LEFT JOIN sessions p ON p.id = s.parent_session_id WHERE s.id = ?');
   let cur = id;
   for (let i = 0; i < 100; i++) {
     const r = parentOf.get(cur);
@@ -385,7 +403,8 @@ export function conversationIdOf(id) {
 
 /** id -> the conversation it belongs to, for ids the gateway names (a live one may be a later segment). */
 export function conversationsOf(home, ids) {
-  return withDb(home, (db) => { const lin = lineages(db); return new Map(ids.map((id) => [id, conversationOf(db, id, lin)])); }, new Map(ids.map((id) => [id, id])));
+  if (!ids.length) return new Map();
+  return withDb(home, (db, at) => { const lin = lineagesOf(at); return new Map(ids.map((id) => [id, conversationOf(db, id, lin)])); }, new Map(ids.map((id) => [id, id])));
 }
 
 const marks = (n) => Array.from({ length: n }, () => '?').join(', ');
@@ -407,9 +426,9 @@ function messageCols(db) {
  * its first id, with the newest row's cwd and model and the activity of all of them.
  */
 export function storedSessions(home, { profile = null, days = 4, limit = 200, ids = null } = {}) {
-  return withDb(home, (db) => {
+  return withDb(home, (db, at) => {
     const { list, activity } = sessionCols(db);
-    const lin = lineages(db);
+    const lin = lineagesOf(at);
     const since = _deps.now() / 1000 - days * 86400;
     const rows = ids
       ? db.prepare(`SELECT ${list} FROM sessions WHERE id IN (${marks(ids.length)})`).all(...ids)
@@ -449,19 +468,15 @@ export function storedSessions(home, { profile = null, days = 4, limit = 200, id
   }, []);
 }
 
-/** Conversations with a turn queued or running (session_admissions), from the database: what is live with no gateway to ask. */
+/** The rows with a turn queued or running (session_admissions), from the database: what is live with no gateway to ask. */
 function inFlight(home) {
-  return withDb(home, (db) => {
-    const lin = lineages(db);
-    const rows = db.prepare("SELECT target_session_id AS id, status FROM session_admissions WHERE status IN ('queued', 'started')").all();
-    return new Map(rows.map((r) => [conversationOf(db, r.id, lin), r.status]));
-  }, new Map());
+  return withDb(home, (db) => db.prepare("SELECT target_session_id AS id FROM session_admissions WHERE status IN ('queued', 'started')").all().map((r) => r.id), []);
 }
 
 /** The last thing a conversation said, { text, ts } or null: its newest assistant text that is still shown (not rewound). */
 function lastAssistant(home, id) {
-  return withDb(home, (db) => {
-    const ids = rowsOf(db, id, lineages(db));
+  return withDb(home, (db, at) => {
+    const ids = rowsOf(db, id, lineagesOf(at));
     const { shown } = messageCols(db);
     const r = db.prepare(`SELECT content, timestamp FROM messages WHERE session_id IN (${marks(ids.length)}) AND role = 'assistant' AND content IS NOT NULL AND trim(content) != '' AND ${shown} ORDER BY id DESC LIMIT 1`).get(...ids);
     return r ? { text: r.content, ts: isoOf(r.timestamp) } : null;
@@ -710,26 +725,32 @@ async function listSessionsUncached({ includeRecent = true, days = 4, limit = 20
     const gw = await gatewayFor(home, root).catch(() => null);
     const busy = inFlight(home);
     let live = null;
-    if (gw && (await mayPoll(gw, { busy: busy.size > 0 }).catch(() => false))) live = await gatewayLive(gw).catch(() => null);
-    if (!live) live = new Map([...busy].map(([id]) => [id, { status: 'busy', source: null, prompts: [] }]));
-    live = foldLive(live, conversationsOf(home, [...live.keys()]));
-    const stored = storedSessions(home, { profile, days, limit });
-    const byId = new Map(stored.map((s) => [s.id, s]));
-    const missing = [...live.keys()].filter((id) => !byId.has(id));
-    if (missing.length) for (const s of storedSessions(home, { profile, ids: missing })) byId.set(s.id, s);
-    const items = [];
-    for (const [id, l] of live) {
-      // Not a conversation of a local surface (its stored row was left out, or the gateway names a messaging platform): not listed.
-      if (!byId.has(id) && !(l.source && LOCAL_SURFACES.has(l.source))) continue;
-      const base = byId.get(id) ?? { id, sessionId: id, kind: 'hermes', engine: ENGINE, name: l.title ?? id.replace(/^local-/, '').slice(0, 8), title: l.title ?? null, cwd: null, model: l.model ?? null, ...(profile ? { profile } : {}), startedAt: l.startedAt ?? null };
-      const pending = l.prompts.map(promptDialog).find(Boolean);
-      const last = lastAssistant(home, id);
-      items.push({
-        ...base, live: true, status: l.status, ...(l.gatewayId && l.gatewayId !== id ? { gatewayId: l.gatewayId } : {}), model: l.model ?? base.model ?? null, updatedAt: base.updatedAt ?? l.lastActive ?? null, statusUpdatedAt: base.statusUpdatedAt ?? l.lastActive ?? null,
-        ...(last?.text ? { summary: last.text.split('\n').map((x) => x.trim()).filter(Boolean).at(-1)?.slice(0, 200) ?? null } : {}),
-        ...(pending ? { dialog: pending.dialog, hash: pending.hash, keys: pending.keys, answer: pending.answer, prompt: { kind: pending.kind, id: pending.hash } } : {}),
-      });
-    }
+    if (gw && (await mayPoll(gw, { busy: busy.length > 0 }).catch(() => false))) live = await gatewayLive(gw).catch(() => null);
+    // Nothing live and only live ones asked for (the daemon's own poll, most of the time): no stored row would be shown.
+    if (!includeRecent && !(live ? live.size : busy.length)) continue;
+    // One handle for every read from here on, so they share one scan of the policy rows.
+    const { items, byId } = withHandle(home, (at) => {
+      if (!live) live = new Map([...conversationsOf(at, busy).values()].map((id) => [id, { status: 'busy', source: null, prompts: [] }]));
+      live = foldLive(live, conversationsOf(at, [...live.keys()]));
+      const stored = storedSessions(at, { profile, days, limit });
+      const byId = new Map(stored.map((s) => [s.id, s]));
+      const missing = [...live.keys()].filter((id) => !byId.has(id));
+      if (missing.length) for (const s of storedSessions(at, { profile, ids: missing })) byId.set(s.id, s);
+      const items = [];
+      for (const [id, l] of live) {
+        // Not a conversation of a local surface (its stored row was left out, or the gateway names a messaging platform): not listed.
+        if (!byId.has(id) && !(l.source && LOCAL_SURFACES.has(l.source))) continue;
+        const base = byId.get(id) ?? { id, sessionId: id, kind: 'hermes', engine: ENGINE, name: l.title ?? id.replace(/^local-/, '').slice(0, 8), title: l.title ?? null, cwd: null, model: l.model ?? null, ...(profile ? { profile } : {}), startedAt: l.startedAt ?? null };
+        const pending = l.prompts.map(promptDialog).find(Boolean);
+        const last = lastAssistant(at, id);
+        items.push({
+          ...base, live: true, status: l.status, ...(l.gatewayId && l.gatewayId !== id ? { gatewayId: l.gatewayId } : {}), model: l.model ?? base.model ?? null, updatedAt: base.updatedAt ?? l.lastActive ?? null, statusUpdatedAt: base.statusUpdatedAt ?? l.lastActive ?? null,
+          ...(last?.text ? { summary: last.text.split('\n').map((x) => x.trim()).filter(Boolean).at(-1)?.slice(0, 200) ?? null } : {}),
+          ...(pending ? { dialog: pending.dialog, hash: pending.hash, keys: pending.keys, answer: pending.answer, prompt: { kind: pending.kind, id: pending.hash } } : {}),
+        });
+      }
+      return { items, byId };
+    });
     const wins = await windowsOf(home, items);
     for (const s of items) if (wins.has(s.id)) s.tmux = wins.get(s.id);
     out.push(...items);

@@ -39,11 +39,24 @@ export async function serverUp() {
   return r.code === 0;
 }
 
+/**
+ * Stdout of a listing across the whole server, or null when no server answers. One spawn, no serverUp first: the daemon
+ * polls these, and the listing itself says when there is no server. Any other failure asks serverUp, so an error of a
+ * server that is up still throws, a listing that timed out included.
+ */
+async function listAll(argv) {
+  try { return (await run('tmux', argv)).stdout; } catch (e) {
+    if (e.code === 'ENOENT' || /^(no server running on|error connecting to) /.test(e.stderr ?? '')) return null;
+    if (!(await serverUp())) return null;
+    throw e;
+  }
+}
+
 /** All windows across all sessions, with the active pane's pid/cmd/path and optional @ai_state/@ai_gist summaries. */
 export async function listWindows() {
-  if (!(await serverUp())) return [];
   const fmt = ['#{session_name}', '#{window_index}', '#{window_id}', '#{window_name}', '#{window_active}', '#{window_panes}', '#{pane_id}', '#{pane_pid}', '#{pane_current_command}', '#{pane_current_path}', '#{window_activity}', '#{session_attached}', '#{@ai_state}', '#{@ai_gist}'].join(SEP);
-  const { stdout } = await run('tmux', ['list-windows', '-a', '-F', fmt]);
+  const stdout = await listAll(['list-windows', '-a', '-F', fmt]);
+  if (stdout === null) return [];
   return stdout.split('\n').filter(Boolean).map((line) => {
     const parts = line.split(SEP);
     const [session, index, windowId, name, active, panes, paneId, panePid, cmd, cwd, activity, attached, aiStateRaw] = parts;
@@ -61,8 +74,8 @@ export async function listWindows() {
 
 /** Every pane's tty and its window ("session:@id"), for an agent that records the terminal it runs in (a Hermes REPL). */
 export async function paneTtys() {
-  if (!(await serverUp())) return [];
-  const { stdout } = await run('tmux', ['list-panes', '-a', '-F', ['#{pane_tty}', '#{session_name}:#{window_id}', '#{pane_id}'].join(SEP)]);
+  const stdout = await listAll(['list-panes', '-a', '-F', ['#{pane_tty}', '#{session_name}:#{window_id}', '#{pane_id}'].join(SEP)]);
+  if (stdout === null) return [];
   return stdout.split('\n').filter(Boolean).map((l) => { const [tty, window, paneId] = l.split(SEP); return { tty, window, paneId }; });
 }
 

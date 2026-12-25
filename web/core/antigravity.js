@@ -368,14 +368,19 @@ function minimalItem(id, dir) {
   return { id, sessionId: id, kind: 'session', engine: ENGINE, name: id, title: null, cwd: null, model: null, source: null, appDataDir: dir, live: true, status: 'idle' };
 }
 
+/** The rows a listing shows: modified within `days`, subagent conversations left out. */
+function listable(rows, days) {
+  const since = _deps.now() - days * 86400_000;
+  return rows.filter((r) => !r.parent_conversation_id && (msOf(r.last_modified_time ?? r.last_user_input_time) ?? Infinity) >= since);
+}
+
 /** The stored conversations of one dir within `days`, newest first, subagent conversations left out. */
 function readRows(dir, { days = 4, limit = 200 } = {}) {
   return withDb(dir, (db) => {
     const cols = selectCols(db);
     if (!cols) return [];
     const rows = db.prepare(`SELECT ${cols.join(', ')} FROM conversation_summaries ORDER BY ${timeCol(cols)} DESC LIMIT ?`).all(Math.max(1, Number(limit) || 200) * 4);
-    const since = _deps.now() - days * 86400_000;
-    return rows.filter((r) => !r.parent_conversation_id && (msOf(r.last_modified_time ?? r.last_user_input_time) ?? Infinity) >= since);
+    return listable(rows, days);
   }, []);
 }
 
@@ -511,8 +516,9 @@ export function listSessions(opts = {}) {
 async function listSessionsUncached({ includeRecent = true, days = 4, limit = 200 } = {}) {
   const dir = appDataDir();
   if (!configured()) return [];
-  const rows = readRows(dir, { days, limit });
   const live = await liveSessions(dir);
+  // Live sessions only (the board's poll): just their rows, not every recent one read, shaped and then dropped.
+  const rows = includeRecent ? readRows(dir, { days, limit }) : listable([...rowsForIds(dir, [...live.keys()]).values()], days);
   const items = [];
   const seen = new Set();
   const add = (row, id) => {
