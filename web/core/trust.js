@@ -368,17 +368,19 @@ async function hasSubscriptionLogin(env, home) {
   const unknown = (why) => Object.assign(new Error(`could not tell whether this host has a subscription login (${why}); the dialog is left to the session`), { unknownLogin: true });
   if (env.CLAUDE_CODE_OAUTH_TOKEN) return true;
   const dir = path.isAbsolute(env.CLAUDE_CONFIG_DIR ?? '') ? env.CLAUDE_CONFIG_DIR : path.join(home, '.claude');
+  let fileUnknown = null;   // a file that says nothing is no answer, but a login in the Keychain still is one
   try { if (JSON.parse(readFileSync(path.join(dir, '.credentials.json'), 'utf8'))?.claudeAiOauth?.accessToken) return true; } catch (e) {
-    if (e.code !== 'ENOENT') throw unknown(`its credentials file ${e.code ? `cannot be read: ${e.code}` : 'does not parse'}`);   // never e.message: a parse error quotes the file
+    if (e.code !== 'ENOENT') fileUnknown = unknown(`its credentials file ${e.code ? `cannot be read: ${e.code}` : 'does not parse'}`);   // never e.message: a parse error quotes the file
   }
   if (process.platform === 'darwin' && !env.CLAUDE_CONFIG_DIR) {
     try {
-      return (await run('security', ['find-generic-password', '-s', 'Claude Code-credentials'], { timeoutMs: _deps.keychainTimeoutMs, okCodes: [0, 44] })).code === 0;   // no -w: existence only
+      if ((await run('security', ['find-generic-password', '-s', 'Claude Code-credentials'], { timeoutMs: _deps.keychainTimeoutMs, okCodes: [0, 44] })).code === 0) return true;   // no -w: existence only
     } catch (e) {
       const why = e.timedOut ? 'timed out' : typeof e.code === 'number' ? `exited ${e.code}` : e.code ? `failed: ${e.code}` : 'was ended by a signal';
       throw unknown(`the Keychain lookup ${why}`);
     }
   }
+  if (fileUnknown) throw fileUnknown;
   return false;
 }
 

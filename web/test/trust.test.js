@@ -559,6 +559,13 @@ describe('Claude Code: ~/.claude.json customApiKeyResponses (the "Detected a cus
 
     test('found: rejected', async () => { await fake('exit 0'); assert.equal((await run({})).answer, 'rejected'); assert.deepEqual((await responses()).rejected, [SUFFIX]); });
     test('exit 44 (item not found): approved', async () => { await fake('exit 44'); assert.equal((await run({})).answer, 'approved'); assert.deepEqual((await responses()).approved, [SUFFIX]); });
+    describe('with a credentials file that does not parse', () => {
+      const creds = path.join(HOME, '.claude', '.credentials.json');
+      beforeEach(async () => { await mkdir(path.dirname(creds), { recursive: true }); await writeFile(creds, '{"claudeAiOauth":'); });
+      after(() => rm(creds, { force: true }));
+      test('a login in the Keychain still rejects', async () => { await fake('exit 0'); assert.equal((await run({})).answer, 'rejected'); assert.deepEqual((await responses()).rejected, [SUFFIX]); });
+      test('none in the Keychain: skipped, nothing recorded (the file may have held one)', async () => { await fake('exit 44'); await undecided(/subscription login.*does not parse/); });
+    });
     for (const code of [1, 36, 51]) test(`exit ${code}: skipped, nothing recorded`, async () => { await fake(`exit ${code}`); await undecided(/subscription login.*exited/); });
     test('killed by a signal: skipped, nothing recorded', async () => { await fake('kill -9 $$'); await undecided(/subscription login.*signal/); });
     test('a timeout: skipped, nothing recorded, and the lookup is killed', async () => {
