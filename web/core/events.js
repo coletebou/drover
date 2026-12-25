@@ -118,7 +118,7 @@ export function onAppend(fn) { appendListeners.add(fn); return () => appendListe
 // The first run on a box copies claude/apx-events.jsonl to drover-events.jsonl
 // byte for byte. After that, whenever the legacy file's size or mtime changes (a
 // laggard box appended and dotsync brought it here), every legacy line whose id
-// the new file lacks is appended to the new file verbatim. The legacy file is
+// the new file lacks is appended to the new file as it is (less a byte-order mark). The legacy file is
 // only ever read: changing or deleting it on one box while laggards append to it
 // would turn every dotsync into a rebase conflict. It is removed from dotfiles
 // by hand when the apxw shim goes. An explicit DROVER_EVENTS skips all of this.
@@ -159,7 +159,7 @@ export async function syncLegacyEvents({ file = EVENTS_PATH, legacy = LEGACY_EVE
   for (const line of (await readFile(legacy, 'utf8')).split('\n')) {
     const id = idOf(line);
     if (!id || ids.has(id)) continue; // blank, torn (picked up once complete) or already here
-    ids.add(id); add.push(line);
+    ids.add(id); add.push(line.replace(/^\ufeff/, '')); // a byte-order mark belongs to the start of that file, not here
   }
   if (add.length) await appendFile(file, (current && !current.endsWith('\n') ? '\n' : '') + add.join('\n') + '\n', 'utf8');
   legacySeen.set(key, sig); await writeMark(markFile, key, sig);
@@ -224,9 +224,12 @@ async function appendLine(file, line) {
     const { size } = await fh.stat();
     const unended = size > 0 && (await readRange(fh, size - 1, 1))[0] !== 0x0a;
     const buf = Buffer.from(`${unended ? '\n' : ''}${line}\n`, 'utf8');
-    let { bytesWritten: done } = await fh.write(buf, 0, buf.length);
     // A short write (the disk nearly full): the rest cannot be atomic with it, but is written rather than dropped.
-    while (done < buf.length) done += (await fh.write(buf, done, buf.length - done)).bytesWritten;
+    for (let done = 0; done < buf.length;) {
+      const { bytesWritten } = await fh.write(buf, done, buf.length - done);
+      if (!bytesWritten) throw new Error(`append to ${file} stopped after ${done} of ${buf.length} bytes`);
+      done += bytesWritten;
+    }
   } finally { await fh.close(); }
 }
 
@@ -441,7 +444,7 @@ export function fold(events) {
   for (const e of events) {
     switch (e.type) {
       case 'feature': {
-        const prev = features.get(e.fid) ?? { fid: e.fid, created: e.ts, state: 'not-started', title: '', repo: '', notes: '', links: [] };
+        const prev = features.get(e.fid) ?? { fid: e.fid, created: typeof e.ts === 'string' ? e.ts : undefined, state: 'not-started', title: '', repo: '', notes: '', links: [] };
         // notes replaces, then appendNotes adds a line under whatever the notes are now (so one event can do both).
         const notesNow = e.notes !== undefined ? e.notes : prev.notes;
         const appended = typeof e.appendNotes === 'string' && e.appendNotes !== '' ? (notesNow ? `${notesNow}\n${e.appendNotes}` : e.appendNotes) : undefined;
@@ -581,8 +584,8 @@ export async function importLegacyFeatureLog({ legacy = LEGACY_FEATURE_LOG, file
   let imported = 0, skipped = 0;
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
-    let row; try { row = JSON.parse(line); } catch { skipped++; continue; }
-    if (!row.id) { skipped++; continue; }
+    const row = parseLine(line);
+    if (!row?.id) { skipped++; continue; }
     const key = `${row.id}|${row.ts}`;
     if (seen.has(key)) { skipped++; continue; }
     await append({ type: 'feature', fid: row.id, legacyTs: row.ts, state: FEATURE_STATES.includes(row.state) ? row.state : undefined, title: row.title, repo: row.repo, notes: row.notes }, { actor: 'import:feature-log', file });

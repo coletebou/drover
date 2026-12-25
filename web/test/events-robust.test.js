@@ -2,10 +2,10 @@ import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { appendFile, mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
+import { appendFile, mkdtemp, mkdir, open, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { append, readAll, fold } from '../core/events.js';
+import { append, readAll, fold, importLegacyFeatureLog, syncLegacyEvents } from '../core/events.js';
 
 // A writer that died part way (a crash, a full disk) or a file saved without its final newline leaves the truth file
 // ending mid-line. The next append must start a line of its own: glued to that end, neither line parses again.
@@ -166,7 +166,7 @@ test('large and small events appended by several processes at once are all kept,
   const file = await setup('');
   const writers = [['big-a', 20, 700_000], ['big-b', 20, 700_000], ['small-a', 300, 100], ['small-b', 300, 100]];
   const url = new URL('../core/events.js', import.meta.url).href;
-  const children = writers.map(([name, count, size]) => spawn(process.execPath, ['--input-type=module', '-e', WRITER, url, file, name, String(count), String(size)], { stdio: ['pipe', 'pipe', 'inherit'] }));
+  const children = writers.map(([name, count, size]) => spawn(process.execPath, ['--input-type=module', '-e', WRITER, url, file, name, String(count), String(size)], { stdio: ['pipe', 'pipe', 'inherit'], timeout: 50_000, killSignal: 'SIGKILL' })); // under the test's own timeout: a stuck writer must fail the test, not hold the run open
   const exits = children.map((c) => once(c, 'exit'));
   try {
     // Start together, once every process has loaded; one that dies before that fails the test instead of hanging it.
@@ -186,4 +186,54 @@ test('large and small events appended by several processes at once are all kept,
     for (const c of children) if (c.exitCode === null && c.signalCode === null) c.kill('SIGKILL');
     await Promise.allSettled(exits);
   }
+});
+
+// A write that takes only part of the data, or none (never seen on a local disk, but allowed).
+async function withWrite(file, write, run) {
+  const fh = await open(file, 'a');
+  const proto = Object.getPrototypeOf(fh), real = proto.write;
+  await fh.close();
+  proto.write = function (...args) { return write.call(this, real, ...args); };
+  try { return await run(); } finally { proto.write = real; }
+}
+
+test('an append the system takes in short writes is finished', async () => {
+  const file = await setup(`${A}\n`);
+  let calls = 0;
+  await withWrite(file, function (real, buf, off, len) { calls++; return real.call(this, buf, off, Math.min(len, 40)); }, () => append(NEW, { file }));
+  assert.ok(calls > 1);
+  assert.deepEqual(texts(await readAll(file)), ['a', 'new']);
+});
+
+test('an append whose writes stop taking bytes fails instead of trying forever', async () => {
+  for (const taken of [0, 40]) {
+    const file = await setup(`${A}\n`);
+    let calls = 0;
+    await withWrite(file, function (real, buf, off, len) {
+      if (++calls > 100) throw new Error('still writing after 100 calls');
+      return calls === 1 && taken ? real.call(this, buf, off, taken) : { bytesWritten: 0, buffer: buf };
+    }, () => assert.rejects(append(NEW, { file }), new RegExp(`stopped after ${taken} of \\d+ bytes`)));
+    await append(NEW, { file });
+    assert.deepEqual(texts(await readAll(file)), ['a', 'new']);
+  }
+});
+
+test('the legacy import takes the first event of a file with a byte-order mark, without the mark', async () => {
+  const file = await setup(`${A}\n`);
+  const legacy = path.join(path.dirname(file), 'legacy.jsonl'), markFile = path.join(path.dirname(file), 'marks.json');
+  await writeFile(legacy, `\ufeff${B}\n${C}\n`);
+  assert.deepEqual(await syncLegacyEvents({ file, legacy, markFile }), { imported: 2 });
+  assert.equal(await readFile(file, 'utf8'), `${A}\n${B}\n${C}\n`);
+});
+
+test('the feature-log import skips a row that is not an object', async () => {
+  const file = await setup();
+  const legacy = path.join(path.dirname(file), 'feature-log.jsonl');
+  await writeFile(legacy, `null\n42\n[]\n${JSON.stringify({ ts: '2026-01-01T00:00:01Z', id: 'f1', state: 'shipped' })}\n`);
+  assert.deepEqual(await importLegacyFeatureLog({ legacy, file }), { imported: 1, skipped: 3 });
+  assert.deepEqual(fold(await readAll(file)).features.map((f) => f.fid), ['f1']);
+});
+
+test('fold: a feature whose first event has a ts that is not a string gets no created time from it', () => {
+  for (const ts of [5, null]) assert.equal(fold([{ type: 'feature', fid: 'f1', ts }]).features[0].created, undefined);
 });
