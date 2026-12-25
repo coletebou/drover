@@ -3,6 +3,7 @@
 import { spawn } from 'node:child_process';
 import { userInfo } from 'node:os';
 import path from 'node:path';
+import { Writable } from 'node:stream';
 import { redactCommand, redactEnvText, scrubValues } from './redact.js';
 
 // Of a command's stderr an error keeps the first 4096 characters, redacted, and its message the first 500 of those.
@@ -117,19 +118,20 @@ export function runCapped(file, argv = [], { input, timeoutMs = 30_000, env, cwd
       done = true; clearTimeout(timer);
       resolve({ code, signal, stdout: Buffer.concat(out.chunks).toString('utf8'), stderr: Buffer.concat(err.chunks).toString('utf8'), truncated: out.cut || err.cut, timedOut });
     };
+    // First, and the pipes may be missing: see run().
+    child.on('error', (e) => { if (done) return; done = true; clearTimeout(timer); reject(spawnError(e)); });
     const timer = setTimeout(() => {
       timedOut = true;
       try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
     }, timeoutMs);
-    child.stdout.on('data', keep(out, maxBytes));
-    child.stderr.on('data', keep(err, maxStderr));
-    child.stdin.on('error', () => { /* the child exited before reading its input */ });
-    child.on('error', (e) => { if (done) return; done = true; clearTimeout(timer); reject(spawnError(e)); });
+    child.stdout?.on('data', keep(out, maxBytes));
+    child.stderr?.on('data', keep(err, maxStderr));
+    child.stdin?.on('error', () => { /* the child exited before reading its input */ });
     // After a timeout the child's exit settles it: a process that left the group could still hold the pipes open.
     child.on('exit', (code, signal) => { if (timedOut) { child.stdout.destroy(); child.stderr.destroy(); finish(code, signal); } });
     child.on('close', finish);
-    if (input !== undefined) child.stdin.end(input);
-    else child.stdin.end();
+    if (input !== undefined) child.stdin?.end(input);
+    else child.stdin?.end();
   });
 }
 
@@ -137,7 +139,17 @@ export function runCapped(file, argv = [], { input, timeoutMs = 30_000, env, cwd
 export function startLines(file, argv, { env, cwd, onLine, onStderr, onExit } = {}) {
   const child = spawn(file, argv, { stdio: ['pipe', 'pipe', 'pipe'], env: env ?? process.env, cwd });
   let buf = '';
-  child.stdout.setEncoding('utf8').on('data', (d) => {
+  // A command that is not installed (codex on a box without it) fails as an 'error' event, which unheard ends the
+  // whole process: it is the exit instead, once (a 'close' can follow it), and a write to its stdin fails quietly.
+  let ended = false;
+  const end = (code, sig) => { if (ended) return; ended = true; if (buf.trim()) onLine?.(buf); onExit?.(code, sig); };
+  child.on('error', (e) => { onStderr?.(`${file}: ${e.message}\n`); end(null, e.code ?? 'error'); });
+  child.on('close', end);
+  // Out of file descriptors (EMFILE) the child comes without pipes. Callers write to its stdin at once, before that
+  // error can reach them: they get one that discards what it is given, and learn of the failure from onExit.
+  child.stdin ??= new Writable({ write: (_chunk, _encoding, done) => done() });
+  child.stdin.on('error', () => { /* the child's own error or close reports it */ });
+  child.stdout?.setEncoding('utf8').on('data', (d) => {
     buf += d;
     let i;
     while ((i = buf.indexOf('\n')) >= 0) {
@@ -145,14 +157,7 @@ export function startLines(file, argv, { env, cwd, onLine, onStderr, onExit } = 
       if (line.trim()) onLine?.(line);
     }
   });
-  child.stderr.setEncoding('utf8').on('data', (d) => onStderr?.(d));
-  // A command that is not installed (codex on a box without it) fails as an 'error' event, which unheard ends the
-  // whole process: it is the exit instead, once (a 'close' can follow it), and a write to its stdin fails quietly.
-  let ended = false;
-  const end = (code, sig) => { if (ended) return; ended = true; if (buf.trim()) onLine?.(buf); onExit?.(code, sig); };
-  child.on('error', (e) => { onStderr?.(`${file}: ${e.message}\n`); end(null, e.code ?? 'error'); });
-  child.stdin.on('error', () => { /* the child's own error or close reports it */ });
-  child.on('close', end);
+  child.stderr?.setEncoding('utf8').on('data', (d) => onStderr?.(d));
   return child;
 }
 
