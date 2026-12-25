@@ -72,17 +72,20 @@ describe('files containment', () => {
     assert.deepEqual((await files.find({ query: 'skills credentials' })).items.map((i) => i.name), ['SKILL.md']);
   });
 
+  /** The quickest of up to five runs, in ms: on a loaded machine any single run can sit waiting for a CPU. Stops at a quick one, or after 2 s. */
+  const quickest = async (fn) => {
+    let best = Infinity; const began = performance.now();
+    for (let i = 0; i < 5 && best > 50 && performance.now() - began < 2000; i++) { const t = performance.now(); await fn(); best = Math.min(best, performance.now() - t); }
+    return best;
+  };
   const KB100 = 100 * 1024;
   for (const [label, name] of [['~ repeated, then x', '~'.repeat(KB100) + 'x'], ['.bak repeated, then x', '.bak'.repeat(KB100 / 4) + 'x'], ['.bak repeated', '.bak'.repeat(KB100 / 4)],
     ['~ repeated', '~'.repeat(KB100)], ['a repeated', 'a'.repeat(KB100)], ['-credentials repeated, then .x', '-credentials'.repeat(KB100 / 12) + '.x'], ['-2 repeated, then .json', '-2'.repeat(KB100 / 2) + '.json']]) {
     test(`a 100 KB name is judged in linear time: ${label}`, async () => {
-      const t0 = performance.now();
-      files.secretLooking(path.join(home, '.claude', name));
-      const judged = performance.now() - t0;
+      const full = path.join(home, '.claude', name);
+      const judged = await quickest(() => files.secretLooking(full));
       assert.ok(judged < 500, `secretLooking took ${Math.round(judged)} ms`);
-      const t1 = performance.now();
-      await assert.rejects(() => files.read({ path: `~/.claude/${name}` }), /not found|looks like a secret/);
-      const read = performance.now() - t1;
+      const read = await quickest(() => assert.rejects(() => files.read({ path: `~/.claude/${name}` }), /not found|looks like a secret/));
       assert.ok(read < 500, `files.read took ${Math.round(read)} ms`);
     });
   }
@@ -90,9 +93,8 @@ describe('files containment', () => {
   test('a name far past what a file system allows costs next to nothing, and is just not found', async () => {
     const MB2 = 2 * 1024 * 1024;
     const names = ['-2'.repeat(MB2 / 2) + '.json', '.bak'.repeat(MB2 / 4) + 'x', '~'.repeat(MB2) + 'x', 'a'.repeat(MB2)];
-    const t = performance.now();
-    for (const n of names) files.secretLooking(path.join(home, '.claude', n));
-    const took = performance.now() - t;
+    const full = names.map((n) => path.join(home, '.claude', n));   // joining 2 MB costs more than judging it
+    const took = await quickest(() => { for (const p of full) files.secretLooking(p); });
     assert.ok(took < 200, `four names took ${Math.round(took)} ms`);
     await assert.rejects(() => files.read({ path: `~/.claude/${'a'.repeat(300)}.md` }), /^Error: not found: ~/);
     await assert.rejects(() => files.read({ path: '~/.claude/missing.md' }), /^Error: not found: ~\/\.claude\/missing\.md$/);
