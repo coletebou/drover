@@ -4,7 +4,8 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { answerModel, deriveKeys, pressKey, afterRefusal, pressedLabel, readScreen, screenHash, isUnknownOp } from '../ui/answer-model.js';
+import { answerModel, deriveKeys, pressKey, afterRefusal, pressedLabel, readScreen, screenHash, isUnknownOp, requestModel, requestAnswer, requestKey, pressRequest, requestOneTap, requestToast } from '../ui/answer-model.js';
+import { importsDialog } from './dialog-screens.js';
 
 const strip = (extra = {}) => ({ key: 'h|s1', id: 's1', sessionId: 's1', kind: 'session', host: 'local', name: 'api', lane: 'wait', screen: 'dialog', tmux: 'work:@3', hash: 'abc123', dialog: { question: 'Do you want to proceed?', options: [{ n: 1, label: 'Yes', selected: true }, { n: 2, label: "Yes, and don't ask again" }, { n: 3, label: 'No' }] }, ...extra });
 
@@ -51,19 +52,22 @@ describe('answerModel', () => {
     assert.deepEqual(m.buttons.find((b) => b.key === 'Space'), { key: 'Space', label: 'Space (tick)', kind: 'nav' });
     const calls = [];
     await pressKey(async (op, args) => { calls.push([op, args]); return { ok: true }; }, m, 'Space');
-    assert.deepEqual(calls, [['sessions.answer', { id: 's1', key: 'Space', expect: 'h1' }]]);
+    assert.deepEqual(calls, [['agents.answer', { id: 's1', key: 'Space', expect: 'h1' }]]);
   });
 });
 
 describe('pressing', () => {
-  test('sessions.answer with the hash; "unknown op" falls back to tmux.answer on the window', async () => {
+  test('agents.answer with the hash; "unknown op" falls back to sessions.answer, then tmux.answer on the window', async () => {
     const calls = [];
-    const fake = (fail) => async (op, args, opts) => { calls.push([op, args, opts.host]); if (op === 'sessions.answer' && fail) throw new Error('unknown op: sessions.answer'); return { ok: true, key: args.key }; };
+    // fail: the ops this daemon predates.
+    const fake = (fail = []) => async (op, args, opts) => { calls.push([op, args, opts.host]); if (fail.includes(op)) throw new Error(`unknown op: ${op}`); return { ok: true, key: args.key }; };
     const m = { ...answerModel(strip()), host: 'devbox' };
-    await pressKey(fake(false), m, '1');
-    assert.deepEqual(calls.at(-1), ['sessions.answer', { id: 's1', key: '1', expect: 'abc123' }, 'devbox']);
-    await pressKey(fake(true), m, 'Enter');
-    assert.deepEqual(calls.slice(-2), [['sessions.answer', { id: 's1', key: 'Enter', expect: 'abc123' }, 'devbox'], ['tmux.answer', { target: 'work:@3', key: 'Enter', expect: 'abc123' }, 'devbox']]);
+    await pressKey(fake(), m, '1');
+    assert.deepEqual(calls.at(-1), ['agents.answer', { id: 's1', key: '1', expect: 'abc123' }, 'devbox']);
+    await pressKey(fake(['agents.answer']), m, '2');
+    assert.deepEqual(calls.slice(-2), [['agents.answer', { id: 's1', key: '2', expect: 'abc123' }, 'devbox'], ['sessions.answer', { id: 's1', key: '2', expect: 'abc123' }, 'devbox']]);
+    await pressKey(fake(['agents.answer', 'sessions.answer']), m, 'Enter');
+    assert.deepEqual(calls.slice(-3), [['agents.answer', { id: 's1', key: 'Enter', expect: 'abc123' }, 'devbox'], ['sessions.answer', { id: 's1', key: 'Enter', expect: 'abc123' }, 'devbox'], ['tmux.answer', { target: 'work:@3', key: 'Enter', expect: 'abc123' }, 'devbox']]);
     await assert.rejects(pressKey(async () => { throw new Error('session not found'); }, m, '1'), /not found/);
     await assert.rejects(pressKey(fake(false), m, 'F5'), /not a key/);
     assert.ok(isUnknownOp(new Error('unknown op: x')) && !isUnknownOp(new Error('refused')));
@@ -77,10 +81,10 @@ describe('pressing', () => {
     assert.deepEqual([r.ok, r.refused, r.local, calls], [false, true, true, ['tmux.capture']], 'no key is sent to the prompt');
     calls.length = 0;
     const ok = await pressKey(fake(' Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel'), m, '1', { verify: true });
-    assert.deepEqual([ok.ok, calls], [true, ['tmux.capture', 'sessions.answer']]);
+    assert.deepEqual([ok.ok, calls], [true, ['tmux.capture', 'agents.answer']]);
     calls.length = 0;
     await pressKey(fake(idle), m, '1');
-    assert.deepEqual(calls, ['sessions.answer'], 'a card read from the pane itself presses at once');
+    assert.deepEqual(calls, ['agents.answer'], 'a card read from the pane itself presses at once');
   });
   test('a refusal: the new dialog with its own hash, or no card when the dialog is gone, or stale without buttons', () => {
     const m = answerModel(strip());
@@ -133,6 +137,11 @@ describe('reading a screen', () => {
       ' Review your answers\n\n  ● Fixtures: Yes, all of them\n\n Ready to submit your answers?\n\n ❯ 1. Submit answers\n   2. Cancel\n\n Enter to select · Esc to cancel',
       ' Review your answers\n ❯ 1. Submit answers\n   2. Cancel\n Enter to select',
       ' Pick a fixture set?\n ❯ 1. All\n   2. New\n ❯ 1. All\n   2. New\n Esc to cancel',
+      // A footer that only names keys under the options, and a question with no question mark.
+      '  Teach auto mode about your environment?\n  Auto mode works better when it knows your environment.\n  ❯ 1. Yes\n    2. Not now\n  enter to confirm · esc to cancel',
+      'Send usage data to improve the product\n ❯ 1. Yes\n   2. Ask me later?\n Enter to confirm',
+      // Claude Code's CLAUDE.md imports dialog: options that are not numbered; and the same once answered (the prompt under it).
+      importsDialog(), importsDialog({ highlighted: 'yes' }), `${importsDialog()}\n❯ \n  ? for shortcuts`,
     ];
     for (const s of screens) {
       const mine = readScreen(s);
@@ -191,5 +200,63 @@ describe('reading a screen', () => {
     const want = createHash('sha1').update(lines.replace(/\s+$/, '').split('\n').map((l) => l.replace(/\s+$/, '')).filter((l) => l.trim()).slice(-20).join('\n')).digest('hex').slice(0, 16);
     assert.equal(await screenHash(lines), want);
     assert.equal(await screenHash(screen), createHash('sha1').update(screen.split('\n').map((l) => l.replace(/\s+$/, '')).filter((l) => l.trim()).slice(-20).join('\n')).digest('hex').slice(0, 16));
+  });
+});
+
+// A request a session's hook holds (core/requests.js, native.board requestFields): a request card answered by its id.
+const APPROVAL = { id: 'rq_0a1b2c3d', kind: 'approval', tool: 'Bash', title: 'Run a command', summary: 'npm test', detail: 'npm test\n# Run the suite', choices: [{ id: 'allow', label: 'Allow' }, { id: 'deny', label: 'Deny' }], answer: 'hook' };
+const QUESTION = { id: 'rq_99aa88bb', kind: 'question', tool: 'AskUserQuestion', title: 'Fruit', summary: 'Which fruit?', questions: [{ question: 'Which fruit?', header: 'Fruit', multiSelect: false, options: [{ label: 'Apple', description: 'red' }, { label: 'Pear' }] }], answer: 'keys' };
+// As the board has it: the request, and the keys that would press its card on a client that does not know requests.
+const reqStrip = (request, extra = {}) => strip({ id: 'b', sessionId: 's1', host: 'box-a', reported: true, request, hash: request.id, keys: ['1', '2', 'Enter', 'Escape'], dialog: { question: `${request.title}: ${request.summary}`, options: [{ n: 1, label: 'Allow' }, { n: 2, label: 'Deny' }] }, ...extra });
+
+describe('request cards', () => {
+  test('a strip that carries a request is a request card, never keys; one without keeps its keys exactly', () => {
+    const m = answerModel(reqStrip(APPROVAL));
+    assert.equal(m.mode, 'request');
+    assert.deepEqual([m.id, m.agent, m.host, m.kind, m.tool, m.title, m.summary, m.detail, m.answer], ['rq_0a1b2c3d', 's1', 'box-a', 'approval', 'Bash', 'Run a command', 'npm test', 'npm test\n# Run the suite', 'hook']);
+    assert.deepEqual(m.choices.map((c) => c.id), ['allow', 'deny']);
+    assert.equal(m.buttons, undefined, 'no key buttons for the same dialog');
+    const q = requestModel(reqStrip(QUESTION));
+    assert.deepEqual(q.questions, [{ question: 'Which fruit?', header: 'Fruit', multiSelect: false, options: [{ n: 1, label: 'Apple', description: 'red' }, { n: 2, label: 'Pear', description: null }] }]);
+    assert.deepEqual(q.choices, []);
+    const keys = answerModel(strip({ keys: ['1', '2', '3', 'Enter', 'Escape'], answer: 'keys' }));
+    assert.equal(keys.mode, 'keys');
+    assert.deepEqual(keys.buttons.map((b) => b.key), ['1', '2', '3', 'Enter', 'Escape']);
+    assert.equal(requestModel(strip()), null);
+    assert.equal(requestModel(strip({ request: { id: 'rq_1', kind: 'other' } })), null, 'a shape it does not know is no card');
+  });
+  test('Allow, Deny (with a note) and an option become agents.answer fields for that request', () => {
+    const a = requestModel(reqStrip(APPROVAL));
+    assert.deepEqual(requestAnswer(a, 'allow'), { id: 's1', request: 'rq_0a1b2c3d', decision: 'allow' });
+    assert.deepEqual(requestAnswer(a, 'deny', { message: '  use the dev database  ' }), { id: 's1', request: 'rq_0a1b2c3d', decision: 'deny', message: 'use the dev database' });
+    assert.deepEqual(requestAnswer(a, 'deny', { message: '   ' }), { id: 's1', request: 'rq_0a1b2c3d', decision: 'deny' });
+    assert.throws(() => requestAnswer(a, { n: 1 }), /not a choice/);
+    const q = requestModel(reqStrip(QUESTION));
+    assert.deepEqual(requestAnswer(q, { n: 2 }), { id: 's1', request: 'rq_99aa88bb', answers: { 'Which fruit?': 'Pear' } });
+    assert.deepEqual(requestAnswer(q, { text: ' a ripe mango ' }), { id: 's1', request: 'rq_99aa88bb', answers: { 'Which fruit?': 'a ripe mango' } });
+    assert.deepEqual(requestAnswer(q, 'deny'), { id: 's1', request: 'rq_99aa88bb', decision: 'deny' }, 'deny dismisses a question');
+    assert.throws(() => requestAnswer(q, 'allow'), /not an option/);
+    assert.throws(() => requestAnswer(q, { n: 7 }), /not an option/);
+    assert.deepEqual([requestKey(a, 'y'), requestKey(a, 'Enter'), requestKey(a, 'n'), requestKey(a, 'Escape'), requestKey(a, '3')], ['allow', 'allow', 'deny', 'deny', null]);
+    assert.deepEqual([requestKey(q, '1'), requestKey(q, '3'), requestKey(q, 'Escape'), requestKey(q, 'y')], [{ n: 1 }, null, 'deny', null]);
+  });
+  test('pressRequest calls agents.answer on the strip\'s host; sessions.answer on a daemon from before it; a refusal comes back as it is', async () => {
+    const calls = [];
+    const m = requestModel(reqStrip(APPROVAL));
+    const r = await pressRequest(async (op, args, opts) => { calls.push([op, args, opts.host]); return { ok: true, via: 'hook', decision: 'allow' }; }, m, 'allow');
+    assert.deepEqual(calls, [['agents.answer', { id: 's1', request: 'rq_0a1b2c3d', decision: 'allow' }, 'box-a']]);
+    assert.deepEqual(requestToast(m, 'allow', r), ['Allowed Bash', 'ok']);
+    calls.length = 0;
+    const old = await pressRequest(async (op, args) => { calls.push(op); if (op === 'agents.answer') throw new Error('unknown op agents.answer'); return { ok: false, refused: true, reason: 'no such request: it was answered, or the session moved on' }; }, m, 'deny');
+    assert.deepEqual(calls, ['agents.answer', 'sessions.answer']);
+    assert.deepEqual([old.refused, old.reason], [true, 'no such request: it was answered, or the session moved on']);
+    await assert.rejects(pressRequest(async () => { throw new Error('host unreachable'); }, m, 'allow'), /host unreachable/);
+  });
+  test('a compact surface answers in one tap only what it shows whole', () => {
+    assert.equal(requestOneTap(requestModel(reqStrip(APPROVAL))), true);
+    assert.equal(requestOneTap(requestModel(reqStrip({ ...APPROVAL, detail: Array.from({ length: 9 }, (_, i) => `line ${i}`).join('\n') }))), false, 'a long diff is read on its card');
+    assert.equal(requestOneTap(requestModel(reqStrip(QUESTION))), true);
+    assert.equal(requestOneTap(requestModel(reqStrip({ ...QUESTION, questions: [{ ...QUESTION.questions[0], multiSelect: true }] }))), false);
+    assert.equal(requestOneTap(answerModel(strip())), false);
   });
 });

@@ -99,6 +99,28 @@ test('native.board: strips in board order with windows, short cwd, cleaned text,
   assert.ok(b.hosts.every((h) => !('ms' in h)), 'no per-fetch timing: a board is re-sent only when what it shows changed');
 });
 
+// A request its hook holds (core/requests.js publicRequest), as api.js withRequest puts it on the session row.
+const REQ = { id: 'rq_0a1b2c3d', kind: 'approval', tool: 'Bash', title: 'Run a command', summary: 'npm test', detail: 'npm test\n# Run the suite in /Users/demo/code/demo-app', askedAt: '2026-10-20T17:59:00.000Z', via: 'hook', answer: 'hook', hash: 'rq_0a1b2c3d', keys: ['1', '2', 'Enter', 'Escape'], choices: [{ id: 'allow', label: 'Allow' }, { id: 'deny', label: 'Deny' }], dialog: { question: 'Run a command: npm test', options: [{ n: 1, label: 'Allow' }, { n: 2, label: 'Deny' }] } };
+const QREQ = { id: 'rq_99aa88bb', kind: 'question', tool: 'AskUserQuestion', title: 'Fruit', summary: 'Which fruit?', askedAt: '2026-10-20T17:59:30.000Z', via: 'hook', answer: 'keys', hash: 'rq_99aa88bb', keys: ['1', '2', 'Escape'], questions: [{ question: 'Which fruit?', header: 'Fruit', multiSelect: false, options: [{ label: 'Apple', description: 'red' }, { label: 'Pear' }] }], dialog: { question: 'Which fruit?', options: [{ n: 1, label: 'Apple' }, { n: 2, label: 'Pear' }] } };
+const withReq = (r) => ({ request: r, dialog: r.dialog, hash: r.id, keys: r.keys, prompt: { kind: r.kind === 'question' ? 'clarify' : 'approval', id: r.id, via: 'hook' } });
+const reqFleet = { hosts: [{ host: 'local', ok: true, sessions: [sess('s1', 'demo-ask', 'waiting', { waitingFor: 'permission prompt', ...withReq(REQ) }), sess('s2', 'demo-q', 'waiting', withReq(QREQ)), sess('s3', 'demo-busy', 'busy')], windows: [] }] };
+
+test('native.board: a strip whose hook holds a request carries it whole, beside the keys that press its card', () => {
+  const b = buildBoard(reqFleet, [], { now: NOW });
+  const ask = b.strips.find((s) => s.id === 's1');
+  assert.deepEqual(ask.request, { id: 'rq_0a1b2c3d', kind: 'approval', tool: 'Bash', title: 'Run a command', summary: 'npm test', detail: 'npm test\n# Run the suite in ~/code/demo-app', choices: [{ id: 'allow', label: 'Allow' }, { id: 'deny', label: 'Deny' }], askedAt: '2026-10-20T17:59:00.000Z', answer: 'hook' });
+  assert.deepEqual([ask.hash, ask.keys], ['rq_0a1b2c3d', ['1', '2', 'Enter', 'Escape']], 'a client that does not know request keeps its keys');
+  const q = b.strips.find((s) => s.id === 's2');
+  assert.deepEqual(q.request.questions, [{ question: 'Which fruit?', header: 'Fruit', multiSelect: false, options: [{ label: 'Apple', description: 'red' }, { label: 'Pear' }] }]);
+  assert.equal(q.request.answer, 'keys', 'no hook waits on it: the daemon types the answer into its dialog');
+  assert.equal(q.request.choices, undefined);
+  assert.equal(b.strips.find((s) => s.id === 's3').request, undefined, 'a strip with no request carries none');
+  // The widget-token summary: its id and one line, no detail, no paths.
+  const w = buildSummary(reqFleet, [], { now: NOW }).waiting.find((x) => x.id === 's1');
+  assert.deepEqual(w.request, { id: 'rq_0a1b2c3d', kind: 'approval', tool: 'Bash', summary: 'npm test' });
+  assert.equal(native.requestFields({ id: 'rq_1', kind: 'other' }), null);
+});
+
 test('native.notifications: a dialog alert with a session carries dialog, hash and keys; others do not', () => {
   const alerts = [
     { id: 'n1', ts: new Date(NOW - 5000).toISOString(), category: 'needs-you', kind: 'dialog', sessionId: 's1', host: 'local', target: 'demo:@11', title: 'demo-build needs a decision', body: 'Do you want to proceed? 1. Yes / 2. No', ask: { kind: 'decision', text: 'Do you want to proceed?' }, meta: { hash: 'abc123def4567890', options: [{ n: 1, label: 'Yes' }, { n: 2, label: 'No' }] } },

@@ -41,6 +41,18 @@ enum DialogAnswer {
         return out
     }
 
+    /// The buttons for `item`: a request its hook holds is answered by its id, so an approval is Allow and Deny (keys
+    /// `allow` and `deny`, sent as a decision) and a question its options by number (the daemon maps the digit to that
+    /// option of the request); never the dialog's own keys beside them. Without a request, the dialog's keys.
+    static func buttons(for item: NativeSummary.WaitingItem) -> [Button] {
+        guard let r = item.request else { return buttons(dialog: item.dialog, keys: item.keys) }
+        if r.isApproval { return [Button(key: "allow", title: "Allow", selected: true), Button(key: "deny", title: "Deny", selected: false)] }
+        return (item.dialog?.options ?? []).compactMap { o in
+            let label = o.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (1...9).contains(o.n) && !label.isEmpty ? Button(key: String(o.n), title: label, selected: false) : nil
+        }
+    }
+
     /// Short 2-3 button prompts (e.g. Enter/Escape, Yes/No, Allow/Deny) fit side-by-side on one row so they don't
     /// eat vertical screen space on a phone.
     static func prefersHorizontalLayout(_ buttons: [Button]) -> Bool {
@@ -49,6 +61,8 @@ enum DialogAnswer {
 
     /// The question to show above the buttons: the dialog's, else the waiting item's headline.
     static func question(_ item: NativeSummary.WaitingItem) -> String? {
+        // A request says what it asks itself: "Bash: npm test", or the question.
+        if let r = item.request, r.isApproval { return [r.tool, r.summary].compactMap { $0 }.joined(separator: ": ") }
         let q = item.dialog?.question.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !q.isEmpty { return q }
         let h = item.headline?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -57,7 +71,9 @@ enum DialogAnswer {
 
     /// The words of the key that was pressed: its option's label, "Yes" or "No" for y and n, else the key.
     static func label(forKey key: String, dialog: SessionDialog?) -> String {
-        buttons(dialog: dialog, keys: [key]).first?.title
+        if key == "allow" { return "Allow" }
+        if key == "deny" { return "Deny" }
+        return buttons(dialog: dialog, keys: [key]).first?.title
             ?? (key.lowercased() == "y" ? "Yes" : key.lowercased() == "n" ? "No" : key)
     }
 

@@ -124,6 +124,36 @@ public struct DroverClient: Sendable {
         return try await call("sessions.message", args, as: MessageDelivery.self)
     }
 
+    /// `agents.send`: a message to an agent by the best channel (its inbox, else its terminal; a slash command is typed
+    /// into the terminal). A refusal is a result (`refused`, and `blocked` with the ask when a dialog is up), not an
+    /// error. An older daemon has no `agents.*` ops: then the message goes the old way, typed into `legacyPane` when it
+    /// is given (an agent seen only as a window), else `sessions.message` with `id`.
+    public func sendToAgent(id: String, text: String, host: String? = nil, queue: Bool = false, force: Bool = false,
+                            via: String? = nil, key: String? = nil, legacyPane: String? = nil) async throws -> AgentSendResult {
+        try requireMain("agents.send")
+        var args = AgentSend.args(id: id, text: text, host: nil, queue: queue, force: force, via: via, key: key, actor: actor)
+        Self.put(&args, host: host)
+        do {
+            return try await call("agents.send", args, timeout: 60, as: AgentSendResult.self)
+        } catch let e as DroverError where e.isUnknownAgentsOp {
+            if let legacyPane {
+                let r = try await sendToPane(target: legacyPane, text: text, host: host, enter: true, force: force)
+                return AgentSend.fromPane(refused: r.refused == true, reason: r.reason)
+            }
+            let r = try await sendMessage(id: id, text: text, host: host)
+            if !r.ok { throw DroverError.server(status: 200, message: r.error ?? "not delivered") }
+            return AgentSend.fromMessage(queuedBehindTurn: r.queuedBehindTurn == true || r.queued == true, warning: r.warning)
+        }
+    }
+
+    /// `agents.seen`: the owner opened this agent, so a finished turn stops showing as done. Best effort: an older
+    /// daemon (no such op) and any failure are ignored.
+    public func markSeen(id: String, host: String? = nil) async {
+        var args = AgentSend.seenArgs(id: id, host: nil)
+        Self.put(&args, host: host)
+        _ = try? await call("agents.seen", args, as: JSONValue.self)
+    }
+
     public func capture(target: String, host: String? = nil, lines: Int? = nil) async throws -> PaneCapture {
         var args: [String: JSONValue] = ["target": .string(target)]
         Self.put(&args, host: host)
@@ -163,6 +193,22 @@ public struct DroverClient: Sendable {
         Self.put(&args, host: host)
         if let expect, !expect.isEmpty { args["expect"] = .string(expect) }
         return try await call("sessions.answer", args, as: AnswerResult.self)
+    }
+
+    /// `agents.answer` by request id: one choice on a request its hook holds (a strip's or an agent's `request`): Allow,
+    /// Deny (with an optional message), an option, or the owner's own words. `id` is the agent (its session id). The
+    /// dialog closes by itself. A refusal (`ok: false, refused: true` with a reason: answered in the pane, gone, held by
+    /// the owner's delegate) is a normal answer: show it and read the board again. An older daemon without
+    /// `agents.answer` gets `sessions.answer` with the same fields.
+    public func answer(id: String, request: AgentRequest, choice: RequestChoice, host: String? = nil) async throws -> AnswerResult {
+        try requireMain("agents.answer")
+        var args = try RequestAnswer.args(id: id, request: request, choice: choice, host: nil, actor: actor)
+        Self.put(&args, host: host)
+        do {
+            return try await call("agents.answer", args, as: AnswerResult.self)
+        } catch let e as DroverError where e.isUnknownAgentsOp {
+            return try await call("sessions.answer", args, as: AnswerResult.self)
+        }
     }
 
     public func fleetSummary() async throws -> JSONValue {

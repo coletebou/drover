@@ -10,6 +10,8 @@ import { layout, buildScene, project, createCamera, resetCamera, orbit, zoom, pa
 import { clusters, clusterWidth, truncate, oneLine, strWidth } from '../width.js';
 import { hints, ago, block } from '../ui.js';
 import { tileRows } from './wall.js';
+import { agentStateOf, stateCell, STATE_STYLE, glyphSet, needYou, needsYouText } from '../herd-model.js';
+import { stateLabel } from '../../ui/agents.js';
 import { parseAnsi } from '../../ui/ansi.js';
 import { rowWidth } from '../screen.js';
 
@@ -264,14 +266,14 @@ export class SpaceView {
     const r = resolveId(this.lay, id);
     const dimRow = (t) => [[` ${truncate(t, width - 2)}`, 'dim']];
     if (!r) {
-      const t = this.app.board?.totals ?? {};
-      return [dimRow(`${this.lay.hosts.length} hosts · ${this.lay.agents.length} agents${t.waiting ? ` · ${t.waiting} waiting on you` : ''}${this.showIdle ? '' : ' (idle hidden)'}`), dimRow('Hover or click an agent; a second click opens it. The manager is the core in the middle.')];
+      const need = needYou(this.app.board?.strips).blocked;
+      return [dimRow(`${this.lay.hosts.length} hosts · ${this.lay.agents.length} agents${need ? ` · ${needsYouText(need)}` : ''}${this.showIdle ? '' : ' (idle hidden)'}`), dimRow('Hover or click an agent; a second click opens it. The manager is the core in the middle.')];
     }
     if (r.kind === 'core') { const m = this.app.board?.manager; return [[[' ◆ manager', 'mgr'], [`  ${oneLine(m?.status ?? m?.state ?? '')}`, 'dim']], dimRow('Enter or a second click opens the manager.')]; }
-    if (r.kind === 'host') { const h = r.host; return [[[` ⬢ ${h.label ?? h.name}`, 'bold'], [`  ${h.up ? 'up' : `down${h.error ? `: ${oneLine(h.error)}` : ''}`} · ${h.count} agents${h.waiting ? ` · ${h.waiting} waiting` : ''}`, h.up ? 'dim' : 'err']], dimRow('Enter or a second click flies to it; j/k walks its agents.')]; }
+    if (r.kind === 'host') { const h = r.host; return [[[` ⬢ ${h.label ?? h.name}`, 'bold'], [`  ${h.up ? 'up' : `down${h.error ? `: ${oneLine(h.error)}` : ''}`} · ${h.count} agents${h.waiting ? ` · ${needsYouText(h.waiting)}` : ''}`, h.up ? 'dim' : 'err']], dimRow('Enter or a second click flies to it; j/k walks its agents.')]; }
     const s = r.agent.strip;
-    const lane = s.lane === 'wait' ? ['waiting on you', 'wait'] : s.lane === 'work' ? ['working', 'work'] : ['idle', 'idle'];
-    const line1 = [[` ■ ${truncate(oneLine(s.name ?? s.key), Math.max(8, Math.floor(width / 2)))}`, 'bold'], [`  ${lane[0]}`, lane[1]], [`  ${this.app.hostLabel?.(s.host) ?? s.host} · ${s.engine ?? ''}${s.since ? ` · ${ago(s.since)}` : ''}`, 'dim']];
+    const st = agentStateOf(s); const [g, gs] = stateCell(st, glyphSet(this.app.env ?? process.env));
+    const line1 = [[' ', null], [g, gs], [` ${truncate(oneLine(s.name ?? s.key), Math.max(8, Math.floor(width / 2)))}`, 'bold'], [`  ${stateLabel(st)}`, STATE_STYLE[st]], [`  ${this.app.hostLabel?.(s.host) ?? s.host} · ${s.engine ?? ''}${s.since ? ` · ${ago(s.since)}` : ''}`, 'dim']];
     return [line1, dimRow(oneLine(s.headline ?? s.tail?.at(-1) ?? '') || '(nothing on screen yet)')];
   }
 
@@ -280,8 +282,8 @@ export class SpaceView {
     const now = Date.now();
     this.lay = layout(board, { showIdle: this.showIdle, now, frontHost: this.app.frontHost ?? 'local', localLabel: this.app.frontHost ?? null });
     if (!this.cam) this.cam = createCamera(this.lay);
-    const t = this.app.board?.totals ?? {};
-    const head = [[' Space', 'bold'], [`  ${this.lay.hosts.length} hosts · ${this.lay.agents.length} agents`, 'dim'], ...(t.waiting ? [[`  ${t.waiting} waiting`, 'waitBold']] : []), [this.cam.drift ? '  drifting' : '', 'dim']];
+    const need = needYou(board.strips).blocked;
+    const head = [[' Space', 'bold'], [`  ${this.lay.hosts.length} hosts · ${this.lay.agents.length} agents`, 'dim'], ...(need ? [[`  ${needsYouText(need)}`, 'waitBold']] : []), [this.cam.drift ? '  drifting' : '', 'dim']];
     if (board.loading && !board.strips?.length) return block([head, [[' loading the board…', 'dim']]], height);
     const sceneRows = Math.max(3, height - 3);
     this.sceneTop = 1;

@@ -29,3 +29,27 @@ test('op dispatches an object argument and normalizes a mixed-case self alias', 
   const { stdout } = await op('host.identity', '{"host":"TESTBOX"}');
   assert.equal(JSON.parse(stdout).host, 'testbox');
 });
+
+test('a reserved actor (the owner, an owner client, the delegate) is refused from a script or an agent, before anything runs', async () => {
+  for (const actor of ['owner', 'OWNER', 'web', 'tui', 'delegate:sam']) {
+    await assert.rejects(op('host.identity', JSON.stringify({ actor })), (e) => {
+      assert.equal(e.code, 2, actor);
+      assert.equal(e.stdout, '');
+      assert.match(e.stderr, /takes it only from a person at an interactive terminal/);
+      assert.doesNotMatch(e.stderr, /\n\s+at /);
+      return true;
+    }, actor);
+  }
+  // An automation's own name, and no actor at all, run as before.
+  assert.equal(JSON.parse((await op('host.identity', '{"actor":"nightly-sync"}')).stdout).host, 'testbox');
+  assert.equal(JSON.parse((await op('host.identity', '{}')).stdout).host, 'testbox');
+});
+
+test('at an interactive terminal the owner may still name themselves (web/README.md: manager defaults)', async () => {
+  const { reservedActorRefusal } = await import('../core/cli-op.js');
+  assert.equal(reservedActorRefusal({ actor: 'owner' }, { interactive: () => true }), null);
+  assert.equal(reservedActorRefusal({ actor: 'delegate:sam' }, { interactive: () => true }), null);
+  assert.equal(reservedActorRefusal({ actor: 'owner' }, { interactive: () => false }).code, 'RESERVED_ACTOR');
+  assert.equal(reservedActorRefusal({ actor: 'mcp' }, { interactive: () => false }), null);
+  assert.equal(reservedActorRefusal({}, { interactive: () => false }), null);
+});

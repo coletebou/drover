@@ -102,9 +102,9 @@ export function filterWindows(list = [], { session, name, agentOnly, limit } = {
  */
 export function compactWindow(w) {
   if (!w || typeof w !== 'object') return w;
-  const keep = ['target', 'session', 'index', 'windowId', 'name', 'cmd', 'cwd', 'activityTs', 'agent', 'held', 'heldFrom', 'dialog', 'hash', 'input', 'aiGist', 'aiState'];
+  const keep = ['target', 'session', 'index', 'windowId', 'name', 'cmd', 'cwd', 'activityTs', 'agent', 'agentPane', 'held', 'heldFrom', 'dialog', 'hash', 'input', 'aiGist', 'aiState', 'report', 'scrape', 'scrapeWhy'];
   const out = {};
   for (const k of keep) if (w[k] !== undefined) out[k] = w[k];
-  if (w.screen) out.screen = { state: w.screen.state };
+  if (w.screen) out.screen = { state: w.screen.state, ...(w.screen.inferred ? { inferred: true } : {}) };
   return out;
 }

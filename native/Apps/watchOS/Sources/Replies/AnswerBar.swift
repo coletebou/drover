@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// How a waiting session is answered on the watch. A dialog (`answer == "keys"`) is answered with the keys the daemon
+/// How a waiting session is answered on the watch. A request its hook holds (`request`) is answered by its id: Allow or
+/// Deny, or the question's options. A dialog (`answer == "keys"`) is answered with the keys the daemon
 /// read from it, through `sessions.answer` for the screen it showed (`hash` as `expect`): a canned "Yes" typed into the
 /// inbox would not reach it. A question (`reply`, or no `answer`) keeps the reply bar. Without the main token it is
 /// read-only.
@@ -30,13 +31,23 @@ struct AnswerBar: View {
                 }
                 phaseView
             }
+        case .request(let choices, let request):
+            VStack(alignment: .leading, spacing: 6) {
+                Text(AnswerFormat.requestLine(request, item: current))
+                    .font(.footnote.monospaced()).foregroundStyle(Palette.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                if flow.showsButtons {
+                    ForEach(choices) { choice in button(choice, request: request) }
+                }
+                phaseView
+            }
         }
     }
 
-    private func button(_ choice: AnswerChoice) -> some View {
+    private func button(_ choice: AnswerChoice, request: RequestBrief? = nil) -> some View {
         Button {
             Haptics.click()
-            press(choice)
+            if let request { pressRequest(choice, request) } else { press(choice) }
         } label: {
             HStack(spacing: 6) {
                 // The whole label, wrapped: never cut.
@@ -66,6 +77,18 @@ struct AnswerBar: View {
                 Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Palette.brick)
                 Text(text).font(.footnote).foregroundStyle(Palette.ink)
             }
+        }
+    }
+
+    private func pressRequest(_ choice: AnswerChoice, _ request: RequestBrief) {
+        guard let key = flow.press(choice.key) else { return }
+        let target = current
+        Task {
+            let result: Result<SessionAnswerResult, Error>
+            do { result = .success(try await model.answerRequest(target, request: request, choice: key)) }
+            catch { result = .failure(error) }
+            flow.finished(result, choice: choice)
+            if case .answered = flow.phase { Haptics.success() } else { Haptics.failure() }
         }
     }
 

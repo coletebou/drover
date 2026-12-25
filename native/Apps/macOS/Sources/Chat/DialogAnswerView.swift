@@ -5,7 +5,8 @@ import SwiftUI
 /// the card then follows the screen (AppModel.answer): the next question, a review screen, or nothing. A "Type
 /// something" option opens a field for the text once its press took, for as long as that question is up.
 ///
-/// Styles: `.card` at the bottom of Chat, `.bar` above Screen's pane, `.inline` in a board row.
+/// Styles: `.card` at the bottom of Chat, `.bar` above Screen's pane, `.inline` in a board row. A request its hook holds
+/// is drawn by RequestCardView instead (answered by its id), never with these keys.
 struct DialogAnswerView: View {
     enum Style { case card, bar, inline }
 
@@ -38,10 +39,15 @@ struct DialogAnswerView: View {
     }
 
     var body: some View {
-        switch style {
-        case .card: card
-        case .bar: bar
-        case .inline: inline
+        // A request its hook holds is answered by its id on its own card: no key buttons for the same dialog.
+        if let request = model.pendingRequest(session) {
+            RequestCardView(session: session, request: request, style: style).id(request.id)
+        } else if session.request == nil {
+            switch style {
+            case .card: card
+            case .bar: bar
+            case .inline: inline
+            }
         }
     }
 

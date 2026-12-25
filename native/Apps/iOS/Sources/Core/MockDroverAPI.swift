@@ -153,6 +153,11 @@ struct MockDroverAPI: DroverAPI {
         PaneSendResult(ok: true)
     }
 
+    func answerRequest(id: String, host: String?, request: String, choice: String) async throws -> SessionAnswerResult {
+        try await Task.sleep(for: delay)
+        return SessionAnswerResult(ok: true, key: choice, screenState: "idle")
+    }
+
     func upload(_ ref: SessionRef, name: String, mime: String, data: Data) async throws -> UploadResult {
         UploadResult(path: "~/.cache/drover/uploads/\(ref.id)/\(name)", size: data.count)
     }

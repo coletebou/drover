@@ -96,6 +96,8 @@ final class AppModel {
     var liveDialogs: [String: LiveDialog] = [:]
     /// Session key -> its card's open "Type something" field, and the question it answers (FreeTextField).
     var typingAnswer: [String: FreeTextField] = [:]
+    /// Session key -> the request answered from here and when: its card stays hidden while the board catches up.
+    private(set) var answeredRequests: [String: (id: String, at: Date)] = [:]
     /// Approval request id -> its review: the whole request behind a card whose words may be shortened.
     private(set) var approvalReviews: [String: ApprovalReview] = [:]
     /// Requests answered here or closed elsewhere (id -> what the card says instead of its buttons), until the board
@@ -203,7 +205,38 @@ final class AppModel {
 
     /// The answer card for `s` shows: the screen (as last read, or as the board says) has a dialog that takes keys, or
     /// its "Type something" field is open.
-    func showsAnswerCard(_ s: SessionItem) -> Bool { dialogState(s) != nil || typingAnswer[s.key] != nil }
+    func showsAnswerCard(_ s: SessionItem) -> Bool { pendingRequest(s) != nil || dialogState(s) != nil || typingAnswer[s.key] != nil }
+
+    /// The request `s`'s hook holds, unless it was just answered from here (the board shows it a moment longer).
+    func pendingRequest(_ s: SessionItem) -> AgentRequest? {
+        guard let r = s.request else { return nil }
+        if let a = answeredRequests[s.key], a.id == r.id, Date().timeIntervalSince(a.at) < 20 { return nil }
+        return r
+    }
+
+    /// Answer the request `s`'s hook holds by its id: Allow, Deny (with a note), an option, or the owner's own words.
+    /// No key is pressed; the dialog closes by itself. A refusal (answered in the pane, gone, held by the delegate)
+    /// stays on the card with its reason, and the board is read again.
+    func answerRequest(_ s: SessionItem, choice: RequestChoice) async {
+        guard answering[s.key] == nil, let request = s.request else { return }
+        answering[s.key] = "request"
+        answerNotice[s.key] = nil
+        let service = self.service
+        do {
+            let r = try await service.answerRequest(id: s.transcriptId, host: s.host, request: request, choice: choice)
+            answering[s.key] = nil
+            if r.ok {
+                answeredRequests[s.key] = (request.id, Date())
+                show(Toast(text: "\(s.name): \(RequestText.done(request, choice: choice, via: r.via))", kind: .info))
+            } else {
+                answerNotice[s.key] = AnswerNote(text: "Not answered: \(r.reason ?? "the daemon refused")", isError: true)
+            }
+        } catch {
+            answering[s.key] = nil
+            answerNotice[s.key] = AnswerNote(text: error.localizedDescription, isError: true)
+        }
+        scheduleRefresh(after: 0.3)
+    }
 
     // MARK: lifecycle
 
@@ -770,7 +803,10 @@ final class AppModel {
         focusTask?.cancel()
         focusTask = Task {
             try? await Task.sleep(for: .milliseconds(600))
-            if !Task.isCancelled { await service.setFocus(id: id, host: host, name: name) }
+            guard !Task.isCancelled else { return }
+            await service.setFocus(id: id, host: host, name: name)
+            // Looked at: a finished turn stops showing as done (`agents.seen`; an older daemon ignores it).
+            await service.markSeen(session)
         }
     }
 

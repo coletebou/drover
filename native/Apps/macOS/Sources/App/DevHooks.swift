@@ -1,4 +1,5 @@
 import AppKit
+import DroverKit
 import SwiftUI
 
 #if DROVER_DEV
@@ -25,10 +26,13 @@ enum DevHooks {
             if q["manager"] == "1" { model.showManagerInWindow() }
             if let thread = q["thread"] { model.manager.switchThread(thread) }
         case "send":
-            // What the composer's Send runs for a session (sessions.message).
+            // What the composer's Send runs for an agent (agents.send; sessions.message on an older daemon).
             guard let name = q["name"], let text = q["text"], let s = model.board.sessions.first(where: { $0.name == name }) else { return }
             Task {
-                do { let r = try await model.service.sendMessage(to: s, text: text); PerfLog.note("sent to \(name): queued=\(r.queuedBehindTurn)") }
+                do {
+                    let r = try await model.service.sendToAgent(s, text: text, queue: false, force: false, via: nil)
+                    PerfLog.note("sent to \(name): ok=\(r.ok) via=\(r.via ?? "-") queued=\(r.queued)")
+                }
                 catch { PerfLog.note("send to \(name) failed: \(error.localizedDescription)") }
             }
         case "notify-check":

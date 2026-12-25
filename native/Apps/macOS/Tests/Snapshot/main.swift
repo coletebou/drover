@@ -77,6 +77,50 @@ func makePairLinkModel(clicked: Bool) async -> AppModel {
     return model
 }
 
+/// One agent on box-a in `state`, for the agent-state scenes (names are invented).
+func agent(_ name: String, _ state: AgentState, lane: Lane, headline: String?, why: String, pane: String? = "work:1",
+           ago: Double = 60) -> SessionItem {
+    SessionItem(id: "\(name)-0001", name: name, host: "box-a", engine: "claude", status: lane == .working ? "busy" : "idle",
+                cwd: "~/code/\(name)", tmuxTarget: pane, live: state != .ended, updatedAt: Date(timeIntervalSinceNow: -ago),
+                lane: lane, waitKind: lane == .waiting ? .decision : nil, headline: headline, agentState: state, stateWhy: why)
+}
+
+/// Every state a row can show, in the board's order of urgency.
+let stateAgents: [SessionItem] = [
+    agent("reviewer", .blocked, lane: .waiting, headline: "Bash(npm test) wants to run", why: "a dialog is on its screen", ago: 45),
+    agent("api-refactor", .error, lane: .idle, headline: "The model provider returned 529 overloaded", why: "its last turn failed", ago: 120),
+    agent("docs-pass", .done, lane: .idle, headline: "Setup guide rewritten, three sections shorter", why: "its turn finished", ago: 300),
+    agent("test-runner", .working, lane: .working, headline: "Running the integration suite", why: "its pane is busy", ago: 8),
+    agent("notes", .idle, lane: .idle, headline: nil, why: "at its prompt", ago: 3600),
+    agent("scratch", .unknown, lane: .idle, headline: nil, why: "no pane and no recent writes", pane: nil, ago: 7200),
+]
+
+/// An `agents.send` answer as the daemon sends it.
+func sendResult(_ json: String) -> AgentSendResult {
+    try! JSONDecoder().decode(AgentSendResult.self, from: Data(json.utf8))
+}
+
+/// The composer in the bottom of a detail column's width, on the window's background.
+@MainActor
+func composerScene(_ composer: some View, model: AppModel) -> AnyView {
+    AnyView(composer.environment(model).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom).background(Theme.bg))
+}
+
+/// reviewer's inbox refused the send: a dialog is on its screen. Its keys come up in the top row, the text stays.
+@MainActor
+func refusedComposer() async -> AnyView {
+    let s = stateAgents[0]
+    let r = sendResult(#"""
+    {"ok":false,"refused":true,"blocked":true,"via":"inbox","reason":"a dialog is on its screen","answer":"keys",
+     "keys":["1","2","3","Enter","Escape"],"hash":"5f1d0c9a7e2b4d63",
+     "dialog":{"question":"Do you want to proceed?","options":[{"n":1,"label":"Yes","selected":true},
+       {"n":2,"label":"Yes, and don't ask again for npm test commands"},{"n":3,"label":"No, and tell Claude what to do differently"}]}}
+    """#)
+    let m = await makeModel { $0.composerDraft[s.key] = "Rename the helper to parseList, then rerun the tests" }
+    m.noteRefusal(r, for: s)
+    return composerScene(ComposerView(session: s, notice: .refused(r)), model: m)
+}
+
 @MainActor
 func main() async {
     _ = NSApplication.shared
@@ -169,6 +213,27 @@ func main() async {
         ("pair-link-code", CGSize(width: 500, height: 360), false, {
             let m = await makePairLinkModel(clicked: true)
             return AnyView(PairLinkSheet(url: m.pairLink!).environment(m))
+        }),
+        // One agent: a row per state (glyph and word), the composer after a refused send, and its receipts.
+        ("agent-states", CGSize(width: 460, height: 470), false, {
+            let m = await makeModel()
+            return AnyView(VStack(spacing: 2) {
+                ForEach(stateAgents) { SessionRow(session: $0, isSelected: false) }
+            }.padding(8).frame(maxHeight: .infinity, alignment: .top).background(Theme.bg).environment(m))
+        }),
+        ("composer-refused", CGSize(width: 620, height: 200), false, { await refusedComposer() }),
+        // The detail column's narrowest (440 pt): the question wraps, the buttons keep their labels.
+        ("composer-refused-narrow", CGSize(width: 440, height: 220), false, { await refusedComposer() }),
+        ("composer-receipts", CGSize(width: 620, height: 290), false, {
+            // Two delivered sends: a message queued while test-runner is mid-turn, and /compact run in api-refactor's terminal.
+            let m = await makeModel()
+            let queued = sendResult(#"{"ok":true,"via":"inbox","queued":true}"#)
+            let ran = sendResult(#"{"ok":true,"via":"pane","command":"/compact"}"#)
+            return composerScene(VStack(spacing: 0) {
+                ComposerView(session: stateAgents[3], notice: .receipt(queued))
+                Divider()
+                ComposerView(session: stateAgents[1], notice: .receipt(ran))
+            }, model: m)
         }),
     ]
     // SNAPSHOT_ONLY=prompts,sidebar renders just those scenes.

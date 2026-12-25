@@ -1,5 +1,6 @@
-import SwiftUI
 import AppKit
+import DroverKit
+import SwiftUI
 
 /// Design tokens copied from Drover `ui/style.css` (dark first, light variant), which its
 /// test/contrast.test.js holds to WCAG AA: ink >= 10:1, ink2 >= 7:1, ink3 >= 5.2:1, ink4 and states >= 4.5:1.
@@ -40,6 +41,17 @@ enum Theme {
         }
     }
 
+    /// An agent's state word (DroverKit `AgentState`): amber needs you, brick failed, steel working, moss done and idle.
+    static func color(for state: AgentState) -> Color {
+        switch state {
+        case .blocked: amber
+        case .error: brick
+        case .working: steel
+        case .done, .idle: moss
+        case .unknown, .ended: ink3
+        }
+    }
+
     /// Tinted background for a state colour (web `--*-bg`, ~14% alpha).
     static func wash(_ c: Color) -> Color { c.opacity(0.14) }
 
@@ -67,6 +79,23 @@ private extension NSColor {
     convenience init(rgb: UInt32) {
         self.init(srgbRed: CGFloat((rgb >> 16) & 0xFF) / 255, green: CGFloat((rgb >> 8) & 0xFF) / 255,
                   blue: CGFloat(rgb & 0xFF) / 255, alpha: 1)
+    }
+}
+
+/// An agent's state as its glyph, and its word unless `showsWord` is false: never colour alone.
+struct StateBadge: View {
+    var state: AgentState
+    var showsWord = true
+    var tint: Color? = nil
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: state.symbol).imageScale(.small)
+            if showsWord { Text(state.label) }
+        }
+        .font(.caption2.weight(.medium))
+        .foregroundStyle(tint ?? Theme.color(for: state))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(state.label)
     }
 }
 

@@ -9,19 +9,22 @@ struct SessionRow: View {
     @State private var hovering = false
 
     private var laneColor: Color { Theme.color(for: session.lane) }
-    private var dotColor: Color { session.isManager ? Theme.lilac : laneColor }
+    private var dotColor: Color { session.isManager ? Theme.lilac : Theme.color(for: session.state) }
 
     /// "last known 3 min ago" when this row is the last good read of a host that did not answer now.
     private var staleNote: String? { BoardFormat.staleNote(session, hosts: model.board.hosts) }
 
     private var spoken: String {
-        let base = "\(session.label.primary), \(staleNote.map { $0 + ", " } ?? "")\(session.lane.title), \(session.headline ?? BoardFormat.statusText(session))"
+        let base = "\(session.label.primary), \(staleNote.map { $0 + ", " } ?? "")\(session.state.label), \(session.headline ?? BoardFormat.statusText(session))"
         return session.unread > 0 ? base + ", \(session.unread) unread" : base
     }
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            StateDot(color: dotColor).padding(.top, 6)
+            // The state's glyph, never its colour alone (the word is on the right).
+            Image(systemName: session.isManager ? "person.crop.circle.badge.checkmark" : session.state.symbol)
+                .font(.caption).foregroundStyle(dotColor).frame(width: 14).padding(.top, 3)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(session.label.primary).font(.body).foregroundStyle(Theme.ink).lineLimit(1)
                 Text(BoardFormat.rowSubtitle(session)).font(Theme.mono).foregroundStyle(Theme.ink3).lineLimit(1)
@@ -42,6 +45,7 @@ struct SessionRow: View {
             VStack(alignment: .trailing, spacing: 3) {
                 Text(BoardFormat.relative(session.updatedAt))
                     .font(.caption).foregroundStyle(Theme.ink4).lineLimit(1)
+                if !session.isManager { StateBadge(state: session.state, showsWord: true).help(session.stateWhy ?? "") }
                 if let note = staleNote {
                     Text(note).font(.caption2).foregroundStyle(Theme.amber).lineLimit(1)
                         .help("This machine did not answer the last read: these rows are what the daemon saw last")

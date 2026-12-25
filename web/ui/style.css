@@ -205,6 +205,15 @@ select { padding-right: 24px; }
 .engine.antigravity { color: var(--steel); background: var(--steel-bg); }
 .engine.shell { color: var(--ink-3); background: var(--bg-3); }
 .state-amber { color: var(--amber); } .state-steel { color: var(--steel); } .state-moss { color: var(--moss); } .state-brick { color: var(--brick); }
+/* An agent's one state (ui/agents.js), as every view draws it: a glyph and a word in its tone, never colour alone.
+   blocked takes the wait lane's colour, working the work lane's, done the success tone, error the danger tone. */
+.state-mark .st-glyph { font-family: var(--mono); font-size: var(--fs-1); line-height: 1; color: var(--ink-4); }
+.state-mark.st-wait, .state-mark.st-wait .st-glyph { color: var(--amber); }
+.state-mark.st-work .st-glyph { color: var(--steel); }
+.state-mark.st-done .st-glyph { color: var(--moss); }
+.state-mark.st-error, .state-mark.st-error .st-glyph { color: var(--brick); }
+.state-mark.st-muted { color: var(--ink-3); }
+.state-mark .st-glyph.pulse { animation: pulse 1.6s ease-in-out infinite; }
 
 /* ----------------------------------------------------------------- board */
 .board { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; align-items: start; }
@@ -225,6 +234,7 @@ select { padding-right: 24px; }
 .strip.steel { border-left-color: var(--steel); }
 .strip.moss { border-left-color: var(--moss); }
 .strip.brick { border-left-color: var(--brick); }
+.strip.muted { border-left-color: var(--line-2); }
 .strip.faded { opacity: .62; }
 .strip.new { animation: arrive 1.4s ease-out 1; }
 @keyframes arrive { 0% { background: var(--amber-bg); } 100% { background: var(--bg-2); } }
@@ -332,6 +342,12 @@ select { padding-right: 24px; }
 .composer textarea { min-height: 64px; max-height: 40vh; background: var(--bg); }
 .composer .bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .composer .bar .spacer { flex: 1; }
+/* A send a dialog refused: why, and the two explicit ways past it; the text stays in the box below. */
+.composer .send-refused { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 6px 10px; border-left: 3px solid var(--amber); background: var(--amber-bg); border-radius: var(--r); font-size: var(--fs-1); }
+.composer .send-refused .why { flex: 1 1 16em; color: var(--ink); }
+/* What the last send did, in one quiet line ("sent · inbox"). */
+.composer .send-receipt { font-size: var(--fs-0); color: var(--ink-3); min-height: 0; }
+.composer .send-receipt:empty { display: none; }
 .keys { display: flex; gap: 4px; flex-wrap: wrap; }
 .resizer { position: absolute; top: 0; bottom: 0; width: 6px; cursor: col-resize; z-index: 3; }
 .resizer:hover { background: var(--steel-bg); }
@@ -629,6 +645,20 @@ input[type=checkbox] { accent-color: var(--ink-2); width: 16px; height: 16px; }
 .strip-keys.approval .btn, .pip-acts .btn, .answer-card.approval .ac-opt { white-space: normal; overflow-wrap: anywhere; text-align: left; height: auto; min-height: 24px; padding-block: 3px; line-height: 1.3; }
 .answer-card.approval .ac-details { font-size: var(--fs-1); color: var(--ink-2); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 12em; overflow: auto; }
 .answer-card.approval .ac-opts { grid-template-columns: repeat(auto-fit, minmax(9ch, 1fr)); }
+/* The request card: an approval (its tool, summary and detail, Allow / Deny) or a question (options with descriptions). */
+.answer-card.request .ac-tool, .answer-card.request .ac-head { font-family: var(--mono); font-size: var(--fs-0); }
+.ac-summary { font-family: var(--mono); font-size: var(--fs-1); color: var(--ink); overflow-wrap: anywhere; white-space: pre-wrap; }
+.ac-detail { margin: 0; font-family: var(--mono); font-size: var(--fs-0); line-height: 1.45; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: var(--r); padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow: auto; }
+.ac-more { justify-self: start; }
+.ac-question { display: grid; gap: 6px; }
+.ac-qline { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: baseline; }
+.answer-card.request .ac-opt { display: grid; grid-template-columns: auto 1fr auto; gap: 8px; align-items: baseline; }
+.answer-card.request .ac-n { font-family: var(--mono); font-size: var(--fs-0); color: var(--ink-2); }
+.answer-card.request .ac-desc { font-size: var(--fs-0); color: var(--ink-2); }
+.ac-note-row { display: flex; gap: 6px; align-items: center; }
+.ac-note-row input { flex: 1; min-width: 0; }
+.strip-keys.request .btn { white-space: normal; overflow-wrap: anywhere; text-align: left; height: auto; min-height: 24px; padding-block: 3px; line-height: 1.3; }
+@media (max-width: 760px) { .answer-card.request .ac-keys .btn { min-height: 40px; } }
 .keys.dialog { padding: 2px 4px; border: 1px solid var(--amber); border-radius: var(--r); background: var(--amber-bg); }
 .keys-label { align-self: center; padding: 0 4px; font-size: var(--fs-0); font-style: italic; color: var(--amber); }
 .keys .btn.selected { border-color: var(--amber); }

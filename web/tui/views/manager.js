@@ -12,6 +12,7 @@ import { answerKeys, pressDrawn } from '../board.js';
 import { rule, hints, block, keepVisible, hintKey, spansOf, hitAt } from '../ui.js';
 import { truncate, oneLine, sanitize } from '../width.js';
 import { attentionOf, managerStatus, identityOf } from '../cohesion.js';
+import { needsYouText } from '../herd-model.js';
 import { parseSettingsCommand, settingsOp, settingsReply, completeSettingsArg, SETTINGS_USAGE, SETTINGS_COMMAND_WORDS } from '../../ui/manager-commands.js';
 
 const THREAD = /^[A-Za-z0-9_.:@%-]{1,64}$/;   // the daemon's thread names (core/openclaw.js THREAD_RE)
@@ -318,7 +319,7 @@ export class ManagerView {
       if (pressDrawn(this.app, s, this.shown?.key === this.waitKey ? this.shown : null, ev)) return true;
       if (!s) {
         if (ev.id === 'escape') { this.focus = 'input'; this.waitKey = null; return true; }
-        if (ev.id === 'enter' || /^[1-9yn]$/.test(ev.id)) { this.app.toast('the strip you picked is no longer waiting; nothing was pressed', 'wait'); return true; }
+        if (ev.id === 'enter' || /^[1-9yn]$/.test(ev.id)) { this.app.toast('the agent you picked no longer needs you; nothing was pressed', 'wait'); return true; }
         return false;
       }
       if (ev.id === 'o') { this.app.openStrip(s); return true; }
@@ -383,7 +384,7 @@ export class ManagerView {
       return [...(keys.length ? keyHints(keys).map(([t, st]) => [t, st === 'key' ? 'barKey' : 'bar']) : [['r', 'barKey'], [' reply', 'bar']]), ['  ', 'barDim'], ...hints([['←→', 'next'], ['o', 'open'], ['r', 'reply'], ['w', 'back to typing']])];
     }
     if (this.focus === 'input') return hints([['Enter', 'send'], ['C-j', 'new line'], ['↑↓', 'history'], ['PgUp/PgDn', 'scroll'], ['Esc', 'keys'], ['/help', 'commands'], ['Tab', 'next view']]);
-    return hints([['i', 'type'], ['j/k', 'scroll'], ['w', 'answer waiting'], ['1-7', 'workspaces'], [':', 'commands'], ['?', 'help'], ['q', this.app.popup ? 'hide' : 'quit']]);
+    return hints([['i', 'type'], ['j/k', 'scroll'], ['w', 'answer what needs you'], ['1-7', 'workspaces'], [':', 'commands'], ['?', 'help'], ['q', this.app.popup ? 'hide' : 'quit']]);
   }
 
   // ------------------------------------------------------------ render
@@ -396,12 +397,12 @@ export class ManagerView {
     const i = sel ? list.findIndex((x) => x.key === this.waitKey) : list.length ? 0 : -1;
     const s = i >= 0 ? list[i] : null;
     this.shown = s ? { key: s.key, strip: s } : null;
-    // The daemon's own number says more than the waiting lane: work that stalled needs the owner too (attention).
+    // The daemon's own number says more than the blocked lane: work that stalled needs the owner too (attention).
     const att = attentionOf(this.app.board);
-    if (!list.length && !sel) out.push([[' nothing waits on you', 'dim'], ...(att.stalled ? [[` · ${att.stalled} stalled (Agents › Lanes)`, 'wait']] : []), ...(this.app.board.error ? [[`  (board: ${this.app.board.error}; showing the last read)`, 'err']] : [])]);
-    else if (!s) out.push([['▌', 'accent'], [' the strip you picked is no longer waiting', 'wait'], [list.length ? `; ${list.length} still waiting, ←→ picks one` : '; nothing else waits on you', 'dim']], [['▌', 'accent'], ['  w goes back to typing', 'dim']]);
+    if (!list.length && !sel) out.push([[' nothing needs you', 'dim'], ...(att.stalled ? [[` · ${att.stalled} stalled (Agents › Herd)`, 'wait']] : []), ...(this.app.board.error ? [[`  (board: ${this.app.board.error}; showing the last read)`, 'err']] : [])]);
+    else if (!s) out.push([['▌', 'accent'], [' the agent you picked no longer needs you', 'wait'], [list.length ? `; ${list.length} still need${list.length === 1 ? 's' : ''} you, ←→ picks one` : '; nothing else needs you', 'dim']], [['▌', 'accent'], ['  w goes back to typing', 'dim']]);
     else {
-      out.push([[sel ? '▌' : ' ', 'accent'], [`${list.length} waiting `, 'waitBold'], [list.length > 1 ? `${i + 1}/${list.length} ` : '', 'dim'], [identityOf(s).primary, 'bold'], [`  ${identityOf(s, { frontHost: this.app.frontHost }).secondary}  `, 'dim'], [truncate(oneLine(s.dialog?.question ?? s.ask?.text ?? s.headline ?? ''), Math.max(10, width - 40)), null]]);
+      out.push([[sel ? '▌' : ' ', 'accent'], [`${needsYouText(list.length)} `, 'waitBold'], [list.length > 1 ? `${i + 1}/${list.length} ` : '', 'dim'], [identityOf(s).primary, 'bold'], [`  ${identityOf(s, { frontHost: this.app.frontHost }).secondary}  `, 'dim'], [truncate(oneLine(s.dialog?.question ?? s.ask?.text ?? s.headline ?? ''), Math.max(10, width - 40)), null]]);
       const keys = answerKeys(s);
       // Each segment with the key a click on it means: an option's number and label press that digit, a key hint's
       // key and words press that key (the separators nothing).
@@ -443,7 +444,7 @@ export class ManagerView {
     if (mgr.kind === 'unreachable') footer.push([[' ', null], [`${mgr.text}. Showing the last conversation read; you can still write.`, 'wait']]);
     const err = this.error && !(this.connecting) && !(mgr.kind === 'connecting') ? this.error : null;
     if (err && !(this.loaded === false && /session not found/i.test(err) && !this.hostKnown())) footer.push([[' ', null], [`${this.loaded ? 'could not refresh the conversation' : 'could not read the conversation'}: ${err}${this.retryTimer ? ' (retrying)' : ''}`, 'err']]);
-    const emptyText = this.connecting || mgr.kind === 'connecting' ? 'connecting to the manager…' : this.loading ? 'reading the conversation…' : !this.loaded && this.error ? (mgr.kind === 'unreachable' ? `${mgr.text}.` : 'reaching the manager…') : 'Ask the manager anything: who is waiting on me, what is devbox doing, start an agent on…';
+    const emptyText = this.connecting || mgr.kind === 'connecting' ? 'connecting to the manager…' : this.loading ? 'reading the conversation…' : !this.loaded && this.error ? (mgr.kind === 'unreachable' ? `${mgr.text}.` : 'reaching the manager…') : 'Ask the manager anything: what needs me, what is devbox doing, start an agent on…';
     if (!items.length && !pending) footer.push([[' ', null], [emptyText, 'dim']]);
     const { rows } = chatRows(items, width, { names: { you: 'you', assistant: 'manager' }, footer });
     const total = rows.length;

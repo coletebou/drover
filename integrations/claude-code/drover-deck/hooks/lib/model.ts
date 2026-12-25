@@ -3,6 +3,7 @@
 
 import type { Answer } from './daemon'
 import type {
+  AgentState,
   Approval,
   Attention,
   Choice,
@@ -11,6 +12,7 @@ import type {
   Need,
   Roster,
   Session,
+  SessionRequest,
   Target,
   Worker,
 } from '../../types'
@@ -120,6 +122,45 @@ function approvalOf(value: unknown): Approval | undefined {
   }
 }
 
+/**
+ * A request a session's hook holds (a board strip's or a summary item's request), or undefined. The summary's is one
+ * line (id, kind, tool, summary); the strip's is whole.
+ */
+export function requestOf(value: unknown): SessionRequest | undefined {
+  const r = rec(value)
+  const id = oneLine(r.id, 120)
+  const kind = r.kind === 'approval' || r.kind === 'question' ? r.kind : undefined
+
+  if (id === '' || kind === undefined) return undefined
+  const tool = text(r.tool, 80)
+  const title = text(r.title, 120)
+  const detail = clean(r.detail, 4000).trim()
+  const questions = list(r.questions).map(rec).map(q => {
+    const header = text(q.header, 60)
+
+    return {
+      question: oneLine(q.question, 600),
+      ...(header === undefined ? {} : { header }),
+      multiSelect: q.multiSelect === true,
+      options: list(q.options).map(rec).map(o => {
+        const description = text(o.description, 300)
+
+        return { label: oneLine(o.label, 200), ...(description === undefined ? {} : { description }) }
+      }).filter(o => o.label !== '').slice(0, 9),
+    }
+  }).filter(q => q.question !== '').slice(0, 8)
+
+  return {
+    id,
+    kind,
+    ...(tool === undefined ? {} : { tool }),
+    ...(title === undefined ? {} : { title }),
+    summary: oneLine(r.summary, 600) || questions[0]?.question || '',
+    ...(detail === '' ? {} : { detail }),
+    questions: kind === 'question' ? questions : [],
+  }
+}
+
 function answerOf(value: unknown): Need['answer'] {
   return value === 'keys' || value === 'reply' || value === 'approval'
     ? value
@@ -146,6 +187,7 @@ function needOf(value: unknown): Need | undefined {
   const tmux = text(item.tmux, 120)
   const hash = text(item.hash, 200)
   const more = num(item.moreApprovals)
+  const request = requestOf(item.request)
 
   return {
     key: keyOf(host, id),
@@ -167,6 +209,7 @@ function needOf(value: unknown): Need | undefined {
     ...(item.reported === true ? { reported: true } : {}),
     ...(approval === undefined ? {} : { approval }),
     ...(more > 0 ? { moreApprovals: more } : {}),
+    ...(request === undefined ? {} : { request }),
   }
 }
 
@@ -321,6 +364,20 @@ export function fleetOf(result: unknown, at: number): Fleet {
 
 const LANES: readonly string[] = ['wait', 'work', 'idle']
 
+const STATES: readonly AgentState[] = ['blocked', 'error', 'done', 'working', 'idle', 'unknown', 'ended']
+
+/** The state word as a row says it (the daemon's own labels). */
+export const STATE_LABEL: Readonly<Record<AgentState, string>> = {
+  blocked: 'needs you',
+  error: 'failed',
+  done: 'done',
+  working: 'working',
+  idle: 'idle',
+  unknown: 'unknown',
+  ended: 'ended',
+}
+
+
 /** `native.board`'s result: every session, cut to what a row shows. */
 export function rosterOf(result: unknown, at: number): Roster {
   const board = rec(result)
@@ -339,6 +396,9 @@ export function rosterOf(result: unknown, at: number): Roster {
     const cwd = text(strip.cwd, 200)
     const unread = num(strip.unread)
     const reconciled = text(rec(strip.statusReconciled).why, 200)
+    const stateWhy = text(strip.stateWhy, 200)
+    const request = requestOf(strip.request)
+    const state = STATES.includes(strip.state as AgentState) ? (strip.state as AgentState) : undefined
 
     rows.push({
       key: keyOf(host, id),
@@ -349,12 +409,15 @@ export function rosterOf(result: unknown, at: number): Roster {
       ...identityOf(strip),
       lane: lane as Session['lane'],
       status: oneLine(strip.status, 40) || 'unknown',
+      ...(state === undefined ? {} : { state }),
+      ...(stateWhy === undefined ? {} : { stateWhy }),
       ...(since === undefined ? {} : { since }),
       ...(tmux === undefined ? {} : { tmux }),
       ...(cwd === undefined ? {} : { cwd }),
       ...(unread > 0 ? { unread } : {}),
       ...(strip.statusStale === true ? { statusStale: true } : {}),
       ...(reconciled === undefined ? {} : { reconciled }),
+      ...(request === undefined ? {} : { request }),
     })
   }
   const managerHost = text(manager.host, 120)
@@ -536,9 +599,27 @@ const ENGINES: Readonly<Record<string, string>> = {
 /** The engine as a row names it. */
 export const engineLabel = (engine: string): string => ENGINES[engine] ?? (oneLine(engine, 24) || 'agent')
 
-/** A session's status as a row shows it: a busy one Drover could not confirm reads as maybe stale. */
-export const statusLabel = (row: { status: string; statusStale?: boolean }): string =>
-  row.statusStale === true ? `${row.status}, maybe stale` : row.status
+/**
+ * A session's state as a row shows it: the daemon's state word (an older daemon's rows read their registry status),
+ * and a busy one Drover could not confirm reads as maybe stale.
+ */
+export const statusLabel = (row: { status: string; state?: AgentState; statusStale?: boolean }): string => {
+  const word = row.state === undefined ? row.status : STATE_LABEL[row.state]
+
+  return row.statusStale === true ? `${word}, maybe stale` : word
+}
+
+/** What a send refused because a dialog is on the agent's screen says: what it asks, with its options. */
+export function refusalWords(result: Record<string, unknown>): string {
+  const dialog = rec(result.dialog)
+  const ask = rec(result.ask)
+  const question = oneLine(dialog.question, 300) || oneLine(ask.text, 300)
+  const options = choices(list(dialog.options).length > 0 ? dialog.options : ask.options)
+    .map(choice => `${choice.n} ${choice.label}`)
+    .join(' · ')
+
+  return `it is waiting on you${question === '' ? '' : `. It asks: ${question}`}${options === '' ? '' : ` (${options})`}`
+}
 
 /** What a send came to, in words and a tone: delivered, delivered with a caveat, waiting, or not sent and why. */
 export function sendOutcome(
@@ -548,6 +629,11 @@ export function sendOutcome(
 ): { ok: boolean; text: string; tone: 'ok' | 'warn' | 'error' } {
   if (!answer.ok) {
     const { failure } = answer
+
+    // agents.send refused it because a dialog is on its screen: say what it asks. Nothing went.
+    if (failure.kind === 'refused' && failure.refusal?.blocked === true) {
+      return { ok: false, tone: 'warn', text: `Not sent to ${target.name}: ${refusalWords(failure.refusal)}.` }
+    }
     const [first] = failure.elsewhere ?? []
     // An older daemon says it only in words: "... resend with host "box-b"".
     const said = /resend with host "([A-Za-z0-9_.@-]{1,120})"/.exec(failure.message)?.[1]
@@ -577,12 +663,26 @@ export function sendOutcome(
       ? { ok: false, tone: 'warn', text: `Queued for ${target.name}, not delivered yet${why === '' ? '.' : `: ${why}`}` }
       : { ok: false, tone: 'error', text: `Not sent to ${target.name}${why === '' ? '.' : `: ${why}`}` }
   }
-  const where = withHost && target.host !== 'local' && target.host !== '' ? ` on ${target.host}` : ''
+  const routed = oneLine(result.routedTo, 80)
+  const where =
+    routed !== '' ? ` on ${routed}` : withHost && target.host !== 'local' && target.host !== '' ? ` on ${target.host}` : ''
+  const command = oneLine(result.command, 60)
+
+  // agents.send typed a slash command into its terminal: the inbox would have taken it as words.
+  if (command !== '' && result.via === 'pane') return { ok: true, tone: 'ok', text: `Ran ${command} in ${target.name}'s terminal${where}.` }
+  // Delivered to a blocked agent: it waits in the inbox until its question is answered, so say what it asks.
+  if (result.blocked === true && result.via === 'inbox') {
+    return { ok: true, tone: 'warn', text: `Sent to ${target.name}${where}, queued until its question is answered: ${refusalWords(result)}.` }
+  }
   const to = rec(result.resolvedTo)
   const newer = oneLine(to.name, 120) || oneLine(to.id, 12)
   const note =
     result.queuedBehindTurn === true
       ? ', queued behind its running turn'
+      : result.queued === true
+        ? ', queued: read at its next step'
+        : result.fallback !== undefined && result.fallback !== null
+          ? ', typed into its terminal (its inbox did not take it)'
       : newer !== ''
         ? `, delivered to its newest generation ${newer}`
         : Object.keys(to).length > 0

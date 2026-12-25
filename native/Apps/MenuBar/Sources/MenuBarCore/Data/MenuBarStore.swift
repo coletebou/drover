@@ -16,6 +16,15 @@ struct RowAnswerState: Sendable, Equatable {
 
 /// The daemon's `warning` on a message just sent (a slash command typed into the inbox does not run), kept for the row
 /// it was sent from and, once that row has left the list, shown above it.
+/// A reply the agent refused because a dialog is on its screen: shown under the row it was sent from, with what it
+/// asks, until a send from that row goes through or it is dismissed.
+struct RowRefusal: Sendable, Equatable {
+    /// The session's `answerKey` (host and id).
+    var key: String
+    var result: AgentSendResult
+    var at: Date
+}
+
 struct MessageWarning: Sendable, Equatable {
     /// The session's `answerKey` (host and id).
     var key: String
@@ -73,6 +82,10 @@ final class MenuBarStore {
     private(set) var settledApprovals: [String: String] = [:]
     /// The warning the daemon gave on the last message sent from a row (see `messageWarning(for:)`).
     private(set) var lastMessageWarning: MessageWarning?
+    /// The last reply an agent refused because a dialog is on its screen (see `refusal(for:)`).
+    private(set) var lastRefusal: RowRefusal?
+    /// False once the daemon answered "unknown op agents.send": replies then go through `sessions.message`, as before.
+    private(set) var agentsSendSupported = true
 
     /// Waiting items that were not in the previous summary. Never fires for the first summary after
     /// `start()` or `reconfigure()` (that is a baseline, not news).
@@ -113,6 +126,8 @@ final class MenuBarStore {
     @ObservationIgnored var approvalNoticeSeconds: Double = 10
     /// How long the daemon's warning about a message stays on show: it says what to do instead, so it outlasts a toast.
     @ObservationIgnored var messageWarningSeconds: Double = 30
+    /// How long a refused reply stays under its row: long enough to answer the dialog and send it again.
+    @ObservationIgnored var refusalSeconds: Double = 300
     /// How often a reply in flight is read from the transcript once the stream has gone quiet (`ManagerReplyPolicy`).
     @ObservationIgnored var managerCatchUpInterval: Duration = .seconds(ManagerReplyPolicy.pollInterval)
     /// How long a reply may go without a stream event before the transcript is read (`ManagerReplyPolicy.streamGrace`).
@@ -332,19 +347,52 @@ final class MenuBarStore {
         }
     }
 
-    /// `sessions.message {id, text, actor, host}` with the main token, then refresh. Returns the daemon's `warning`
-    /// about how the message was delivered (nil: none), which the row shows too (`messageWarning(for:)`).
+    /// One send (`agents.send`, as every client sends) with the main token, then refresh; a daemon without it gets
+    /// `sessions.message {id, text, actor, host}`, as before, and is not asked again. Returns what it came to (nil:
+    /// nothing to send). A delivered reply's `warning` (a slash command typed into an inbox does not run) shows under
+    /// its row (`messageWarning(for:)`); a refusal because a dialog is on its screen shows there too (`refusal(for:)`),
+    /// and the typed text stays. `queue` and `force` (with `via: "pane"`) are the two ways past such a refusal.
     @discardableResult
-    func reply(to item: WaitingItem, text: String) async throws -> String? {
+    func reply(to item: WaitingItem, text: String, queue: Bool = false, force: Bool = false,
+               via: String? = nil) async throws -> AgentSendResult? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let client = try mainClient()
         let gen = generation
-        let warning = try await client.sendMessage(id: item.id, host: item.host, text: trimmed)
-        if gen == generation { setMessageWarning(warning, for: item) }
+        var sent: AgentSendResult?
+        if agentsSendSupported {
+            do {
+                sent = try await client.sendToAgent(id: item.id, host: item.host, text: trimmed, queue: queue, force: force, via: via)
+            } catch DroverError.server(let message) where AgentSend.isUnknownOp(message) {
+                agentsSendSupported = false
+            }
+        }
+        let result: AgentSendResult
+        if let sent {
+            result = sent
+        } else {
+            let warning = try await client.sendMessage(id: item.id, host: item.host, text: trimmed)
+            result = AgentSend.fromMessage(queuedBehindTurn: false, warning: warning)
+        }
+        if gen == generation {
+            if result.ok {
+                setMessageWarning(result.warning, for: item)
+                if lastRefusal?.key == item.answerKey { lastRefusal = nil }
+            } else {
+                lastRefusal = RowRefusal(key: item.answerKey, result: result, at: Date())
+            }
+        }
         await refresh()
-        return warning
+        return result
     }
+
+    /// The refusal to show under `item`'s row: the last reply sent from it that its agent refused, for a few minutes.
+    func refusal(for item: WaitingItem, now: Date = Date()) -> AgentSendResult? {
+        guard let r = lastRefusal, r.key == item.answerKey, now.timeIntervalSince(r.at) < refusalSeconds else { return nil }
+        return r.result
+    }
+
+    func dismissRefusal() { lastRefusal = nil }
 
     private func setMessageWarning(_ text: String?, for item: WaitingItem) {
         guard let text else {
@@ -468,7 +516,13 @@ final class MenuBarStore {
         guard answerPlan(for: item).buttons.contains(where: { $0.key == key }) else { return }
         answerStates[k] = RowAnswerState(pressing: key, at: Date())
         do {
-            let outcome = try await answer(id: item.id, host: item.host, key: key, expect: item.hash)
+            // A request its hook holds goes by its id; a screen dialog by its key and hash.
+            let outcome: AnswerOutcome
+            if let request = item.request?.id {
+                outcome = try await answerRequest(id: item.id, host: item.host, request: request, choice: key)
+            } else {
+                outcome = try await answer(id: item.id, host: item.host, key: key, expect: item.hash)
+            }
             finishAnswer(k, message: outcome.message, isError: !outcome.isSent, answeredHash: outcome.isSent ? item.hash : nil)
         } catch is CancellationError {
             answerStates[k] = nil
@@ -495,6 +549,17 @@ final class MenuBarStore {
             if gen == generation { answersSupported = false }
             return .unsupported
         }
+    }
+
+    /// A request by its id (a row's Allow, Deny or option). Sent: the summary refreshes shortly; refused (answered
+    /// already, in the pane, gone, held by the delegate): shown as is, and the summary refreshes now.
+    func answerRequest(id: String, host: String, request: String, choice: String) async throws -> AnswerOutcome {
+        let client = try mainClient()
+        let gen = generation
+        let outcome = AnswerOutcome(try await client.answerRequest(id: id, host: host, request: request, choice: choice), key: choice)
+        guard gen == generation else { return outcome }
+        if outcome.isSent { scheduleDebouncedRefresh(after: .milliseconds(1500)) } else { await refresh() }
+        return outcome
     }
 
     // MARK: Approvals

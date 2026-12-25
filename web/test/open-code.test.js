@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -126,7 +127,8 @@ describe('the routes and drover open', () => {
     assert.equal(out.includes(main), false, 'the token is not in what drover open prints');
     const m = /#code=([A-Za-z0-9_-]{32})\s/.exec(out);
     assert.ok(m, 'a one-time link is printed');
-    await new Promise((r) => setTimeout(r, 300));
+    // The browser is started detached and the command does not wait for it: give it time on a busy machine.
+    for (const t0 = Date.now(); !existsSync(seenFile) && Date.now() - t0 < 10_000;) await new Promise((r) => setTimeout(r, 50));
     assert.equal((await readFile(seenFile, 'utf8')).endsWith(`#code=${m[1]}`), true, 'the browser is handed the same link');
     assert.equal((await (await call('/api/open/redeem', { body: { code: m[1] } })).json()).token === main, true, 'and the page can trade it for the token');
     await rm(fakeBin, { recursive: true, force: true });

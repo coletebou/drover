@@ -795,6 +795,17 @@ async function currentPrompt(c, id) {
 }
 
 /**
+ * The ids of the prompts a session's gateway holds now, read fresh (session.resume, as answer reads them). A prompt
+ * lives only in a gateway: with none running for its home, none is held ([]). Throws when the gateway cannot be read,
+ * so a caller that must not let a held prompt go treats that as "may still be asked".
+ */
+export async function pendingPrompts(s) {
+  const gw = await gatewayFor(s.home ?? rootHome());
+  if (!gw) return [];
+  return withGateway(gw, async (c) => (await currentPrompt(c, s.gatewayId ?? s.id)).prompts.map((p) => p.prompt_id));
+}
+
+/**
  * Answer the prompt a Hermes session is holding with one key (promptResponse), and only that prompt: refused
  * (refused: true, with the dialog as it is now) when nothing is pending, when expect names another prompt, or when
  * the key does not fit it. { ok, key, choice, dialog, hash } on success.

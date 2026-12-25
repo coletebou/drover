@@ -1,5 +1,5 @@
 // Agents › Wall: a grid of live tiles, one per agent on the board, in the board's order: waiting, working, idle,
-// the newest first (docs/specs/2026-11-21-cohesion-overhaul.md, "Wall"). Each tile is a header (lane dot, name, host,
+// the newest first (docs/specs/2026-11-21-cohesion-overhaul.md, "Wall"). Each tile is a header (state glyph, name, host,
 // where it works, state and age) over what its pane says, in color, its border in the lane's color (waiting pulses,
 // not under reduced motion). Panes come from tmux.captureMany: one call per host per refresh, only for tiles on
 // screen (IntersectionObserver), every 2 s (1 s zoomed), paused while the page is hidden; a daemon without it is read
@@ -12,16 +12,20 @@
 // click opens the drawer, Esc unzooms, arrows or h j k l move, + and - change the density, f steps the scope.
 // Nothing here answers a dialog: that takes the drawer or a click on the strip in Lanes.
 import { h, clear, append, ago, empty, loading, plural, seg } from '../dom.js';
+import { agentState, stateView } from '../agent-view.js';
+import { stateLabel } from '../agents.js';
 import { parseAnsi } from '../ansi.js';
 import { paneContent, keepsShape, hangingIndent, lastText } from '../pane-content.js';
 import { renderMarkdown } from '../markdown.js';
 import { readButton } from '../read-button.js';
 import { identityOf } from '../identity.js';
-import { wallTiles, nextCapture, staleNote, densityGrid, capturePlan, moveIndex, runStyle, fitLines, tailText, stateWord, repliesDue, replyText, keyedSlot, SCOPES, DENSITY_MIN, DENSITY_MAX } from '../wall-model.js';
+import { wallTiles, nextCapture, staleNote, densityGrid, capturePlan, moveIndex, runStyle, fitLines, tailText, repliesDue, replyText, keyedSlot, SCOPES, DENSITY_MIN, DENSITY_MAX } from '../wall-model.js';
 
 const DENSITY_KEY = 'drover.wall.density', SCOPE_KEY = 'drover.wall.scope';
 const REFRESH_MS = 2000, ZOOM_MS = 1000, LINES = 60, ZOOM_LINES = 200, OLD_DAEMON_PANES = 8;
-const LANE = { wait: ['amber', 'waiting'], work: ['steel', 'working'], idle: ['moss', 'idle'] };
+// The word a tile says for its agent: the one state word (agents.js) Lanes, List and the drawer show for it. (The
+// terminal wall keeps wall-model.js stateWord until the TUI takes the same vocabulary.)
+const stateWord = (s) => stateLabel(agentState(s));
 const ms = (v) => (v == null ? 0 : typeof v === 'number' ? (v < 1e11 ? v * 1000 : v) : Date.parse(v) || 0);
 const unknownOp = (e) => /unknown op/i.test(e?.message ?? '');
 
@@ -126,7 +130,7 @@ export default {
         keep.add(s.key);
         let n = nodes.get(s.key);
         if (!n) { n = tile(s); nodes.set(s.key, n); io.observe(n.el); }
-        const sig = JSON.stringify([s.lane, s.identity, s.name, s.host, s.engine, ms(s.since), s.tmux, s.faded, s.status, s.stale]);
+        const sig = JSON.stringify([s.lane, s.state, s.stateWhy, s.identity, s.name, s.host, s.engine, ms(s.since), s.tmux, s.faded, s.status, s.stale]);
         if (n.sig !== sig) { n.sig = sig; paintHead(n, s); n.drawn = null; }
         n.el.setAttribute('aria-selected', ctx.selected() === s.key ? 'true' : 'false');
         const want = prev ? prev.nextSibling : grid.firstChild;
@@ -153,16 +157,17 @@ export default {
       return { el, head: headEl, screen, sig: null, drawn: null };
     }
     function paintHead(n, s) {
-      const [color, label] = LANE[s.lane] ?? ['', s.lane ?? ''];
+      const v = stateView(agentState(s), { why: s.stateWhy ?? null });
+      const label = v.label;
       n.el.className = `wall-tile lane-${s.lane ?? 'idle'}${s.faded ? ' faded' : ''}`;
       const idn = identityOf(s, { frontHost: ctx.frontHost?.() });
       n.el.setAttribute('aria-label', `${idn.primary}, ${label}${s.host !== 'local' ? `, on ${s.host}` : ''}`);
       clear(n.head);
-      append(n.head, [h('span', { class: `dot ${color === 'amber' ? 'wait' : color === 'steel' ? 'busy' : 'idle'}`, 'aria-hidden': 'true' }),
+      append(n.head, [h('span', { class: `state-mark st-${v.tone}`, title: v.title ?? null }, h('span', { class: `st-glyph${v.state === 'working' ? ' pulse' : ''}`, 'aria-hidden': 'true' }, v.glyph)),
         h('span', { class: 'wall-name trunc', title: idn.tooltip }, idn.primary),
         idn.secondary ? h('span', { class: 'wall-host trunc', title: s.cwd ?? '' }, idn.secondary) : null,
         h('span', { class: 'spacer' }),
-        h('span', { class: `wall-age${stateWord(s) === 'failed' || stateWord(s) === 'dead' ? ' bad' : ''}` }, stateWord(s), s.since ? ' ' : null, s.since ? ago(s.since) : null)]);
+        h('span', { class: `wall-age${v.state === 'error' ? ' bad' : ''}` }, stateWord(s), s.since ? ' ' : null, s.since ? ago(s.since) : null)]);
     }
     /** What a tile shows: the pane's kept lines, else the agent's last reply (Markdown), else the board's own lines. */
     function shown(s) {
@@ -191,7 +196,7 @@ export default {
       n.drawn = drawn;
       paintShown(n.screen, v, fit);
       // Hover shows the last line whole (a tile clips it); never selects.
-      n.el.dataset.peek = `${s.name}${s.host !== 'local' ? ` on ${s.host}` : ''}: ${v.peek || (LANE[s.lane]?.[1] ?? '')}${c && !c.ok && c.error ? ` (pane: ${c.error})` : ''}`;
+      n.el.dataset.peek = `${s.name}${s.host !== 'local' ? ` on ${s.host}` : ''}: ${v.peek || stateWord(s)}${c && !c.ok && c.error ? ` (pane: ${c.error})` : ''}`;
     }
     function paintAll() { for (const s of tiles) { const n = nodes.get(s.key); if (n) paintScreen(s, n); } if (zoomed) paintZoom(); }
 
@@ -240,14 +245,14 @@ export default {
     let zoomInfoSig = null;
     function paintZoomHead() {
       const s = tiles.find((x) => x.key === zoomed); if (!s) return;
-      const [color, label] = LANE[s.lane] ?? ['', ''];
+      const v = stateView(agentState(s), { why: s.stateWhy ?? null });
       zoomEl.className = `wall-zoom lane-${s.lane ?? 'idle'}`;
       const bar = zoomBar.get(s);
-      const sig = JSON.stringify([s.key, s.lane, s.identity, s.name, s.host, s.tmux]);
+      const sig = JSON.stringify([s.key, s.lane, v.state, s.identity, s.name, s.host, s.tmux]);
       if (sig !== zoomInfoSig || bar.nodes.some((n) => n.parentNode !== zHead)) {
         zoomInfoSig = sig;
         for (const c of [...zHead.childNodes]) if (!bar.nodes.includes(c)) c.remove();
-        zHead.prepend(...[h('span', { class: `dot ${color === 'amber' ? 'wait' : color === 'steel' ? 'busy' : 'idle'}`, 'aria-hidden': 'true' }), h('strong', null, identityOf(s, { frontHost: ctx.frontHost?.() }).primary), h('span', { class: 'muted small' }, [label, identityOf(s, { frontHost: ctx.frontHost?.(), window: true }).secondary].filter(Boolean).join('  ')),
+        zHead.prepend(...[h('span', { class: `state-mark st-${v.tone}`, title: v.title ?? null }, h('span', { class: 'st-glyph', 'aria-hidden': 'true' }, v.glyph)), h('strong', null, identityOf(s, { frontHost: ctx.frontHost?.() }).primary), h('span', { class: 'muted small' }, [v.label, identityOf(s, { frontHost: ctx.frontHost?.(), window: true }).secondary].filter(Boolean).join('  ')),
           h('span', { class: 'spacer' })]);
         for (const n of bar.nodes) if (n.parentNode !== zHead) zHead.append(n);
       }

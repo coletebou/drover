@@ -1,3 +1,4 @@
+import DroverKit
 import SwiftUI
 import UIKit
 
@@ -10,7 +11,6 @@ struct SessionDetailView: View {
     @State private var chat = ChatStore()
     @State private var screen = ScreenStore()
     @State private var mode: Mode = .chat
-    @State private var composerTarget: ComposerTarget = .session
     @State private var showInfo = false
     @State private var dialogCollapsed = false
     @State private var wrapScreen = true
@@ -43,7 +43,7 @@ struct SessionDetailView: View {
                 if mode == .chat, screen.isDialog, let tmux, !hasDialogCard {
                     KeyButtonsRow(ref: ref, target: tmux, screen: screen)
                 }
-                ComposerView(ref: ref, tmux: tmux, chat: chat, screen: screen, target: $composerTarget)
+                ComposerView(ref: ref, tmux: tmux, chat: chat, screen: screen)
             }
         }
         .navigationTitle(title)
@@ -65,7 +65,11 @@ struct SessionDetailView: View {
                                 .foregroundStyle(Theme.textSecondary)
                         }
                         HStack(spacing: 5) {
-                            StatusDot(color: Theme.color(for: state))
+                            // The state's glyph and word, never its colour alone.
+                            Image(systemName: agentState.symbol)
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(Theme.color(for: state))
+                                .accessibilityHidden(true)
                             Text(subtitleText)
                                 .font(.caption2)
                                 .foregroundStyle(Theme.textSecondary)
@@ -118,27 +122,29 @@ struct SessionDetailView: View {
                 }
             }
         }
-        .task(id: ref) { await chatLoop() }
+        .task(id: ref) {
+            // Looked at: a finished turn stops showing as done (`agents.seen`; errors and older daemons are ignored).
+            Task { await model.api.markSeen(ref) }
+            await chatLoop()
+        }
         .task(id: tmux) {
             if let tmux, mode == .chat {
                 await screen.refresh(host: ref.hostArg, target: tmux, api: model.api)
             }
         }
-        .onChange(of: mode) { _, next in
-            if tmux != nil {
-                composerTarget = next == .screen ? .pane : .session
-            }
-        }
         .onChange(of: tmux) { _, new in
-            if new == nil {
-                mode = .chat
-                composerTarget = .session
-            }
+            if new == nil { mode = .chat }
         }
     }
 
+    /// The state word every surface shows (DroverKit `AgentState`), from what this app knows of the agent.
+    /// A turn that finished waits in the summary too: it reads "done", not "needs you" (as on the watch).
+    private var agentState: AgentState {
+        state == .waiting && model.waitingItem(for: ref)?.kind == "finished" ? .done : state.agentState
+    }
+
     private var subtitleText: String {
-        var parts = [state.label, engine?.label ?? "Agent", ref.displayHost]
+        var parts = [state == .manager ? state.label : agentState.title, engine?.label ?? "Agent", ref.displayHost]
         if let note = info?.statusNote { parts[0] += " (\(note))" }
         return parts.joined(separator: " · ")
     }
@@ -324,6 +330,18 @@ struct SessionDetailView: View {
             try? await Task.sleep(for: .seconds(4))
             if Task.isCancelled { break }
             await chat.poll(ref: ref, api: model.api, engineHint: engine)
+        }
+    }
+}
+
+extension BoardState {
+    /// This app's board state as the agent's state word: waiting is blocked (needs you), error failed.
+    var agentState: AgentState {
+        switch self {
+        case .waiting: .blocked
+        case .working: .working
+        case .idle, .manager: .idle
+        case .error: .error
         }
     }
 }

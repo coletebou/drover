@@ -7,7 +7,7 @@ import { test, mock, describe, before, after } from 'node:test';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
-import { attentionOf, attentionText, freshnessOf, ageText, hostStateText, identityOf, foreignFocus, focusHint, managerStatus, FRESH_MS, FOCUS_MS } from '../tui/cohesion.js';
+import { attentionOf, freshnessOf, ageText, hostStateText, identityOf, foreignFocus, focusHint, managerStatus, FRESH_MS, FOCUS_MS } from '../tui/cohesion.js';
 import { alertToast, fromNativeBoard } from '../tui/board.js';
 import { ManagerView, BOARD_WAIT_MS, STREAM_QUIET_MS, POLL_MS, elapsedText } from '../tui/views/manager.js';
 import { Convo } from '../tui/convo.js';
@@ -20,15 +20,14 @@ const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin',
 const T0 = Date.parse('2026-12-16T07:00:00.000Z');
 const iso = (agoMs) => new Date(T0 - agoMs).toISOString();
 
-test('attention: the daemon\'s number when the board has one, the waiting lane when it does not', () => {
+test('attention: the daemon\'s block as it came (what is shown of it is its stalled count), the blocked lane when it has none', () => {
+  // The counts the TUI shows come from the strips in the agents' words (herd-model.js countsText, needYou; tested in
+  // tui-herd.test.js); from the daemon's attention only "stalled" is shown, its own word for work that stopped.
   const b = { totals: { waiting: 2 }, attention: { count: 7, waiting: 2, stalled: 5, oldestSince: iso(9e5), items: [{ id: 'a' }] } };
   assert.deepEqual(attentionOf(b), { count: 7, waiting: 2, stalled: 5, oldestSince: iso(9e5), items: [{ id: 'a' }], fromServer: true });
-  assert.equal(attentionText(attentionOf(b)), '7 need you · 2 waiting · 5 stalled');
-  assert.equal(attentionText(attentionOf(b), { split: false }), '7 need you');
-  assert.equal(attentionText(attentionOf({ totals: { waiting: 3 }, attention: { count: 3, waiting: 3, stalled: 0 } })), '3 need you · 3 waiting', 'a zero part is left out');
   const old = attentionOf({ totals: { waiting: 4 } });
-  assert.deepEqual([old.count, old.fromServer, attentionText(old)], [4, false, '4 waiting'], 'an older daemon: the waiting lane, worded as before');
-  assert.equal(attentionText(attentionOf({ totals: {}, attention: { count: 0, waiting: 0, stalled: 0 } })), 'nothing needs you');
+  assert.deepEqual([old.count, old.waiting, old.stalled, old.fromServer], [4, 4, null, false], 'an older daemon: the blocked lane, nothing stalled');
+  assert.deepEqual([attentionOf({ totals: {}, attention: { count: 0, waiting: 0, stalled: 0 } }).count, attentionOf({ totals: {}, attention: { count: 0, waiting: 0, stalled: 0 } }).stalled], [0, 0]);
   assert.equal(attentionOf(null).count, 0);
   // The board keeps the daemon's block as it came.
   assert.equal(fromNativeBoard({ strips: [], attention: b.attention }).attention.count, 7);
@@ -288,35 +287,48 @@ describe('the real TUI: the daemon\'s attention number, stale hosts, a focus fro
     daemon = await startFakeDaemon();
     daemon.writeState(s.p('state'));
     tmux = server(`drover-tui-test-${process.pid}-coh`, testEnv(s));
-    const r = tmux.run(['-f', '/dev/null', 'new-session', '-d', '-s', 't', '-x', '160', '-y', '45', process.execPath, BIN, 'tui']);
+    // Started as the manager popup starts it (--manager): a plain run lands on Agents › Herd.
+    const r = tmux.run(['-f', '/dev/null', 'new-session', '-d', '-s', 't', '-x', '160', '-y', '45', process.execPath, BIN, 'tui', '--manager']);
     assert.equal(r.status, 0, r.stderr);
   });
   after(async () => { tmux?.kill(); await daemon?.close(); s?.rm(); });
   const until = (pred, what) => waitFor(() => { const x = tmux.capture('t'); return pred(x) ? x : null; }, { what: `${what}\n--- screen ---\n${tmux.capture('t')}` });
 
-  test('the status line shows the daemon\'s attention number, not a count made here, and says when data is old', async () => {
-    await until((x) => x.includes('thread main') && x.includes('1 waiting'), 'the first frame, an older-style board: the waiting lane');
-    assert.ok(!/need you/.test(tmux.capture('t').split('\n')[0]), 'no attention block: the waiting lane, worded as before');
+  test('the status line shows one count in the agents\' words (the frame\'s own), never "waiting", and says when data is old', async () => {
+    const first = await until((x) => x.includes('thread main') && x.split('\n')[0].includes('◉1 needs you'), 'the first frame: the blocked agent, in the agents\' words');
+    assert.ok(!/waiting/.test(first.split('\n')[0]), 'one count, one vocabulary: no "waiting" beside it');
     // The daemon now sends attention: 1 waiting + 2 stalled, and box-a's rows are the last good read from 3 minutes ago.
     const asOf = new Date(Date.now() - 180_000).toISOString();
     daemon.world.attention = { count: 3, waiting: 1, stalled: 2, oldestSince: asOf, items: [] };
     daemon.world.hosts = [{ name: 'local', up: true, waiting: 1, working: 1, idle: 1, asOf: new Date().toISOString() }, { name: 'box-a', up: false, stale: true, waiting: 0, working: 1, idle: 3, asOf, error: 'box-a: sessions.list timed out' }];
     tmux.keys('t', 'C-r');   // not bound in the manager: the next board event comes from the daemon
+    // The strips: one blocked, one failed, one done, one working; the tab bar counts what the frame's sidebar counts.
+    const strips = [
+      { key: 'local|s-b', id: 's-b', name: 'b', host: 'local', engine: 'claude', lane: 'wait', state: 'blocked', kind: 'session' },
+      { key: 'local|s-f', id: 's-f', name: 'f', host: 'local', engine: 'headless', lane: 'idle', state: 'error', kind: 'session' },
+      { key: 'local|s-d', id: 's-d', name: 'd', host: 'local', engine: 'claude', lane: 'idle', state: 'done', kind: 'session' },
+      { key: 'local|s-w', id: 's-w', name: 'w', host: 'local', engine: 'claude', lane: 'work', state: 'working', kind: 'session' },
+    ];
+    daemon.emit('board', { generatedAt: new Date().toISOString(), hosts: daemon.world.hosts, strips, totals: { waiting: 1, working: 1, idle: 2, hosts: 2 }, attention: daemon.world.attention, manager: { up: true, host: 'local' } });
+    const x = await until((y) => y.split('\n')[0].includes('◉1 needs you · ✗1 failed · ✓1 done'), 'the one count in the tab bar');
+    assert.ok(!/waiting|stalled/.test(x.split('\n')[0]), 'not the daemon\'s attention split in another vocabulary');
+    // Nothing blocked: the bar says so, and the manager view says what the daemon's attention includes that no strip shows.
     daemon.emit('board', { generatedAt: new Date().toISOString(), hosts: daemon.world.hosts, strips: [], totals: { waiting: 1, working: 1, idle: 1, hosts: 2 }, attention: daemon.world.attention, manager: { up: true, host: 'local' } });
-    const x = await until((y) => y.split('\n')[0].includes('3 need you · 1 waiting · 2 stalled'), 'the attention number in the tab bar');
-    assert.ok(!/ 1 waiting \s*$/.test(x.split('\n')[0]));
-    // The manager view says what the number includes that its strip cannot show.
-    await until((y) => y.includes('2 stalled (Agents'), 'the stalled count under the waiting strip');
+    const y0 = await until((y) => y.includes('2 stalled (Agents'), 'the stalled count where the manager shows what needs you');
+    assert.match(y0.split('\n')[0], /nothing needs you\s*$/);
+    assert.match(y0, / nothing needs you · 2 stalled \(Agents › Herd\)/, 'stalled work is found in the frame, in the daemon\'s word');
   });
 
-  test('Agents › Lanes: the header splits the number, a host that did not answer is named with its age, the rows are kept', async () => {
+  test('Agents › Lanes: the header counts in the agents\' words with the daemon\'s stalled count, a host that did not answer is named with its age, the rows are kept', async () => {
     daemon.world.strips = [
       { key: 'local|s-work', id: 's-work', name: 'demo-work', host: 'local', engine: 'claude', lane: 'work', status: 'busy', kind: 'session', headline: 'Compiling', since: new Date().toISOString(), identity: { title: 'Fix the parser', folder: 'demo', host: 'local', window: 'work:2' } },
       { key: 'box-a|s-old', id: 's-old', name: 'old-one', host: 'box-a', engine: 'claude', lane: 'idle', status: 'idle', kind: 'session', headline: 'Done.', stale: true, since: new Date(Date.now() - 600_000).toISOString() },
     ];
-    tmux.keys('t', 'Escape'); tmux.keys('t', '2');
+    tmux.keys('t', 'Escape'); tmux.keys('t', '2'); tmux.keys('t', '>');   // Agents opens on Herd; Lanes is the next sub-view
     const x = await until((y) => y.includes('Lanes') && y.includes('Fix the parser'), 'the identity title instead of the strip name');
-    assert.match(x, /3 need you · 1 waiting · 2 stalled · 1 working · 1 idle on 2 hosts/);
+    assert.match(x, / Lanes {2}1 working · 1 idle on 2 hosts · 2 stalled/, 'the strips\' counts as the frame says them, and what stalled in the daemon\'s word');
+    assert.match(x, / Needs you\s/, 'the first lane, in the agents\' words');
+    assert.ok(!/waiting/i.test(x), 'no "waiting" anywhere on the screen');
     assert.match(x, /box-a: last known 3 min ago/);
     assert.match(x, /old-one/, 'the stale host\'s row is still listed');
     assert.match(x, /Fix the parser\s+demo · fakehost/, 'title, then folder · host');

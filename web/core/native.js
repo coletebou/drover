@@ -57,6 +57,39 @@ export function clean(text, max = 140) {
 
 export function headline(text) { return clean(text, 140); }
 
+/** Like clean, but a block of lines (a command, a diff, a plan): line breaks and tabs stay, at most `max` chars. */
+export function cleanBlock(text, max = 4000) {
+  if (text == null) return '';
+  let s = String(text).replace(ANSI, '').replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, ' ').replace(/\n{4,}/g, '\n\n\n').trim();
+  s = redactSecrets(homesToTilde(s));
+  return s.length > max ? s.slice(0, max - 1) + '…' : s;
+}
+
+/**
+ * A request its hook holds (core/requests.js publicRequest) as a strip carries it, text cleaned: what a request card
+ * shows and answers by id (agents.answer { request, decision | answers }). The board (main token) keeps it whole:
+ * { id, kind, tool, title, summary, detail?, questions? | choices?, askedAt, answer, from? }. brief keeps only what a
+ * widget may show: { id, kind, tool, summary }. null for anything that is not a request.
+ */
+export function requestFields(r, { brief = false, pathless = false } = {}) {
+  if (!r || typeof r !== 'object' || typeof r.id !== 'string' || !r.id || (r.kind !== 'approval' && r.kind !== 'question')) return null;
+  const text = (s, max) => clean(pathless ? noPaths(s) : s, max);
+  const tool = r.tool ? clean(r.tool, 80) : null;
+  if (brief) return { id: r.id, kind: r.kind, tool, summary: text(r.summary, 140) };
+  const out = { id: r.id, kind: r.kind, tool, title: text(r.title, 120), summary: text(r.summary, 300) };
+  if (r.detail) out.detail = cleanBlock(r.detail, 4000);
+  if (r.kind === 'question') {
+    out.questions = (Array.isArray(r.questions) ? r.questions : []).slice(0, 8).map((q) => ({
+      question: text(q?.question, 500), header: q?.header ? text(q.header, 60) : null, multiSelect: Boolean(q?.multiSelect),
+      options: (Array.isArray(q?.options) ? q.options : []).slice(0, 9).map((o) => ({ label: text(o?.label, 120), ...(o?.description ? { description: text(o.description, 240) } : {}) })),
+    }));
+  } else out.choices = [{ id: 'allow', label: 'Allow' }, { id: 'deny', label: 'Deny' }];
+  const at = toIso(r.askedAt); if (at) out.askedAt = at;
+  out.answer = r.answer === 'keys' ? 'keys' : 'hook';
+  if (r.from) out.from = text(r.from, 80);
+  return out;
+}
+
 /** ms (> 1e11) or seconds or an ISO/date string -> ISO string; anything unusable -> null. */
 export function toIso(v) {
   if (v == null || v === '') return null;
@@ -272,7 +305,9 @@ export function buildSummary(fleet, alerts = [], { now = Date.now(), managerLast
         counts.waiting++;
         const item = { id: st.sessionId ?? st.id, name: displayName(st), host: hs.host, engine, since: toIso(st.since), kind: st.ask?.kind === 'question' ? 'question' : 'decision', headline: headline(st.ask?.text || st.question || (st.tail ?? []).join(' ')) };
         attnWaiting.push({ ...item, kind: st.held ? 'held' : item.kind, headline: headline(noPaths(st.ask?.text || st.question || (st.tail ?? []).join(' '))) });
-        waiting.push({ ...item, identity: identityOf(st, hs.host, { pathless: true }), ...(hs.stale ? { stale: true } : {}), ...statusCaveats(st, byId), ...answerFields(st, { pathless: true }), ...approvalFields(st.approval, { pathless: true, detailsMax: 300, more: st.moreApprovals }) });
+        // A request its hook holds: its id and a line (what a widget shows); the board carries it whole.
+        const req = requestFields(st.request, { brief: true, pathless: true });
+        waiting.push({ ...item, identity: identityOf(st, hs.host, { pathless: true }), ...(hs.stale ? { stale: true } : {}), ...statusCaveats(st, byId), ...answerFields(st, { pathless: true }), ...approvalFields(st.approval, { pathless: true, detailsMax: 300, more: st.moreApprovals }), ...(req ? { request: req } : {}) });
       } else if (st.lane === 'work') {
         counts.working++;
         const last = [...(st.tail ?? [])].reverse().find((l) => l && String(l).trim());
@@ -342,11 +377,16 @@ function sessionsById(hs) {
 export function boardStrip(st, host, byId = null, numbers = null) {
   const engine = st.engine ?? 'claude';
   const last = [...(st.tail ?? [])].reverse().find((l) => l && String(l).trim());
-  const head = st.lane === 'wait' ? st.ask?.text || st.question || (st.tail ?? []).join(' ') : st.lane === 'work' ? st.aiGist || last || st.status || '' : st.finished?.text || st.aiGist || '';
+  const head = st.lane === 'wait' ? st.ask?.text || st.question || (st.tail ?? []).join(' ') : st.lane === 'work' ? st.aiGist || st.activity || last || st.status || '' : st.finished?.text || st.aiGist || '';
   const out = {
     key: `${host}|${st.id}`, id: st.sessionId ?? st.id, name: displayName(st), host, engine, lane: st.lane, status: st.status ?? null, kind: st.kind ?? 'session',
     headline: headline(head),
   };
+  // The agent (ui/agents.js): one state word for every client, who decided it, and how a message reaches it.
+  if (st.state) { out.state = st.state; out.stateSource = st.stateSource ?? null; if (st.stateWhy) out.stateWhy = clean(st.stateWhy, 160); if (st.verified) out.verified = true; }
+  if (Array.isArray(st.channels)) out.channels = st.channels;
+  if (st.pane) out.pane = st.pane;
+  if (st.project) out.project = clean(st.project, 80);
   out.identity = identityOf(st, host, { window: true, numbers });
   if (st.sessionId && st.sessionId !== out.id) out.sessionId = st.sessionId;
   if (st.screen) out.screen = st.screen;
@@ -367,6 +407,10 @@ export function boardStrip(st, host, byId = null, numbers = null) {
   Object.assign(out, statusCaveats(st, byId));
   // The board is the owner's (main token): it carries the whole request, so its card can answer it.
   if (st.lane === 'wait') Object.assign(out, answerFields(st), approvalFields(st.approval, { more: st.moreApprovals, detailsMax: 2000 }));
+  // A request its hook holds, whole: a client that knows it draws a request card (Allow / Deny, or the question's
+  // options) answered by its id; one that does not keeps the keys above, which press the request's card too.
+  const req = st.lane === 'wait' ? requestFields(st.request) : null;
+  if (req) out.request = req;
   return out;
 }
 

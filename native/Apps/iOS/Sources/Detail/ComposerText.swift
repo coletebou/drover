@@ -1,3 +1,4 @@
+import DroverKit
 import Foundation
 
 /// A message the daemon delivered, with a warning: it went through the inbox as plain text (a slash command arriving
@@ -18,6 +19,32 @@ enum ComposerText {
         guard let text = result.warning?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
         let p = pane?.trimmingCharacters(in: .whitespacesAndNewlines)
         return SendWarning(text: text, message: message, pane: p?.isEmpty == false ? p : nil)
+    }
+
+    /// The receipt after a delivered send: "Sent", "Queued: read at its next step", "Ran /compact in its terminal", with
+    /// the host it was routed to and the daemon's note (an older manager's inline reply).
+    static func receipt(_ r: AgentSendResult) -> String {
+        var out = r.receipt ?? "Sent"
+        if let host = r.routedTo, !host.isEmpty { out += " (on \(host))" }
+        if let note = r.note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty { out += ". \(note)" }
+        return out
+    }
+
+    /// What a refused send says (the text stays in the field): that the agent waits, and what it asks; else the reason.
+    static func refusalText(_ r: AgentSendResult) -> String {
+        guard r.isBlockedRefusal else { return "Not sent: \(r.reason ?? "the daemon refused it")" }
+        var out = "Not sent: it is waiting on you."
+        if let q = r.question { out += " It asks: \(q)" }
+        return out
+    }
+
+    /// The refusal's dialog as a waiting item, so the existing answer card (`DialogAnswerCard`, `sessions.answer` with
+    /// the hash as `expect`) answers it. nil unless keys answer it: a question answered in words has no buttons.
+    static func waitingItem(from r: AgentSendResult, ref: SessionRef) -> NativeSummary.WaitingItem? {
+        guard r.isBlockedRefusal, let keys = r.keys, !keys.isEmpty, r.answer?.rawValue != "reply", let hash = r.hash, !hash.isEmpty else { return nil }
+        let dialog = SessionDialog(question: r.question ?? "", options: r.options.map { SessionDialog.Option(n: $0.n, label: $0.label, selected: $0.selected) })
+        return NativeSummary.WaitingItem(id: ref.id, name: r.agent?.name, host: ref.host, engine: nil, since: nil, kind: "decision",
+                                         headline: r.question, answer: "keys", dialog: dialog, hash: hash, keys: keys)
     }
 
     static let maxSide: Double = 2048

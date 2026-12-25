@@ -6,8 +6,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { classifyScreen, dialogSummary, heldMessage, assertTarget, assertName, keyFitsDialog, tmuxArg, listWindows, listPanes, listSessions, SEP, screenHash, capture, captureMany, stripAnsi, CAPTURE_MANY_MAX } from '../core/tmux.js';
 import { hasTmux, startPrivateTmux } from './private-tmux.js';
-import { withoutSidePane, inputBox as boxOf, answer as answerDialog, newWindow } from '../core/tmux.js';
+import { withoutSidePane, inputBox as boxOf, answer as answerDialog, newWindow, dialogRegion } from '../core/tmux.js';
 import { WIDTH, PANE, PANE_LATER, DIALOG, dialogScreen, dialogAlone, idleScreen } from './docked-screen.js';
+import { bashDialog, writeDialog, questionDialog, conversation, planDialog, importsDialog } from './dialog-screens.js';
 
 test('assertTarget accepts tmux target forms and rejects shell-ish input', () => {
   for (const ok of ['agents:30', 'agents:@68.%73', 'films:1', '=main:2', '%5', 'fleet-channel-merge:1']) assert.equal(assertTarget(ok), ok);
@@ -133,6 +134,30 @@ test('dialogSummary reads the question and the numbered options of a permission 
   assert.equal(d.question, 'Do you want to proceed?');
   assert.deepEqual(d.options.map((o) => o.n), [1, 2, 3]);
   assert.equal(d.options[0].selected, true);
+});
+
+test('dialogRegion: the dialog\'s own lines from the rule over it, never the conversation above, which echoes calls', () => {
+  const above = conversation('Bash(git push origin feat/x)', 'Bash(npm test)');
+  const r = dialogRegion(bashDialog('npm test', 'Run the unit tests', { above }));
+  assert.equal(r.question, 'Do you want to proceed?');
+  assert.deepEqual(r.options.map((o) => o.n), [1, 2, 3, 4]);
+  assert.deepEqual(r.body.map((l) => l.trim()).filter((l) => !/^╌+$/.test(l)), ['Bash command', 'Run the unit tests', 'npm test']);
+  assert.ok(!r.text.some((l) => /git push|⏺|❯ run the checks/.test(l)), 'nothing from the conversation');
+  assert.equal(r.text.at(-1).trim(), 'tab to amend · esc to cancel');
+  const w = dialogRegion(writeDialog('src/notes.md', Array.from({ length: 40 }, (_, k) => `line ${k}`)));
+  assert.equal(w.body[0].trim(), 'Create file', 'a dialog taller than the last 30 lines still starts at its rule');
+  assert.equal(w.body[1].trim(), 'src/notes.md');
+  const q = dialogRegion(questionDialog('Which fixture?', [{ label: 'all' }, { label: 'new ones' }]));
+  assert.deepEqual([q.question, q.body.map((l) => l.trim())], ['Which fixture?', ['Ask · Probe']]);
+  // No rule over it (a layout without one): up to the conversation.
+  const bare = dialogRegion(`${conversation('Bash(rm -rf build)')}\n Bash command\n\n   npm test\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel\n`);
+  assert.deepEqual(bare.body.map((l) => l.trim()), ['Bash command', 'npm test']);
+  assert.equal(dialogRegion(idleScreen()), null, 'no dialog, no region');
+  // A plan approval draws a rule of its own between its plan and its question: the dialog goes on above it.
+  const plan = dialogRegion(planDialog(['Tidy the build', '1. Remove the dead step']));
+  assert.equal(plan.question, 'Would you like to proceed?');
+  assert.deepEqual(plan.body.map((l) => l.trim()).filter((l) => !/^[╌─]+$/.test(l)), ['Ready to code?', 'Here is Claude\'s plan:', 'Tidy the build', '1. Remove the dead step']);
+  assert.ok(!plan.text.some((l) => /Updated plan|⏺/.test(l)), 'nothing from the conversation');
 });
 
 test('heldMessage finds the peer dialog and its sender', () => {
@@ -382,4 +407,36 @@ test('real tmux: a new window expands ~/ and a dialog stays answerable as the co
   const before = latest.replace('in 1:30', 'in 1:31');
   assert.equal((await answerDialog(target, '1', { expect: screenHash(before) })).ok, true);
   await shows('received 1');
+});
+
+test('classifyScreen: a prompt showing a suggestion under the auto mode footer is idle', () => {
+  // Claude Code 2.1.353, just started in auto mode: the input line holds a faint suggestion, so it is not an empty prompt line.
+  const fresh = ' ▐▛███▛█   Claude Code v2.1.353\n────────────────────────────\n❯ Try "refactor <filepath>"\n────────────────────────────\n  ⏵⏵ auto mode on (shift+tab to cycle)                    0 tokens';
+  assert.deepEqual(classifyScreen(fresh), { state: 'idle', reason: 'claude prompt footer visible' });
+  assert.equal(classifyScreen(`${fresh}\n✻ Thinking… (esc to interrupt)`).state, 'busy', 'a running turn still wins');
+});
+
+test('dialogSummary: the question is what asks, not the footer that names the keys, nor an option', () => {
+  // Claude Code 2.1.353's own dialog, as its pane showed it under a finished turn.
+  const teach = '⏺ PONG\n\n────────────\n❯ \n────────────\n  ⏵⏵ auto mode on (shift+tab to cycle)\n────────────\n  Teach auto mode about your environment?\n  Auto mode works better when it knows your environment. Takes about a minute.\n  ❯ 1. Yes\n    2. Not now\n    3. Don\'t show again\n  enter to confirm · esc to cancel';
+  assert.equal(classifyScreen(teach).state, 'dialog');
+  assert.deepEqual(dialogSummary(teach), { question: 'Teach auto mode about your environment?', options: [{ n: 1, label: 'Yes', selected: true }, { n: 2, label: 'Not now', selected: false }, { n: 3, label: 'Don\'t show again', selected: false }] });
+  const later = 'Send usage data to improve the product\n ❯ 1. Yes\n   2. Ask me later?\n Enter to confirm';
+  assert.deepEqual(dialogSummary(later).options.map((o) => o.label), ['Yes', 'Ask me later?'], 'an option that ends in a question mark is an option');
+  assert.equal(dialogSummary('Installed.\n\nPress Enter to continue').question, 'Press Enter to continue', 'a screen with nothing but that line keeps it');
+  assert.equal(dialogSummary('  enter to confirm · esc to cancel').question, 'enter to confirm · esc to cancel');
+});
+
+test('Claude Code\'s CLAUDE.md imports dialog is a dialog, though its options are not numbered: a send waits, and only Enter or Escape answers it', () => {
+  for (const highlighted of ['no', 'yes']) {
+    const s = importsDialog({ highlighted, above: conversation() });
+    assert.equal(classifyScreen(s).state, 'dialog', highlighted);
+    assert.deepEqual(dialogSummary(s), { question: 'Allow external CLAUDE.md file imports?', options: [] });
+    for (const key of ['Enter', 'Escape']) assert.equal(keyFitsDialog(s, key).ok, true);
+    assert.equal(keyFitsDialog(s, 'y').ok, false, 'no y: the dialog does not take it');
+  }
+  // Answered: the prompt under it is the screen, the dialog only scrollback.
+  assert.equal(classifyScreen(`${importsDialog()}\n────\n❯ \n────\n  ? for shortcuts`).state, 'idle');
+  // Its words in the conversation (a session quoting them) are no dialog without its footer, nor is typed text after ❯.
+  assert.notEqual(classifyScreen(`⏺ It asked "Allow external CLAUDE.md file imports?" and I said no.\n────\n❯ No, disable external imports\n────\n  ? for shortcuts`).state, 'dialog');
 });

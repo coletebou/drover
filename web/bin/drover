@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// drover: Drover CLI. serve | open | status | widget-token | rpc | mcp | op <name> [json] | ops | import-survey | import-legacy
+// drover: Drover CLI. serve | open | status | agents | agent <verb> | tui | widget-token | rpc | mcp | op <name> [json] | ops | import-survey | import-legacy
 import path, { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readFile, readdir, writeFile, mkdir, chmod } from 'node:fs/promises';
@@ -20,6 +20,8 @@ if (path.basename(process.argv[1] ?? '') === 'apxw') process.stderr.write('apxw 
 const flag = (name, def) => { const i = argv.indexOf(`--${name}`); return i >= 0 ? argv[i + 1] : def; };
 const has = (name) => argv.includes(`--${name}`);
 const OP_USAGE = 'usage: drover op <op> [json-object]';
+// The agent commands' own lines (core/agent-cli.js USAGE), read as text so `drover help` loads nothing else.
+const AGENT_USAGE = (await readFile(path.join(ROOT, 'core', 'agent-cli.js'), 'utf8')).match(/export const USAGE = `([\s\S]*?)`;/)?.[1].trimEnd() ?? '';
 
 const help = `drover: browser control plane for the agent fleet
 
@@ -36,6 +38,7 @@ const help = `drover: browser control plane for the agent fleet
   drover ops                                                  list op names
   drover pair [approve|deny <code>]                           list devices asking to pair, or approve/deny one by its 6-digit code
   drover clients                                              apps that reached this daemon in the last day (Mac, menu bar, iPhone, watch, browsers)
+${AGENT_USAGE}
   drover tui [--manager] [--thread T] [--from TARGET] [--url URL] [--view NAME]
                                                             the terminal client: the manager first, the board, sessions and every web UI table
 
@@ -211,6 +214,13 @@ async function main() {
     case 'delegate': case 'delegates': return delegateCli();
     case 'ask': return askCli();
     case 'channels': return channelsCli();
+    case 'agent': case 'agents': case 'integration': case 'integrations': case 'tmux': {
+      // One noun, the agent (core/agent-cli.js): the same ops the UI, the terminal client and the MCP tools use.
+      const { agentCli, realIo } = await import(path.join(ROOT, 'core', 'agent-cli.js'));
+      const io = await realIo();
+      try { process.exitCode = await agentCli(cmd, argv.slice(1), io); } finally { await io.close(); }
+      return;
+    }
     case 'ops': { const { OPS } = await import(path.join(ROOT, 'core', 'api.js')); console.log(OPS.join('\n')); return; }
     case 'serve': case 'up': {
       // Before anything loads core: the daemon serves codex reads itself, and every other process asks it.
@@ -1060,4 +1070,5 @@ async function channelsCli() {
   }
 }
 
-main().catch((e) => { console.error(e.stack ?? e.message); process.exit(1); });
+// A refusal that names its own exit code is said in one line, with no stack (cli-op.js reservedActorRefusal).
+main().catch((e) => { if (Number.isInteger(e?.exitCode)) { console.error(`drover: ${e.message}`); process.exit(e.exitCode); } console.error(e.stack ?? e.message); process.exit(1); });

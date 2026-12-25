@@ -211,7 +211,7 @@ export function chatRows(items, width, { expanded = new Map(), names = {}, selec
 export function answerCardRows(strip, keys, width) {
   const W = Math.max(16, width - 1);
   const rows = [];
-  const label = strip.held ? `held message${strip.heldFrom ? ` from ${strip.heldFrom}` : ''}` : strip.ask?.label ?? 'waiting on you';
+  const label = strip.held ? `held message${strip.heldFrom ? ` from ${strip.heldFrom}` : ''}` : strip.ask?.label ?? 'needs you';
   rows.push([[' ┌ ', 'wait'], [label, 'waitBold']]);
   const q = strip.dialog?.question ?? strip.ask?.text ?? strip.headline;
   if (q) for (const r of wrapSegs([[oneLine(q), 'bold']], W, { first: [[' │ ', 'wait']], rest: [[' │ ', 'wait']] })) rows.push(r);

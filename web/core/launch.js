@@ -457,7 +457,8 @@ export async function launch(asked, { actor = 'drover' } = {}) {
   return { ok: true, mode, headlessId: id, threadId: started.threadId, ...withEffort, credential: null, credentialReason, ...withBudget, event: ev.id };
 }
 
-export async function headlessSend(id, text) {
+/** turn: a Hermes message goes in as a turn of its own, never as the answer to a question the session waits on (hermes.send). */
+export async function headlessSend(id, text, { turn = false } = {}) {
   const e = headless.get(id); if (!e) throw new Error('no such headless session');
   if (e.engine === 'claude') { e.handle.send(text); e.status = 'busy'; recordHeadlessEvent(e, { type: 'user', text }); return { ok: true }; }
   if (e.engine === 'hermes') {
@@ -469,7 +470,7 @@ export async function headlessSend(id, text) {
     if (e.status === 'stopped') throw new Error('this headless Hermes session was stopped');
     if (!e.handle.child && e.sessionId) {
       const s = await hermes.findSession(e.sessionId);
-      if (s && await hermes.gatewayFor(s.home ?? hermes.rootHome())) return hermes.send(s, text);
+      if (s && await hermes.gatewayFor(s.home ?? hermes.rootHome())) return hermes.send(s, text, { turn });
     }
     // A Hermes turn already running: this one waits for it (HeadlessHermes), so its output still comes back here.
     const r = e.handle.send(text); return { ok: true, ...(r.queued ? { queuedBehindTurn: true } : {}) };
@@ -495,6 +496,31 @@ export function headlessStop(id) {
   e.status = 'stopped';
   if (e.credential) credentials.release(e.credential, e.id);
   return { ok: true };
+}
+
+/**
+ * End a headless session's running turn and keep the session, through its engine: a stream-json control request
+ * (Claude), the gateway's session.interrupt (Hermes), turn/interrupt on the app-server (Codex). how names the path.
+ * Throws when the engine has no turn to reach (a Hermes conversation no gateway runs) or the call fails.
+ */
+export async function headlessInterrupt(id) {
+  const e = headless.get(id); if (!e) throw new Error('no such headless session');
+  if (e.status === 'stopped' || e.status === 'exited') throw new Error(`this headless session has ${e.status}: there is no turn to stop`);
+  if (e.engine === 'claude') {
+    if (typeof e.handle?.interrupt !== 'function') throw new Error('this headless session cannot be interrupted; stop it with headless.stop');
+    e.handle.interrupt();
+    return { ok: true, how: 'control_request' };
+  }
+  if (e.engine === 'hermes') {
+    // A Hermes turn belongs to the gateway, which runs it on with its client gone: it is stopped there.
+    const s = e.sessionId ? await hermes.findSession(e.sessionId).catch(() => null) : null;
+    if (!s?.live) throw new Error('no Hermes gateway runs this session\'s turn: stop it with headless.stop');
+    await hermes.interrupt(s);
+    return { ok: true, how: 'session.interrupt' };
+  }
+  if (!e.threadId) throw new Error('this headless Codex session has no thread yet');
+  await codex.interruptTurn(e.threadId);
+  return { ok: true, how: 'turn/interrupt' };
 }
 
 export function headlessList() {

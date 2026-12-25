@@ -106,7 +106,16 @@ enum BoardDecoder {
             statusReconciled: statusReconciled(s["statusReconciled"]),
             unread: max(0, s["unread"]?.int ?? 0),
             stale: flag(s["stale"]),
-            identity: identity(s["identity"]))
+            identity: identity(s["identity"]),
+            agentState: AgentState(wire: s["state"]?.text),
+            stateWhy: s["stateWhy"]?.text,
+            request: agentRequest(s["request"]))
+    }
+
+    /// A request its hook holds (`request`), decoded by DroverKit's lenient model; nil when absent or malformed.
+    static func agentRequest(_ v: JSONValue?) -> AgentRequest? {
+        guard let v, case .object = v, let data = try? JSONEncoder().encode(v) else { return nil }
+        return try? JSONDecoder().decode(AgentRequest.self, from: data)
     }
 
     /// A JSON boolean that is true. Anything else (absent, null, a string) reads as false, so an older daemon's strip is

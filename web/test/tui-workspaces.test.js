@@ -29,14 +29,14 @@ function fakeApp({ cols = 160, rows = 45, stateDir = '/nonexistent-drover-test',
 
 test('the alias table: every old id lands on its workspace and sub-view', () => {
   const want = {
-    board: 'agents/lanes', sessions: 'agents/list', tmux: 'agents/windows', windows: 'agents/windows', terminals: 'agents/windows', survey: 'agents/list', wall: 'agents/wall', space: 'agents/space', '3d': 'agents/space',
+    herd: 'agents/herd', frame: 'agents/herd', board: 'agents/lanes', sessions: 'agents/list', tmux: 'agents/windows', windows: 'agents/windows', terminals: 'agents/windows', survey: 'agents/list', wall: 'agents/wall', space: 'agents/space', '3d': 'agents/space',
     prompts: 'prompts/mine', spool: 'prompts/mine', requests: 'prompts/mine', prs: 'work/pulls', pr: 'work/pulls', pulls: 'work/pulls', features: 'work/features',
     fleet: 'fleet/hosts', hosts: 'fleet/hosts', stacks: 'fleet/stacks', docker: 'fleet/stacks', launch: 'fleet/launch', profiles: 'fleet/launch',
     search: 'find/search', memory: 'find/memory', reflections: 'find/memory', events: 'find/events', manager: 'manager/manager', settings: 'settings/settings',
   };
   for (const [old, where] of Object.entries(want)) { const r = resolveView(old); assert.equal(`${r.ws.id}/${r.sub?.id}`, where, old); }
   assert.deepEqual(WORKSPACES.map((w) => w.title), ['Manager', 'Agents', 'Prompts', 'Work', 'Fleet', 'Find', 'Settings']);
-  assert.deepEqual(WORKSPACES[1].subs.map((s) => s.title), ['Lanes', 'List', 'Windows', 'Wall', 'Space']);
+  assert.deepEqual(WORKSPACES[1].subs.map((s) => s.title), ['Herd', 'Lanes', 'List', 'Windows', 'Wall', 'Space']);
   const r = resolveView('agents'); assert.equal(r.ws.id, 'agents'); assert.equal(r.sub, null, 'a workspace alone: the sub-view it showed last');
   assert.equal(resolveView('TMUX').sub.id, 'windows', 'case does not matter');
   assert.deepEqual([resolveView('mrs').ws.id, resolveView('mrs').sub], ['work', null], 'mrs without the plugin: Work');
@@ -70,13 +70,15 @@ test('plugin tables: workspace wins, then the alias of their id, then the worksp
 test('app: digits pick a workspace, < > and Shift-arrows its sub-views, Tab the workspaces; old ids work in go() and --view', () => {
   const f = fakeApp();
   try {
-    assert.equal(f.app.where(), 'manager/manager');
+    assert.equal(f.app.where(), 'agents/herd', 'a run lands on the agent frame');
+    f.app.key(key('1')); assert.equal(f.app.where(), 'manager/manager', 'the sidebar leaves digits to the workspaces');
     f.app.key({ id: 'escape', name: 'escape' });   // the manager starts typing: leave the composer first
-    f.app.key(key('2')); assert.equal(f.app.where(), 'agents/lanes');
+    f.app.key(key('2')); assert.equal(f.app.where(), 'agents/herd');
+    f.app.key(key('>')); assert.equal(f.app.where(), 'agents/lanes');
     f.app.key(key('>')); assert.equal(f.app.where(), 'agents/list');
     f.app.key(key('>')); f.app.key(key('>')); assert.equal(f.app.where(), 'agents/wall');
     f.app.key({ name: 'right', id: 'S-right', shift: true }); assert.equal(f.app.where(), 'agents/space');
-    f.app.key(key('>')); assert.equal(f.app.where(), 'agents/lanes', 'it wraps');
+    f.app.key(key('>')); assert.equal(f.app.where(), 'agents/herd', 'it wraps');
     f.app.key({ name: 'left', id: 'S-left', shift: true }); assert.equal(f.app.where(), 'agents/space');
     f.app.key(key('<')); assert.equal(f.app.where(), 'agents/wall');
     f.app.key({ name: 'tab', id: 'tab' }); assert.equal(f.app.where(), 'prompts/mine');
@@ -88,6 +90,8 @@ test('app: digits pick a workspace, < > and Shift-arrows its sub-views, Tab the 
   } finally { f.stop(); }
   const g = fakeApp({ opts: { view: 'tmux' } });
   try { assert.equal(g.app.where(), 'agents/windows', '--view tmux'); } finally { g.stop(); }
+  const m = fakeApp({ opts: { view: 'manager' } });
+  try { assert.equal(m.app.where(), 'manager/manager', '--manager (the popup) starts in the manager'); } finally { m.stop(); }
   const h = fakeApp({ opts: { view: 'fleet/stacks' } });
   try { assert.equal(h.app.where(), 'fleet/stacks', '--view a path'); } finally { h.stop(); }
 });
@@ -98,8 +102,8 @@ test('app: the sub-tab row shows the workspace\'s sub-views and its question; cl
     f.app.go('agents/windows');
     let fr = f.frame();
     const subRow = rowText(fr[1]);
-    assert.match(subRow, /Lanes\s+List\s+Windows\s+Wall\s+Space/);
-    assert.match(subRow, /What is every agent doing, and who waits on me\?/);
+    assert.match(subRow, /Herd\s+Lanes\s+List\s+Windows\s+Wall\s+Space/);
+    assert.match(subRow, /What is every agent doing, and who needs me\?/);
     assert.ok(fr[1].some(([t, st]) => t === ' Windows ' && st === 'subOn'), 'the active sub-view is drawn on');
     f.app.mouse(click(subRow.indexOf('Wall') + 1, 1));
     assert.equal(f.app.where(), 'agents/wall');
@@ -126,9 +130,11 @@ test('app: each workspace\'s last sub-view is kept in the history file and comes
     await new Promise((r) => setTimeout(r, 600));
     const saved = JSON.parse(readFileSync(path.join(dir, 'tui-history.json'), 'utf8'));
     assert.equal(saved.subs.agents, 'wall'); assert.equal(saved.subs.find, 'events');
-    const g = fakeApp({ stateDir: dir });
+    // A run started in the manager (--manager, the popup) finds each workspace on the sub-view it left; a plain run
+    // lands on Agents › Herd whatever Agents showed last.
+    const g = fakeApp({ stateDir: dir, opts: { view: 'manager' } });
     try {
-      assert.equal(g.app.where(), 'manager/manager', 'a run starts on the manager');
+      assert.equal(g.app.where(), 'manager/manager', 'a --manager run starts on the manager');
       g.app.go('agents'); assert.equal(g.app.where(), 'agents/wall');
       g.app.go('find'); assert.equal(g.app.where(), 'find/events');
     } finally { g.stop(); }

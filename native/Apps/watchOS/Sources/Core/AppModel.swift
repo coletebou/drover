@@ -174,6 +174,16 @@ final class AppModel {
         return result
     }
 
+    /// Answer the request `item`'s hook holds with `choice` (`allow`, `deny`, or a question's option digit), by its id, then
+    /// refresh: the item leaves the list, or the next request takes its place.
+    func answerRequest(_ item: WaitingItem, request: RequestBrief, choice: String) async throws -> SessionAnswerResult {
+        if offline { return .answered(key: choice) }
+        let (client, token) = try mainClient()
+        let result = try await client.answerRequest(id: item.id, host: item.host, request: request.id, choice: choice, token: token)
+        await refresh()
+        return result
+    }
+
     /// Answer a Grok bot's approval request with option `choice` (main token, via watch), then refresh: the item
     /// leaves the list, or the bot's next request takes its place.
     func answerApproval(_ approval: ApprovalRequest, choice: Int) async throws -> ApprovalAnswerResult {

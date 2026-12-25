@@ -375,7 +375,8 @@ final class Sleeps: @unchecked Sendable { // lock guards the array
         let t = FakeTransport(data: { r in r.url?.path == "/api/op/native.summary" ? (200, sum) : (200, okBody("{}")) })
         let store = makeStore(t)
         try await store.reply(to: Summary.preview.waiting[0], text: " go ahead ")
-        #expect(t.requests.map { $0.url?.path } == ["/api/op/sessions.message", "/api/op/native.summary"])
+        // One send for every agent (agents.send); an older daemon's sessions.message path is AgentSendTests'.
+        #expect(t.requests.map { $0.url?.path } == ["/api/op/agents.send", "/api/op/native.summary"])
         let json = try bodyJSON(t.requests[0].httpBody)
         #expect(json["text"] as? String == "go ahead")
         #expect(store.summary == .preview)

@@ -8,8 +8,8 @@
 
 export const WORKSPACES = Object.freeze([
   { id: 'manager', title: 'Manager', ask: 'What should I do next?', subs: [{ id: 'manager', title: 'Manager', view: 'manager' }] },
-  { id: 'agents', title: 'Agents', ask: 'What is every agent doing, and who waits on me?', subs: [
-    { id: 'lanes', title: 'Lanes', view: 'board' }, { id: 'list', title: 'List', view: 'sessions' }, { id: 'windows', title: 'Windows', view: 'tmux' },
+  { id: 'agents', title: 'Agents', ask: 'What is every agent doing, and who needs me?', subs: [
+    { id: 'herd', title: 'Herd', view: 'herd' }, { id: 'lanes', title: 'Lanes', view: 'board' }, { id: 'list', title: 'List', view: 'sessions' }, { id: 'windows', title: 'Windows', view: 'tmux' },
     { id: 'wall', title: 'Wall', view: 'wall' }, { id: 'space', title: 'Space', view: 'space' }] },
   { id: 'prompts', title: 'Prompts', ask: 'What did I ask, where, and when?', subs: [{ id: 'mine', title: 'Mine', view: 'prompts', mode: 'mine' }, { id: 'all', title: 'All', view: 'prompts', mode: 'all' }] },
   { id: 'work', title: 'Work', ask: 'What is shipping?', subs: [{ id: 'pulls', title: 'Pulls', view: 'prs' }, { id: 'features', title: 'Features', view: 'features' }] },
@@ -21,6 +21,7 @@ export const WORKSPACES = Object.freeze([
 /** Old view id (and the spec's other names) -> workspace/sub-view. The compatibility contract for scripts and bookmarks. */
 export const ALIASES = Object.freeze({
   manager: 'manager/manager',
+  herd: 'agents/herd', frame: 'agents/herd', agent: 'agents/herd',
   board: 'agents/lanes', lanes: 'agents/lanes', sessions: 'agents/list', list: 'agents/list', survey: 'agents/list',
   tmux: 'agents/windows', windows: 'agents/windows', terminals: 'agents/windows', wall: 'agents/wall', space: 'agents/space', '3d': 'agents/space',
   prompts: 'prompts/mine', spool: 'prompts/mine', requests: 'prompts/mine', mine: 'prompts/mine',

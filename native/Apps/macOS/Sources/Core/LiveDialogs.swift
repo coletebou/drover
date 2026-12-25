@@ -1,3 +1,4 @@
+import DroverKit
 import Foundation
 
 /// What an answer card shows: the dialog, the screen hash a press must match, the keys, a held message or not.
@@ -61,6 +62,8 @@ enum DialogResolver {
     static let liveFor: TimeInterval = 20
 
     static func state(board s: SessionItem, live: LiveDialog?, now: Date = Date()) -> DialogState? {
+        // A request its hook holds is answered on its request card, by its id: never keys for the same dialog.
+        if s.request != nil { return nil }
         if let live, !live.boardDecides, now.timeIntervalSince(live.at) < liveFor {
             guard let r = live.reading else { return nil }
             if let p = live.pressed, p == r.hash { return nil }
@@ -79,6 +82,17 @@ enum DialogResolver {
         guard let r = live.reading else { return boardHash != nil }   // both say no dialog: the board has caught up
         if r.hash == boardHash && r.hash != live.pressed { return false }
         return true
+    }
+
+    /// The dialog a refused `agents.send` carried (`dialog`, else its `ask`), with its hash and keys; nil for a question
+    /// answered with a message or a refusal without a hash.
+    static func reading(fromSend r: AgentSendResult) -> ScreenDialog.Reading? {
+        guard r.isBlockedRefusal, r.answer?.rawValue != "reply", let hash = r.hash, !hash.isEmpty else { return nil }
+        let options = r.options.map { DialogOption(n: $0.n, label: $0.label, selected: $0.selected ?? false) }
+        let d = DialogInfo(question: r.question, options: options)
+        guard d.question != nil || !d.options.isEmpty else { return nil }
+        let keys = (r.keys ?? []).isEmpty ? DialogKeys.defaultKeys(d) : r.keys ?? []
+        return ScreenDialog.Reading(dialog: d, hash: hash, keys: keys, held: false)
     }
 
     /// A refusal that brought the dialog now on screen (`tmux.answer`: "the screen changed since you read it").
@@ -115,6 +129,15 @@ extension AppModel {
     /// The card's dialog for `s`: the freshest of a direct screen reading and the board.
     func dialogState(_ s: SessionItem) -> DialogState? {
         DialogResolver.state(board: s, live: liveDialogs[s.key])
+    }
+
+    /// A send refused because a dialog is on `s`'s screen (`agents.send`, blocked): the dialog it carried becomes the
+    /// card's at once, so its answer buttons show what the agent asks. Only a dialog answered with keys and read with a
+    /// hash; a question answered with a message has no buttons (the composer shows it).
+    func noteRefusal(_ r: AgentSendResult, for s: SessionItem, now: Date = Date()) {
+        guard let reading = DialogResolver.reading(fromSend: r) else { return }
+        liveDialogs[s.key] = LiveDialog(reading: reading, at: now, boardDecides: false)
+        answerNotice[s.key] = nil
     }
 
     /// A new reading of `s`'s screen (Screen's poll, the Chat watcher, after a press). A pending press stays marked.

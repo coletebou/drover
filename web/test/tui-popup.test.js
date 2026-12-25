@@ -316,7 +316,10 @@ describe('real tmux: the bindings open, hide and reopen the manager; /look captu
     let x = await until((y) => y.includes('drover manager · shared') && y.includes('2 Agents'), 'the popup');
     const lines = x.split('\n'); const y = lines.findIndex((l) => l.includes('2 Agents'));
     outer.mouse('o', lines[y].indexOf('2 Agents') + 1, y);
-    x = await until((z) => z.includes('Select an agent'), 'the board, by a click on its tab inside the popup');
+    x = await until((z) => z.includes(' Herd ') && z.includes('ATTENTION'), 'Agents › Herd, by a click on its tab inside the popup');
+    const subs = x.split('\n'); const sy = subs.findIndex((l) => l.includes(' Lanes '));
+    outer.mouse('o', subs[sy].indexOf(' Lanes ') + 1, sy);
+    x = await until((z) => z.includes('Select an agent'), 'the board, by a click on its sub-tab inside the popup');
     const w = x.split('\n'); const r = w.findIndex((l) => l.includes('demo-work'));
     outer.mouse('o', w[r].indexOf('demo-work'), r);
     await until((z) => z.includes('demo-work  claude on'), 'a strip selected by a click inside the popup');

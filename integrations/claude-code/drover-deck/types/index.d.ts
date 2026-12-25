@@ -51,6 +51,23 @@ export type Approval = {
 /** What a row is, which decides what the pane can do with it. */
 export type NeedSource = 'waiting' | 'stall' | 'feature'
 
+/**
+ * A request a session's hook holds (an approval or a question), answered by its id with `agents.answer`, never with
+ * keys. The board's strip carries it whole; the summary's item only its id, kind, tool and line.
+ */
+export type SessionRequest = {
+  id: string
+  kind: 'approval' | 'question'
+  tool?: string
+  title?: string
+  /** One line: the command, the file, the URL, or the question. */
+  summary: string
+  /** The whole command or diff, redacted (board strips only). */
+  detail?: string
+  /** A question's questions, with their options (board strips only). */
+  questions: { question: string; header?: string; multiSelect: boolean; options: { label: string; description?: string }[] }[]
+}
+
 /** Something that waits on the owner: a session, a stall or a feature. */
 export type Need = {
   /** `<host>|<id>`, unique in the fleet. */
@@ -78,6 +95,8 @@ export type Need = {
   reported?: boolean
   approval?: Approval
   moreApprovals?: number
+  /** The request its hook holds (answered by its id, not with keys): its line only, from the summary. */
+  request?: SessionRequest
   /** Features only. */
   repo?: string
   notes?: string
@@ -121,6 +140,9 @@ export type Extras = {
   error?: string
 }
 
+/** The one state word every Drover surface shows for an agent (native/CONTRACT.md "Agents"). */
+export type AgentState = 'blocked' | 'error' | 'done' | 'working' | 'idle' | 'unknown' | 'ended'
+
 /** One session of the whole roster (`native.board`), cut to what a row shows. */
 export type Session = {
   key: string
@@ -130,6 +152,10 @@ export type Session = {
   engine: string
   lane: 'wait' | 'work' | 'idle'
   status: string
+  /** The daemon's state word, what the row shows; an older daemon sends none and the row shows `status`. */
+  state?: AgentState
+  /** Why the daemon reads it so, when it said. */
+  stateWhy?: string
   since?: string
   tmux?: string
   cwd?: string
@@ -142,6 +168,8 @@ export type Session = {
   statusStale?: boolean
   /** Why Drover corrected a stale busy status to idle. */
   reconciled?: string
+  /** The request its hook holds, whole (the board strip's request). */
+  request?: SessionRequest
 }
 
 /** Every session on every host, read at `at`. */

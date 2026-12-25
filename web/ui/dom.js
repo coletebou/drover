@@ -1,6 +1,7 @@
 // DOM helpers. No framework, no innerHTML with data: h() builds elements and
 // every string becomes a text node.
 import { homeList, tildeWith } from './paths.js';
+import { stateView } from './agent-view.js';
 
 export function h(tag, attrs, ...children) {
   const el = document.createElement(tag);
@@ -78,8 +79,8 @@ export function plural(n, one, many = one + 's') { return `${n} ${n === 1 ? one 
 /** State -> color family. */
 export function stateColor(state) {
   switch (String(state ?? '')) {
-    case 'dialog': case 'waiting-on-user': case 'cut-off': case 'wait': case 'waiting': return 'amber';
-    case 'busy': case 'active': case 'running': return 'steel';
+    case 'dialog': case 'waiting-on-user': case 'cut-off': case 'wait': case 'waiting': case 'blocked': return 'amber';
+    case 'busy': case 'active': case 'running': case 'working': return 'steel';
     case 'idle': case 'ok': case 'up': case 'ready': case 'done': return 'moss';
     case 'dead': case 'exited': case 'crashed': case 'error': case 'down': case 'unreachable': return 'brick';
     default: return '';
@@ -90,6 +91,15 @@ export function dot(state, { pulse = false } = {}) {
   return h('span', { class: `dot ${c === 'amber' ? 'wait' : c === 'steel' ? 'busy' : c === 'moss' ? 'idle' : c === 'brick' ? 'dead' : ''}${pulse ? ' pulse' : ''}`, 'aria-hidden': 'true' });
 }
 export function mark(state, label) { return h('span', { class: 'mark' }, dot(state), label ?? state ?? ''); }
+/**
+ * An agent's state as every view draws it (agents.js, agent-view.js): its glyph and its word, coloured by its tone
+ * (style.css .st-*), never colour alone. note: what follows the word inside the mark ("(stale)"); why: its tooltip.
+ */
+export function stateMark(state, { note = null, why = null, source = null, pulse = false } = {}) {
+  const v = stateView(state, { why, source });
+  return h('span', { class: `mark state-mark st-${v.tone}`, 'data-state': v.state, title: v.title ?? null },
+    h('span', { class: `st-glyph${pulse && v.state === 'working' ? ' pulse' : ''}`, 'aria-hidden': 'true' }, v.glyph), v.label, note);
+}
 export function statusNote({ statusStale, statusReconciled } = {}) {
   if (statusStale) return h('span', { class: 'muted small', title: 'The session has not confirmed this status recently' }, ' (stale)');
   if (statusReconciled) return h('span', { class: 'muted small', title: statusReconciled.why }, ` (reconciled${statusReconciled.from ? ` from ${statusReconciled.from}` : ''})`);

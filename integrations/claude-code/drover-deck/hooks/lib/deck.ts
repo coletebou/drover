@@ -7,7 +7,7 @@
 
 import type { PluginOptions, RenderSurface } from 'claude-code'
 
-import type { Approval, Core, Echo, Extras, Flash, Fleet, Link, Need, Roster, Tab, Target } from '../../types'
+import type { Approval, Core, Echo, Extras, Flash, Fleet, Link, Need, Roster, SessionRequest, Tab, Target } from '../../types'
 import { callOp, findEndpoint, request } from './daemon'
 import type { Answer, Endpoint, Failure } from './daemon'
 import type { Io } from './io'
@@ -127,6 +127,8 @@ export function createDeck(options: Options) {
   let cursor: string | undefined
   // `sessions.waitReply` is newer than the first daemons: one that does not know it is read with lastReply instead.
   let hasWaitOp = true
+  // `agents.send` (one send for every agent) is newer still: a daemon without it is sent to with sessions.message.
+  let hasAgentsOp = true
   // The session's own Io: a timer that outlives the hook that asked for it runs on this one, not on the drawing's.
   let adopted: Io | undefined
   let echoed = 0
@@ -679,27 +681,50 @@ export function createDeck(options: Options) {
       }))
     }
     if (isManager) host = (await loadRoster(io))?.managerHost ?? 'local'
-    const answer = await op(
-      io,
-      'sessions.message',
-      {
-        id: target.id,
-        text: message,
-        actor: 'owner',
-        ...hostArg(host),
-        ...(isManager ? { wait: false } : {}),
-      },
-      60_000,
-    )
+    // One send (agents.send): the daemon picks the agent's inbox or its terminal, and types a slash command. The
+    // manager keeps sessions.message (it answers with wait:false), and so does a daemon that has no agents.* yet.
+    let answer: Answer = { ok: false, failure: { kind: 'error', message: 'unknown op agents.send' } }
+
+    if (!isManager && hasAgentsOp) {
+      answer = await op(io, 'agents.send', { id: target.id, text: message, actor: 'owner', ...hostArg(host) }, 60_000)
+      if (!answer.ok && /unknown op agents\./i.test(answer.failure.message)) hasAgentsOp = false
+    }
+    if (isManager || !hasAgentsOp) {
+      answer = await op(
+        io,
+        'sessions.message',
+        {
+          id: target.id,
+          text: message,
+          actor: 'owner',
+          ...hostArg(host),
+          ...(isManager ? { wait: false } : {}),
+        },
+        60_000,
+      )
+    }
 
     const outcome = sendOutcome(target, answer, { withHost })
     const sent: Sent = { ...outcome, answer }
+    // A dialog on its screen, whether it refused the message or the message waits behind it: show that dialog, with
+    // its key buttons, where the pane can. The fleet read brings its waiting row (keys, options, the screen hash); the
+    // row opens if it was not open.
+    const showDialog = async (): Promise<void> => {
+      await refresh(io)
+      const core = await io.core()
+
+      if ((await syncPane(io)) && core.view.target?.key !== target.key) {
+        await open(io, target, core.fleet?.waiting.find(need => need.key === target.key))
+        await say(io, outcome.text, outcome.tone)
+      }
+    }
 
     if (!outcome.ok) {
       // A message that waits in a mailbox is not lost, and not delivered: the pane says which. The words typed stay
       // in the field either way, to send again.
       await echo({ status: answer.ok ? 'queued' : 'failed', detail: outcome.text })
       await say(io, outcome.text, outcome.tone)
+      if (!answer.ok && answer.failure.refusal?.blocked === true) await showDialog()
 
       return sent
     }
@@ -716,6 +741,7 @@ export function createDeck(options: Options) {
       view: { ...core.view, draft: core.view.draft + 1 },
       ...(isOpen ? { live: { key: target.key, state: 'waiting' as const, at } } : {}),
     }))
+    if (answer.ok && part(answer.result).blocked === true) await showDialog()
     // The answer comes later: follow the session while the pane shows this row (a /tell from the prompt opens
     // nothing, and a look nobody sees is wasted).
     if (isOpen) await follow(io, target, sentAt)
@@ -746,6 +772,39 @@ export function createDeck(options: Options) {
           pressed.failure.kind === 'refused' ? 'warn' : 'error',
         ))
     await refresh(io)
+  }
+
+  /**
+   * Answers a request a session's hook holds, by its id: a decision for an approval, an answer for a question
+   * (`agents.answer`, `sessions.answer` on a daemon from before it). The dialog closes by itself; a refusal (answered
+   * in the pane, gone, held by the owner's delegate) is said, and the board is read again.
+   */
+  async function answerRequest(
+    io: Io,
+    who: { id: string; host: string; name: string },
+    request: SessionRequest,
+    choice: { decision: 'allow' | 'deny'; message?: string } | { answers: Record<string, string> },
+  ): Promise<void> {
+    const args = { id: who.id, request: request.id, ...choice, actor: 'owner', ...hostArg(who.host) }
+    let answered = await op(io, 'agents.answer', args, 30_000)
+
+    if (!answered.ok && /unknown op agents\./i.test(answered.failure.message)) answered = await op(io, 'sessions.answer', args, 30_000)
+    const said =
+      'decision' in choice
+        ? choice.decision === 'allow'
+          ? `Allowed ${request.tool ?? 'it'} for ${who.name}.`
+          : request.kind === 'question' ? `Dismissed ${who.name}'s question.` : `Denied ${request.tool ?? 'it'} for ${who.name}.`
+        : `Answered ${who.name}: ${Object.values(choice.answers).join(', ')}.`
+
+    await (answered.ok
+      ? say(io, said)
+      : say(
+          io,
+          `${who.name} was not answered: ${answered.failure.message}`,
+          answered.failure.kind === 'refused' ? 'warn' : 'error',
+        ))
+    await refresh(io)
+    await loadRoster(io, true)
   }
 
   /** Answers a Grok bot's approval request by its id. */
@@ -875,6 +934,7 @@ export function createDeck(options: Options) {
       patch(io, core => ({ view: { ...core.view, isUnfolded: !core.view.isUnfolded } })),
     send,
     answer,
+    answerRequest,
     approve,
     jump,
     toPrompt,

@@ -19,6 +19,8 @@ export type Failure = {
   message: string
   /** Where the session lives instead (`sessions.message`'s error payload since Drover #98's wire). */
   elsewhere?: Elsewhere[]
+  /** A refused op's own answer (`agents.send` refused for a dialog: `blocked`, what it asks, its keys and hash). */
+  refusal?: Record<string, unknown>
 }
 
 export type Answer<T = unknown> =
@@ -164,8 +166,12 @@ export async function request(
 
   if (envelope.refused === true || inner.refused === true) {
     const reason = envelope.reason ?? inner.reason ?? envelope.error
+    const message = typeof reason === 'string' ? reason : 'The daemon refused it.'
 
-    return fail('refused', typeof reason === 'string' ? reason : 'The daemon refused it.')
+    // The refusal's own fields go with it: a send refused for a dialog says what the agent asks.
+    return inner.refused === true
+      ? { ok: false, failure: { kind: 'refused', message, refusal: envelope.result as Record<string, unknown> } }
+      : fail('refused', message)
   }
   if (envelope.ok !== true) {
     const error = typeof envelope.error === 'string' ? envelope.error : `status ${status}`

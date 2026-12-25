@@ -42,19 +42,22 @@ export async function serverUp() {
 /** All windows across all sessions, with the active pane's pid/cmd/path and optional @ai_state/@ai_gist summaries. */
 export async function listWindows() {
   if (!(await serverUp())) return [];
-  const fmt = ['#{session_name}', '#{window_index}', '#{window_id}', '#{window_name}', '#{window_active}', '#{window_panes}', '#{pane_id}', '#{pane_pid}', '#{pane_current_command}', '#{pane_current_path}', '#{window_activity}', '#{session_attached}', '#{@ai_state}', '#{@ai_gist}'].join(SEP);
+  const fmt = ['#{session_name}', '#{window_index}', '#{window_id}', '#{window_name}', '#{window_active}', '#{window_panes}', '#{pane_id}', '#{pane_pid}', '#{pane_current_command}', '#{pane_current_path}', '#{window_activity}', '#{session_attached}', '#{@ai_state}', '#{@drover_state}', '#{@ai_gist}'].join(SEP);
   const { stdout } = await run('tmux', ['list-windows', '-a', '-F', fmt]);
   return stdout.split('\n').filter(Boolean).map((line) => {
     const parts = line.split(SEP);
-    const [session, index, windowId, name, active, panes, paneId, panePid, cmd, cwd, activity, attached, aiStateRaw] = parts;
+    const [session, index, windowId, name, active, panes, paneId, panePid, cmd, cwd, activity, attached, aiStateRaw, droverStateRaw] = parts;
     const aiState = (aiStateRaw ?? '').trim();
-    const aiGist = parts.slice(13).join(SEP).trim();
+    // What the agent in this window last reported through its hooks (integrations/claude-code/drover-hooks).
+    const droverState = (droverStateRaw ?? '').trim();
+    const aiGist = parts.slice(14).join(SEP).trim();
     return {
       target: `${session}:${index}`, session, index: Number(index), windowId, name,
       active: active === '1', panes: Number(panes), paneId, panePid: Number(panePid), cmd, cwd,
       activityTs: Number(activity) * 1000 || null, sessionAttached: attached !== '0',
       ...(aiGist ? { aiGist } : {}),
       ...(aiState ? { aiState } : {}),
+      ...(droverState ? { droverState } : {}),
     };
   });
 }
@@ -197,7 +200,15 @@ const DIALOG_PATTERNS = [
   /Ready to submit your answers\?/i,
   /Review your answers/i,
 ];
-const CLAUDE_IDLE = /\? for shortcuts|bypass permissions on|accept edits on|plan mode on/i;
+// Dialogs whose options are not numbered (a ❯ marks the highlighted one), known by their own words and the footer
+// that names their keys. Claude Code 2.1.353 asks this one when a session starts whose CLAUDE.md imports files from
+// outside its folder ("❯ No, disable external imports", "Yes, allow external imports", "enter to confirm · esc to
+// disable"): Enter takes the highlighted option, Escape disables the imports. A bare "❯ text" is also the input box
+// holding typed text, so such options alone never make a dialog.
+const UNNUMBERED_DIALOGS = [/Allow external CLAUDE\.md file imports\?/i];
+const unnumberedDialog = (tail) => UNNUMBERED_DIALOGS.some((re) => re.test(tail)) && /Enter to confirm/i.test(tail);
+// Claude Code's footer under its prompt: the shortcuts hint, or the permission mode it is in (auto mode included).
+const CLAUDE_IDLE = /\? for shortcuts|bypass permissions on|accept edits on|plan mode on|auto mode on/i;
 
 // What a working or waiting-for-input agent shows at the bottom: Claude's footer, its spinner, an empty prompt.
 // Claude Code 2.1.3xx draws its input as a bare ❯ between two rules; older ones as a │ > │ box.
@@ -218,7 +229,7 @@ export function classifyScreen(text) {
   const yn = /\(y\/n\)|\[Y\/n\]|\[y\/N\]/i.test(tail);
   const question = DIALOG_PATTERNS.some((re) => re.test(tail));
   const options = OPTION_LIST.test(tail) && /❯|Esc to cancel|Enter to (select|confirm)/i.test(tail);
-  if (yn || (question && options) || (options && /Esc to cancel/i.test(tail))) return { state: 'dialog', reason: 'a selector or permission prompt is on screen' };
+  if (yn || (question && options) || (options && /Esc to cancel/i.test(tail)) || unnumberedDialog(tail)) return { state: 'dialog', reason: 'a selector or permission prompt is on screen' };
   if (/esc to interrupt/i.test(tail)) return { state: 'busy', reason: 'agent is working (esc to interrupt visible)' };
   // An Antigravity background command still running sits under its prompt even when the turn itself is idle.
   if (tail.split('\n').some((l) => AGY_TASK_LINE.test(l) && /\brunning\b/i.test(l))) return { state: 'busy', reason: 'an Antigravity background task is still running' };
@@ -249,11 +260,11 @@ export function heldMessage(text) {
  * The question and options of an on-screen dialog, for an alert body and the
  * PiP board: the last line that reads like a question, then the numbered options.
  */
+const OPTION_LINE = /^\s*(?:[❯>›]\s*)?\d\.\s+\S/;
+/** A line that only names keys: "enter to confirm · esc to cancel", "Enter to select · ↑/↓ to navigate · Esc to cancel". */
+const isKeyHint = (l) => String(l).split(/[·•|]/).every((part) => /^(?:enter|return|esc(?:ape)?|tab|space|shift\+tab|ctrl\+\w|↑\/↓|[←→↑↓]+)\s+to\s+[a-z ]+$/i.test(part.trim()));
 export function dialogSummary(text) {
-  const lines = withoutSidePane(text).split('\n').map((l) => l.replace(/[│╭╮╰╯]/g, '').trimEnd()).filter((l) => l.trim());
-  const tail = lines.slice(-30);
-  let qi = -1;
-  for (let i = tail.length - 1; i >= 0; i--) if (DIALOG_PATTERNS.some((re) => re.test(tail[i])) || /\?\s*$/.test(tail[i])) { qi = i; break; }
+  const { tail, qi } = dialogLines(text);
   const question = qi >= 0 ? tail[qi].trim().slice(0, 300) : null;
   const options = [];
   for (const l of tail.slice(qi + 1)) {
@@ -266,6 +277,54 @@ export function dialogSummary(text) {
   return { question, options };
 }
 
+/**
+ * A screen's lines that say something, box sides removed, and where the dialog's question is: { lines, tail, qi } with
+ * tail the last 30 lines and qi the question's index in tail (-1: none). The question is the lowest line that asks:
+ * not an option ("2. Ask me later?") and not the footer that only names keys ("enter to confirm · esc to cancel"),
+ * which sits under the options. A screen with nothing else (a bare "Press Enter to continue", or only that footer)
+ * keeps what it has.
+ */
+function dialogLines(text) {
+  const lines = withoutSidePane(text).split('\n').map((l) => l.replace(/[│╭╮╰╯]/g, '').trimEnd()).filter((l) => l.trim());
+  const tail = lines.slice(-30);
+  const asks = (l) => DIALOG_PATTERNS.some((re) => re.test(l)) || /\?\s*$/.test(l);
+  let qi = -1;
+  for (let i = tail.length - 1; i >= 0; i--) if (asks(tail[i]) && !OPTION_LINE.test(tail[i]) && !isKeyHint(tail[i])) { qi = i; break; }
+  // Nothing asks in so many words: the line the options stand under is the question.
+  if (qi < 0) { const first = tail.findIndex((l) => OPTION_LINE.test(l)); if (first > 0) qi = first - 1; }
+  if (qi < 0) for (let i = tail.length - 1; i >= 0; i--) if (asks(tail[i])) { qi = i; break; }
+  return { lines, tail, qi };
+}
+
+// A line of the conversation above a dialog: Claude's bullets, a tool's result, a spinner, a past prompt.
+const TRANSCRIPT_LINE = /^\s*(?:[⏺●⎿✻✳✶✢✽·]|❯ \S)/u;
+
+/**
+ * The dialog a screen shows, as an answer typed into it must check (core/api.js answerRequest): { question, options,
+ * body, text }, or null when no dialog is on screen. body is the dialog's own lines above its question (what it is
+ * about: the tool, the command, the file, its description), text every line of it from its top down: never the
+ * conversation above it, which also echoes the call ("⏺ Bash(npm test)") and may echo other dialogs' calls. Its top
+ * is the rule Claude Code draws over a dialog (or the top of the box older versions drew); with neither, the lines
+ * above the question up to the conversation.
+ */
+export function dialogRegion(text) {
+  return classifyScreen(text).state === 'dialog' ? regionOf(text) : null;
+}
+/** dialogRegion on a screen already known to show a dialog (core/delegate-items.js sig): the region, whatever its words. */
+export function regionOf(text) {
+  const { lines, tail, qi } = dialogLines(text);
+  if (qi < 0) return null;
+  const q = lines.length - tail.length + qi;   // the question, in lines
+  let top = q;
+  const up = () => { while (top > 0 && !RULE_LINE(lines[top - 1]) && !TRANSCRIPT_LINE.test(lines[top - 1])) top--; };
+  up();
+  // A plan approval (Claude Code 2.1.353) draws a rule of its own between its plan, closed by a dashed rule, and its
+  // question: the dialog goes on above that rule, up to "Ready to code?" under the rule on top.
+  while (top > 1 && RULE_LINE(lines[top - 1]) && DASHED_LINE(lines[top - 2])) { top--; up(); }
+  const { question, options } = dialogSummary(text);
+  return { question, options, body: lines.slice(top, q), text: lines.slice(top) };
+}
+
 // ---- what sits in an agent's input box, not yet submitted
 // Claude Code 2.1.3xx draws its input between two full-width rules at the bottom, under them only its footer (status
 // line, mode line); older versions in a ╭─╮ │ > │ ╰─╯ box. A past prompt in the scrollback is drawn as "❯ text" too, so
@@ -273,6 +332,8 @@ export function dialogSummary(text) {
 const ANSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
 export const stripAnsi = (s) => String(s ?? '').replace(ANSI_RE, '');
 const RULE_LINE = (l) => { const t = l.trim(); if (t.length < 8 || !t.startsWith('───')) return false; return (t.match(/─/g) ?? []).length >= t.length * 0.6; };
+/** The dashed rule Claude Code 2.1.3xx draws round what a dialog is about (a command, a diff, a plan). */
+export const DASHED_LINE = (l) => /^\s*╌{8,}\s*$/.test(l);
 const BOX_TOP = (l) => /^\s*╭─{3,}.*╮\s*$/.test(l), BOX_BOTTOM = (l) => /^\s*╰─{3,}.*╯\s*$/.test(l);
 const FOOTER_MAX = 6;   // lines under the box: Claude Code's status line (one to four lines) and its mode line
 
@@ -380,6 +441,65 @@ const KEY_SHORTCUT = { y: /\(y\)/i, n: /\(n\)/i };   // "1. Yes, proceed (y)"
  * y/n in 2.1.280 (Enter, Escape or a digit only), so a y/n sent there is a
  * silent no-op; refuse it and name the keys that work.
  */
+/**
+ * How many lines back a screen is read wherever its fingerprint (screenHash) is taken: the board's read, an agent's
+ * row and the answer's own check. The fingerprint is of the last 20 lines that say something, so two reads of
+ * different depth can differ on a sparse screen, and an answer to the dialog that was read would be refused as
+ * "the screen changed" (the board read 40 lines where the answer read 60).
+ */
+export const SCREEN_LINES = 60;
+
+/**
+ * What an agent's pane shows, as the board needs it: { screen { state, reason }, held?, heldFrom?, dialog?, hash?,
+ * input?, tail }. screen is classifyScreen's; a dialog or a held peer message comes with its question, options and
+ * the fingerprint that answering it must match (answer's expect); text typed and not sent is input; tail is the
+ * last three lines that say something. One capture, and a second with escapes only when the input box holds text
+ * (to tell typed text from a faint suggestion).
+ */
+export async function readScreen(target, { lines = SCREEN_LINES } = {}) {
+  const text = await capture(target, { lines });
+  const out = { screen: classifyScreen(text) };
+  const held = heldMessage(text);
+  if (held) { out.held = true; out.heldFrom = held.from; }
+  if (out.screen.state === 'dialog' || held) { out.dialog = dialogSummary(text); out.hash = screenHash(text); }
+  else if (inputBox(text)?.text) { const typed = typedInput(await capture(target, { lines, escapes: true })); if (typed) out.input = typed; }
+  // Last meaningful lines of the pane (skip the agent's footer and prompt box).
+  out.tail = withoutSidePane(text).split('\n').map((l) => l.trimEnd()).filter((l) => l.trim()
+    && !/^[╭╰│╮╯─\s>›]+$/.test(l)
+    && !CLAUDE_IDLE.test(l)
+    && (l.match(/\|/g) ?? []).length < 3   /* tmux / claude status lines are pipe-separated */
+    && !/^\s*[▶►⏵]{1,2}\s/.test(l)).slice(-3);
+  return out;
+}
+
+// A pane that has not changed is not read again. tmux keeps each window's last activity (output from any of its
+// panes), to the second: a read taken once that second was over shows everything it wrote, and stays true until
+// the activity time moves. A board of forty idle agents then costs forty comparisons, not forty captures.
+const screenMemo = new Map();   // key -> { activityTs, at, value }
+const SCREEN_MEMO_MAX = 2000;
+/** How long after a window's activity second a read is final: later output would have moved the activity time. */
+export const SCREEN_SETTLE_MS = 2000;
+export const scrapeTotals = { read: 0, memo: 0, skip: 0, since: Date.now() };
+
+/**
+ * readScreen, remembered: { ...readScreen's, from: 'read' | 'memo' }. key names the pane across calls (its target);
+ * activityTs is its window's last activity (listWindows), in ms. Without an activity time nothing is remembered.
+ */
+export async function readScreenOnce(target, { key = target, activityTs = null, lines = SCREEN_LINES, now = Date.now } = {}) {
+  const hit = activityTs ? screenMemo.get(key) : null;
+  if (hit && hit.activityTs === activityTs && hit.at >= activityTs + SCREEN_SETTLE_MS) { scrapeTotals.memo++; return { ...hit.value, from: 'memo' }; }
+  const value = await readScreen(target, { lines });
+  scrapeTotals.read++;
+  if (activityTs) {
+    screenMemo.delete(key);
+    screenMemo.set(key, { activityTs, at: now(), value });
+    if (screenMemo.size > SCREEN_MEMO_MAX) screenMemo.delete(screenMemo.keys().next().value);
+  }
+  return { ...value, from: 'read' };
+}
+/** Forget what a pane showed: something was just typed or pressed there, and its next read must be a real one. */
+export function forgetScreen(key) { if (key === undefined) screenMemo.clear(); else for (const k of screenMemo.keys()) if (k === key || k.startsWith(`${key}.`) || key.startsWith(`${k}.`)) screenMemo.delete(k); }
+
 export function keyFitsDialog(text, key) {
   if (key !== 'y' && key !== 'n') return { ok: true };
   const tail = withoutSidePane(text).split('\n').slice(-40).join('\n');
@@ -396,7 +516,7 @@ export function keyFitsDialog(text, key) {
 export async function answer(target, key, { expect } = {}) {
   assertTarget(target);
   if (!ANSWER_KEYS.has(key)) throw new Error(`key must be one of ${[...ANSWER_KEYS].join(', ')}`);
-  const text = await capture(target, { lines: 60 });
+  const text = await capture(target, { lines: SCREEN_LINES });
   const cls = classifyScreen(text);
   const held = heldMessage(text);
   const hash = screenHash(text);

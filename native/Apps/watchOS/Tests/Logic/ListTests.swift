@@ -1,3 +1,4 @@
+import DroverKit
 import Foundation
 
 private let t0 = Date(timeIntervalSince1970: 1_791_000_000)
@@ -42,17 +43,27 @@ let listTests: [TestCase] = [
     },
     TestCase("accessibilityLabel: kinds, ages, no since") {
         try expectEqual(ListFormatting.accessibilityLabel(item("a", host: nil, since: 240, kind: .decision), now: t0),
-                        "n-a, decision, waiting 4 minutes, Why?")
+                        "n-a, needs you, decision, waiting 4 minutes, Why?")
         try expectEqual(ListFormatting.accessibilityLabel(item("a", host: nil, since: 60, kind: .question), now: t0),
-                        "n-a, question, waiting 1 minute, Why?")
+                        "n-a, needs you, question, waiting 1 minute, Why?")
         try expectEqual(ListFormatting.accessibilityLabel(item("a", host: nil, since: 10, kind: .finished), now: t0),
-                        "n-a, finished, waiting just now, Why?")
+                        "n-a, done, finished, waiting just now, Why?")
         try expectEqual(ListFormatting.accessibilityLabel(item("a", host: nil, since: 7200, kind: .other), now: t0),
-                        "n-a, waiting, waiting 2 hours, Why?")
-        try expectEqual(ListFormatting.accessibilityLabel(item("a", host: nil, since: 3600), now: t0), "n-a, question, waiting 1 hour, Why?")
-        try expectEqual(ListFormatting.accessibilityLabel(item("a", host: nil, since: 86400 * 3), now: t0), "n-a, question, waiting 3 days, Why?")
-        try expectEqual(ListFormatting.accessibilityLabel(item("a", host: nil, since: 86400), now: t0), "n-a, question, waiting 1 day, Why?")
-        try expectEqual(ListFormatting.accessibilityLabel(item("a", host: nil), now: t0), "n-a, question, Why?")
+                        "n-a, needs you, waiting, waiting 2 hours, Why?")
+        try expectEqual(ListFormatting.accessibilityLabel(item("a", host: nil, since: 3600), now: t0), "n-a, needs you, question, waiting 1 hour, Why?")
+        try expectEqual(ListFormatting.accessibilityLabel(item("a", host: nil, since: 86400 * 3), now: t0), "n-a, needs you, question, waiting 3 days, Why?")
+        try expectEqual(ListFormatting.accessibilityLabel(item("a", host: nil, since: 86400), now: t0), "n-a, needs you, question, waiting 1 day, Why?")
+        try expectEqual(ListFormatting.accessibilityLabel(item("a", host: nil), now: t0), "n-a, needs you, question, Why?")
+    },
+    TestCase("agent state: the waiting list needs you, a finished turn is done, a resource alert is no agent") {
+        try expect(ListFormatting.agentState(item("a", host: nil, kind: .decision)) == .blocked, "decision")
+        try expect(ListFormatting.agentState(item("a", host: nil, kind: .question)) == .blocked, "question")
+        try expect(ListFormatting.agentState(item("a", host: nil, kind: .other)) == .blocked, "other")
+        try expect(ListFormatting.agentState(item("a", host: nil, kind: .finished)) == .done, "finished")
+        try expect(ListFormatting.agentState(item("a", host: nil, kind: .resource)) == nil, "resource")
+        try expectEqual(AgentState.blocked.label, "needs you")
+        try expectEqual(AgentState.blocked.symbol, "hand.raised.fill")
+        try expectEqual(AgentState.done.symbol, "checkmark.circle.fill")
     },
     TestCase("routing: host match, nil host, local, missing, board, manager") {
         let items = [item("s1", host: "h1"), item("s1", host: "h2"), item("s2", host: nil), item("s3", host: "local")]

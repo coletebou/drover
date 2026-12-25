@@ -17,6 +17,7 @@ import { replyState, panelPoll, replyTone, deliveryError } from './lib/board.js'
 import { mergeTranscript, canIncrement, normalizeTurns, dedupeTurns, MAX_TURNS } from './lib/transcript.js';
 import { chatItems } from './lib/chat.js';
 import { answerPlan, pressKey, isUnknownOp } from './lib/answer.js';
+import { sendToAgent, stateLabel, stateGlyph } from './lib/agents.js';
 import { managerInit, managerReduce, managerBusy, MANAGER_ID, waitingText, catchUpDue, sweepNote, managerErrorText } from './lib/manager.js';
 import { PANEL_TOPICS, routeEvent, honoursTopics } from './lib/topics.js';
 import { normalizeBaseUrl } from './lib/api.js';
@@ -32,6 +33,8 @@ import { readSummary, onSummary, requestRefresh } from './ext/summary-store.js';
 import { chatNodes } from './ui/chat.js';
 import { answerButtons, answerStatus } from './ui/answer.js';
 import { approvalControls } from './ui/approval.js';
+import { requestCard } from './ui/request.js';
+import { requestPlan, answerRequest } from './lib/request.js';
 import { followSession } from './ext/follow.js';
 import { promptsSection } from './ui/prompts.js';
 
@@ -69,6 +72,7 @@ let connectionGen = 0;
 const follower = followSession();
 let blockedHash = null;
 let approvalCard = null;
+let reqCard = null;          // { id, el }: the request card shown for the target's request, kept while it is the same request
 let lastPoll = 0;
 let lastBoard = 0;          // when the board was last read or pushed
 let boardFailedAt = 0;      // when reading it last failed
@@ -144,9 +148,12 @@ const card = h('div', { class: 'answer-card', hidden: true, role: 'region', 'ari
 const input = h('textarea', { id: 'msg', rows: '3', placeholder: 'Message', oninput: onEdit, onkeydown: onKey });
 const sendBtn = h('button', { type: 'button', class: 'primary', onclick: send }, 'Send');
 const status = h('span', { class: 'compose-status', role: 'status', 'aria-live': 'polite' });
+// Shown only after a send was refused because a dialog is on the agent's screen (the text stays in the box).
+const queueBtn = h('button', { type: 'button', hidden: true, title: 'Delivered through its inbox: read once the dialog is answered', onclick: () => send({ queue: true }) }, 'Queue it anyway');
+const typeBtn = h('button', { type: 'button', hidden: true, title: 'Typed into its terminal now: Enter may answer the dialog', onclick: () => send({ force: true, via: 'pane' }) }, 'Type it anyway');
 const composeLabel = h('label', { for: 'msg' }, 'Message');
 const compose = h('form', { class: 'compose', onsubmit: (e) => e.preventDefault() },
-  composeLabel, input, h('div', { class: 'compose-row' }, status, sendBtn));
+  composeLabel, input, h('div', { class: 'compose-row' }, status, queueBtn, typeBtn, sendBtn));
 const prompts = promptsSection({
   getClient: getTracked,
   openTab: (url) => chrome.tabs.create({ url }),
@@ -220,7 +227,7 @@ function sessionList() {
       const item = attn.get(`${s.host}\u0000${s.id}`);
       seen.add(`${s.host}\u0000${s.id}`);
       const lane = s.lane === 'wait' ? 'wait' : item ? 'stalled' : s.lane;
-      lanes[lane].push({ ...s, state: lane === 'wait' ? 'waiting' : lane === 'stalled' ? 'stalled' : lane === 'work' ? 'working' : 'idle', attention: item ?? null });
+      lanes[lane].push({ ...s, agentState: s.state, state: lane === 'wait' ? 'waiting' : lane === 'stalled' ? 'stalled' : lane === 'work' ? 'working' : 'idle', attention: item ?? null });
     }
     // Needs the owner but is not on the board strips: still reachable from here.
     for (const [k, i] of attn) if (!seen.has(k)) lanes.stalled.push({ id: i.id, name: i.name, host: i.host, engine: i.engine, identity: i.identity, state: 'stalled', attention: i, headline: i.headline });
@@ -242,11 +249,16 @@ function targetStrip() {
 
 // ---- picker ----
 const PREFIX = { waiting: 'Waiting: ', stalled: 'Stalled: ', idle: 'Idle: ' };
-/** One identity per session (lib/identity.js): title, then `folder · host`, then engine. */
+/**
+ * One identity per session (lib/identity.js): title, then its state word (the daemon's, with its glyph: never told by
+ * colour alone), then `folder · host`, then engine. A stalled item keeps its own prefix: the daemon flags it for you.
+ */
 function entryLabel(s) {
   const id = identityOf(s);
+  const word = s.agentState && s.state !== 'stalled' ? s.agentState : null;
   return [
-    `${PREFIX[s.state] ?? ''}${id.primary}`,
+    word ? `${stateGlyph(word)} ${id.primary}` : `${PREFIX[s.state] ?? ''}${id.primary}`,
+    word ? stateLabel(word) : '',
     id.secondary, engineLabel(s.engine), s.stale ? 'Last known' : '', s.statusStale ? 'Stale' : '', s.unread ? `${s.unread} unread` : '',
   ].filter(Boolean).join(' · ');
 }
@@ -383,6 +395,7 @@ function setTarget(t, via = 'boot', { restore = null } = {}) {
   answer = null;
   blockedHash = null;
   approvalCard = null;
+  reqCard = null;
   mgrSentAt = null;
   flashNote = null;
   chatState.open.clear();
@@ -597,6 +610,26 @@ function renderCard() {
   const strip = targetStrip();
   if (strip?.hash !== blockedHash) blockedHash = null;
   if (strip?.approval?.id !== approvalCard?.id) approvalCard = null;
+  // A request its hook holds: its card, answered by its id; never the key buttons for the same dialog.
+  const plan0 = mode === 'chat' && strip ? requestPlan(strip) : null;
+  if (plan0?.id !== reqCard?.id) reqCard = null;
+  if (plan0) {
+    const myGen = gen;
+    if (!reqCard) reqCard = { id: plan0.id, el: requestCard(plan0, {
+      onAnswer: async (choice, opts) => {
+        const { client, settings } = await getTracked();
+        if (myGen !== gen) return null;
+        const out = await answerRequest(client, plan0, choice, { ...opts, actor: settings.actor });
+        // What it waits on now comes from the next board read; a refused card keeps its reason until then.
+        if (out.ok) setTimeout(() => { if (myGen === gen) { reqCard = null; loadBoard(); } }, 800);
+        else loadBoard();
+        return out;
+      },
+    }) };
+    card.hidden = false;
+    if (card.firstChild !== reqCard.el) render(card, reqCard.el);
+    return;
+  }
   if (mode === 'chat' && strip?.approval) {
     const id = strip.approval.id;
     const myGen = gen;
@@ -661,13 +694,15 @@ function renderStatus() {
     status.className = `compose-status ${replyTone(reply)}`;
   }
   sendBtn.disabled = reply.phase === 'sending' || !target;
+  queueBtn.hidden = !(reply.phase === 'blocked' && reply.canQueue);
+  typeBtn.hidden = !(reply.phase === 'blocked' && reply.canType);
 }
 function flash(text, error) { flashNote = text ? { text, error, at: Date.now() } : null; renderStatus(); }
 function onEdit() { reply = replyState(reply, { type: 'edit' }); renderStatus(); }
 function onKey(e) {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
 }
-async function send() {
+async function send({ queue = false, force = false, via = null } = {}) {
   const text = input.value.trim();
   if (!text || !target || reply.phase === 'sending') return;
   const myGen = gen;
@@ -686,8 +721,16 @@ async function send() {
     if (myGen !== gen) return;
     const res = isManager(t)
       ? await client.op('sessions.message', { id: MANAGER_ID, text, wait: false, actor: settings.actor, ...managerHostFor(t) }, { timeoutMs: 600_000 })
-      : await client.op('sessions.message', { host: t.host, id: t.id, text, actor: settings.actor });
+      // One send (agents.send): the daemon picks the inbox or the terminal; an older daemon gets sessions.message.
+      : await sendToAgent(client, { host: t.host, id: t.id, text, actor: settings.actor, queue, force, via, pane: targetStrip()?.tmux ?? null });
     if (myGen !== gen) return;
+    if (!isManager(t) && res?.ok === false) {
+      // Refused: nothing went and the text stays. A dialog shows on the answer card; this says what it asks.
+      reply = replyState(reply, { type: 'refused', result: res, hasPane: Boolean(targetStrip()?.tmux) });
+      renderStatus();
+      if (res.blocked) refresh(false);
+      return;
+    }
     if (isManager(t)) {
       mgr = managerReduce(mgr, { type: 'sent', res });
       reply = replyState(reply, { type: 'ok', queued: false });
@@ -847,7 +890,7 @@ function onStreamEvent(name, data) {
       break;
     case 'focus': applyFocus(r.data, {}); break;
     case 'legacy':
-      if (legacy && target && (name === 'snapshot' || (name === 'mutation' && data?.op === 'sessions.message'))) scheduleRefresh();
+      if (legacy && target && (name === 'snapshot' || (name === 'mutation' && (data?.op === 'sessions.message' || data?.op === 'agents.send')))) scheduleRefresh();
       break;
     default: break;
   }

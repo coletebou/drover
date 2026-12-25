@@ -13,6 +13,10 @@ while IFS= read -r f; do files+=("$f"); done < <(
     find "$here/Logic" -name '*.swift'; } | sort -u)
 # CI sets DROVER_MACOS_SDK to the selected Xcode's SDK so the SDK matches the compiler.
 SDK="${DROVER_MACOS_SDK:-/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk}"
+# DroverKit (AgentState, which the list's logic reads) is compiled first as a static module, as the iOS logic tests do.
+kit=(); while IFS= read -r f; do kit+=("$f"); done < <(find "$repo/Packages/DroverKit/Sources/DroverKit" -name '*.swift')
+env -u DEVELOPER_DIR swiftc -parse-as-library -swift-version 6 -module-name DroverKit -sdk "$SDK" -target arm64-apple-macos14.0 \
+  -emit-module -emit-module-path "$out/DroverKit.swiftmodule" -emit-library -static -o "$out/libDroverKit.a" "${kit[@]}"
 env -u DEVELOPER_DIR swiftc -swift-version 6 -sdk "$SDK" \
-  -target arm64-apple-macos14.0 -o "$out/watch-logic-tests" "${files[@]}"
+  -target arm64-apple-macos14.0 -I "$out" -L "$out" -lDroverKit -o "$out/watch-logic-tests" "${files[@]}"
 DROVER_FIXTURES="$here/Fixtures" DROVER_REPO_FIXTURES="$repo/Fixtures" "$out/watch-logic-tests"

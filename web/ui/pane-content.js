@@ -19,7 +19,7 @@ const DIALOG_FOOT = /Esc to cancel|Enter to (select|confirm)|Press enter to conf
 const NOTICE = /\/clear to save|auto-update|update installed|restart to update|claude doctor|\/goal active/i;
 const isNotice = (t) => /^\s{16,}\S/.test(t) || NOTICE.test(t);
 const TIP = /^\s*[└⎿]\s+Tip: /;
-const MODE = /\? for shortcuts|bypass permissions on|accept edits on|plan mode on/i;
+const MODE = /\? for shortcuts|bypass permissions on|accept edits on|plan mode on|auto mode on/i;
 
 const hex = (c) => { const n = parseInt(String(c).slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; };
 /** Faint text: SGR 2 or a grey foreground. That is how a placeholder or a predicted prompt is drawn in an input box. */

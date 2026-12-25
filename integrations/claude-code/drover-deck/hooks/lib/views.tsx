@@ -21,6 +21,7 @@ import type {
   Roster,
   Self,
   Session,
+  SessionRequest,
   Tab,
   Target,
   View,
@@ -504,6 +505,61 @@ function dialog(m: PaneModel, need: Need): RenderElement | false {
   )
 }
 
+/** Lines of a request's detail shown in the pane; the rest is in the session. */
+const DETAIL_LINES = 15
+
+/**
+ * A request a session's hook holds: an approval's summary and detail with Allow (y) and Deny (n), or a question with
+ * one button per option and its description, answered by the request's id (never with keys beside it). A question
+ * whose options did not come here (the summary's one line) falls back to the keys its row lists, which press this
+ * request's own card on the daemon.
+ */
+function sessionRequest(m: PaneModel, who: { id: string; host: string; name: string }, need: Need | undefined, request: SessionRequest): RenderElement {
+  const { Box, Button, Text } = m.kit
+  const lines = request.detail?.split('\n') ?? []
+  const question = request.questions[0]
+  const isOne = request.questions.length === 1 && question !== undefined && !question.multiSelect && question.options.length > 0
+  const fallback = request.kind === 'question' && !isOne && need !== undefined ? dialog(m, need) : false
+
+  return (
+    <Box flexDirection="column" marginTop={1}>
+      <Text bold color="warning">
+        {request.kind === 'question' ? 'It asks you' : `It asks to ${(request.title ?? `use ${request.tool ?? 'a tool'}`).replace(/^./, c => c.toLowerCase())}`}
+      </Text>
+      <Text wrap="wrap">{request.kind === 'question' ? (question?.question ?? request.summary) : request.summary}</Text>
+      {request.kind === 'approval' && lines.length > 0 && request.detail !== request.summary && (
+        <Box flexDirection="column" marginTop={1}>
+          <Text dimColor wrap="wrap">
+            {lines.slice(0, DETAIL_LINES).join('\n')}
+          </Text>
+          {lines.length > DETAIL_LINES && <Text dimColor>{`… ${lines.length - DETAIL_LINES} more lines: jump to it to read them all`}</Text>}
+        </Box>
+      )}
+      {request.kind === 'approval' ? (
+        <Box flexDirection="row" gap={1} flexWrap="wrap" marginTop={1}>
+          <Button key={keyFor('req', 'allow')} label="Allow" hotkey="y" onPress={() => m.deck.answerRequest(m.io, who, request, { decision: 'allow' })} />
+          <Button key={keyFor('req', 'deny')} label="Deny" hotkey="n" onPress={() => m.deck.answerRequest(m.io, who, request, { decision: 'deny' })} />
+        </Box>
+      ) : isOne ? (
+        <Box flexDirection="column" marginTop={1}>
+          {question.options.map((option, i) => (
+            <Button
+              key={keyFor('req', String(i + 1))}
+              label={`${i + 1}. ${clip(option.label, 60)}${option.description === undefined ? '' : ` (${clip(option.description, 60)})`}`}
+              {...(i < 9 ? { hotkey: String(i + 1) } : {})}
+              onPress={() => m.deck.answerRequest(m.io, who, request, { answers: { [question.question]: option.label } })}
+            />
+          ))}
+        </Box>
+      ) : fallback !== false ? (
+        fallback
+      ) : (
+        <Text dimColor wrap="wrap">Answer it in the session: jump to it, or open it in Drover.</Text>
+      )}
+    </Box>
+  )
+}
+
 // A bot thinks on a third-party model: its words are shown as plain text,
 // whole, under its name, and never drawn as markup or acted on.
 function approval(m: PaneModel, request: Approval, isWhole: boolean): RenderElement {
@@ -669,6 +725,13 @@ function detail(m: PaneModel, target: Target, now: number): RenderElement {
   }
   const request = m.peek?.key === target.key ? (m.peek.approval ?? need?.approval) : need?.approval
   const isWhole = m.peek?.key === target.key && m.peek.status === 'ready' && m.peek.approval !== undefined
+  // A request its hook holds: the board's copy is whole (its detail, its options); the summary's is one line.
+  const asked =
+    target.source === 'feature' || request !== undefined
+      ? undefined
+      : session?.request !== undefined && (need?.request === undefined || need.request.id === session.request.id)
+        ? session.request
+        : need?.request
   const canJump = m.self.isInTmux && jumpArgv(whole) !== undefined
   const canCopy = target.source === 'feature' || attachLine(whole) !== undefined
   const canReply = target.source !== 'feature' && request === undefined
@@ -715,6 +778,11 @@ function detail(m: PaneModel, target: Target, now: number): RenderElement {
           ago(need?.since ?? session?.since, now),
         ])}
       </Text>
+      {session?.stateWhy !== undefined && session.reconciled === undefined && (
+        <Text dimColor wrap="wrap" maxLines={2}>
+          {`Why ${session.state === undefined ? 'so' : `"${statusLabel(session)}"`}: ${session.stateWhy}`}
+        </Text>
+      )}
       {session?.reconciled !== undefined && (
         <Text dimColor wrap="wrap" maxLines={2}>
           {`Drover reads it as idle: ${session.reconciled}`}
@@ -726,8 +794,9 @@ function detail(m: PaneModel, target: Target, now: number): RenderElement {
         </Text>
       )}
       {rule(m)}
-      {need !== undefined && request === undefined && target.source !== 'feature' && dialog(m, need)}
-      {need !== undefined && request === undefined && target.source !== 'feature' && need.answer !== 'keys' && (
+      {asked !== undefined && sessionRequest(m, { id: target.id, host: target.host, name: target.name }, need, asked)}
+      {need !== undefined && request === undefined && asked === undefined && target.source !== 'feature' && dialog(m, need)}
+      {need !== undefined && request === undefined && asked === undefined && target.source !== 'feature' && need.answer !== 'keys' && (
         <Text wrap="wrap">{need.headline}</Text>
       )}
       {request !== undefined && approval(m, request, isWhole)}

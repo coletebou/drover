@@ -186,9 +186,13 @@ private final class SwapBox: @unchecked Sendable { // lock guards body
         var after = Summary.preview
         after.waiting = Array(after.waiting.dropFirst())
         let sum = okBody(String(decoding: try JSONEncoder().encode(after), as: UTF8.self))
-        let t = FakeTransport(data: { r in r.url?.path == "/api/op/sessions.message" ? (200, warn) : (200, sum) })
+        // An older daemon: no agents.send, so the reply goes through sessions.message as before.
+        let t = FakeTransport(data: { r in
+            r.url?.path == "/api/op/sessions.message" ? (200, warn)
+                : r.url?.path == "/api/op/agents.send" ? (400, Data(#"{"ok":false,"error":"unknown op agents.send"}"#.utf8)) : (200, sum)
+        })
         let s = store(t)
-        let returned = try await s.reply(to: item, text: "/compact")
+        let returned = try await s.reply(to: item, text: "/compact")?.warning
         #expect(returned?.hasPrefix("/compact was delivered") == true)
         #expect(s.messageWarning(for: item) == returned, "shown under the row it was sent from")
         #expect(s.messageWarning(for: Summary.preview.waiting[1]) == nil, "never under another row")
@@ -207,7 +211,10 @@ private final class SwapBox: @unchecked Sendable { // lock guards body
         let box = SwapBox()
         box.body = warn
         let sum = okBody(String(decoding: try JSONEncoder().encode(Summary.preview), as: UTF8.self))
-        let t = FakeTransport(data: { r in r.url?.path == "/api/op/sessions.message" ? (200, box.body) : (200, sum) })
+        let t = FakeTransport(data: { r in
+            r.url?.path == "/api/op/sessions.message" ? (200, box.body)
+                : r.url?.path == "/api/op/agents.send" ? (400, Data(#"{"ok":false,"error":"unknown op agents.send"}"#.utf8)) : (200, sum)
+        })
         let s = store(t)
         s.messageWarningSeconds = 0.05
         let item = Summary.preview.waiting[0]

@@ -1,5 +1,5 @@
 // The TUI against the daemon's newer answers: what a send came to (a slash-command warning, a newer generation, the
-// mailbox, another host), Antigravity through the inbox, a long prompt's cursor kept inside its box, the Prompts
+// mailbox, another host), Antigravity through the inbox (agents.send, sessions.message on an older daemon), a long prompt's cursor kept inside its box, the Prompts
 // paging and host route, the launch toast naming where the agent landed, the narrowed events.state and search.fleet
 // reads, and stale statuses in the Sessions table and a session's Info. Stub apps and a local HTTP stub; no daemon.
 import { test } from 'node:test';
@@ -68,19 +68,27 @@ test('the client keeps an error\'s elsewhere', async () => {
   } finally { client.close?.(); await new Promise((r) => srv.close(r)); }
 });
 
-test('an Antigravity session is messaged through sessions.message, never a raw paste; the toast says what happened', async () => {
-  const app = stubApp({ 'sessions.message': { ok: true, warning: 'careful' } });
+test('an Antigravity session is messaged through its inbox, never a raw paste: agents.send, else sessions.message on an older daemon; the toast says what happened', async () => {
+  // A current daemon picks the channel itself (agents.send); the view no longer has an inbox/pane mode to set.
+  const app = stubApp({ 'agents.send': { ok: true, via: 'inbox', agent: 'agy-1', note: 'careful' } });
   const v = new SessionView(app, { kind: 'session', id: 'agy-1', host: 'local', engine: 'antigravity', name: 'agy-run', tmux: 'work:@3.%1' });
-  assert.equal(v.canInbox(), true);
-  v.mode = 'inbox';
   await v.send('hello');
-  assert.deepEqual(app.calls.map((c) => c.op), ['sessions.message']);
-  assert.deepEqual(app.toasts.at(-1), ['sent to agy-run. careful', 'wait']);
+  assert.deepEqual(app.calls.map((c) => [c.op, c.args]), [['agents.send', { id: 'agy-1', text: 'hello' }]]);
+  assert.deepEqual(app.toasts.at(-1), ['agy-run: sent · inbox. careful', 'wait']);
+  // A daemon from before agents.send: the same rule, decided here, still reaches Antigravity through sessions.message.
+  const old = stubApp({ 'agents.send': new OpError('unknown op agents.send'), 'sessions.message': { ok: true, warning: 'careful' } });
+  const w = new SessionView(old, { kind: 'session', id: 'agy-1', host: 'local', engine: 'antigravity', name: 'agy-run', tmux: 'work:@3.%1' });
+  await w.send('hello');
+  assert.deepEqual(old.calls.map((c) => c.op), ['agents.send', 'sessions.message']);
+  assert.deepEqual(old.calls.at(-1).args, { id: 'agy-1', text: 'hello' });
+  assert.deepEqual(old.toasts.at(-1), ['agy-run: sent · inbox. careful', 'wait']);
+  await w.send('more');
+  assert.deepEqual(old.calls.slice(2).map((c) => c.op), ['sessions.message'], 'the unknown op is asked once');
   app.client.call = async () => { throw new OpError('session not found', { elsewhere: [{ host: 'box-b', route: 'box-b' }] }); };
   await v.send('again');
   assert.match(app.toasts.at(-1)[0], /^not sent: not on that host: the board last saw it live on box-b; resend with host box-b$/);
   assert.equal(v.composer.value, 'again', 'the text comes back to edit');
-  v.hide();
+  v.hide(); w.hide();
 });
 
 test('a session\'s Info and head say when its status is stale or was corrected', () => {

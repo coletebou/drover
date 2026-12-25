@@ -3,6 +3,7 @@ import { sessionKey } from './summary.js';
 import { safeMessage } from './api.js';
 import { ago, KIND_LABEL } from './text.js';
 import { hostFreshness } from './freshness.js';
+import { receipt, refusalText, refusalActions } from './agents.js';
 
 /**
  * @param {{at:number, data:any, error:any}|null} entry the stored summary entry
@@ -44,6 +45,13 @@ export function replyState(prev, event) {
       return cur.phase === 'sending' ? cur : { phase: 'sending', message: 'Sending' };
     case 'ok': {
       const result = event.result ?? {};
+      if (result.agentsOp) {
+        // agents.send: `queued` is a message read at the agent's next step; a `note` says it may not do what was meant.
+        const where = safeMessage(result.routedTo);
+        const note = safeMessage(result.note) ?? safeMessage(result.warning);
+        const said = `${receipt(result)}${where ? ` (on ${where})` : ''}`;
+        return { phase: note ? 'warning' : result.queued ? 'queued' : 'sent', message: [note ? `${said}.` : said, note].filter(Boolean).join(' ') };
+      }
       const queued = result.queued === true;
       const busy = result.queuedBehindTurn === true || event.queued === true;
       const who = safeMessage(result.resolvedTo?.name) ?? safeMessage(result.resolvedTo?.id);
@@ -56,6 +64,11 @@ export function replyState(prev, event) {
     }
     case 'fail':
       return { phase: 'error', message: event.message || 'Could not send.' };
+    case 'refused': {
+      // Nothing went and the text stays: what the agent asks, and the ways to send anyway.
+      const result = event.result ?? {};
+      return { phase: result.blocked ? 'blocked' : 'error', message: safeMessage(refusalText(result)) ?? 'Not sent.', ...refusalActions(result, { hasPane: event.hasPane === true }) };
+    }
     case 'edit':
       return ['sent', 'queued', 'warning', 'error'].includes(cur.phase) ? { phase: 'idle', message: '' } : cur;
     default:
@@ -72,7 +85,7 @@ export function deliveryError(err) {
 }
 
 export function replyTone(state) {
-  return { error: 'err', sent: 'ok', queued: 'ok', warning: 'warn' }[state.phase] ?? '';
+  return { error: 'err', sent: 'ok', queued: 'ok', warning: 'warn', blocked: 'warn' }[state.phase] ?? '';
 }
 
 /**

@@ -54,10 +54,14 @@ import * as vitals from './vitals.js';
 import * as placement from './placement.js';
 import { mergeHosts, boundHits, snippetMax } from './search/query.js';
 import * as remoteSearch from './search/remote.js';
-import { OWNER, OWNER_NAME } from './owner.js';
+import { OWNER, OWNER_NAME, isReservedActor } from './owner.js';
 import { UPDATE_HINT } from './util.js';
 import { classifyAsk, ASK_LABELS, ownerAsk } from '../ui/notify-policy.js';
 import { stallsFor, launchDeclarations } from '../ui/stalls.js';
+import * as agentReports from './agent-reports.js';
+import * as requests from './requests.js';
+import { agentOps, ROUTED as AGENT_OPS, legacy as agentLegacy } from './agents.js';
+import { screenNeeded, TMUX_TARGET as TMUX_TARGET_RE } from '../ui/agents.js';
 
 /**
  * What a stopped Claude session is waiting for: its pane (a dialog or held peer
@@ -110,6 +114,27 @@ async function preferDaemon(op, args, local) {
     throw e;
   }
 }
+// Requests a hook handed to this machine's daemon (core/requests.js), by session: in the process that holds them, its
+// memory; anywhere else (the CLI, an MCP server, a peer's rpc) asked of the daemon, at most once a second; none
+// without one.
+let heldMemo = { at: 0, value: null };
+async function heldRequests() {
+  if (requests.heldHere()) return requests.list();
+  if (heldMemo.value && Date.now() - heldMemo.at < 1000) return heldMemo.value;
+  let value = {};
+  try { const ep = await daemonEndpoint(); if (ep) value = (await callDaemon(ep, 'requests.list', {}, { timeoutMs: 3000 }))?.requests ?? {}; } catch { value = {}; }
+  heldMemo = { at: Date.now(), value };
+  return value;
+}
+/**
+ * A Claude session row with the request its hook holds, as a prompt it holds itself (ui/lanes.js, agents.js describe):
+ * the dialog, its keys and the request id as its hash, so a client answers it by id; request is the whole of it.
+ */
+function withRequest(s, held) {
+  const pr = held?.[s?.sessionId]?.request;
+  if (!pr || (s.engine ?? s.kind ?? 'claude') !== 'claude' || s.live === false) return s;
+  return { ...s, request: pr, dialog: pr.dialog, hash: pr.id, keys: pr.keys, prompt: { kind: pr.kind === 'question' ? 'clarify' : 'approval', id: pr.id, via: 'hook' } };
+}
 const readCodexThreads = (opts) => preferDaemon('codex.threads', opts, () => codex.listThreads(opts));
 const readCodexThread = (threadId) => preferDaemon('codex.thread', { threadId }, () => codex.readThread(threadId));
 // A headless agent lives in the memory of the process that launched it: the daemon whenever one answers (the MCP
@@ -127,10 +152,12 @@ const readHeadless = async (id) => launchMod.headlessGet(id) ?? preferDaemon('he
 // A follow-up or a stop goes to the process that holds the agent: this one when it does, else the daemon. A daemon that
 // fails the call is not tried again here (the message may already be delivered); only no daemon runs it here.
 const isOwnHeadless = (id) => launchMod.headlessGet(id) !== null;
-const sendHeadless = (id, text) => (isOwnHeadless(id) ? launchMod.headlessSend(id, text)
-  : preferDaemon('headless.send', { id, text }, () => launchMod.headlessSend(id, text)));
+const sendHeadless = (id, text, { turn = false } = {}) => (isOwnHeadless(id) ? launchMod.headlessSend(id, text, { turn })
+  : preferDaemon('headless.send', { id, text, ...(turn ? { turn: true } : {}) }, () => launchMod.headlessSend(id, text, { turn })));
 const stopHeadless = (id) => (isOwnHeadless(id) ? launchMod.headlessStop(id)
   : preferDaemon('headless.stop', { id }, () => launchMod.headlessStop(id)));
+const interruptHeadless = (id) => (isOwnHeadless(id) ? launchMod.headlessInterrupt(id)
+  : preferDaemon('headless.interrupt', { id }, () => launchMod.headlessInterrupt(id)));
 
 /** Merge Claude registry, Codex threads, headless sessions, the OpenClaw manager, the Grok bots, Hermes and Antigravity sessions into one list. */
 async function listSessionsLocal({ includeRecent = true, fresh = false } = {}) {
@@ -222,7 +249,7 @@ async function sessionById(id) {
   // Grok bots (grok:<name>, grok:*) on the host that keeps them; checked first, the name cannot be anything else's.
   if (grok.isGrokTarget(id) && grok.configured()) return grok.findSession(id);
   const s = await claude.findSession(id);
-  if (s) return { engine: 'claude', ...s };
+  if (s) return withRequest({ engine: 'claude', ...s }, await heldRequests().catch(() => ({})));
   // Backends that read local state, cheap whatever the host is doing, before the one that can hang (below).
   // The OpenClaw manager ("manager", "openclaw"), on a host that has its state dir.
   const manager = await openclaw.findSession(id);
@@ -513,22 +540,452 @@ function slashWarning(s, text) {
 const WINDOW_TARGET = /^(?:[A-Za-z0-9_.-]+:@?\d+|%\d+)$/;
 const windowOf = (t) => String(t).replace(/\.%\d+$/, '');
 
+/**
+ * Every way a tmux target names its pane on this host: as given, its window without the pane, by window index
+ * ("work:3") and by window id ("work:@12"), each with the pane ("work:@12.%40"), and the pane alone ("%40"). The pane
+ * is the one keys sent to the target land in: the one it names, else its window's active pane. A target tmux does not
+ * know keeps the spellings that need no lookup.
+ */
+export async function targetSpellings(target) {
+  const given = String(target ?? '');
+  const out = new Set([given, windowOf(given)]);
+  let pane = given.match(/(%\d+)$/)?.[1] ?? null;
+  const wins = await tmux.listWindows().catch(() => []);
+  let w = wins.find((x) => x.target === windowOf(given) || `${x.session}:${x.windowId}` === windowOf(given)) ?? null;
+  if (!w && pane) {
+    // A pane alone: its window, whichever of its panes it is (a window lists only its active one).
+    const p = (await tmux.paneTtys().catch(() => [])).find((x) => x.paneId === pane);
+    w = (p && wins.find((x) => `${x.session}:${x.windowId}` === p.window)) ?? wins.find((x) => x.paneId === pane) ?? null;
+  }
+  if (w) {
+    pane ??= w.paneId || null;
+    for (const win of [w.target, `${w.session}:${w.windowId}`]) { out.add(win); if (pane) out.add(`${win}.${pane}`); }
+  }
+  if (pane) out.add(pane);
+  return [...out].filter(Boolean);
+}
+
+/** The live Claude sessions whose registry row names one of these spellings of a pane (targetSpellings). */
+async function sessionsOnPane(spellings) {
+  const panes = new Set(spellings.filter((t) => /%\d+$/.test(t)));
+  if (!panes.size) return [];
+  const rows = await claude.listRegistry().catch(() => []);
+  return rows.filter((x) => x.alive !== false && x.sessionId && x.tmux && (panes.has(x.tmux) || panes.has(x.tmux.match(/(%\d+)$/)?.[1] ?? ''))).map((x) => x.sessionId);
+}
+
+/** Whether the prompt a hold names is still asked: a request the hooks handed over until it is settled (even once its session's history dropped it); any other prompt, or a request this daemon does not know (it restarted), cannot be ruled out. */
+function promptAsked(hash) {
+  if (!requests.REQUEST_ID.test(String(hash ?? ''))) return true;
+  return requests.requestState(hash) !== 'settled';
+}
+
+/**
+ * Of the prompt ids holds name (a hold with no pane: its hash is the prompt's id), what this machine can say about
+ * each, as a Map id -> still asked: a request its hooks handed over, until it is settled (promptAsked); a Hermes
+ * prompt, while the gateway of a Hermes session among sessionIds holds it (read now, hermes.pendingPrompts). An id it
+ * cannot judge (a gateway that cannot be read, a prompt of no session named) is left out: it may still be asked.
+ */
+async function promptsAskedHere(ids, sessionIds = []) {
+  const out = new Map(), other = [];
+  for (const id of ids) {
+    if (requests.REQUEST_ID.test(id)) out.set(id, promptAsked(id));
+    else other.push(id);
+  }
+  if (!other.length || !sessionIds.length || !hermes.configured()) return out;
+  const pending = new Set();
+  let read = false;
+  for (const sid of [...new Set(sessionIds)].slice(0, 8)) {
+    const s = await hermes.findSession(sid).catch(() => null);
+    if (!s) continue;
+    const held = await hermes.pendingPrompts(s).catch(() => null);
+    if (held === null) return out;   // one of them cannot be read: none of their prompts is ruled out
+    read = true;
+    for (const p of held) pending.add(p);
+  }
+  if (read) for (const id of other) out.set(id, pending.has(id));
+  return out;
+}
+/** promptsAskedHere as answerBlock's asked: an id this machine cannot judge may still be asked. */
+async function askedHere(sessionIds, host) {
+  const known = await promptsAskedHere(delegateItems.heldPrompts(host), sessionIds);
+  return (id) => (known.has(id) ? known.get(id) : true);
+}
+
+/**
+ * Why actor may not act on the dialog a pane shows, or null: the owner's delegate holds it, or sent it on to the owner
+ * (core/delegate-items.js answerBlock). The hold is filed under the pane as its alert named it ("work:3"), or under the
+ * session (a prompt a session reported names no pane); it is looked up under every spelling of the pane
+ * (targetSpellings) and under the session: the one given (or every one of sessionIds: the ids one session goes by),
+ * else every live session the registry places in that pane. With no pane (target null) it is the session's alone: a
+ * prompt its engine holds (a Hermes approval or question). expect and dialog are the screen the caller acts on; since
+ * leaves out holds filed before a request's dialog came up; unplaced: the session's pane cannot be found. When no
+ * dialog is held anywhere, nothing is looked up.
+ */
+async function delegateHold(target, actor, { expect, dialog, since, sessionId, sessionIds: ids = [], unplaced = false } = {}) {
+  if (isReservedActor(actor) || !delegateItems.holding()) return null;
+  const targets = target ? await targetSpellings(target) : [];
+  const named = [...new Set([sessionId, ...ids].filter(Boolean))];
+  const sessionIds = named.length ? named : await sessionsOnPane(targets);
+  return delegateItems.answerBlock(null, actor, expect, { targets, sessionIds, dialog, since, unplaced, asked: await askedHere(sessionIds) });
+}
+
+/**
+ * The hold, for a key pressed on a pane (raw keys, a forced paste, a key on its dialog): it applies while a dialog is
+ * on the pane, checked against the screen that shows now, so a dialog drawn again (a resize) is still the one held.
+ * A pane with no dialog holds nothing (Escape to stop a turn is not held); a pane that cannot be read is held as if
+ * it showed the dialog.
+ */
+async function delegateHoldOnScreen(target, actor) {
+  if (isReservedActor(actor) || !delegateItems.holding()) return null;
+  const shown = await screenFacts(target);
+  return shown?.none ? null : delegateHold(target, actor, shown ?? {});
+}
+
+/** What a pane shows, for a hold: null when it cannot be read, none when nothing on it is held (no dialog, no held message), else the screen's hash (expect) and its dialog's sig. */
+async function screenFacts(target) {
+  const text = await tmux.capture(target, { lines: tmux.SCREEN_LINES }).catch(() => null);
+  if (text == null) return null;
+  if (tmux.classifyScreen(text).state !== 'dialog' && !tmux.heldMessage(text)) return { none: true };
+  return { expect: tmux.screenHash(text), dialog: delegateItems.sig(text) };
+}
+
+// ------------------------------------------------------------------ holds on another host's panes
+// The owner's delegate runs on the hub, which files every hold under the host of the pane it is about
+// (core/delegate-items.js). A key the hub sends to another host is pressed there, where no hold is filed, so before
+// it sends one the hub asks that host where the act would land and what that pane shows now (delegates.holdFacts,
+// read only) and checks its own holds for that host on the answer, as it does for a pane of its own. An agent that
+// calls the daemon on the pane's own host is not seen here: only acts sent through the hub are.
+
+/** The acts that press something on a pane, as another host is sent them; what each lands on is read there (holdFacts). */
+const HELD_ACTS = new Set(['tmux.answer', 'tmux.keys', 'tmux.send', 'sessions.answer', 'agents.answer', 'agents.keys', 'agents.interrupt', 'agents.send']);
+const HOLD_KINDS = new Set(['none', 'screen', 'request']);
+
+/**
+ * Where an act the hub is about to send here would land, found as the act finds it, and what a hold on it needs,
+ * read now. kind screen: a key, keys or a forced paste on a pane (targets: every spelling of it; sessionIds: the
+ * sessions in it; screen: screenFacts, null when it cannot be read). kind request: an answer by request id (the
+ * request's session and pane; since: when it was asked, less 5 s; unplaced: its pane cannot be found). kind none: the
+ * act presses nothing a hold covers here (a paste that refuses a dialog, an agent or session with no pane, which then
+ * fails there too). asked: of the prompt ids given (ids), each this machine can judge, whether it is still asked
+ * (promptsAskedHere: a request, or a prompt a Hermes session there holds, under the act's sessions and sessionIds).
+ * With no op, asked alone (the hub's sweep, which lets a hold go once its prompt is not asked any more). The op adds
+ * machine: this machine's own names (hosts.selfNames). Read only.
+ */
+async function holdFacts({ op, args = {}, ids = [], sessionIds = [] } = {}) {
+  const want = (Array.isArray(ids) ? ids : []).map(String).filter((id) => id && id.length <= 200).slice(0, 100);
+  const f = op == null || op === '' ? { kind: 'none' } : await actFacts(op, args && typeof args === 'object' ? args : {});
+  const named = Array.isArray(sessionIds) ? sessionIds.map(String).filter(Boolean).slice(0, 16) : [];
+  return { ...f, asked: Object.fromEntries(await promptsAskedHere(want, [...(f.sessionIds ?? []), ...named])) };
+}
+
+/** holdFacts for one act: where it would land, without asked. */
+async function actFacts(op, a) {
+  const none = { kind: 'none' };
+  const onPane = async (target) => {
+    if (!target) return none;
+    const targets = await targetSpellings(target);
+    return { kind: 'screen', targets, sessionIds: await sessionsOnPane(targets), screen: await screenFacts(target) };
+  };
+  // As answerRequest finds it: the session, its open request (in the process that holds them) and its pane.
+  const byRequest = async (sid, byId) => {
+    const sessionId = await requestSession(sid);
+    const r = requests.heldHere() ? requests.openRequest(sessionId, byId ?? undefined) : null;
+    const target = requests.paneOf(sessionId) ?? await answerTarget(sessionId).catch(() => null);
+    return { kind: 'request', targets: target ? await targetSpellings(target) : [], sessionIds: [sessionId], ...(r ? { since: r.askedAt - 5000 } : {}), unplaced: !target };
+  };
+  const requestOf = (x) => (typeof x.request === 'string' && x.request ? x.request : typeof x.expect === 'string' && requests.REQUEST_ID.test(x.expect) ? x.expect : null);
+  // A prompt its engine holds (a Hermes approval or question) is drawn in no pane: a hold on it is filed under the
+  // session alone (core/notify.js), by the ids the session goes by. question: a message would answer it (hermes.send).
+  const inEngine = (ids, extra = {}) => ({ kind: 'request', targets: [], sessionIds: [...new Set(ids.filter(Boolean))], unplaced: false, ...extra });
+  // A key, as sessions.answer presses it: a Hermes session's prompt through its gateway, else the session's own pane.
+  const byKey = async (sid) => {
+    const hs = await hermesToAnswer(sid);
+    return hs ? inEngine([hs.id, sid]) : onPane(await answerTarget(sid).catch(() => null));
+  };
+  switch (op) {
+    case 'tmux.answer': case 'tmux.keys': return onPane(str(a.target, 'target'));
+    // Unforced, a paste refuses a dialog (tmux.send): only a forced one can answer it.
+    case 'tmux.send': return a.force ? onPane(str(a.target, 'target')) : none;
+    case 'sessions.answer': {
+      const sid = str(a.id, 'id', { max: 200 });
+      const byId = requestOf(a);
+      if (byId || a.decision || a.answers != null) return byRequest(sid, byId);
+      // A key: a Hermes session's prompt, held by its gateway, else the session's own pane. Any other session with no
+      // pane (Codex, headless) is refused there: it presses nothing.
+      return byKey(sid);
+    }
+    // A message to a Hermes session answers the question it waits on (hermes.send); sent as a turn of its own (turn)
+    // it does not. Any other message touches no dialog.
+    case 'sessions.message': {
+      const s = await sessionById(str(a.id, 'id', { max: 200 })).catch(() => null);
+      return s?.engine === hermes.ENGINE ? inEngine([s.sessionId, s.id], { question: true }) : none;
+    }
+    case 'agents.answer': case 'agents.keys': case 'agents.interrupt': case 'agents.send': {
+      const h = await agentsApi.find(a.id).catch(() => null);
+      if (!h) return none;   // not here: the act fails there too
+      if (op === 'agents.send') {
+        if ((a.force === true || a.force === 'true') && h.target) return onPane(h.target);
+        return h.engine === hermes.ENGINE && h.kind === 'session' ? inEngine([h.sessionId, h.id], { question: true }) : none;
+      }
+      // An interrupt of an agent with no pane goes through its engine (headless, Hermes, a Codex thread): it presses
+      // nothing on a pane, and a hold filed under its session holds it while the agent waits on a prompt
+      // (engineInterrupt: a working agent's interrupt ends no prompt). Since: the prompt its hook holds was asked.
+      if (op === 'agents.interrupt' && !h.target) {
+        if (!h.sessionId) return none;
+        const d = await agentsApi.describe(h, { read: false }).catch(() => null);
+        if (d && d.row.state !== 'blocked') return none;
+        const askedAt = Date.parse(h.session?.request?.askedAt ?? '');
+        return { kind: 'request', targets: [], sessionIds: [h.sessionId], unplaced: false, ...(Number.isFinite(askedAt) ? { since: askedAt - 5000 } : {}) };
+      }
+      if (op !== 'agents.answer') return onPane(h.target);
+      // As agents.answer goes: by request id through sessions.answer; a key on a session with no pane, or on a
+      // prompt its engine holds, through sessions.answer too; else tmux.answer on its pane.
+      const byId = h.sessionId ? requestOf(a) : null;
+      if (byId || a.decision || a.answers != null) return h.sessionId ? byRequest(h.sessionId, byId) : none;
+      if ((h.kind === 'session' && !h.target) || (h.session?.dialog && h.session?.hash)) return byKey(h.sessionId ?? h.id);
+      return onPane(h.target);
+    }
+    default: throw new Error(`delegates.holdFacts: ${op} presses nothing a hold covers`);
+  }
+}
+
+/**
+ * Which machine each name in this machine's lists is (lower case name -> that machine's fleet name): a fleet-hosts.txt
+ * line is a machine of its own, and a fleet catalog entry ties its name, ssh alias and aliases to one. Any other ssh
+ * alias (one more route to a fleet machine, a one-off) and a name a machine gives itself are placed by nothing here.
+ */
+async function fleetPlaces() {
+  const [fleet, cat] = await Promise.all([hosts.fleetHosts().catch(() => []), placement.loadCatalog().catch(() => ({ hosts: [] }))]);
+  const place = new Map(fleet.map((n) => [n.toLowerCase(), n.toLowerCase()]));
+  for (const h of cat.hosts ?? []) { const names = placement.hostNames(h); for (const n of names) place.set(n, names[0]); }
+  return place;
+}
+
+/** Every name of the machine host reaches: host, the names that machine gives itself (own), and every name the fleet's lists place on the same machine as any of them. */
+function machineNames(host, own, place) {
+  const names = new Set([host, ...(Array.isArray(own) ? own.slice(0, 16) : [])].filter((n) => typeof n === 'string' && n && n.length <= 80).map((n) => n.toLowerCase()));
+  const machines = new Set([...names].map((n) => place.get(n)).filter(Boolean));
+  for (const [n, m] of place) if (machines.has(m)) names.add(n);
+  return [...names];
+}
+
+/**
+ * Why actor may not do op on host now, or null: the hub's check of its delegate's holds for that host, on what that
+ * host says the act would land on (holdFacts). A hold is the machine's, whatever name it was filed under: the host is
+ * asked while the hub holds a dialog under a name that may be that machine's, and its holds are matched on every name
+ * of it (machineNames: the names it gives itself in its reply, and the ones the fleet's lists tie to them). Two names
+ * the fleet's lists place on different machines are never one machine, so nothing is asked of a host while every hold
+ * is placed on another one, and nothing at all while the hub holds nothing elsewhere. A host that cannot say (its
+ * Drover predates holdFacts, or it does not answer) is refused while a hold may be on it.
+ */
+async function remoteHold(host, op, args = {}) {
+  const actor = args.actor ?? OWNER;
+  if (!HELD_ACTS.has(op) || isReservedActor(actor)) return null;
+  // An unforced paste or send never types over a dialog there: nothing to ask (a message that would answer a question
+  // an engine holds is remoteQuestion's).
+  if ((op === 'tmux.send' && !args.force) || (op === 'agents.send' && !(args.force === true || args.force === 'true'))) return null;
+  const where = await heldThere(host);
+  if (!where) return null;
+  const { place, maybe, on } = where;
+  const { host: _h, ...rest } = args;
+  let f;
+  try { f = await callOn(host, 'delegates.holdFacts', { op, args: rest, ids: delegateItems.heldPrompts(maybe) }, dispatchLocal, { timeoutMs: 25_000 }); }
+  catch (e) {
+    const why = /unknown op delegates\.holdFacts/.test(e?.message ?? '') ? `its Drover predates delegates.holdFacts: update Drover there (${UPDATE_HINT})` : String(e?.message ?? e).slice(0, 160);
+    return `refused: the owner's delegate holds a dialog ${on}, and ${host} cannot say which pane this would act on (${why}); until it can, only the owner acts on its dialogs`;
+  }
+  if (!f || typeof f !== 'object' || !HOLD_KINDS.has(f.kind)) return `refused: the owner's delegate holds a dialog ${on}, and ${host} did not say which pane this would act on; only the owner acts on its dialogs`;
+  // A message that would answer a question an engine holds goes in as a turn of its own instead (remoteQuestion).
+  if (f.kind === 'none' || f.question) return null;
+  const names = machineNames(host, f.machine, place);
+  const asked = (id) => (f.asked && Object.hasOwn(f.asked, id) ? f.asked[id] !== false : true);
+  const targets = Array.isArray(f.targets) ? f.targets.map(String) : [], sessionIds = Array.isArray(f.sessionIds) ? f.sessionIds.map(String) : [];
+  if (f.kind === 'request') return delegateItems.answerBlock(null, actor, undefined, { host: names, targets, sessionIds, since: Number.isFinite(f.since) ? f.since : undefined, unplaced: Boolean(f.unplaced), asked });
+  if (f.screen?.none) return null;
+  return delegateItems.answerBlock(null, actor, f.screen?.expect, { host: names, targets, sessionIds, dialog: f.screen?.dialog, asked });
+}
+
+/**
+ * The hub's holds that may be on host: { place, maybe (the names they were filed under), on (how a refusal names
+ * where) }, or null when the hub holds nothing that machine could be (remoteHold).
+ */
+async function heldThere(host) {
+  const held = delegateItems.heldHosts();
+  if (!held.length) return null;
+  const place = await fleetPlaces();
+  const key = String(host).toLowerCase(), mine = place.get(key);
+  const maybe = held.filter((h) => h === key || !mine || !place.has(h) || place.get(h) === mine);
+  if (!maybe.length) return null;
+  const on = maybe.every((h) => h === key || (mine && place.get(h) === mine)) ? `on ${host}` : `that may be on ${host} (held under ${maybe.join(', ')})`;
+  return { place, maybe, on };
+}
+
+/** What a message that went in as a turn of its own, past a held question, says (sessions.message, remoteQuestion). */
+const HELD_TURN_NOTE = 'the owner\'s delegate holds what this session asks: the message went in as a turn of its own, queued behind it, not as its answer';
+/** The messages that answer a question a Hermes session waits on there (hermes.send), unless sent as a turn of their own. */
+const QUESTION_ACTS = new Set(['sessions.message', 'agents.send']);
+
+/**
+ * Whether a message the hub sends to host would answer a question a Hermes session there waits on that the hub's
+ * delegate holds (holdFacts: kind request with question). Such a message is sent as a turn of its own (turn: true),
+ * which Drover on that host queues behind the question; a host that cannot say (its Drover predates this, or it does
+ * not answer) is sent the message as before, since only a Hermes question is answered by one.
+ */
+async function remoteQuestion(host, op, args = {}) {
+  const actor = args.actor ?? OWNER;
+  if (!QUESTION_ACTS.has(op) || isReservedActor(actor)) return false;
+  const where = await heldThere(host);
+  if (!where) return false;
+  const { host: _h, ...rest } = args;
+  const f = await callOn(host, 'delegates.holdFacts', { op, args: rest, ids: delegateItems.heldPrompts(where.maybe) }, dispatchLocal, { timeoutMs: 25_000 }).catch(() => null);
+  if (!f || f.kind !== 'request' || !f.question) return false;
+  const asked = (id) => (f.asked && Object.hasOwn(f.asked, id) ? f.asked[id] !== false : true);
+  const sessionIds = Array.isArray(f.sessionIds) ? f.sessionIds.map(String) : [];
+  return Boolean(delegateItems.answerBlock(null, actor, undefined, { host: machineNames(host, f.machine, where.place), sessionIds, asked }));
+}
+
 const NO_PANE = 'this session has no tmux pane; reply with a message instead';
 /**
  * The window a session's dialog is on: a window target as given, else a Claude session's registry tmux field. Only
  * Claude sessions name their pane; any other session (Codex, headless, the manager, a bot) is answered with a message,
  * except a Hermes prompt, which its gateway answers (sessions.answer).
  */
+/**
+ * Answer a request a hook holds for session sid (core/requests.js), or null when the call is not one (a key on a screen
+ * dialog: the key path answers it). By id: request, or expect when it is a request id (a client that pressed a key on
+ * the request's card), with decision or answers, or a key the request's card maps. The delegate hold is checked first,
+ * as it is for a key: a dialog the owner's delegate holds, or sent on to the owner, is not another agent's to answer by
+ * any route. When no hook holds the request any more, the answer is typed into the dialog if it is still on screen.
+ */
+async function answerRequest(sid, { key, expect, request, decision, message, answers, interrupt, actor = OWNER }) {
+  const byId = typeof request === 'string' && request ? request : typeof expect === 'string' && requests.REQUEST_ID.test(expect) ? expect : null;
+  if (!byId && !decision && answers == null) return null;
+  // The hook posts to the daemon: another process (the CLI, an MCP server, a peer's rpc) sends the answer there.
+  if (!requests.heldHere()) return preferDaemon('sessions.answer', { id: sid, key, expect, request, decision, message, answers, interrupt, actor }, () => ({ ok: false, refused: true, unsent: true, reason: 'no Drover daemon on this machine holds requests: answer the dialog with a key' }));
+  const sessionId = await requestSession(sid);
+  const r = requests.openRequest(sessionId, byId ?? undefined);
+  if (!r) return requests.answer(sessionId, byId, {});   // the refusal that says why (settled, unknown, several open)
+  // Its pane: the one its registry row named (the registry watch), else looked up.
+  const target = requests.paneOf(sessionId) ?? await answerTarget(sessionId).catch(() => null);
+  // By id no screen is needed, so the hold is what stops another agent: holds filed since this dialog came up (one
+  // from before was about another dialog), under its pane or the session. When its pane cannot be found, a hold
+  // filed under a pane no session was tied to may be this one: only the owner (or the delegate) answers then.
+  const blocked = await delegateHold(target, actor, { since: r.askedAt - 5000, sessionId, unplaced: !target });
+  if (blocked) return { ok: false, refused: true, held: true, request: r.id, reason: target ? blocked : `${blocked} (this session's pane cannot be found, so a dialog the delegate holds on a pane no session was tied to may be this one)` };
+  const d = decision || answers != null ? { decision, message, answers, interrupt } : requests.decisionForKey(r, String(key ?? ''));
+  if (!d) return { ok: false, refused: true, request: r.id, reason: `${key} does not answer this request: ${r.kind === 'question' ? 'a digit picks an option, Escape dismisses it' : '1, y or Enter allows; 2, n or Escape denies'}` };
+  const res = requests.answer(sessionId, r.id, { ...d, by: actor });
+  const to = { kind: 'claude', host: hosts.localShortName(), id: sessionId };
+  if (res.ok) {
+    await events.append({ type: 'message', to, text: `[${res.decision === 'allow' && d.answers ? 'answered' : res.decision}] ${r.tool}: ${r.summary}`, delivery: { ok: true, via: 'hook', request: r.id } }, { actor });
+    return { ...res, ...(target ? { target: windowOf(target) } : {}) };
+  }
+  if (!res.keys) return { ...res, request: r.id };
+  // No hook waits on it (its wait ran out, or the daemon restarted): the dialog's own keys, if it is still on screen.
+  if (r.kind === 'question' && !requests.keysFor(res.request, res.decision)) return { ok: false, refused: true, request: r.id, reason: 'this answer cannot be typed into the dialog (several questions, or a multi-select): answer it in the pane' };
+  if (!target) return { ok: false, refused: true, request: r.id, reason: 'no hook holds this request any more, and the session has no pane to type the answer into' };
+  // Several dialogs may wait in turn (background agents): the key goes to this request's dialog only, and only to the
+  // screen that was checked (expect: its hash), so a dialog drawn in its place meanwhile is not answered either.
+  const text = await tmux.capture(target, { lines: tmux.SCREEN_LINES }).catch(() => null);
+  if (text == null) return { ok: false, refused: true, request: r.id, reason: 'the session\'s pane cannot be read: answer the dialog there' };
+  const region = tmux.dialogRegion(text);
+  // No dialog on screen this once (a redraw, copy mode, or it was answered there): the request stays open, and the
+  // pane settles it when it shows the agent moved on (requests.js, the screen as a backstop), not one read.
+  if (!region) return { ok: false, refused: true, reason: 'no dialog is on screen now: if it was answered in the pane, the request closes by itself', via: 'keys', request: r.id, target: windowOf(target) };
+  if (!requests.dialogIs(r, region)) return { ok: false, refused: true, request: r.id, dialog: { question: region.question, options: region.options }, reason: 'the dialog on screen is not this request (another waits before it, or it cannot be told apart): answer that one first, or read the pane' };
+  const keys = requests.keysFor(res.request, res.decision, region);
+  if (!keys) return { ok: false, refused: true, request: r.id, dialog: { question: region.question, options: region.options }, reason: 'no option on this dialog allows it once without loosening later prompts: answer it in the pane' };
+  const out = await local['tmux.answer']({ target, key: keys[0], expect: tmux.screenHash(text), actor });
+  // That request alone: another may wait its turn (background agents).
+  if (out.ok) requests.settle(sessionId, 'answered with keys', { only: r.id });
+  return { ...out, via: 'keys', request: r.id, target: windowOf(target) };
+}
+
+/** The session an answer by request id names: one with an open request, else a window's live registry row, else a session found by id or name; else the id as given. */
+async function requestSession(sid) {
+  if (requests.openRequest(sid)) return sid;
+  if (WINDOW_TARGET.test(sid)) {
+    const w = windowOf(sid);
+    const r = (await claude.listRegistry().catch(() => [])).find((x) => x.alive !== false && x.tmux && (windowOf(x.tmux) === w || x.tmux.endsWith(`.${sid}`)));
+    return r?.sessionId ?? sid;
+  }
+  const s = await claude.findSession(sid).catch(() => null);
+  return s?.sessionId ?? sid;
+}
+
 async function answerTarget(id) {
   if (WINDOW_TARGET.test(id)) return id;
   const s = await claude.findSession(id);
-  if (s) { if (!s.tmux) throw new Error(NO_PANE); return windowOf(s.tmux); }
+  // The session's own pane ("work:@12.%40"), not its window's active one: a split window has more than one.
+  if (s) { if (!s.tmux) throw new Error(NO_PANE); return s.tmux; }
   // An Antigravity session draws its dialog in its tmux pane, like a Claude one — but answered only at the pane its
   // own process holds (verified by pid), never the listing's cwd heuristic, which can name another session's window.
   const a = antigravity.configured() ? await antigravity.findSession(id).catch(() => null) : null;
   if (a) { const target = await antigravity.verifiedPane(a).catch(() => null); if (!target) throw new Error(NO_PANE); return target; }
   if (await sessionById(id)) throw new Error(NO_PANE);
   throw new Error('session not found');
+}
+
+/**
+ * An engine call that failed before anything reached the engine, or anything judged it: agents.interrupt presses
+ * Escape in the pane instead. A refusal some path judged (a hook's request settled, the dialog on screen is another
+ * one) is never one: Escape there would deny what is on screen.
+ */
+const unsent = (message) => Object.assign(new Error(message), { unsent: true });
+/** What stops a headless session's turn, by engine (core/launch.js headlessInterrupt). */
+const HEADLESS_HOW = { claude: 'control_request', hermes: 'session.interrupt', codex: 'turn/interrupt' };
+
+/**
+ * How the engine that runs agent h (a handle of core/agents.js) stops its turn, when it has a way this process reaches,
+ * else null, and agents.interrupt presses Escape in its pane where it has one. A request its hook holds is denied with
+ * interrupt, which ends the turn (a Claude Code session, while that request is open); a headless session gets its
+ * engine's own interrupt (core/launch.js headlessInterrupt); a Hermes session its gateway's session.interrupt; a Codex
+ * thread this process's app-server runs, turn/interrupt. A Codex TUI in tmux is none of these: its pane is how it is
+ * stopped. { how, run({ actor, blocked }) }: run resolves { ok: true, how } once the engine took it (via: 'pane', how:
+ * 'keys' when a request no hook holds any more was denied with its dialog's own key), { ok: false, refused: true, held:
+ * true, reason } when the owner's delegate holds the prompt the agent waits on (blocked: it waits on one), and { ok:
+ * false, refused: true, reason } when the request path judged it and refused (the dialog on screen is another one);
+ * it throws when the engine call failed, with unsent set only when nothing reached the engine or judged the call.
+ */
+function engineInterrupt(h) {
+  const s = h?.session;
+  if (!s || s.live === false || s.alive === false) return null;
+  // A forced interrupt of an agent that waits on a prompt ends that prompt too: held as a key on it would be.
+  const guarded = (how, fn) => ({
+    how,
+    async run({ actor = OWNER, blocked = false } = {}) {
+      const why = blocked ? await delegateHold(h.target, actor, { sessionId: h.sessionId }) : null;
+      if (why) return { ok: false, refused: true, held: true, reason: why };
+      return { ok: true, how, ...(await fn()) };
+    },
+  });
+  const engine = s.engine ?? 'claude';
+  if (s.headless) return guarded(HEADLESS_HOW[engine] ?? 'headless', async () => ({ how: (await interruptHeadless(s.id))?.how ?? HEADLESS_HOW[engine] ?? 'headless' }));
+  if (engine === 'claude' && s.request?.id && h.sessionId) {
+    return {
+      how: 'hook',
+      async run({ actor = OWNER } = {}) {
+        const res = await answerRequest(h.sessionId, { request: s.request.id, decision: 'deny', message: 'Stopped from Drover', interrupt: true, actor });
+        // No hook held it any more: its dialog's own key denied it, in the pane.
+        if (res?.ok) return res.via === 'keys' ? { ok: true, via: 'pane', how: 'keys', request: s.request.id } : { ok: true, how: 'hook', request: s.request.id };
+        if (res?.held) return { ok: false, refused: true, held: true, request: s.request.id, reason: res.reason };
+        // Only a call nothing took or judged falls back to Escape in the pane (no daemon here holds requests).
+        if (!res || res.unsent) throw unsent(res?.reason ?? 'its hook did not take the answer');
+        // Judged and refused (the request settled, the dialog on screen is another one, its pane cannot be read):
+        // Escape now would land on whatever is on screen.
+        return { ok: false, refused: true, request: s.request.id, reason: res.reason ?? 'its hook did not take the answer', ...(res.dialog ? { dialog: res.dialog } : {}) };
+      },
+    };
+  }
+  if (engine === hermes.ENGINE) {
+    return guarded('session.interrupt', async () => {
+      if (!(await hermes.gatewayFor(s.home ?? hermes.rootHome()).catch(() => null))) throw unsent('no Hermes gateway runs this session');
+      await hermes.interrupt(s);
+      return {};
+    });
+  }
+  if (engine === 'codex' && s.threadId && codex.ownsThread(s.threadId)) return guarded('turn/interrupt', async () => { await codex.interruptTurn(s.threadId); return {}; });
+  return null;
 }
 
 /**
@@ -581,29 +1038,81 @@ export async function replyBrief(file) {
   if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) return hit.value;
   const a = await claude.askContext(file, { tailBytes: 256 * 1024 }).catch(() => null);
   const ask = a?.text ? ownerAsk(a.text, { owner: OWNER_NAME }) : null;
-  const value = a?.text ? { ts: a.ts ?? null, end: a.text.slice(-300), ...(ask ? { ask } : {}) } : null;
+  // pendingAsk: a question it asked that nobody answered (AskUserQuestion with no result), whatever its status says.
+  const value = a?.text || a?.pendingAsk ? { ts: a.ts ?? null, end: (a.text ?? '').slice(-300), ...(ask ? { ask } : {}), ...(a.pendingAsk ? { pendingAsk: a.pendingAsk } : {}) } : null;
   replyMemo.delete(file);
   replyMemo.set(file, { size: st.size, mtimeMs: st.mtimeMs, value });
   if (replyMemo.size > REPLY_MEMO_MAX) replyMemo.delete(replyMemo.keys().next().value);
   return value;
 }
+/** A report as it travels with a session or a window: its state, when, the event and what it named. */
+const reportBrief = (r) => ({ state: r.state, at: r.at, event: r.event ?? null, ...(r.message ? { message: r.message } : {}), source: r.source ?? 'hook' });
+
+/**
+ * What the board needs of each session beyond its registry row, all of it structured (no pane is read here):
+ *   reply        what a Claude session that is not working said last (replyBrief)
+ *   pendingAsk   a question or a plan a working Claude session put to its owner and nobody answered (claude.turnBrief)
+ *   activity     one line of what a working Claude session is on: its open tool call, else its last line
+ *   transcriptAt when its transcript was last written (ms)
+ *   report       what the session's own hooks last said (core/agent-reports.js)
+ *   seenAt       when its owner last looked at it (ms): what makes a finished turn "done" or not
+ */
 async function withReplies(list) {
-  return Promise.all(list.map(async (s) => {
-    if (s.engine !== 'claude' || s.status === 'busy' || !s.transcript || s.kind === 'headless') return s;
+  const [reports, seen, held] = await Promise.all([agentReports.readReports().catch(() => null), agentReports.readSeen().catch(() => new Map()), heldRequests().catch(() => ({}))]);
+  const baseline = seen.get('*') ?? 0;
+  return Promise.all(list.map(async (s0) => {
+    if (s0.live === false) return s0;
+    let s = withRequest(s0, held);
+    const sid = s.sessionId ?? s.id;
+    const filed = agentReports.reportFor(reports, { sessionId: sid, pane: String(s.tmux ?? '').match(/\.(%\d+)$/)?.[1] });
+    // A report filed under a pane belongs to whoever ran there then: not to a session that started later.
+    if (filed && (filed.session || filed.at >= (Date.parse(s.startedAt ?? 0) || 0))) s = { ...s, report: reportBrief(filed) };
+    const seenAt = Math.max(seen.get(sid) ?? 0, seen.get(s.id) ?? 0, baseline);
+    if (seenAt) s = { ...s, seenAt };
+    if (s.engine !== 'claude' || !s.transcript || s.kind === 'headless') return s;
+    // Mid-turn (working, or waiting on its owner): what it is on comes from its transcript.
+    if (s.status === 'busy' || s.status === 'waiting') {
+      const turn = await claude.turnBrief(s.transcript).catch(() => null);
+      return turn ? { ...s, transcriptAt: turn.at, ...(turn.pendingAsk ? { pendingAsk: turn.pendingAsk } : {}), ...(turn.line ? { activity: turn.line } : {}) } : s;
+    }
     const reply = await replyBrief(s.transcript);
-    return reply ? { ...s, reply } : s;
+    if (!reply) return s;
+    const { pendingAsk, ...said } = reply;
+    return { ...s, ...(said.end ? { reply: said } : {}), ...(pendingAsk ? { pendingAsk } : {}) };
   }));
 }
 
 /**
- * A bot's session changed outside an op (a receipt was written, an approval was asked or answered): the cached session
- * lists and boards go, and in the daemon this host's board data is read again behind its cached copy (the other hosts'
- * stay: dropping them would make the next board wait on every ssh).
+ * The two reads behind a host's board row (hostSummary). For this machine the daemon keeps them warm (server/http.js
+ * startSnapshots: the `snapshot` event), and a row built right after they were renewed reads them instead of loading
+ * the same two ops again (localBoardChanged).
  */
-function botsChanged() {
-  cache.invalidate('sessions.', 'native.');
-  if (notifier.daemon) hostSummary('', { fresh: true }).catch(() => {});   // only the daemon keeps a board
+export const BOARD_READS = Object.freeze({
+  sessions: Object.freeze({ op: 'sessions.list', args: Object.freeze({ includeRecent: false, compact: true }) }),
+  windows: Object.freeze({ op: 'tmux.windows', args: Object.freeze({ classify: true }) }),
+});
+/** The cache key of this machine's warm board read ('sessions' or 'windows'). */
+export const boardReadKey = (which) => cache.keyFor(BOARD_READS[which].op, BOARD_READS[which].args);
+
+/**
+ * Something this machine's board shows changed outside an op: a bot's session (a receipt was written, an approval was
+ * asked or answered), or, through the daemon's watch (core/agent-watch.js), an agent's registry status, its report or
+ * a request its hook holds. The cached reads of it go (also: more op prefixes to drop with them). In the daemon, which
+ * alone keeps a board, it is read again once: the two warm reads behind this host's row are renewed (one load running
+ * and one waiting at most per key, core/cache.js renew) and the row is built from what they read, not loaded a second
+ * time; until then their values and the row's are still served. The other hosts' rows stay: dropping them would make
+ * the next board wait on every ssh. Resolves when the row is (null when nothing was read).
+ */
+export function localBoardChanged({ also = [] } = {}) {
+  const keys = { sessions: boardReadKey('sessions'), windows: boardReadKey('windows') };
+  const renewed = notifier.daemon ? Object.values(keys).filter(cache.isWarm) : [];
+  cache.invalidate('sessions.', 'native.', ...also, { keep: renewed });
+  if (!notifier.daemon) return Promise.resolve(null);
+  const reads = { sessions: cache.kick(keys.sessions), windows: cache.kick(keys.windows) };
+  const rowKey = cache.keyFor('fleet.host', {}, { host: hosts.LOCAL });
+  return cache.renew(rowKey, hostRowLoader('', rowKey, reads)).catch(() => null);
 }
+function botsChanged() { localBoardChanged(); }
 approvals._deps.changed = botsChanged;
 /** Receipts were written (marked > 0): the bot's session now says less unread. Returns marked. */
 function afterSeen(marked) {
@@ -626,42 +1135,58 @@ export const local = {
     const agy = antigravity.configured() ? await antigravity.paneAgents(wins).catch(() => []) : [];
     // Agent match: registry tmux field is "session:@win.%pane"; match on window id.
     const byWin = new Map();
-    for (const r of reg) { const m = r.tmux?.match(/^(.+?):(@\d+)\.(%\d+)$/); if (m) byWin.set(`${m[1]}|${m[2]}`, r); }
+    // A window that held an earlier session too: the one still running is its agent.
+    for (const r of reg) { const m = r.tmux?.match(/^(.+?):(@\d+)\.(%\d+)$/); if (m && (r.alive !== false || !byWin.has(`${m[1]}|${m[2]}`))) byWin.set(`${m[1]}|${m[2]}`, r); }
     // An Antigravity session is matched by the pid holding its presence lock, else a lone antigravity pane in its cwd.
     const agyByWin = new Map();
     for (const a of agy) { const m = String(a.target).match(/^(.+?):(@\d+)$/); if (m) agyByWin.set(`${m[1]}|${m[2]}`, a); }
     const all = wins.map((w) => {
       const r = byWin.get(`${w.session}|${w.windowId}`);
-      if (r) return { ...w, agent: { engine: 'claude', sessionId: r.sessionId, name: r.name, status: r.status, pid: r.pid } };
+      // agentPane: the pane the session itself runs in (a window can be split), which is the one read and answered.
+      if (r) return { ...w, agent: { engine: 'claude', sessionId: r.sessionId, name: r.name, status: r.status, pid: r.pid }, agentPane: r.tmux.match(/\.(%\d+)$/)[1] };
       const a = agyByWin.get(`${w.session}|${w.windowId}`);
       if (a) return { ...w, agent: { engine: antigravity.ENGINE, sessionId: a.sessionId, name: a.name, status: a.status, pid: a.pid } };
       return { ...w, agent: /codex/i.test(w.cmd) ? { engine: 'codex', status: 'unknown' } : null };
     });
     // session, name, agentOnly and limit (core/session-filter.js) narrow the list before any pane is captured.
     const out = windowFiltersGiven(filters) ? filterWindows(all, filters) : all;
-    if (classify && classify !== 'false') {
-      // Screen classification for agent windows (idle / busy / dialog) in one pass,
-      // so the Home view does not have to capture every pane itself.
-      await Promise.all(out.filter((w) => w.agent).map(async (w) => {
+    // What the agents' panes show (tmux.readScreen), for the board. The screen is the fallback and the check, so a
+    // pane is read only when something has to be learned from it (ui/agents.js screenNeeded): to verify a block and
+    // get its dialog, for an agent nothing reports on, for a running turn that went quiet, and for an agent at rest,
+    // whose screen is remembered until its window's activity time moves (tmux.readScreenOnce). A turn that reports
+    // and writes its transcript is not read at all: its window says so (scrape: 'skip'). classify "all" reads every
+    // agent pane, as before; false reads none.
+    const mode = classify === false || classify === 'false' ? 'none' : classify === 'all' ? 'all' : 'smart';
+    if (mode !== 'none') {
+      const agents = out.filter((w) => w.agent);
+      const [reports, held] = agents.length ? await Promise.all([agentReports.readReports().catch(() => null), heldRequests().catch(() => ({}))]) : [null, {}];
+      const bySession = new Map(reg.map((r) => [r.sessionId, r]));
+      const now = Date.now();
+      const looked = [];
+      await Promise.all(agents.map(async (w) => {
+        const r = w.agent.engine === 'claude' ? bySession.get(w.agent.sessionId) : null;
+        // Its own report (its hooks, by session; by pane for an agent that names none), else the window option the hooks set.
+        const filed = agentReports.reportFor(reports, { sessionId: w.agent.sessionId, pane: w.agentPane ?? (w.panes === 1 ? w.paneId : null) });
+        const report = filed && !(r && !filed.session && filed.at < Date.parse(r.startedAt ?? 0)) ? reportBrief(filed) : w.droverState ? { state: w.droverState, source: 'tmux' } : null;
+        if (report) w.report = report;
+        // The window in front of an attached client is being looked at: its agent's finished turn is seen.
+        if (w.active && w.sessionAttached && w.agent.sessionId) looked.push(w.agent.sessionId);
+        const target = w.agentPane ? `${w.session}:${w.windowId}.${w.agentPane}` : w.target;
+        let why = 'all';
+        if (mode === 'smart') {
+          const working = /^(?:busy|active|running|working)$/i.test(String(w.agent.status ?? ''));
+          const turn = working && r?.transcript ? await claude.turnBrief(r.transcript).catch(() => null) : null;
+          why = screenNeeded({ pane: true, live: true, status: w.agent.status, waitsFor: r?.status === 'waiting' ? r.waitingFor : null, report: report ?? (w.aiState ? { state: w.aiState } : null), pendingAsk: Boolean(turn?.pendingAsk), reporting: Boolean(report || w.aiState), quietMs: turn ? now - turn.at : undefined, request: Boolean(held[w.agent.sessionId]?.request) });
+        }
+        if (!why && held[w.agent.sessionId]?.request) { w.scrape = 'skip'; w.screen = { state: 'dialog', reason: 'its hook holds the request it asks: the pane was not read', inferred: true }; w.tail = []; tmux.scrapeTotals.skip++; return; }
+        if (!why) { w.scrape = 'skip'; w.screen = { state: 'busy', reason: 'its turn reports and writes its transcript: the pane was not read', inferred: true }; w.tail = []; tmux.scrapeTotals.skip++; return; }
         try {
-          const text = await tmux.capture(w.target, { lines: 40 });
-          w.screen = tmux.classifyScreen(text);
-          // Alert inputs: Claude's held-peer-message dialog, the dialog's question and
-          // options, and a fingerprint so tmux.answer only answers the screen the owner saw.
-          const held = tmux.heldMessage(text);
-          if (held) { w.held = true; w.heldFrom = held.from; }
-          if (w.screen.state === 'dialog' || held) { w.dialog = tmux.dialogSummary(text); w.hash = tmux.screenHash(text); }
-          // Text in the input box: read again with escapes, only then, to tell typed text from a faint suggestion.
-          else if (tmux.inputBox(text)?.text) { const typed = tmux.typedInput(await tmux.capture(w.target, { lines: 40, escapes: true })); if (typed) w.input = typed; }
-          // Last meaningful lines of the pane (skip Claude's footer/prompt box), for the board strips.
-          const lines = tmux.withoutSidePane(text).split('\n').map((l) => l.trimEnd()).filter((l) => l.trim()
-            && !/^[╭╰│╮╯─\s>›]+$/.test(l)
-            && !/\? for shortcuts|bypass permissions on|accept edits on|plan mode on/i.test(l)
-            && (l.match(/\|/g) ?? []).length < 3   /* tmux / claude status lines are pipe-separated */
-            && !/^\s*[▶►⏵]{1,2}\s/.test(l));
-          w.tail = lines.slice(-3);
+          const { from, ...read } = mode === 'smart' ? await tmux.readScreenOnce(target, { activityTs: w.activityTs }) : { ...(await tmux.readScreen(target)), from: 'read' };
+          Object.assign(w, read);
+          w.scrape = from; if (mode === 'smart') w.scrapeWhy = why;
         } catch (e) { w.screen = { state: 'unknown', reason: e.message }; w.tail = []; }
       }));
+      if (looked.length) await agentReports.markSeen(looked, { now, minGapMs: 30_000 }).catch(() => {});
     }
     return compact === true || compact === 'true' ? out.map(compactWindow) : out;
   },
@@ -670,7 +1195,9 @@ export const local = {
     const text = await tmux.capture(target, { lines });
     const screen = tmux.classifyScreen(text), held = tmux.heldMessage(text);
     // A dialog on screen comes with what answering it needs, read from this same capture (native.answerFields).
-    const answer = screen.state === 'dialog' || held ? native.answerFields({ screen: screen.state, held: Boolean(held), dialog: tmux.dialogSummary(text), hash: tmux.screenHash(text) }) : {};
+    // The hash an answer must match is taken at the depth the answer itself reads (tmux.SCREEN_LINES), whatever was asked for here.
+    const basis = (screen.state === 'dialog' || held) && Number(lines) !== tmux.SCREEN_LINES ? await tmux.capture(target, { lines: tmux.SCREEN_LINES }).catch(() => text) : text;
+    const answer = screen.state === 'dialog' || held ? native.answerFields({ screen: screen.state, held: Boolean(held), dialog: tmux.dialogSummary(text), hash: tmux.screenHash(basis) }) : {};
     return { target, text, screen, ...answer };
   },
   /** Several panes in one call (the Wall): per-target rows, one bad target never fails the call (tmux.captureMany). */
@@ -678,14 +1205,23 @@ export const local = {
     return { captures: await tmux.captureMany(targets, { lines, escapes: !(escapes === false || escapes === 'false') }) };
   },
   async 'tmux.send'({ target, text, enter = true, force = false, actor = OWNER }) {
+    // Without force a dialog refuses the paste (tmux.send); forced into one, its Enter answers it, so the hold applies.
+    const blocked = force ? await delegateHoldOnScreen(target, actor) : null;
+    if (blocked) return { ok: false, refused: true, reason: blocked };
     const r = await tmux.send(target, str(text, 'text', { allowEmpty: true }), { enter, force });
     if (r.ok) await events.append({ type: 'message', to: { kind: 'tmux', host: hosts.localShortName(), id: target }, text, delivery: { ok: true, via: 'tmux paste' } }, { actor });
     return r;
   },
-  async 'tmux.keys'({ target, keys }) { return tmux.sendKeys(target, keys); },
+  async 'tmux.keys'({ target, keys, actor = OWNER }) {
+    // A digit, Enter or Escape on a dialog answers it as surely as tmux.answer does: the same hold applies.
+    const blocked = await delegateHoldOnScreen(target, actor);
+    if (blocked) return { ok: false, refused: true, reason: blocked };
+    return tmux.sendKeys(target, keys);
+  },
   async 'tmux.answer'({ target, key, expect, actor = OWNER }) {
-    // A dialog the owner's delegate holds, or sent on to the owner, is not another agent's to answer (core/delegate-items.js).
-    const blocked = delegateItems.answerBlock(target, actor, expect);
+    // A dialog the owner's delegate holds, or sent on to the owner, is not another agent's to answer (core/delegate-items.js),
+    // checked on the dialog the pane shows now, under the pane and the session in it.
+    const blocked = await delegateHoldOnScreen(target, actor);
     if (blocked) return { ok: false, refused: true, reason: blocked };
     const r = await tmux.answer(target, str(key, 'key', { max: 20 }), { expect });
     if (r.ok) await events.append({ type: 'message', to: { kind: 'tmux', host: hosts.localShortName(), id: target }, text: `[key ${key}]`, delivery: { ok: true, via: 'tmux answer', question: r.dialog?.question ?? null } }, { actor });
@@ -696,15 +1232,37 @@ export const local = {
    * window is looked up) or a window target. tmux.answer does the rest: it refuses a screen with no dialog, a screen
    * that changed since `expect` was read, and a key the dialog does not take.
    */
-  async 'sessions.answer'({ id, key, expect, actor = OWNER }) {
+  async 'sessions.answer'({ id, key, expect, request, decision, message, answers, interrupt, actor = OWNER }) {
     const sid = str(id, 'id', { max: 200 });
+    // A request its hook holds (core/requests.js): answered by its id, through the hook, which closes the dialog.
+    const byRequest = await answerRequest(sid, { key, expect, request, decision, message, answers, interrupt, actor });
+    if (byRequest) return byRequest;
     // A Hermes session's approval or question is held by its gateway, not drawn in a pane: answered there (core/hermes.js
-    // answer). A headless Hermes entry answers for the conversation it made.
-    const h = WINDOW_TARGET.test(sid) || !hermes.configured() || (await claude.findSession(sid)) ? null
-      : (await headlessHermesSession(await readHeadless(sid))) ?? await hermes.findSession(sid).catch(() => null);
-    if (h) return answerHermes(h, str(key, 'key', { max: 20 }), expect, actor);
+    // answer). A headless Hermes entry answers for the conversation it made. A hold on that prompt is filed under the
+    // session (core/notify.js): checked here, as a key on a pane is checked on the pane.
+    const h = await hermesToAnswer(sid);
+    if (h) {
+      const k = str(key, 'key', { max: 20 });
+      const blocked = await delegateHold(null, actor, { sessionIds: [h.id, sid] });
+      if (blocked) return { ok: false, refused: true, held: true, reason: blocked, target: h.id };
+      return answerHermes(h, k, expect, actor);
+    }
+    // The key goes to the session's own pane; the answer names its window, as it always has.
     const target = await answerTarget(sid);
-    return { ...(await local['tmux.answer']({ target, key, expect, actor })), target };
+    return { ...(await local['tmux.answer']({ target, key, expect, actor })), target: windowOf(target) };
+  },
+  /** Where an act another host's daemon is about to send here would land, for its delegate's holds (holdFacts): asked of this machine's daemon, which holds its requests. */
+  async 'delegates.holdFacts'(args = {}) {
+    // With this machine's own names (machine), whichever of its ssh aliases the hub reached it by: the hub matches its
+    // holds on them (remoteHold).
+    const own = (f) => (f && typeof f === 'object' ? { ...f, machine: hosts.selfNames() } : f);
+    if (!requests.heldHere()) return own(await preferDaemon('delegates.holdFacts', args, () => holdFacts(args)));
+    return own(await holdFacts(args));
+  },
+  /** The requests this machine's hooks handed to the daemon (core/requests.js): { requests: { <session>: { request, open, history } } }. */
+  async 'requests.list'() {
+    if (!requests.heldHere()) return preferDaemon('requests.list', {}, () => ({ requests: {}, heldHere: false }));
+    return { requests: requests.list(), heldHere: true };
   },
   async 'tmux.new'({ session, name, cwd, argv }) {
     if (argv !== undefined && (!Array.isArray(argv) || argv.some((a) => typeof a !== 'string'))) throw new Error('argv must be string[]');
@@ -794,7 +1352,7 @@ export const local = {
       await _waitReply.sleep(Math.min(WAIT_REPLY_EVERY_MS, lim.timeoutSec * 1000 - waitedMs));
     }
   },
-  async 'sessions.message'({ id, text, actor = OWNER, wait, thread }) {
+  async 'sessions.message'({ id, text, actor = OWNER, wait, thread, turn }) {
     let s = await sessionById(str(id, 'id'));
     // A Claude session that handed off is gone or dead; its handoff chain says which live session carries on.
     const handoff = await handoffSuccessor(id, s);
@@ -820,12 +1378,19 @@ export const local = {
       const r = await openclaw.message(text, { actor, thread, wait: !(wait === false || wait === 'false') });
       return { ...r, session: { id: s.id, name: s.name, status: r.pending ? 'busy' : s.status } };
     }
+    // A question a Hermes session waits on takes a message as its answer (hermes.send). While the owner's delegate holds
+    // a prompt of that session (or sent it on to the owner), an agent's message does not answer it: it goes in as a
+    // turn of its own, queued behind the question (prompt.submit, Hermes's own inbox), and the result says so (held).
+    // turn: the hub found such a hold for this host (core/api.js remoteQuestion), where none is filed.
+    const isHermes = s.engine === hermes.ENGINE;
+    const held = isHermes ? await delegateHold(null, actor, { sessionIds: [s.sessionId, s.id] }) : null;
+    const asTurn = isHermes && (Boolean(held) || turn === true || turn === 'true');
     let delivery;
     try {
-      if (s.headless) delivery = await sendHeadless(s.id, text);
+      if (s.headless) delivery = await sendHeadless(s.id, text, asTurn ? { turn: true } : {});
       else if (s.engine === grok.ENGINE) delivery = await grok.send(s.id, text, { actor });
       else if (s.engine === 'claude') delivery = await claude.sendToSession(s, text, { fromName: `drover (${actor})` });
-      else if (s.engine === hermes.ENGINE) delivery = await hermes.send(s, text);
+      else if (isHermes) delivery = await hermes.send(s, text, asTurn ? { turn: true } : {});
       else if (s.engine === antigravity.ENGINE) delivery = await antigravity.send(s, text);
       else delivery = await codex.sendTurn(s.threadId, text, { cwd: s.cwd });
     } catch (e) { delivery = { ok: false, error: resolved ? `${e.message} (sent on: ${resolved.resolvedWhy})` : withNote(e.message, handoff) }; }
@@ -834,7 +1399,7 @@ export const local = {
     const ev = await events.append({ type: 'message', to, text, ...(delivery.ref ? { ref: delivery.ref } : {}), delivery, ...resolved }, { actor });
     if (!delivery.ok) throw Object.assign(new Error(delivery.error ?? 'delivery failed'), { event: ev.id }, handoff && !handoff.to ? { candidates: handoff.candidates } : {});
     const warning = slashWarning(s, text);
-    return { ...delivery, event: ev.id, session: { id: s.id ?? s.sessionId ?? s.threadId, name: s.name, status: s.status }, ...resolved, ...(warning ? { warning } : {}) };
+    return { ...delivery, event: ev.id, session: { id: s.id ?? s.sessionId ?? s.threadId, name: s.name, status: s.status }, ...resolved, ...(warning ? { warning } : {}), ...(held ? { held: true, queued: true, note: HELD_TURN_NOTE } : {}) };
   },
 
   // ---- launch
@@ -851,8 +1416,9 @@ export const local = {
   },
   async 'codex.thread'({ threadId }) { return readCodexThread(str(threadId, 'threadId', { max: 200 })); },
   async 'headless.get'({ id }) { return readHeadless(str(id, 'id')); },
-  async 'headless.send'({ id, text }) { return sendHeadless(str(id, 'id'), str(text, 'text')); },
+  async 'headless.send'({ id, text, turn }) { return sendHeadless(str(id, 'id'), str(text, 'text'), { turn: turn === true || turn === 'true' }); },
   async 'headless.stop'({ id }) { return stopHeadless(str(id, 'id')); },
+  async 'headless.interrupt'({ id }) { return interruptHeadless(str(id, 'id')); },
 
   // ---- truth file
   async 'events.state'({ keys, ...featureArgs } = {}) {
@@ -1004,6 +1570,12 @@ export const local = {
   async 'terminals.close'({ id }) { return terminals.close(str(id, 'id')); },
 };
 
+/** The Hermes session whose prompt sessions.answer would answer for sid (by id, title or headless id), or null: a window target, or a Claude session, is not one. */
+async function hermesToAnswer(sid) {
+  if (WINDOW_TARGET.test(sid) || !hermes.configured() || (await claude.findSession(sid))) return null;
+  return (await headlessHermesSession(await readHeadless(sid))) ?? await hermes.findSession(sid).catch(() => null);
+}
+
 /** sessions.answer for a Hermes session: the gateway answers the prompt it holds; an answer that went through is recorded as a message. */
 async function answerHermes(s, key, expect, actor) {
   const r = await hermes.answer(s, key, { expect });
@@ -1046,7 +1618,7 @@ function stallMinutes(v) {
 }
 
 /** Ops that must never be forwarded (they are about the front itself). */
-const FRONT_ONLY = new Set(['host.list', 'host.probe', 'fleet.summary', 'fleet.vitals', 'fleet.place', 'fleet.versions', 'native.summary', 'native.board', 'native.notifications', 'search.fleet', 'search.grepFleet', 'docker.fleet', 'prompts.list', 'focus.set', 'focus.get', 'daemon.perf']);
+const FRONT_ONLY = new Set(['agents.list', 'host.list', 'host.probe', 'fleet.summary', 'fleet.vitals', 'fleet.place', 'fleet.versions', 'native.summary', 'native.board', 'native.notifications', 'search.fleet', 'search.grepFleet', 'docker.fleet', 'prompts.list', 'focus.set', 'focus.get', 'daemon.perf']);
 
 // Per-host board data goes through the shared cache (stale-while-revalidate,
 // persisted) so the board renders at once and a down host still shows its last
@@ -1072,15 +1644,23 @@ export function failedHostRow(name, prev, { error, ms, now = Date.now(), invento
   return { host: name, ok: false, ms, error, sessions: [], windows: inventory?.windows ?? [], fallback: inventory ? { source: inventory.source, ts: inventory.ts } : null, ts };
 }
 
-async function hostSummary(host, { maxAgeMs, fresh = false }) {
+/**
+ * The loader of a host's board row (fleet.host). reads: { sessions, windows }, promises of renewed warm reads of this
+ * machine (core/cache.js entries, localBoardChanged) to build it from; a read that failed, or none, is loaded here.
+ */
+function hostRowLoader(host, key, reads = null) {
   const name = host || hosts.LOCAL;
-  const key = cache.keyFor('fleet.host', {}, { host: name });
-  const loader = async () => {
+  const read = async (which) => {
+    const e = reads?.[which] ? await reads[which] : null;
+    if (e && e.value !== undefined && !e.error) return e.value;
+    return callOn(host, BOARD_READS[which].op, { ...BOARD_READS[which].args }, dispatchLocal, { timeoutMs: 25_000 });
+  };
+  return async () => {
     const t0 = Date.now();
     try {
       const [sess, wins, recent] = await Promise.all([
-        callOn(host, 'sessions.list', { includeRecent: false, compact: true }, dispatchLocal, { timeoutMs: 25_000 }),
-        callOn(host, 'tmux.windows', { classify: true }, dispatchLocal, { timeoutMs: 25_000 }),
+        read('sessions'),
+        read('windows'),
         // That host's own alerts (its daemon's detector ring). An older host without the op answers an error: fine.
         host ? callOn(host, 'notify.recent', { limit: 60 }, dispatchLocal, { timeoutMs: 15_000 }).catch(() => null) : null,
       ]);
@@ -1096,7 +1676,11 @@ async function hostSummary(host, { maxAgeMs, fresh = false }) {
       return failedHostRow(name, null, { error: e.message, ms: Date.now() - t0, inventory: inv });
     }
   };
-  const r = await cache.get(key, loader, { ttl: maxAgeMs, maxStale: 24 * 3600_000, fresh });
+}
+
+async function hostSummary(host, { maxAgeMs, fresh = false }) {
+  const key = cache.keyFor('fleet.host', {}, { host: host || hosts.LOCAL });
+  const r = await cache.get(key, hostRowLoader(host, key), { ttl: maxAgeMs, maxStale: 24 * 3600_000, fresh });
   return { ...r.value, cache: r.meta };
 }
 
@@ -1716,6 +2300,8 @@ export const _waitReply = { now: () => Date.now(), sleep: (ms) => new Promise((r
 
 export function hostTimeoutMs(op, args = {}) {
   if (op === 'files.wait') return waitLimits(args).timeoutSec * 1000 + 60_000;
+  if (op === 'agents.wait') return waitReplyLimits(args).timeoutSec * 1000 + 60_000;
+  if (op === 'agents.send' && Number(args.waitFor) > 0) return waitReplyLimits({ timeoutSec: args.waitFor }).timeoutSec * 1000 + 90_000;
   if (op === 'sessions.waitReply') return waitReplyLimits(args).timeoutSec * 1000 + 60_000;
   return HOST_TIMEOUT_MS[op] ?? (op.startsWith('launch') ? 120_000 : 60_000);
 }
@@ -1819,11 +2405,18 @@ async function dispatchRouted(op, args = {}) {
     delete rest.callerCwd;
   }
   // host is an argument of these, not where they run.
-  if ((op === 'search.fleet' || op === 'prompts.list' || op === 'focus.set') && host !== undefined) rest.host = host;
+  if ((op === 'search.fleet' || op === 'prompts.list' || op === 'focus.set' || op === 'agents.list') && host !== undefined) rest.host = host;
+  // An op on one agent runs where the agent is: the host named, else here, else the one host whose board shows it.
+  if (AGENT_OPS.has(op)) return agentRouted(op, host, rest);
   // A docker op this table does not have (down, rm, kill, ...) is refused here, never forwarded for another host to refuse.
   if (typeof op === 'string' && op.startsWith('docker.') && !local[op] && !front[op]) return dispatchLocal(op, rest);
   if (!host && op === 'sessions.message' && !openclaw.isManagerId(rest.id) && !grok.isGrokTarget(rest.id)) return messageHereOrWhereItLives(rest);
   if (FRONT_ONLY.has(op) || !host || host === hosts.LOCAL) return dispatchLocal(op, rest);
+  // A key, keys, a forced paste or an answer on a pane there: the hub's holds for that host first (remoteHold).
+  if (HELD_ACTS.has(op)) {
+    const blocked = await remoteHold(host, op, rest);
+    if (blocked) return { ok: false, refused: true, reason: blocked, host };
+  }
   if (op === 'sessions.answer') return answerOn(host, rest);
   // A manager on another host answers inside the call (its drover rpc is not the daemon, so wait: false waits there):
   // it gets the manager's own 15-minute budget, and this daemon answers wait: false itself (managerMessageOn).
@@ -1840,8 +2433,15 @@ async function dispatchRouted(op, args = {}) {
   if (op === 'files.wait') return callOn(host, op, rest, dispatchLocal, { timeoutMs: hostTimeoutMs(op, rest) }).catch((e) => {
     throw /unknown op files\.wait/.test(e?.message ?? '') ? new Error(`${host} runs Drover code from before files.wait: update Drover there (${UPDATE_HINT})`) : e;
   });
-  if (op === 'sessions.message' && !grok.isGrokTarget(rest.id)) return messageOrQueue(host, rest);
+  if (op === 'sessions.message' && !grok.isGrokTarget(rest.id)) return messageThere(host, rest);
   return callOn(host, op, rest, dispatchLocal, { timeoutMs: hostTimeoutMs(op, rest) });
+}
+
+/** sessions.message to another host: past a question the hub's delegate holds there, as a turn of its own (remoteQuestion). */
+async function messageThere(host, rest) {
+  const held = await remoteQuestion(host, 'sessions.message', rest);
+  const r = await messageOrQueue(host, held ? { ...rest, turn: true } : rest);
+  return held ? { ...r, held: true, queued: true, note: HELD_TURN_NOTE } : r;
 }
 
 /**
@@ -1855,6 +2455,50 @@ async function dispatchRouted(op, args = {}) {
  * missing seenAgoS) stays the error with its hint.
  */
 const ROUTE_SEEN_MAX_S = 120;
+/**
+ * An op on one agent (core/agents.js ROUTED). The manager and a Grok bot are reached as sessions.message reaches them
+ * (their gateway, their inbox: no screen to read). With a host named it runs there; a host whose Drover predates
+ * agents.* gets the same act through the ops it has (agents.js legacy), and a send to a host that cannot be reached
+ * waits in the mailbox as sessions.message's does. With no host it runs here, and when this machine has no such agent
+ * and the board shows it live on exactly one other host (read in the last two minutes), there.
+ */
+async function agentRouted(op, host, rest) {
+  const id = typeof rest.id === 'string' ? rest.id.trim() : '';
+  if (op === 'agents.send' && (openclaw.isManagerId(id) || grok.isGrokTarget(id))) {
+    const r = await dispatchRouted('sessions.message', { ...(host ? { host } : {}), id, text: rest.text, actor: rest.actor, ...(rest.wait === undefined ? {} : { wait: rest.wait }), ...(rest.thread === undefined ? {} : { thread: rest.thread }) });
+    return { ...r, ok: r?.ok !== false, via: 'inbox' };
+  }
+  const there = async (h, args) => {
+    const call = (o, a) => callOn(h, o, a, dispatchLocal, { timeoutMs: hostTimeoutMs(o, a) });
+    // A key or an answer on its pane there: the hub's holds for that host first (remoteHold).
+    const blocked = await remoteHold(h, op, args);
+    if (blocked) return { ok: false, refused: true, reason: blocked, host: h };
+    // A message that would answer a question the delegate holds there goes in as a turn of its own (remoteQuestion).
+    const held = op === 'agents.send' && await remoteQuestion(h, op, args);
+    try { const r = await call(op, held ? { ...args, turn: true } : args); return held ? { ...r, held: true, queued: true, note: HELD_TURN_NOTE } : r; }
+    catch (e) {
+      if (String(e?.message ?? '').includes(`unknown op ${op}`)) return agentLegacy(op, args, call, h);
+      // That host cannot be reached at all: a plain message waits for it, as sessions.message's does.
+      if (op === 'agents.send' && mailbox.isUnreachable(e)) return { ...(await messageOrQueue(h, { id: args.id, text: args.text, actor: args.actor })), via: 'inbox' };
+      throw e;
+    }
+  };
+  if (host && host !== hosts.LOCAL) return there(host, rest);
+  try { return await dispatchLocal(op, rest); }
+  catch (e) {
+    if (!e?.agentNotFound || host === hosts.LOCAL) throw e;
+    // Not on this machine: the board's cached rows (no ssh) may show it live on another.
+    const elsewhere = TMUX_TARGET_RE.test(id) ? [] : await elsewhereFromCache(id, { exclude: [hosts.LOCAL] }).catch(() => []);
+    const only = elsewhere.length === 1 ? elsewhere[0] : null;
+    if (!only || !(only.id === id || only.name === id) || !(Number.isFinite(only.seenAgoS) && only.seenAgoS <= ROUTE_SEEN_MAX_S) || !only.route || only.route === hosts.LOCAL) {
+      if (elsewhere.length) { e.message = withElsewhere(e.message, elsewhere); e.elsewhere = elsewhere; }
+      throw e;
+    }
+    const r = await there(only.route, { ...rest, id: only.id });
+    return { ...r, routedTo: { host: only.route, id: only.id, name: only.name ?? null, why: `not on this machine; the board shows it on ${only.route} only` } };
+  }
+}
+
 async function messageHereOrWhereItLives(rest) {
   try { return await dispatchLocal('sessions.message', rest); }
   catch (e) {
@@ -1862,7 +2506,7 @@ async function messageHereOrWhereItLives(rest) {
     const found = Array.isArray(e?.elsewhere) ? e.elsewhere : [];
     const only = found.length === 1 ? found[0] : null;
     if (!only || !/^session not found/.test(e.message ?? '') || !(only.id === want || only.name === want) || !(Number.isFinite(only.seenAgoS) && only.seenAgoS <= ROUTE_SEEN_MAX_S) || !only.route || only.route === hosts.LOCAL) throw e;
-    const r = await messageOrQueue(only.route, rest);
+    const r = await messageThere(only.route, rest);
     return { ...r, routedTo: { host: only.route, id: only.id, name: only.name ?? null, why: `not on this machine; live on ${only.route} as of ${only.seenAgoS} s ago, the only host that shows it` } };
   }
 }
@@ -1955,13 +2599,15 @@ export const CACHE_POLICY = {
   'events.state': 5_000, 'events.tail': 5_000, 'features.list': 5_000, 'features.get': 5_000, 'memory.overview': 30_000, 'memory.repos': 300_000,
   'reflections.list': 30_000, 'reflections.repos': 30_000, 'skills.workshop.list': 15_000, 'skills.workshop.changes': 15_000, 'skills.workshop.drafts': 15_000, 'skills.workshop.usage': 60_000, 'terminals.list': 5_000, 'headless.list': 3_000,
   'credentials.status': 3_000, 'survey.list': 10_000,
-  'files.roots': 30_000, 'openclaw.status': 30_000, 'openclaw.check': 30_000, 'openclaw.feed': 10_000, 'native.summary': 5_000, 'native.board': 3_000, 'openclaw.threads': 3_000, 'prompts.list': 15_000,
+  'files.roots': 30_000, 'openclaw.status': 30_000, 'openclaw.check': 30_000, 'openclaw.feed': 10_000, 'native.summary': 5_000, 'native.board': 3_000, 'agents.list': 3_000, 'openclaw.threads': 3_000, 'prompts.list': 15_000,
   'docker.stacks': 30_000, 'hermes.status': 10_000,
 };
 const INVALIDATES = {
+  'agents.send': ['events.', 'tmux.', 'openclaw.threads', 'native.'], 'agents.answer': ['tmux.', 'fleet.', 'events.', 'native.', 'sessions.', 'agents.'], 'agents.keys': ['tmux.'], 'agents.interrupt': ['tmux.', 'fleet.', 'native.', 'sessions.', 'headless.'],
+  'agents.seen': ['sessions.', 'fleet.', 'native.', 'agents.'], 'agents.report': ['sessions.', 'tmux.', 'fleet.', 'native.', 'agents.'], 'agents.release': ['sessions.', 'tmux.', 'fleet.', 'native.', 'agents.'],
   'tmux.send': ['tmux.'], 'tmux.keys': ['tmux.'], 'tmux.new': ['tmux.', 'fleet.', 'native.'], 'tmux.kill': ['tmux.', 'fleet.', 'native.'], 'tmux.rename': ['tmux.', 'fleet.'],
   'sessions.message': ['events.', 'openclaw.threads'], 'launch.start': ['sessions.', 'tmux.', 'fleet.', 'events.', 'headless.', 'credentials.', 'native.'],
-  'headless.send': ['headless.', 'events.'], 'headless.stop': ['headless.', 'sessions.', 'fleet.', 'native.'],
+  'headless.send': ['headless.', 'events.'], 'headless.stop': ['headless.', 'sessions.', 'fleet.', 'native.'], 'headless.interrupt': ['headless.', 'sessions.', 'native.'],
   'events.append': ['events.', 'features.'], 'events.importLegacy': ['events.', 'features.'], 'features.upsert': ['events.', 'features.'],
   'memory.handoff.write': ['memory.', 'events.'], 'reflections.add': ['reflections.', 'memory.'], 'reflections.mark': ['reflections.', 'memory.'],
   'reflections.edit': ['reflections.', 'memory.'], 'reflections.apply': ['reflections.', 'memory.'],
@@ -1969,7 +2615,7 @@ const INVALIDATES = {
   'skills.workshop.applyDraft': ['skills.'], 'skills.workshop.discardDraft': ['skills.'], 'skills.workshop.setMode': ['skills.'],
   'terminals.open': ['terminals.'], 'terminals.close': ['terminals.'],
   'credentials.throttle': ['credentials.'], 'survey.run': ['survey.', 'events.'],
-  'tmux.answer': ['tmux.', 'fleet.', 'events.', 'native.'], 'sessions.answer': ['tmux.', 'fleet.', 'events.', 'native.'],
+  'tmux.answer': ['tmux.', 'fleet.', 'events.', 'native.'], 'sessions.answer': ['tmux.', 'fleet.', 'events.', 'native.', 'sessions.', 'agents.'],
   'settings.set': ['settings.', 'events.'], 'settings.reset': ['settings.', 'events.'], 'notify.mute': ['settings.', 'events.'], 'notify.unmute': ['settings.', 'events.'],
   'notify.test': ['notify.', 'events.'], 'notify.send': ['notify.', 'events.'],
   'sessions.seen': ['events.', 'sessions.'],
@@ -2112,7 +2758,21 @@ local['cache.stats'] = async () => cache.stats();
 // What this process's event loop and ops cost (core/perf.js): the daemon measures its loop, any process its ops.
 local['daemon.perf'] = perf.ops_['daemon.perf'];
 Object.assign(local, focus.ops);
-local['cache.invalidate'] = async ({ ops: prefixes } = {}) => ({ dropped: cache.invalidate(...(Array.isArray(prefixes) && prefixes.length ? prefixes : ['']) ) });
+// agents.*: one agent, one send (core/agents.js), built from the ops above.
+const agentsApi = agentOps({
+  local, dispatch: (op, args) => dispatch(op, args), sessionById,
+  successor: (id) => handoffSuccessor(id, null),
+  // An Antigravity session names no pane in its record: the one its own process holds, verified by pid.
+  panelessTarget: async (s) => (s?.engine === antigravity.ENGINE && antigravity.configured() ? antigravity.verifiedPane(s) : null),
+  engineInterrupt: (h) => engineInterrupt(h),
+  waitLimits: waitReplyLimits, now: () => _waitReply.now(), sleep: (ms) => _waitReply.sleep(ms),
+});
+Object.assign(local, agentsApi.local);
+Object.assign(front, agentsApi.front);
+local['cache.invalidate'] = async ({ ops } = {}) => {
+  const prefixes = Array.isArray(ops) ? ops.filter((p) => typeof p === 'string') : [];   // strings only: a last object is invalidate's options
+  return { dropped: cache.invalidate(...(prefixes.length ? prefixes : [''])) };
+};
 export { cache, notifier };
 
 export const OPS = [...Object.keys(local), ...Object.keys(front)];

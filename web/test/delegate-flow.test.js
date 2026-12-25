@@ -451,6 +451,119 @@ describe('dialogs in a session\'s pane (permission prompts, questions, plan appr
     const r = await dispatch('tmux.answer', { target: 'work:@11', key: '1', expect: 'h-m', actor: 'manager' });
     assert.equal(r.refused, true); assert.match(r.reason, /only the owner/);
   });
+  test('the hold: only an item about a dialog holds, found under the pane or the session, and a pane no session was tied to may be any session\'s', () => {
+    const at = new Date().toISOString(), until = new Date(Date.now() + 600_000).toISOString();
+    const item = (over) => ({ id: 'dn_h1', host: null, state: 'open', createdAt: at, holdUntil: until, target: 'work:@30', sessionId: null, kind: 'dialog', ...over });
+    try {
+      // A notice (an agent's report, a session that died, the manager's reply) holds nothing, under the pane or the session.
+      for (const kind of ['agent', 'notice', 'died', 'reply']) {
+        items._reset([item({ kind, sessionId: 's-1' })]);
+        assert.equal(items.holding(), false, kind);
+        assert.equal(items.answerBlock('work:@30', 'manager', 'h'), null, kind);
+        assert.equal(items.answerBlock(null, 'manager', undefined, { sessionIds: ['s-1'] }), null, kind);
+      }
+      for (const kind of ['dialog', 'question', 'status', 'held-message', undefined]) {
+        items._reset([item({ kind })]);
+        assert.equal(items.holding(), true, String(kind));
+        assert.match(items.answerBlock(null, 'manager', 'h', { targets: ['work:3', 'work:@30'] }) ?? '', /with the owner's delegate/, String(kind));
+      }
+      // Filed under the session (a prompt it reported names no pane): found by the session in the pane a key goes to.
+      items._reset([item({ target: null, sessionId: 's-2' })]);
+      assert.match(items.answerBlock(null, 'mcp', 'h', { targets: ['work:@31.%9'], sessionIds: ['s-2'] }), /with the owner's delegate/);
+      assert.equal(items.answerBlock(null, 'mcp', 'h', { targets: ['work:@31.%9'], sessionIds: ['s-3'] }), null, 'another session\'s');
+      // The session's pane cannot be found: a hold on a pane no session was tied to may be its dialog; one tied to
+      // another session is not.
+      items._reset([item({})]);
+      assert.match(items.answerBlock(null, 'mcp', undefined, { sessionIds: ['s-4'], unplaced: true }), /with the owner's delegate/);
+      assert.equal(items.answerBlock(null, 'mcp', undefined, { sessionIds: ['s-4'] }), null, 'only when the pane is unknown');
+      items._reset([item({ sessionId: 's-5' })]);
+      assert.equal(items.answerBlock(null, 'mcp', undefined, { sessionIds: ['s-4'], unplaced: true }), null);
+      assert.equal(items.holding(), true);
+      items._reset([]);
+      assert.equal(items.holding(), false, 'no item: nothing is held');
+    } finally { items._reset(); }
+  });
+  test('sent on to the owner, the dialog stays held when it is drawn again at another width, and while a reported prompt is still asked', () => {
+    const at = new Date().toISOString();
+    const RESIZED = PERMISSION.replace(/\n {2}/g, '\n      ').replace('Do you want to proceed?', '   Do you want to   proceed?');
+    const item = (over) => ({ id: 'dn_e1', host: null, state: 'escalated', createdAt: at, closedAt: at, target: 'work:@32', sessionId: null, kind: 'dialog', hash: 'h-then', screen: PERMISSION, ...over });
+    try {
+      items._reset([item({})]);
+      assert.match(items.answerBlock('work:@32', 'mcp', 'h-then'), /only the owner answers it/, 'the screen it was sent on');
+      assert.match(items.answerBlock('work:@32', 'mcp', 'h-resized', { dialog: items.sig(RESIZED) }), /only the owner answers it/, 'the same dialog, drawn again');
+      assert.equal(items.answerBlock('work:@32', 'mcp', 'h-next', { dialog: items.sig(PLAN) }), null, 'another dialog on that pane is fair game');
+      assert.match(items.answerBlock('work:@32', 'mcp', undefined), /only the owner answers it/, 'no screen to compare: it may be');
+      // A reported prompt (no pane, its hash the prompt's id) is that prompt while the prompt is asked.
+      items._reset([item({ target: null, sessionId: 's-6', hash: 'rq_00000001', screen: undefined })]);
+      const keyOn = (asked) => items.answerBlock(null, 'mcp', 'h-screen', { targets: ['work:@33.%2'], sessionIds: ['s-6'], dialog: items.sig(PERMISSION), asked });
+      assert.match(keyOn(() => true), /only the owner answers it/);
+      assert.equal(keyOn(() => false), null, 'answered since: the pane\'s next dialog is fair game');
+    } finally { items._reset(); }
+  });
+  test('a hold on a prompt a session reported holds nothing once the prompt is asked no more, open or sent on, whatever screen the act names; the sweep lets it go', async () => {
+    const at = new Date().toISOString(), until = new Date(Date.now() + 600_000).toISOString();
+    const item = (over) => ({ id: 'dn_p1', host: null, state: 'escalated', createdAt: at, closedAt: at, holdUntil: until, target: null, sessionId: 's-7', kind: 'dialog', hash: 'rq_00000002', delegate: 'aide', ...over });
+    const saved = { ...items._deps };
+    try {
+      for (const state of ['open', 'escalated']) {
+        items._reset([item({ state })]);
+        const by = (asked) => items.answerBlock(null, 'mcp', undefined, { sessionIds: ['s-7'], asked });
+        assert.match(by(() => true) ?? '', /owner's delegate/, `${state}: still asked`);
+        assert.equal(by(() => false), null, `${state}: answered, it holds nothing (an answer by id has no screen to compare)`);
+      }
+      // The sweep asks the prompt's host; the first answer that it is asked no more lets it go.
+      let asked = true;
+      const seen = [];
+      items._deps.dispatch = async (op, args) => { seen.push({ op, args }); return op === 'delegates.holdFacts' ? { kind: 'none', asked: { rq_00000002: asked } } : { ok: true }; };
+      items._deps.page = null;
+      items._reset([item({})]);
+      await items.sweep();
+      assert.ok(items.holding(), 'still asked: held');
+      assert.deepEqual(seen.at(-1), { op: 'delegates.holdFacts', args: { ids: ['rq_00000002'], sessionIds: ['s-7'] } });
+      asked = false;
+      await items.sweep();
+      assert.equal(items.holding(), false);
+      assert.equal(items.get('dn_p1').released.reason, 'the prompt is asked no more');
+      // One the delegate still had when its hold ran out is resolved, not sent to the owner.
+      const pages = [];
+      items._deps.page = async (p) => { pages.push(p); return { pageId: 'pg-p1' }; };
+      items._reset([item({ state: 'open', closedAt: undefined, holdUntil: new Date(Date.now() - 1000).toISOString() })]);
+      await items.sweep();
+      assert.deepEqual([items.get('dn_p1').state, pages.length], ['resolved', 0]);
+    } finally { Object.assign(items._deps, saved); items._reset(); }
+  });
+  test('a hold is one dialog: another command\'s prompt (the same question and options) is not held; timed out holds as sent on; held until its pane shows it no more, twice', async () => {
+    const at = new Date().toISOString();
+    const bash = (cmd) => `Bash command\n\n  ${cmd}\n  Run it\n\nDo you want to proceed?\n❯ 1. Yes\n  2. Yes, and always allow access to /work/project from this project\n  3. No`;
+    const item = (over) => ({ id: 'dn_s1', host: null, state: 'escalated', createdAt: at, closedAt: at, target: 'work:@34', sessionId: null, kind: 'dialog', hash: 'h-a', screen: bash('npm run deploy'), ...over });
+    const saved = { ...items._deps };
+    try {
+      items._reset([item({})]);
+      assert.match(items.answerBlock('work:@34', 'mcp', 'h-a2', { dialog: items.sig(bash('npm run deploy')) }) ?? '', /only the owner answers it/, 'the dialog it was sent on, drawn again');
+      assert.equal(items.answerBlock('work:@34', 'mcp', 'h-b', { dialog: items.sig(bash('npm test')) }), null, 'the next Bash prompt asks the same, about another command: not held');
+      // The delegate did not act in time: the owner was told, so only the owner answers it, as if it was sent on.
+      items._reset([item({ state: 'timeout' })]);
+      assert.match(items.answerBlock('work:@34', 'mcp', 'h-a') ?? '', /only the owner answers it/);
+      // The pane moves on: one sweep that sees another screen keeps the hold (a redraw), the second ends it.
+      let screen = { text: bash('npm run deploy'), hash: 'h-a', screen: { state: 'dialog' } };
+      items._deps.dispatch = async (op) => (op === 'tmux.capture' ? screen : { ok: true });
+      items._deps.page = null;
+      await items.sweep();
+      assert.ok(items.holding(), 'still on screen: held');
+      screen = { text: 'idle\n❯ \n? for shortcuts', hash: 'h-idle', screen: { state: 'idle' } };
+      await items.sweep();
+      assert.ok(items.holding(), 'one read without it: still held');
+      screen = { text: bash('npm run deploy'), hash: 'h-a3', screen: { state: 'dialog' } };
+      await items.sweep();
+      assert.equal(items.get('dn_s1').movedAt, undefined, 'back on screen: the count starts again');
+      screen = { text: 'idle\n❯ \n? for shortcuts', hash: 'h-idle', screen: { state: 'idle' } };
+      await items.sweep(); await items.sweep();
+      assert.equal(items.holding(), false, 'two reads without it: released');
+      assert.equal(items.get('dn_s1').released.reason, 'the screen moved on');
+      assert.equal(items.answerBlock('work:@34', 'mcp', 'h-a'), null);
+      assert.equal(items.get('dn_s1').state, 'timeout', 'the item keeps what happened to it');
+    } finally { Object.assign(items._deps, saved); items._reset(); }
+  });
   test('a prompt a session reports itself (no pane) is held to the same rules', async () => {
     const calls = [], pages = [];
     items._deps.dispatch = async (op, args) => { calls.push({ op, args }); return { ok: true }; };

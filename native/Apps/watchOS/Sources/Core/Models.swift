@@ -144,11 +144,15 @@ struct WaitingItem: Codable, Sendable, Equatable, Identifiable, Hashable {
     var keys: [String]?
     /// The dialog is one the session reports itself (a Hermes approval or question), not one drawn in its pane.
     var reported: Bool?
+    /// The request its hook holds (CONTRACT "One session"), answered by its id: an approval's Allow or Deny, or a
+    /// question's option. Absent on an older daemon (then `dialog` and `keys` answer it, as before).
+    var request: RequestBrief?
 
     init(id: String, name: String, host: String? = nil, engine: String = "claude",
          since: FlexibleDate? = nil, kind: WaitingKind = .question, headline: String = "",
          answer: String? = nil, approval: ApprovalRequest? = nil, moreApprovals: Int? = nil,
-         dialog: SessionDialog? = nil, hash: String? = nil, keys: [String]? = nil, reported: Bool? = nil) {
+         dialog: SessionDialog? = nil, hash: String? = nil, keys: [String]? = nil, reported: Bool? = nil,
+         request: RequestBrief? = nil) {
         self.id = id
         self.name = name
         self.host = host
@@ -163,6 +167,7 @@ struct WaitingItem: Codable, Sendable, Equatable, Identifiable, Hashable {
         self.hash = hash
         self.keys = keys
         self.reported = reported
+        self.request = request
     }
 
     init(from decoder: Decoder) throws {
@@ -182,12 +187,37 @@ struct WaitingItem: Codable, Sendable, Equatable, Identifiable, Hashable {
         hash = (try? c.decodeIfPresent(String.self, forKey: .hash)).flatMap { $0.isEmpty ? nil : $0 }
         keys = (try? c.decodeIfPresent([String].self, forKey: .keys)).map { list in list.filter { !$0.isEmpty } }
         reported = try? c.decodeIfPresent(Bool.self, forKey: .reported)
+        request = (try? c.decodeIfPresent(RequestBrief.self, forKey: .request)).flatMap { $0.isAnswerable ? $0 : nil }
     }
 
     /// Stable identity across hosts: the same session id can exist on two machines.
     var key: String { "\(host ?? "local")/\(id)" }
     /// The bot's name, for "Asked by Alpha, a Grok bot".
     var botName: String? { ApprovalFormat.botName(bot: approval?.bot, fallback: name) }
+}
+
+/// A request a session's hook holds, as the widget-sized payloads carry it: `{ id, kind, tool, summary }` (summary at most
+/// 140 characters, no paths). Lenient: an unknown kind is kept, and answers only when it is an approval or a question.
+struct RequestBrief: Codable, Sendable, Equatable, Hashable {
+    var id: String
+    /// `approval` or `question` (anything else is not answered from here).
+    var kind: String?
+    var tool: String?
+    var summary: String?
+
+    init(id: String, kind: String?, tool: String? = nil, summary: String? = nil) { self.id = id; self.kind = kind; self.tool = tool; self.summary = summary }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        kind = try? c.decodeIfPresent(String.self, forKey: .kind)
+        tool = try? c.decodeIfPresent(String.self, forKey: .tool)
+        summary = try? c.decodeIfPresent(String.self, forKey: .summary)
+    }
+
+    var isApproval: Bool { kind == "approval" }
+    var isQuestion: Bool { kind == "question" }
+    var isAnswerable: Bool { !id.isEmpty && (isApproval || isQuestion) }
 }
 
 struct WorkingItem: Codable, Sendable, Equatable, Identifiable {

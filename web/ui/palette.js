@@ -1,18 +1,20 @@
 // Command palette: jump to a session, window, host, workspace or view ("Agents › Wall"); or run a command
 // like "msg webapp-f8 status?" / "ask who is waiting?" (the manager) / "capture work:30" / "launch" / "prompts parser".
-import { h, clear, engine, dot } from './dom.js';
+import { h, clear, engine, stateMark } from './dom.js';
 import { sendMessage } from './send-message.js';
+import { agentState } from './agent-view.js';
 
 /**
  * What the palette searches. Agents come from the board's strips when the daemon has the compact board (they follow
  * its `board` events; the fleet summary no longer streams, so a copy of it goes stale), windows from the fleet
- * summary; with an older daemon both come from the fleet summary (it streams), else from the local snapshot.
+ * summary; with an older daemon both come from the fleet summary (it streams), else from the local snapshot. Every
+ * entry carries the agent's one state (agent-view.js agentState), the word every other view shows for it.
  */
 export function paletteIndex(state, strips = []) {
   const out = { sessions: [], windows: [] };
   const f = state?.fleet; const snap = state?.snapshot;
   if (state?.board) {
-    for (const s of strips) out.sessions.push({ id: s.kind === 'window' ? s.sessionId ?? s.id : s.id, name: s.name, host: s.host, engine: s.engine, status: s.lane === 'wait' ? 'waiting' : s.status, tmux: s.tmux, cwd: s.cwd, live: true, open: { kind: s.kind, id: s.id, host: s.host, engine: s.engine, name: s.name, tmux: s.tmux, sessionId: s.sessionId } });
+    for (const s of strips) out.sessions.push({ id: s.kind === 'window' ? s.sessionId ?? s.id : s.id, name: s.name, host: s.host, engine: s.engine, status: s.lane === 'wait' ? 'waiting' : s.status, state: agentState(s), tmux: s.tmux, cwd: s.cwd, live: true, open: { kind: s.kind, id: s.id, host: s.host, engine: s.engine, name: s.name, tmux: s.tmux, sessionId: s.sessionId } });
     for (const hst of f?.hosts ?? []) for (const w of hst.windows ?? []) out.windows.push({ ...w, host: hst.host });
   } else if (f?.hosts) {
     for (const hst of f.hosts) { for (const s of hst.sessions ?? []) out.sessions.push({ ...s, host: hst.host }); for (const w of hst.windows ?? []) out.windows.push({ ...w, host: hst.host }); }
@@ -20,6 +22,9 @@ export function paletteIndex(state, strips = []) {
     for (const s of snap.sessions ?? []) out.sessions.push({ ...s, host: 'local' });
     for (const w of snap.windows ?? []) out.windows.push({ ...w, host: 'local' });
   }
+  for (const s of out.sessions) s.state ??= agentState(s);
+  // A plain window (no agent in it) has no agent state to show.
+  for (const w of out.windows) if (w.agent) w.state ??= agentState(w);
   return out;
 }
 
@@ -72,7 +77,7 @@ export class Palette {
     }
     if (/^(msg|message|say)$/i.test(cmd) && rest.length >= 2) {
       const name = rest[0]; const text = rest.slice(1).join(' ');
-      for (const s of this.#findSessions(name)) items.push({ kind: 'command', label: `Message ${s.name ?? s.id}`, small: text, run: () => sendMessage(this.ctx, { id: s.id, text, host: s.host, name: s.name }).catch(() => {}) });
+      for (const s of this.#findSessions(name)) items.push({ kind: 'command', label: `Message ${s.name ?? s.id}`, small: text, run: () => sendMessage(this.ctx, { id: s.id, text, host: s.host, name: s.name, target: s.tmux ?? null }).catch(() => {}) });
     }
     if (/^(cap|capture)$/i.test(cmd) && rest[0]) items.push({ kind: 'command', label: `Open window ${rest[0]}`, run: () => this.ctx.open({ kind: 'window', id: rest[0] }) });
     if (/^keys?$/i.test(cmd) && rest.length >= 2) items.push({ kind: 'command', label: `Send ${rest.slice(1).join(' ')} to ${rest[0]}`, run: () => this.ctx.callQuiet('tmux.keys', { target: rest[0], keys: rest.slice(1) }).then(() => this.ctx.toast('Keys sent', 'ok')).catch((e) => this.ctx.toast(e.message, 'error')) });
@@ -88,13 +93,13 @@ export class Palette {
       if (!s.live && !q) continue;
       const hay = `${s.name ?? ''} ${s.id ?? ''} ${s.cwd ?? ''} ${s.tmux ?? ''} ${s.host}`;
       const sc = q ? score(hay) : 0; if (sc < 0) continue;
-      items.push({ kind: s.engine, label: s.name ?? s.id, small: [s.host !== 'local' ? s.host : null, s.status, s.tmux].filter(Boolean).join('  '), sc: sc + (s.live ? 1 : 0) + (s.status === 'busy' ? 1 : 0), state: s.status, run: () => this.ctx.open(s.open ?? { kind: 'session', id: s.id, host: s.host, engine: s.engine, name: s.name }) });
+      items.push({ kind: s.engine, label: s.name ?? s.id, small: [s.host !== 'local' ? s.host : null, s.tmux].filter(Boolean).join('  '), sc: sc + (s.live ? 1 : 0) + (s.state === 'working' || s.state === 'blocked' ? 1 : 0), state: s.state, run: () => this.ctx.open(s.open ?? { kind: 'session', id: s.id, host: s.host, engine: s.engine, name: s.name }) });
     }
     // windows
     for (const w of this.index?.windows ?? []) {
       const hay = `${w.target} ${w.name} ${w.agent?.name ?? ''} ${w.host}`;
       const sc = q ? score(hay) : -1; if (sc < 0) continue;
-      items.push({ kind: 'tmux', label: `${w.target}  ${w.name}`, small: [w.host !== 'local' ? w.host : null, w.agent?.name, w.screen?.state].filter(Boolean).join('  '), sc, state: w.screen?.state, run: () => this.ctx.open({ kind: 'window', id: w.target, host: w.host, name: w.name, engine: w.agent?.engine, sessionId: w.agent?.sessionId }) });
+      items.push({ kind: 'tmux', label: `${w.target}  ${w.name}`, small: [w.host !== 'local' ? w.host : null, w.agent?.name].filter(Boolean).join('  '), sc, state: w.state ?? null, run: () => this.ctx.open({ kind: 'window', id: w.target, host: w.host, name: w.name, engine: w.agent?.engine, sessionId: w.agent?.sessionId }) });
     }
     // hosts
     if (q) for (const hst of this.ctx.hosts()) { const sc = score(hst.name); if (sc >= 0) items.push({ kind: 'host', label: hst.name, small: 'switch host', sc, run: () => this.ctx.setHost(hst.name) }); }
@@ -117,7 +122,7 @@ export class Palette {
       const row = h('div', { class: 'pr', 'aria-selected': i === this.sel ? 'true' : 'false', onclick: () => this.#run(it), onmousemove: () => this.#select(i) },
         h('span', { class: 'kind' }, ['claude', 'codex', 'hermes', 'antigravity', 'headless', 'grok', 'openclaw'].includes(it.kind) ? engine(it.kind) : it.kind),
         h('span', { class: 'lbl' }, it.label, it.small ? h('small', null, it.small) : null),
-        it.state ? h('span', { class: 'mark' }, dot(it.state), it.state) : h('span', { class: 'hint' }, it.kind === 'command' ? 'run' : 'open'));
+        it.state ? stateMark(it.state) : h('span', { class: 'hint' }, it.kind === 'command' ? 'run' : 'open'));
       this.results.append(row);
       if (i === this.sel) row.scrollIntoView({ block: 'nearest' });
     });

@@ -203,18 +203,18 @@ export class Notifier {
     window.focus();
     const host = data.host ?? 'local';
     if (action === 'approve' || action === 'deny') {
-      // sessions.answer on the dialog the alert was raised on (its hash); tmux.answer on a daemon without the op.
+      // agents.answer on the dialog the alert was raised on (its hash); the older answer ops on a daemon without it.
       const m = { id: data.sessionId ?? data.target, target: data.target, host, hash: data.hash ?? null };
       try {
         const r = await pressKey((op, args, opts) => this.ctx.callQuiet(op, args, opts), m, action === 'approve' ? 'Enter' : 'Escape', { verify: true });
-        if (r.refused) { this.ctx.toast(`Not sent: ${r.reason}. Opening the pane.`, 'error', 8000); this.ctx.open({ kind: 'window', id: data.target, host, name: data.name, sessionId: data.sessionId, tab: 'screen' }); }
+        if (r.refused) { this.ctx.toast(`Not sent: ${r.reason}. Opening its terminal.`, 'error', 8000); this.ctx.open({ kind: 'window', id: data.target, host, name: data.name, sessionId: data.sessionId, tab: 'terminal' }); }
         else { this.ctx.toast(`${action === 'approve' ? 'Approved' : 'Denied'}${r.dialog?.question ? `: ${r.dialog.question}` : ''}`, 'ok'); announceAnswered(m, action === 'approve' ? 'Enter' : 'Escape'); }
       } catch (e) { this.ctx.toast(`Answer: ${e.message}`, 'error'); }
       return;
     }
     if (action === 'reply') {
       if (reply && data.sessionId) {
-        await sendMessage(this.ctx, { id: data.sessionId, text: reply, host, name: data.name }).catch(() => {});
+        await sendMessage(this.ctx, { id: data.sessionId, text: reply, host, name: data.name, target: data.target ?? null }).catch(() => {});
         return;
       }
       if (data.sessionId) { this.ctx.open({ kind: 'session', id: data.sessionId, host, name: data.name, engine: data.engine, focusComposer: true }); return; }

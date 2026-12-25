@@ -1,8 +1,10 @@
 // Agents › List: sessions on the selected host: live Claude and Codex, headless agents, then recent transcripts.
 // One table, filters, the drawer for details. The survey (survey-item rows in the truth file) folds in below as a
 // panel the Survey button shows (#/agents/list/survey, where the old #/survey lands). The selected agent
-// (ctx.selected(), shared with Lanes, Windows, Wall and Space) is marked when it is a session on this host.
-import { h, clear, engine, dot, statusNote, ago, chip, seg, matchQ, empty, loading, shortPath, toMs, plural } from '../dom.js';
+// (ctx.selected(), shared with Lanes, Windows, Wall and Space) is marked when it is a session on this host. A row's
+// state is the agent's one state (agents.js), from the board's strip when it has one: the word Lanes shows for it.
+import { h, clear, engine, statusNote, ago, chip, seg, matchQ, empty, loading, shortPath, toMs, plural, stateMark } from '../dom.js';
+import { agentState } from '../agent-view.js';
 import survey from './survey.js';
 
 const SURVEY_KEY = 'drover.list.survey';
@@ -68,7 +70,7 @@ export default {
         tb.append(h('tr', { tabindex: 0, 'data-id': s.id, 'aria-selected': s.id === selectedId || (selectedId && s.sessionId === selectedId) ? 'true' : 'false', 'data-peek': [nameOf(s), last ?? (s.cwd ? shortPath(s.cwd, 80) : null)].filter(Boolean).join(': '), onclick: open, onkeydown: (e) => { if (e.key === 'Enter') open(); } },
           h('td', null, engine(eng)),
           h('td', null, h('span', { title: s.id }, nameOf(s)), s.model ? h('span', { class: 'muted small' }, '  ', s.model) : null),
-          h('td', null, h('span', { class: 'mark' }, dot(s.live ? s.status : ''), s.live ? s.status : h('span', { class: 'faint' }, s.status === 'transcript' || s.status === 'rollout' ? 'on disk' : s.status)), statusNote(s)),
+          h('td', null, stateMark(agentState(s, { strip }), { note: s.live ? statusNote(s) : h('span', { class: 'faint' }, s.status === 'transcript' || s.status === 'rollout' ? ' (on disk)' : s.status ? ` (${s.status})` : ''), why: strip?.stateWhy ?? null, source: strip?.stateSource ?? null, pulse: true })),
           h('td', { class: 'opt path', title: s.cwd ?? '' }, shortPath(s.cwd)),
           h('td', { class: 'opt target' }, s.tmux ?? ''),
           h('td', { class: 'num opt' }, updatedOf(s) ? ago(updatedOf(s)) : '')));

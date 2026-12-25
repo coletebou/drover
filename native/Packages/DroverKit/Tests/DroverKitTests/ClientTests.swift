@@ -60,6 +60,22 @@ import Testing
         #expect(MockURLProtocol.lastRequest(in: s)?.bodyJSON == ["id": "abc", "text": "hi", "actor": "owner"])
     }
 
+    @Test func answerByRequestIdGoesToAgentsAnswerAndFallsBackOnAnOlderDaemon() async throws {
+        let request = AgentRequest(id: "rq_0a1b2c3d", kind: .approval, tool: "Bash", title: "Run a command", summary: "npm test")
+        let (c, s) = make(overrides: ["agents.answer": #"{"ok":true,"result":{"ok":true,"via":"hook","request":"rq_0a1b2c3d","decision":"allow"}}"#])
+        let r = try await c.answer(id: "s1", request: request, choice: .allow, host: "box-a")
+        #expect(r.ok && r.via == "hook" && r.request == "rq_0a1b2c3d")
+        let sent = try #require(MockURLProtocol.lastRequest(in: s))
+        #expect(sent.url.path == "/api/op/agents.answer")
+        #expect(sent.bodyJSON == ["id": "s1", "request": "rq_0a1b2c3d", "decision": "allow", "actor": "owner", "host": "box-a"])
+        // No agents.answer on the mock's fixtures: an older daemon answers "unknown op agents.answer".
+        let (old, os) = make()
+        _ = try await old.answer(id: "s1", request: request, choice: .deny(message: "not now"))
+        let fell = try #require(MockURLProtocol.lastRequest(in: os))
+        #expect(fell.url.path == "/api/op/sessions.answer")
+        #expect(fell.bodyJSON == ["id": "s1", "request": "rq_0a1b2c3d", "decision": "deny", "message": "not now", "actor": "owner"])
+    }
+
     @Test func paneOps() async throws {
         let (c, s) = make()
         let cap = try await c.capture(target: "demo:@3")

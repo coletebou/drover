@@ -9,6 +9,11 @@
       "name": "drover-deck",
       "source": "./integrations/claude-code/drover-deck",
       "description": "Your Drover fleet inside Claude Code: a live pane of what needs you, a quiet band above the prompt, and /fleet, /tell and /peek."
+    },
+    {
+      "name": "drover-hooks",
+      "source": "./integrations/claude-code/drover-hooks",
+      "description": "Claude Code tells Drover what it is doing (a turn started, ended, failed, or stopped on a question), so Drover reads its terminal only as a fallback."
     }
   ]
 }

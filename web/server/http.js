@@ -1,14 +1,14 @@
 // HTTP + SSE front. Thin: parses the request, checks the bearer token, calls
 // dispatch(op, args), serializes the result. The UI is served from ../ui.
 import { createServer } from 'node:http';
-import { readFile, stat, mkdir, writeFile } from 'node:fs/promises';
+import { readFile, stat, lstat, mkdir, writeFile, unlink, chmod, rename } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import path, { dirname } from 'node:path';
 import { envvar } from '../core/envvars.js';
 import { stateDir } from '../core/paths.js';
 import { fileURLToPath } from 'node:url';
-import { dispatch, dispatchCached, OPS, cache, notifier, askContextFor, noteProgress } from '../core/api.js';
+import { dispatch, dispatchCached, OPS, cache, notifier, askContextFor, noteProgress, localBoardChanged, BOARD_READS, boardReadKey } from '../core/api.js';
 import { router as askRouter } from '../core/ask/router.js';
 import { isHub as isAskHub, HUB_ONLY_OPS, hubOnlyRefusal, pageOwner } from '../core/ask/ops.js';
 import * as delegates from '../core/delegates.js';
@@ -41,6 +41,9 @@ import * as openclaw from '../core/openclaw.js';
 import * as vitals from '../core/vitals.js';
 import * as placement from '../core/placement.js';
 import * as mailbox from '../core/mailbox.js';
+import * as agentWatch from '../core/agent-watch.js';
+import * as requests from '../core/requests.js';
+import * as tmux from '../core/tmux.js';
 
 const UI_DIR = path.join(dirname(fileURLToPath(import.meta.url)), '..', 'ui');
 const STATE_DIR = stateDir();
@@ -50,6 +53,8 @@ const WIDGET_TOKEN_FILE = path.join(STATE_DIR, 'widget-token');
 const WIDGET_PATHS = new Set(['/api/op/native.summary', '/api/op/native.notifications']);
 // Bodies are small JSON except uploads (base64 of up to 20 MB, plus slack).
 const BODY_LIMITS = { 'uploads.put': 28 * 1024 * 1024, 'files.write': 3 * 1024 * 1024 };
+/** A hook's payload is a tool's input (a Write's whole file): room for a large one. */
+const HOOK_BODY_LIMIT = 8 * 1024 * 1024;
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.webmanifest': 'application/manifest+json' };
 
 export async function loadOrCreateToken() {
@@ -302,6 +307,13 @@ export async function startServer({ port = 7337, bind = '127.0.0.1' } = {}) {
   const stopStallWatchdog = startStallWatchdog();
   const token = await loadOrCreateToken();
   const widgetToken = await loadOrCreateWidgetToken();
+  // Requests answered by id (core/requests.js): the hooks post here, so this process holds them, through a socket in
+  // the state dir (startHookSocket, below), and a request that waits is checked against its pane as a backstop.
+  requests.markHeld();
+  // Drover once wrote the main token for the hook to send (hook-auth): the socket needs none, so no copy stays on disk.
+  await unlink(path.join(STATE_DIR, 'hook-auth')).catch(() => {});
+  requests._deps.capture = (target) => tmux.capture(target, { lines: tmux.SCREEN_LINES });
+  requests._deps.classify = (text) => tmux.classifyScreen(text);
   const server = createServer(async (req, res) => {
     // A target or Host URL() rejects (`//[`) is a 400: thrown out here it would be an unhandled rejection that ends the daemon.
     let url;
@@ -342,6 +354,9 @@ export async function startServer({ port = 7337, bind = '127.0.0.1' } = {}) {
       // tailscale-user-login is set by tailscale serve (a local process could send it too; this view is informational).
       clients.record({ userAgent: req.headers['user-agent'], origin: req.headers.origin, scope, via: req.headers['tailscale-user-login'] ? 'tailnet' : 'local' });
       if (scope === 'widget' && !WIDGET_PATHS.has(url.pathname)) return json(res, 403, { ok: false, error: 'widget token: read-only scope' });
+
+      // A Claude Code hook, with the main token (the hook itself posts through the socket, startHookSocket).
+      if (url.pathname === '/api/hook/claude') return await hookRoute(req, res, url);
 
       if (url.pathname === '/api/stream' || url.pathname === '/api/events') {
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no' });
@@ -450,9 +465,9 @@ export async function startServer({ port = 7337, bind = '127.0.0.1' } = {}) {
       if (req.method === 'GET' && (isMutating(op) || /\.(send|message|new|kill|rename|start|append|upsert|write|add|mark|open|close|stop|keys|importLegacy|comment|create|save|promote|discard|review|run|import|throttle|invalidate|exec|set|reset|mute|unmute|test|put|remove|answer)$/.test(op))) return json(res, 405, { error: 'use POST for mutating ops' });
       const t0 = Date.now();
       const { result, cache: meta } = await dispatchCached(op, args);
-      if (/^(launch\.start|sessions\.(message|answer)|tmux\.(send|answer|keys)|events\.append|features\.upsert|mrs\.(comment|create|draft\.\w+|review)|channel\.audit\.import|memory\.handoff\.write|reflections\.(add|mark|edit|apply)|files\.write|uploads\.(put|remove))$/.test(op)) broadcast('mutation', { op, args: { ...args, text: undefined, body: undefined, data: undefined, content: undefined }, ms: Date.now() - t0 });
+      if (/^(launch\.start|sessions\.(message|answer)|agents\.(send|answer|keys|interrupt|report|release)|tmux\.(send|answer|keys)|events\.append|features\.upsert|mrs\.(comment|create|draft\.\w+|review)|channel\.audit\.import|memory\.handoff\.write|reflections\.(add|mark|edit|apply)|files\.write|uploads\.(put|remove))$/.test(op)) broadcast('mutation', { op, args: { ...args, text: undefined, body: undefined, data: undefined, content: undefined }, ms: Date.now() - t0 });
       // After something that changes what a board shows, the light events follow within a second, not the next warm.
-      if (/^(sessions\.(message|answer)|tmux\.(send|answer|keys|new|kill)|launch\.start|headless\.stop)$/.test(op)) lightSoon(800);
+      if (/^(sessions\.(message|answer)|agents\.(send|answer|keys|interrupt|report|release|seen)|tmux\.(send|answer|keys|new|kill)|launch\.start|headless\.stop)$/.test(op)) lightSoon(800);
       return json(res, 200, { ok: true, result, ms: Date.now() - t0, cache: meta });
     } catch (e) {
       const code = e.conflict ? 409 : /not found|no such/i.test(e.message) ? 404 : /^refused|outside the editable/i.test(e.message) ? 403 : /must|bad |required|unknown op|unknown setting|unknown category|unknown sound|too long|too large|invalid|expected|empty/i.test(e.message) ? 400 : 500;
@@ -478,8 +493,122 @@ export async function startServer({ port = 7337, bind = '127.0.0.1' } = {}) {
 
   server.on('close', stopStallWatchdog);
   await new Promise((resolve, reject) => { server.on('error', reject); server.listen(port, bind, resolve); });
+  // A socket file left there is a dead daemon's, or one serving this state dir on another port: the newest takes it,
+  // as it takes daemon.json.
+  const hookSocket = await startHookSocket().catch((e) => { process.stderr.write(`[requests] no hook socket: ${e.message}\n`); return null; });
+  if (hookSocket) server.on('close', () => hookSocket.close());
   const addr = server.address();
-  return { server, token, url: `http://${bind}:${addr.port}/`, openUrl: `http://${bind}:${addr.port}/#token=${token}` };
+  return { server, hookSocket, token, url: `http://${bind}:${addr.port}/`, openUrl: `http://${bind}:${addr.port}/#token=${token}` };
+}
+
+// ---------------------------------------------------------------- the hooks' socket
+// A Claude Code hook (integrations/claude-code/drover-hooks report.sh, where answers by request id are on) posts its
+// event here, and for a PermissionRequest with ?wait=1 prints the answer: the decision Claude Code reads, or nothing.
+// It posts through <state dir>/hook.sock, never the loopback port: a port is anyone's to take while the daemon is down
+// (another account on the machine too), and whatever answered there would have its "allow" printed as the decision. A
+// socket in a folder only this account can write is this account's daemon, and needs no token, so none is written
+// for the hook to send.
+export const HOOK_SOCKET = 'hook.sock';
+/** While a request is held, a few bytes this often: the hook gives up on a daemon that goes quiet (curl --speed-time). */
+export const hookTiming = { heartbeatMs: 2000 };
+const HEARTBEAT = '\n\n\n\n';
+
+async function hookRoute(req, res, url) {
+  if (req.method !== 'POST') return json(res, 405, { ok: false, error: 'use POST' });
+  let payload;
+  try { payload = await readBody(req, { limit: HOOK_BODY_LIMIT }); }
+  catch (e) { return json(res, /too large/i.test(e.message) ? 413 : 400, { ok: false, error: e.message }); }
+  let r;
+  try { r = requests.ingest('claude', payload, { wait: url.searchParams.get('wait') === '1' }); }
+  catch (e) { return json(res, 400, { ok: false, error: e.message }); }
+  if (!r.output) return json(res, 200, { ok: true, event: r.event, ...(r.request ? { request: r.request.id } : {}) });
+  // The hook went away (Claude ended it, the session exited): nobody waits on this request any more.
+  res.on('close', () => { if (!res.writableEnded) r.cancel?.(); });
+  // Held: the head and a first beat now, then a beat while it waits, so a daemon that hangs is one the hook leaves
+  // within its stall time instead of holding the dialog for the whole wait. JSON allows the whitespace before it.
+  res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+  res.write(HEARTBEAT);
+  const beat = setInterval(() => { if (!res.destroyed) res.write(HEARTBEAT); }, hookTiming.heartbeatMs);
+  try {
+    const out = await r.output;
+    if (!res.destroyed) res.end(out);
+  } finally { clearInterval(beat); }
+}
+
+/**
+ * Why another account could put a socket of its own in dir, or swap one there, or null: dir (the folder a link leads
+ * to) is not this account's, or others can write it. The hook asks the socket only from inside such a folder, by its
+ * name there (report.sh ask), so the folders above it do not matter. Mode bits only: an access list is not read.
+ */
+export async function unsafeFolder(dir) {
+  const st = await stat(dir);
+  if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return `${dir} belongs to another account`;
+  if (st.mode & 0o022) return `${dir} can be written by other accounts (mode ${(st.mode & 0o777).toString(8)})`;
+  return null;
+}
+
+/** The longest path a socket can be bound at (sun_path's size), where it is known: Node refuses a longer one. */
+const SOCKET_PATH_MAX = { darwin: 104, freebsd: 104, openbsd: 104, linux: 108 };
+
+/** What startHookSocket calls to set the socket's mode, read it back and put it in place: a test makes them fail. */
+export const _hookSocketDeps = { chmod, lstat, rename };
+
+/**
+ * Listen on <state dir>/hook.sock for the hook route alone, or refuse (null, why logged): only in a state dir where no
+ * other account can put a socket of its own (unsafeFolder), at mode 0600 from the moment it is made. { close, server }.
+ *
+ * It is made under a name of its own and renamed onto hook.sock, which takes the place of a socket left there (a
+ * daemon that ended, or an older one still running: the newest takes it) with no moment where none is there. Bound
+ * there directly, it would be lost: closing a socket server removes the file at the path it was bound to (libuv,
+ * whatever is there by then), so an older daemon that closed after a newer one had taken hook.sock would remove the
+ * newer one's, which would go on listening where no hook can reach it.
+ */
+async function startHookSocket() {
+  const why = await unsafeFolder(STATE_DIR);
+  if (why) throw new Error(why);
+  // The name it is made under is no longer than hook.sock: a socket's path has a length limit, and one too long is
+  // refused (EINVAL, nothing made), so a state dir that deep gets no socket and its dialogs are answered in the pane.
+  const sock = path.join(STATE_DIR, HOOK_SOCKET), made = path.join(STATE_DIR, `.h${process.pid}`.slice(0, HOOK_SOCKET.length));
+  const most = SOCKET_PATH_MAX[process.platform], long = Buffer.byteLength(sock);
+  if (most && long > most) throw new Error(`${sock} is too long for a socket's path (${long} bytes, at most ${most} here)`);
+  const was = await lstat(sock).catch(() => null);
+  if (was && !was.isSocket()) throw new Error(`${sock} is there and is not a socket`);
+  await unlink(made).catch(() => {});   // this pid's, from a daemon that ended before it was renamed
+  const s = createServer(async (req, res) => {
+    let url;
+    try { url = new URL(req.url, 'http://localhost'); } catch { return json(res, 400, { error: 'bad request' }); }
+    try {
+      if (url.pathname !== '/api/hook/claude') return json(res, 404, { ok: false, error: 'this socket takes the hooks\' events only' });
+      return await hookRoute(req, res, url);
+    } catch (e) { if (!res.headersSent) json(res, 500, { ok: false, error: e.message }); else res.destroy(); }
+  });
+  // Made at mode 0600: Node binds the socket inside listen(), so a umask set around that call is the mode it is made
+  // with, and no other account can connect to it before the chmod below either. Once it listens, an error is logged
+  // (an error with no listener would end the daemon).
+  await new Promise((resolve, reject) => {
+    s.once('error', reject);
+    let umask = null;
+    try { umask = process.umask(0o177); } catch { /* a worker thread: the chmod below still sets it */ }
+    try {
+      s.listen(made, () => {
+        s.off('error', reject);
+        s.on('error', (e) => process.stderr.write(`[requests] hook socket: ${e.message}\n`));
+        resolve();
+      });
+    } finally { if (umask != null) process.umask(umask); }
+  });
+  let mine;
+  try {
+    await _hookSocketDeps.chmod(made, 0o600);
+    mine = await _hookSocketDeps.lstat(made);
+    await _hookSocketDeps.rename(made, sock);
+  } catch (e) { s.close(); throw e; }
+  // Removes the socket it made, never one a newer daemon has put there since (resolves once that is done).
+  const close = () => {
+    s.close();
+    return lstat(sock).then((st) => st.ino === mine.ino && st.dev === mine.dev && unlink(sock)).catch(() => {});
+  };
+  return { close, server: s };
 }
 
 // ---------------------------------------------------------------- light board events
@@ -541,8 +670,33 @@ export function startSnapshots({ everyMs = 15_000 } = {}) {
     broadcast('snapshot', { ts: Date.now(), windows: lastWin, sessions: lastSess.sessions });
     notifier.observe(localName, { ok: true, sessions: lastSess.sessions, windows: lastWin }, { lastReply: localReply }).catch(() => {});
   };
-  stops.push(cache.warm(cache.keyFor('tmux.windows', { classify: true }), () => dispatch('tmux.windows', { classify: true }), { every: everyMs, onValue: (v) => { lastWin = v; emitSnapshot(); } }));
-  stops.push(cache.warm(cache.keyFor('sessions.list', { includeRecent: false, compact: true }), () => dispatch('sessions.list', { includeRecent: false, compact: true }), { every: everyMs, onValue: (v) => { lastSess = v; emitSnapshot(); lightSoon(300); } }));
+  // The two reads behind this machine's board row (core/api.js BOARD_READS): a row built right after they were renewed
+  // reads them instead of loading them again.
+  const read = (which) => () => dispatch(BOARD_READS[which].op, { ...BOARD_READS[which].args });
+  stops.push(cache.warm(boardReadKey('windows'), read('windows'), { every: everyMs, onValue: (v) => { lastWin = v; emitSnapshot(); } }));
+  stops.push(cache.warm(boardReadKey('sessions'), read('sessions'), { every: everyMs, onValue: (v) => { lastSess = v; emitSnapshot(); lightSoon(300); } }));
+  // A Claude Code session's registry status or an agent's report changed what the board shows (core/agent-watch.js):
+  // read it again now, not on the next pass: the light events, the snapshot and the alerts it raises follow in about a
+  // second. One path (core/api.js localBoardChanged): the two warm reads are renewed, at most one load running and one
+  // waiting each, and this host's board row is built from them; the light events are computed again once it is.
+  // DROVER_AGENT_WATCH=off leaves only the pass (a file system that delivers no watch events, or to measure the
+  // difference). A held request (core/requests.js) settles on the same rows and reports, and its coming and going is a
+  // change too.
+  const boardChanged = () => {
+    localBoardChanged({ also: ['agents.', 'tmux.'] }).then(() => lightSoon(0), () => {});
+    lightSoon(150);
+  };
+  if (envvar('AGENT_WATCH') !== 'off') {
+    const watch = agentWatch.start({
+      onChange: boardChanged,
+      onRow: (row) => requests.noteRow(row),
+      onReport: ({ name, report }) => requests.noteReport(name, report),
+    });
+    stops.push(watch);
+    stops.push(requests.onChange(({ id }) => watch.changed(`request ${id}`)));
+  } else {
+    stops.push(requests.onChange(() => boardChanged()));
+  }
   stops.push(cache.warm(cache.keyFor('fleet.summary', {}), () => dispatch('fleet.summary', { maxAgeMs: 1 }), { every: 20_000, onValue: (v) => { broadcast('fleet', v); alertsFromFleet(v); lightSoon(0); } }));
   stops.push(cache.warm(cache.keyFor('host.probe', {}), async () => { const r = await dispatch('host.probe', {}); broadcast('probe', r); return r; }, { every: 120_000, persist: false }));
   stops.push(cache.warm(cache.keyFor('events.state', {}), () => dispatch('events.state', {}), { every: 30_000 }));

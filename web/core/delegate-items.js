@@ -10,12 +10,13 @@
 //
 // The registry lives in <state>/delegate-items.json on the hub. Everything a delegate does is a `delegate` event.
 import { randomBytes } from 'node:crypto';
-import { readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, renameSync, mkdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import * as delegates from './delegates.js';
 import * as hosts from './hosts.js';
-import { isOwner, isOwnerClient } from './owner.js';
-import { dialogSummary, withoutSidePane } from './tmux.js';
+import { isReservedActor } from './owner.js';
+import { dialogSummary, regionOf, withoutSidePane } from './tmux.js';
+import { LOOSENS } from './loosens.js';
 
 export const _deps = {
   now: () => Date.now(),
@@ -33,9 +34,16 @@ const CAPTURE_LINES = 60;
 const MAX_OPEN = 200;
 
 const file = () => path.join(_deps.stateDir(), 'delegate-items.json');
-let items = null;
+// The hub's daemon (start) owns the items and keeps them in memory. Any other process on the hub reads the file again
+// whenever it changed: a peer's rpc that another host sends a key through (core/api.js runs the op there, holds and
+// all) started before the hold was filed, and lives on after it ends.
+let items = null, owned = false, stamp = null;
 function loadItems() {
-  if (items) return items;
+  if (items && owned) return items;
+  let now = '';
+  try { const st = statSync(file()); now = `${st.ino}:${st.size}:${st.mtimeMs}`; } catch { now = ''; }
+  if (items && now === stamp) return items;
+  stamp = now;
   try { const d = JSON.parse(readFileSync(file(), 'utf8')); items = new Map(Object.entries(d.items ?? {})); }
   catch { items = new Map(); }
   return items;
@@ -49,11 +57,15 @@ function saveItems() {
   writeFileSync(tmp, JSON.stringify({ items: Object.fromEntries(items) }, null, 1), { mode: 0o600 });
   renameSync(tmp, file());
 }
-export function _reset() { items = new Map(); }
+/** Tests: start over with no items, or with these (as the file holds them); fromFile: as a process that does not own them (it reads the file). */
+export function _reset(list = [], { fromFile = false } = {}) {
+  items = fromFile ? null : new Map(list.map((it) => [it.id, it]));
+  owned = !fromFile; stamp = null;
+}
 
 // ------------------------------------------------------------------ the answer rules
-// An option that grants more than this one answer: it changes how every later prompt is asked.
-export const LOOSENS = /don'?t ask again|\balways\b|allow all|\b(this|the|whole|entire) session\b|bypass|auto-?accept|accept all|auto[- ]?mode|skip (all )?permissions|yolo|dangerously/i;
+// An option that grants more than this one answer (core/loosens.js).
+export { LOOSENS };
 // A command that cannot be taken back, or that ships: a yes to it is the owner's.
 export const DESTRUCTIVE = /\brm\s+-[a-z]*(rf|fr)\b|\brm\s+-[a-z]*r[a-z]*\s+-[a-z]*f|git\s+push\b[^\n]*(--force|\s-f\b|--force-with-lease)|git\s+reset\s+--hard|git\s+clean\s+-[a-z]*f|git\s+branch\s+-D|\bdrop\s+(table|database|schema)\b|\btruncate\s+table\b|\bdelete\s+from\b|terraform\s+(apply|destroy)|kubectl\s+delete|helm\s+uninstall|gh\s+(pr\s+merge|repo\s+delete|release\s+delete)|aws\s+\S+\s+(delete|terminate|remove)-|\bmkfs\b|\bdd\s+if=|docker\s+(system\s+prune|volume\s+rm|rm\s+-f)|systemctl\s+(stop|disable|mask)\b|\b(shutdown|reboot|halt)\b|launchctl\s+(unload|bootout)|\bsecurity\s+delete-|\bbw\s+(delete|edit)|deploy[-_a-z]*\.sh\b|npm\s+publish|cargo\s+publish|chmod\s+-R\s+777/i;
 
@@ -98,8 +110,19 @@ export function dialogRule(screen, key, policy = {}) {
 
 // ------------------------------------------------------------------ items
 const newId = () => `dn_${randomBytes(5).toString('hex')}`;
-const isLocal = (h) => !h || h === hosts.LOCAL || h === hosts.localShortName();
+const lower = (h) => String(h).toLowerCase();
+/** This machine: no host, `local`, or one of its own names (its short name, its fleet alias), in any case. */
+const isLocal = (h) => !h || h === hosts.LOCAL || h === hosts.localShortName() || hosts.selfNames().includes(lower(h));
 const onHost = (h, args) => (isLocal(h) ? args : { ...args, host: h });
+/**
+ * Whether an item is about a pane on host: this machine's when no host (or this machine) is named, else that host's (by
+ * name, in any case). host may be every name one other machine goes by (core/api.js remoteHold: the ssh aliases the
+ * fleet ties to it, and the names it gives itself), so a hold filed under one of them holds a key sent through another.
+ */
+const onThat = (it, host) => {
+  if (host == null || (!Array.isArray(host) && isLocal(host))) return isLocal(it.host);
+  return !isLocal(it.host) && (Array.isArray(host) ? host.map(lower) : [lower(host)]).includes(lower(it.host));
+};
 
 /** The delegate's view of an item: what came in, the screen, and what it may do. */
 export function view(it) {
@@ -109,6 +132,7 @@ export function view(it) {
     untrusted: it.untrusted === true, source: it.source ?? null, createdAt: it.createdAt, holdUntil: it.holdUntil,
     answer: it.answer, ...(it.options?.length ? { options: it.options } : {}), screen: it.screen ?? null, hash: it.hash ?? null,
     ...(it.closedAt ? { closedAt: it.closedAt, outcome: it.outcome } : {}),
+    ...(it.released ? { released: it.released } : {}),
   };
 }
 
@@ -140,7 +164,7 @@ export async function fromAlert(alert) {
   };
   if (it.target && _deps.dispatch) {
     const c = await _deps.dispatch('tmux.capture', onHost(it.host, { target: it.target, lines: CAPTURE_LINES })).catch(() => null);
-    if (c) { it.screen = String(c.text ?? '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').slice(-8000); it.hash = c.hash ?? null; }
+    if (c) takeScreen(it, c);
   } else if (alert.meta?.hash) it.hash = alert.meta.hash;
   all.set(it.id, it);
   saveItems();
@@ -151,11 +175,27 @@ export async function fromAlert(alert) {
 
 const clean = (t) => String(t ?? '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').slice(-8000);
 const isDialog = (c) => (c?.screen?.state ?? c?.screen) === 'dialog';
-/** What makes two screens the same dialog: its question and options, not the lines around them. */
+/** Text compared without its spacing: a dialog drawn at another width (a resize) wraps and pads it otherwise. */
+const squash = (t) => (t == null ? null : String(t).replace(/\s+/g, ''));
+/**
+ * What makes two screens the same dialog: what it is about (its own lines above its question: the tool, the command,
+ * the file, the call), its question and its options; never the lines around it, its rules or the width. Every Bash
+ * prompt in a project asks the same question with the same options: only its command tells two apart.
+ */
 export function sig(screen) {
   const d = dialogSummary(screen);
-  return JSON.stringify([d?.question ?? null, (d?.options ?? []).map((o) => (typeof o === 'string' ? o : o?.label ?? o?.text ?? JSON.stringify(o)))]);
+  const region = regionOf(screen);
+  const about = region ? squash(region.body.filter((l) => !/^\s*[╌─]+\s*$/.test(l)).join('\n')) : null;
+  return JSON.stringify([about, squash(d?.question ?? null), (d?.options ?? []).map((o) => squash(typeof o === 'string' ? o : o?.label ?? o?.text ?? JSON.stringify(o)))]);
 }
+/** The screen an item is about, as read now: kept cut, with its hash and the sig of the whole of it (sig reads the dialog from its rule down, which a cut screen may have lost). */
+function takeScreen(it, c) {
+  const text = String(c.text ?? '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+  it.screen = text.slice(-8000);
+  it.hash = c.hash ?? null;
+  it.sig = sig(text);
+}
+const sigOf = (it) => it.sig ?? (it.screen ? sig(it.screen) : null);
 
 /**
  * The delegate heard of a dialog some other way (a manager's note, a bot, the owner): Drover reads that pane and,
@@ -171,7 +211,8 @@ export async function fromPane(delegate, { host, target }) {
   if (!isDialog(c)) return fail(409, `${target} on ${h} shows no dialog now (${c?.screen?.state ?? c?.screen ?? 'unknown'})`);
   const p = delegates.holdFor('normal');
   const now = _deps.now();
-  const it = { id: newId(), key: `pane|${h}|${target}|${c.hash}`, kind: 'dialog', category: 'needs-you', host: h, target, sessionId: null, name: target, engine: null, title: `${target} on ${h} shows a dialog`, body: '', untrusted: false, source: delegates.actorOf(delegate), reported: false, options: [], answer: 'keys', createdAt: new Date(now).toISOString(), holdUntil: new Date(now + (p?.ms ?? 600_000)).toISOString(), delegate, state: 'open', screen: clean(c.text), hash: c.hash };
+  const it = { id: newId(), key: `pane|${h}|${target}|${c.hash}`, kind: 'dialog', category: 'needs-you', host: h, target, sessionId: null, name: target, engine: null, title: `${target} on ${h} shows a dialog`, body: '', untrusted: false, source: delegates.actorOf(delegate), reported: false, options: [], answer: 'keys', createdAt: new Date(now).toISOString(), holdUntil: new Date(now + (p?.ms ?? 600_000)).toISOString(), delegate, state: 'open' };
+  takeScreen(it, c);
   loadItems().set(it.id, it);
   saveItems();
   await delegates.audit(delegate, 'notice', { item: it.id, kind: 'dialog', host: h, target, title: it.title, opened: true });
@@ -183,26 +224,87 @@ async function refresh(it) {
   if (!it.target || !_deps.dispatch) return false;
   const c = await _deps.dispatch('tmux.capture', onHost(it.host, { target: it.target, lines: CAPTURE_LINES })).catch(() => null);
   if (!c || !c.hash || c.hash === it.hash) return false;
-  it.screen = String(c.text ?? '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').slice(-8000);
-  it.hash = c.hash;
+  takeScreen(it, c);
   return true;
 }
 
 export const get = (id) => loadItems().get(String(id ?? '')) ?? null;
 
+// The items that hold a pane's dialog: the ones about a dialog (on screen, a prompt a session reported, a held peer
+// message, a session waiting on an answer). A notice (an agent's report, a session that died, the manager's reply)
+// holds nothing. An item with no kind at all is taken for a dialog.
+const HOLDS = new Set(['dialog', 'question', 'status', 'held-message']);
+const ESCALATED_HOLD_MS = 6 * 3_600_000;
+const holdsDialog = (it) => it.kind == null || HOLDS.has(it.kind);
+// Sent to the owner: by the delegate (escalated), or because it did not act in time (timeout, the owner told). Only the
+// owner answers that dialog then, until its pane shows it no more (released, sweep) or 6 hours pass.
+const OWNERS = new Set(['escalated', 'timeout']);
+const escalatedLately = (it, now) => OWNERS.has(it.state) && !it.released && now - Date.parse(it.closedAt ?? it.createdAt) < ESCALATED_HOLD_MS;
+
+/**
+ * Whether any dialog on this host is held now, or on host when one is named (the hub, about to send a key there; a
+ * name, or every name of that machine): when none is, no key needs a lookup to be let through.
+ */
+export function holding(host) {
+  const now = _deps.now();
+  for (const it of loadItems().values()) if (onThat(it, host) && holdsDialog(it) && (it.state === 'open' || escalatedLately(it, now))) return true;
+  return false;
+}
+
+/** The other hosts a dialog is held on now, as their holds name them (lower case): none means no key sent elsewhere needs a lookup. */
+export function heldHosts() {
+  const now = _deps.now(), out = new Set();
+  for (const it of loadItems().values()) if (!isLocal(it.host) && holdsDialog(it) && (it.state === 'open' || escalatedLately(it, now))) out.add(lower(it.host));
+  return [...out];
+}
+
+/** The ids of the prompts sessions reported on host that are held now (no pane: their hash is the prompt's id), so that host can say which are still asked. */
+export function heldPrompts(host) {
+  const now = _deps.now();
+  return [...loadItems().values()].filter((it) => onThat(it, host) && holdsDialog(it) && !it.target && it.hash && (it.state === 'open' || escalatedLately(it, now))).map((it) => it.hash);
+}
+
+/**
+ * Whether the dialog an escalated item was about is the one this answer acts on. An item about a prompt the session
+ * reported names no pane and has no screen of its own (its hash is the prompt's id): it is that prompt while the
+ * prompt is still asked (asked), whatever screen the answer acts on, or none. Else, with no screen to compare (an
+ * answer by request id, or a pane that could not be read) it may be; with one, the same screen (expect), or the same
+ * dialog drawn again (dialog: sig of the screen shown now; a resize changes the hash, not the dialog).
+ */
+function sameDialog(it, { expect, dialog, asked }) {
+  if (!it.target) return asked ? asked(it.hash) !== false : true;
+  if (!expect && !dialog) return true;
+  if (expect && expect === it.hash) return true;
+  return Boolean(dialog) && sigOf(it) === dialog;
+}
+
 /**
  * Why another agent may not press a key on this pane now, or null. While the delegate holds a dialog it answers
- * first; once it sent the dialog to the owner, only the owner answers that screen (a manager or an agent that answers
+ * first; once it sent the dialog to the owner, only the owner answers that dialog (a manager or an agent that answers
  * it anyway would undo the escalation). The owner and the delegate itself are never stopped here.
+ *
+ * A hold is found under the pane (target, or any spelling of it in targets) or the session (sessionId, or any in
+ * sessionIds: a prompt a session reports itself names no pane). unplaced: the session's pane cannot be found, so a hold
+ * filed under a pane no session was tied to may be this one. since leaves out holds filed before a request's dialog
+ * came up; expect and dialog are the screen the answer acts on (sameDialog); asked(promptId) false: that reported
+ * prompt is asked no more, and its hold holds nothing. host: the pane is on that host, a name or every name of that
+ * machine (the hub checks a key it sends there, core/api.js remoteHold); else on this one.
  */
-export function answerBlock(target, actor, expect) {
-  if (!target || isOwner(actor) || isOwnerClient(actor) || delegates.isDelegateActor(actor)) return null;
+export function answerBlock(target, actor, expect, { host, since, sessionId, targets = [], sessionIds = [], dialog, unplaced = false, asked } = {}) {
+  if (isReservedActor(actor)) return null;
+  const panes = new Set([target, ...targets].filter(Boolean)), sessions = new Set([sessionId, ...sessionIds].filter(Boolean));
+  if (!panes.size && !sessions.size) return null;
   const now = _deps.now();
   for (const it of loadItems().values()) {
-    if (it.target !== target || !isLocal(it.host)) continue;
+    if (!onThat(it, host) || !holdsDialog(it)) continue;
+    const ours = (it.target && panes.has(it.target)) || (it.sessionId && sessions.has(it.sessionId)) || (unplaced && it.target && !it.sessionId);
+    if (!ours) continue;
+    if (Number.isFinite(since) && Date.parse(it.createdAt) < since) continue;
+    // A prompt a session reported that is asked no more (answered, or settled when its turn went on) holds nothing,
+    // whether the delegate still has it or sent it on.
+    if (!it.target && it.hash && asked && asked(it.hash) === false) continue;
     if (it.state === 'open') return `refused: this dialog is with the owner's delegate (${it.id}), which answers it first`;
-    const recent = now - Date.parse(it.closedAt ?? it.createdAt) < 6 * 3_600_000;
-    if (it.state === 'escalated' && recent && (!expect || expect === it.hash)) return `refused: the owner's delegate sent this dialog to the owner (${it.id}); only the owner answers it`;
+    if (escalatedLately(it, now) && sameDialog(it, { expect, dialog, asked })) return `refused: the owner's delegate sent this dialog to the owner (${it.id}); only the owner answers it`;
   }
   return null;
 }
@@ -253,8 +355,8 @@ export async function pressKey(id, { delegate, key, reason }) {
       const c = await _deps.dispatch('tmux.capture', onHost(it.host, { target: it.target, lines: CAPTURE_LINES })).catch(() => null);
       const text = c ? clean(c.text) : '';
       if (!c || !c.hash || !isDialog(c)) { r = { refused: true, reason: 'no dialog on the pane now' }; break; }
-      if (sig(text) !== sig(it.screen)) {
-        it.screen = text; it.hash = c.hash; saveItems();
+      if (sig(String(c.text ?? '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')) !== sigOf(it)) {
+        takeScreen(it, c); saveItems();
         await delegates.audit(delegate, 'refused', { item: it.id, tried: 'key', key: String(key), why: 'a different dialog is on the pane now' });
         return fail(409, 'a different dialog is on the pane now: the item holds it. Read it (drover-lux items) and decide again.', { item: view(it) });
       }
@@ -337,15 +439,63 @@ export async function sweep() {
         continue;
       }
     }
+    // A prompt the session reported (no pane): resolved once its host says it is asked no more.
+    if (!it.target && it.hash && await promptGone(it)) {
+      close(it, { state: 'resolved', reason: 'the prompt is asked no more' }, 'drover');
+      await delegates.audit(it.delegate, 'timeout', { item: it.id, kind: it.kind, resolved: true });
+      continue;
+    }
     const r = _deps.page ? await _deps.page({ source: delegates.actorOf(it.delegate), key: `delegate|${it.id}`, title: `${[it.name, it.host].filter(Boolean).join(' on ') || it.title} needs you`, body: `${off ? 'Your delegate is off' : `${delegates.labelOf(it.delegate)} did not act in time`} · ${it.title}`, urgent: false, byDelegate: it.delegate, covers: it.sessionId ?? null }) : null;
     close(it, { state: 'timeout', page: r?.pageId ?? null }, 'drover');
     await delegates.audit(it.delegate, 'timeout', { item: it.id, kind: it.kind, paged: Boolean(r?.pageId) });
   }
+  await releaseMoved(now);
+}
+
+/**
+ * Whether the host of an item about a prompt a session reported (no pane; its hash is the prompt's id) says that prompt
+ * is asked no more (delegates.holdFacts with no op: a request settled, a Hermes prompt its gateway no longer holds). A
+ * host that cannot say keeps it.
+ */
+async function promptGone(it) {
+  if (!_deps.dispatch) return false;
+  const f = await _deps.dispatch('delegates.holdFacts', onHost(it.host, { ids: [it.hash], ...(it.sessionId ? { sessionIds: [it.sessionId] } : {}) })).catch(() => null);
+  return f?.asked?.[it.hash] === false;
+}
+
+/**
+ * A dialog sent to the owner is held until its pane shows it no more (the owner answered it, or the session went on):
+ * read at two sweeps in a row, so one redraw (copy mode, a resize) does not end the hold. A pane that cannot be read
+ * keeps it; a pane that is gone ends it. A prompt a session reported (no pane) is held while it is asked: answerBlock
+ * asks on each act, and the sweep lets it go once its host says it is asked no more (a settled prompt is not asked
+ * again, so one reading is enough).
+ */
+async function releaseMoved(now) {
+  if (!_deps.dispatch) return;
+  let changed = false;
+  for (const it of [...loadItems().values()].filter((x) => !x.target && x.hash && holdsDialog(x) && escalatedLately(x, now))) {
+    if (!(await promptGone(it))) continue;
+    it.released = { at: new Date(now).toISOString(), reason: 'the prompt is asked no more' };
+    changed = true;
+  }
+  for (const it of [...loadItems().values()].filter((x) => x.target && holdsDialog(x) && escalatedLately(x, now))) {
+    const c = await _deps.dispatch('tmux.capture', onHost(it.host, { target: it.target, lines: CAPTURE_LINES })).catch((e) => (/can't find|no such|not found|no server/i.test(String(e?.message)) ? { gone: true } : null));
+    if (!c) continue;
+    const still = !c.gone && isDialog(c) && (c.hash === it.hash || sig(String(c.text ?? '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')) === sigOf(it));
+    if (still) { if (it.movedAt) { delete it.movedAt; changed = true; } continue; }
+    if (!c.gone && !it.movedAt) { it.movedAt = new Date(now).toISOString(); changed = true; continue; }
+    it.released = { at: new Date(now).toISOString(), reason: c.gone ? 'the pane is gone' : 'the screen moved on' };
+    delete it.movedAt;
+    changed = true;   // kept on the item (its audit says escalated or timed out; the truth file's actions stay as they are)
+  }
+  if (changed) saveItems();
 }
 
 let timer = null;
 /** On the hub: take the notifier's alerts and sweep every 30 s. Returns a stop function. */
 export function start({ dispatch, notifier, page }) {
+  loadItems();
+  owned = true;
   _deps.dispatch = dispatch;
   _deps.page = page;
   const off = notifier.on((batch) => {

@@ -19,6 +19,7 @@ import path from 'node:path';
 import { stateDir } from './paths.js';
 import { envvar } from './envvars.js';
 import * as events from './events.js';
+import { isDelegateActor } from './owner.js';
 
 export const ID_RE = /^[a-z][a-z0-9-]{0,30}$/;
 export const ACTIONS = ['notice', 'answer', 'escalate', 'timeout', 'refused', 'suspend', 'resume', 'add', 'revoke', 'rotate', 'policy', 'undo'];
@@ -77,7 +78,7 @@ export function resolveBearer(bearer) {
 /** The delegates that may act now. */
 export const active = () => (enabled() ? Object.values(load().delegates).filter((d) => !inactiveWhy(d)) : []);
 export const actorOf = (id) => `delegate:${id}`;
-export const isDelegateActor = (actor) => /^delegate:[a-z][a-z0-9-]{0,30}$/.test(String(actor ?? ''));
+export { isDelegateActor };   // one definition, core/owner.js (isReservedActor reads it)
 export const labelOf = (id) => load().delegates[id]?.label ?? (id ? id[0].toUpperCase() + id.slice(1) : 'a delegate');
 
 /** How long the hub holds an ask for the delegate, or null when no delegate is active (the ask goes to the owner). */

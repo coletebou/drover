@@ -5,7 +5,8 @@
 import { stripsFor } from '../ui/lanes.js';
 import { oneLine } from './width.js';
 
-export const LANES = [['wait', 'Waiting on you'], ['work', 'Working'], ['idle', 'Idle']];
+// The three lanes and their titles: what needs you (blocked), what works, the rest (idle, done, failed, ended).
+export const LANES = [['wait', 'Needs you'], ['work', 'Working'], ['idle', 'Idle']];
 const ORDER = { wait: 0, work: 1, idle: 2 };
 const ms = (v) => (v == null ? 0 : typeof v === 'number' ? (v < 1e11 ? v * 1000 : v) : Date.parse(v) || 0);
 

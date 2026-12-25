@@ -211,6 +211,8 @@ const ctx = {
   onSelect: (fn) => { selectSubs.add(fn); return () => selectSubs.delete(fn); },
   stripKey: (s) => (s ? s.key ?? `${s.host ?? 'local'}|${s.id}` : null),
   stripFor: (t) => stripFor(state, t),
+  /** Read the daemon's compact board now (a request card refused: what the agent waits on now). */
+  refreshBoard: () => (state.boardOp !== false ? loadBoard() : Promise.resolve()),
   /** Palette entries: every workspace and sub-view ("Agents › Wall"). */
   navEntries: () => navEntries(WS),
   perf: perfMark,
@@ -326,7 +328,7 @@ function drawAlertsBtn() {
   const on = notifier.settings.master !== false;
   const a = attentionOf(state); const n = a.count;
   clear(b);
-  b.append(h('span', { class: `dot ${on ? (n ? 'wait' : 'idle') : ''}`, 'aria-hidden': 'true' }), h('span', { class: 'bell-label' }, on ? (n ? (a.stalled ? `${n} need you` : `${n} waiting`) : 'alerts') : 'alerts off'), ...(n ? [h('span', { class: 'bell-n' }, String(n))] : []));
+  b.append(h('span', { class: `dot ${on ? (n ? 'wait' : 'idle') : ''}`, 'aria-hidden': 'true' }), h('span', { class: 'bell-label' }, on ? (n ? `${n} ${n === 1 ? 'needs' : 'need'} you` : 'alerts') : 'alerts off'), ...(n ? [h('span', { class: 'bell-n' }, String(n))] : []));
   b.title = `Alerts are ${on ? 'on' : 'off'}${n ? `; ${splitText(a)} on you` : ''}. Click for the quick menu.`;
   b.setAttribute('aria-pressed', on ? 'true' : 'false');
 }

@@ -75,8 +75,8 @@ test('manager: when the picked strip leaves the lane nothing is pressed, and nev
   m.render(120, 30);
   m.key({ id: 'enter' });
   assert.deepEqual(app.answers, []);
-  assert.match(app.toasts.at(-1), /no longer waiting; nothing was pressed/);
-  assert.ok(m.render(120, 30).some((r) => r.map(([t]) => t).join('').includes('the strip you picked is no longer waiting')));
+  assert.match(app.toasts.at(-1), /no longer needs you; nothing was pressed/);
+  assert.ok(m.render(120, 30).some((r) => r.map(([t]) => t).join('').includes('the agent you picked no longer needs you')));
   m.key({ id: 'right' }); m.render(120, 30);
   m.key(ch('1'));
   assert.deepEqual(app.answers, [{ id: 'b', name: 'agent-b', key: '1', hash: 'hash-b' }], 'picking another is explicit');

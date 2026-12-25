@@ -26,17 +26,64 @@ ssh, with no open ports.
 | **Hermes Agent** | Each profile's Hermes gateway, through its private control socket and loopback WebSocket, for live state, turns and answers; `~/.hermes/state.db`, read-only, for lists and transcripts | Read the chat with every tool call and result, answer an approval or a question from any client (numbered as the Hermes TUI numbers it), message a session (a turn, or the answer to the question it waits on), launch the TUI in tmux or headless one-shot turns at any reasoning effort |
 | **Grok bots** | Grok Bot agents on xAI's hosted VMs connect through Drover's bot gateway (OAuth and MCP); each bot is a session, `grok:<name>` | Send a bot work through its Routine webhook, read its replies and status reports, see it in the waiting lane when it needs you |
 | **OpenClaw** | Drover installs an OpenClaw agent as the fleet manager (`drover manager setup`) | Ask it about the whole fleet ("who is waiting on me?") from any client, have it sweep every host, float it over any tmux window |
-| **Any tmux pane** | `tmux` on each host | Read the screen, send keys and text; a paste into a pane that shows a dialog is refused unless you force it |
+| **Any tmux pane** | `tmux` on each host | Read the screen, send keys and text; a paste into a pane that shows a dialog is refused unless you force it. An agent that only runs in a tmux window is still an agent (below) |
 
 Drover lists the Hermes conversations people have at their own terminals, editors and Desktop, never those of Hermes'
 messaging platforms (Telegram, Slack and the like). It reaches a Hermes gateway's WebSocket only while a Hermes client
 is running or a turn is in flight, so a gateway that Hermes started on its own still exits when idle. Other harnesses
 are not supported yet.
 
+## One agent
+
+Whatever it is and wherever it runs, an agent is one thing in Drover, with one state, one send and one list. Name it by
+its id, its name, or the tmux window it runs in.
+
+| State | | Means |
+|---|---|---|
+| `blocked` | `◉` | It needs you: a dialog, a question, a plan, an approval |
+| `error` | `✗` | Its last turn failed |
+| `done` | `✓` | It finished and nobody has looked since |
+| `working` | `●` | A turn is running |
+| `idle` | `○` | At its prompt |
+| `unknown` | `·` | Nothing says |
+
+The same word and glyph on the board, in the terminal UI, on the phone, in the CLI and over MCP. Agents say what they
+are doing (the `drover-hooks` plugin for Claude Code, `drover agent report` for anything else), the engine says what it
+waits for, and the transcript holds the questions nobody answered. Drover reads a terminal only as a fallback and as the
+check on a block, so the panes of a busy fleet are no longer captured on every pass of the board.
+
+One send, `agents.send`, for every agent:
+
+| You send | What happens |
+|---|---|
+| A message | Through the agent's inbox when its engine has one, else typed into its terminal |
+| A slash command (`/compact`) | Typed into its terminal, the only place a command runs. `//x` sends the words `/x` |
+| A message, while a dialog is on its screen | Delivered to its inbox to be read once the dialog is answered, and the result shows what it asks and the keys that answer it |
+| What would be typed over a dialog (a slash command, an agent with no inbox, `--via pane`) | Refused with what it asks and the keys that answer it, nothing delivered (exit 3). `--force` types it anyway |
+| The same `--key` twice | Delivered once |
+
+```
+drover agents                                    # who needs you, who failed, who finished, who is working
+drover agent start "fix the login test" --wait    # a new agent in a tmux window here (--host box-a, --host auto, --headless)
+drover agent send api-refactor "run the tests" --wait   # send, then wait for its reply or its question
+drover agent answer api-refactor 1 --expect <hash>      # one key for the dialog it shows, only if it is still that dialog
+drover agent explain api-refactor                # why it is in its state, who decided, how a send would travel
+drover agent read | wait | attach | keys | seen <agent>
+drover integration install claude                # Claude Code reports its state (or: /plugin install drover-hooks)
+drover tmux status                               # ◉2 ✓1 ●5 for a tmux status line
+drover tmux menu                                 # a tmux menu of the agents that want you: pick one to jump to its window
+```
+
+Over MCP the same are `drover_agents`, `drover_agent`, `drover_send`, `drover_answer`, `drover_read`, `drover_wait` and
+`drover_keys`. `drover agent send` exits 3 when the agent is blocked. Details, the evidence order and the compatibility
+rules: [docs/specs/2026-12-20-one-agent.md](docs/specs/2026-12-20-one-agent.md) and `web/README.md`, "Agents: one state,
+one send". The hooks: [integrations/claude-code/drover-hooks](integrations/claude-code/drover-hooks/README.md).
+
 Around those agents:
 
-- **The board**: every live agent on every host in three lanes (waiting on you, working, idle), with the dialog an agent
-  shows as buttons you can press, and alerts in the browser, on the Mac, on the phone and on the watch.
+- **The board**: every live agent on every host in three lanes (waiting on you, working, idle: the lane follows the
+  agent's state), with the dialog an agent shows as buttons you can press, and alerts in the browser, on the Mac, on the
+  phone and on the watch.
 - **Launch**: start Claude Code, Codex or Hermes on any host, in a tmux window or headless, with a profile, a model, an
   effort level and a prompt; folders are trusted for you so Claude Code and Codex do not stop at their first-run question.
 - **Asks**: an agent that needs you texts you the question (Telegram, iMessage or SMS), you answer with a tap or `K7 b`,
@@ -44,8 +91,8 @@ Around those agents:
   ([docs/ask.md](docs/ask.md)).
 - **The truth file**: features, notes, pins, handoffs, messages and launches, appended by people and agents alike, synced
   with your dotfiles. The board, the Features view and the manager read it.
-- **MCP**: `drover mcp` gives Claude Code and Codex the same powers as the UI (the `drover_*` tools), so one agent can
-  read, message and launch the others.
+- **MCP**: `drover mcp` gives Claude Code and Codex the same powers as the UI (the `drover_*` tools, led by the agent
+  tools above), so one agent can read, message, wait for and launch the others.
 - **Search**: what was said in every session on every machine, by meaning and by exact words (`drover search`,
   `drover grep`), with a local embedding model.
 - **Docker stacks**: every compose stack on every host, which services are failing and why, and the code each one runs
@@ -75,8 +122,35 @@ terminals and search.
 
 ### Terminal UI and CLI
 
-`drover tui` opens on the manager, then the board, sessions and every web view as tables. `drover` itself runs any
-op (`drover op sessions.list`), searches every transcript, and lists the docker stacks on every host.
+`drover tui` opens on the agents: a sidebar of who needs you and every agent by project, host or tmux session, and
+beside it the selected agent with its chat, its terminal and one composer. When the agent is blocked, the composer
+is what it asks, and its keys answer it.
+
+```
+ drover   1 Manager  2 Agents  3 Prompts  4 Work  5 Fleet  6 Find  7 Settings              live  ◉1 needs you · ✓1 done
+  Herd  Lanes  List  Windows  Wall  Space                    What is every agent doing, and who waits on me?
+ ◉1 ✓1 ●2 ○3                  │ ◉ needs you  demo-build  claude · box-a · work:1 · demo
+ ◆ manager                  up│   a permission dialog is on its screen  (decided by its screen)
+                              │  chat   term   info
+ ATTENTION                   2│  you  01:50
+▌ ◉ demo-build              1m│  Make the demo parser keep line numbers in its errors.
+  ✓ api-migrate          box-a│
+                              │  claude  01:51
+ PROJECTS                    7│  I will read the parser first.
+ ▾ ◉ demo             ◉1 ●1 ○1│  ▸ Read 1 file, ran 1 command  1 error  npm test
+   ◉ demo-build             1m│
+   ● demo-work           box-a│ ┌ needs a decision · 1m
+   ○ demo-idle           box-a│ │ Do you want to proceed?
+ ▾ ✓ api                    ✓1│ │ ❯ 1 Yes
+   ✓ api-migrate         box-a│ │   2 Yes, and don't ask again for npm test
+ ▾ ● web                 ●1 ○2│ │   3 No
+   ● web-lint           devbox│ └ 1-3 pick · Enter approve (1) · Esc deny · m write a message instead
+  BLOCKED   1-3 pick  Enter approve (1)  Esc deny  m message  h list
+```
+
+`Ctrl-G` goes to any agent on any machine, `a` jumps to its real tmux pane, and the other workspaces (the manager,
+prompts, work, fleet, find, settings) are one key away: [web/tui/README.md](web/tui/README.md). `drover` itself runs
+any op (`drover op sessions.list`), searches every transcript, and lists the docker stacks on every host.
 
 <p>
   <img alt="The terminal UI's board: lanes on the left, the selected agent's dialog with its keys on the right" src="docs/screenshots/tui-board.png" width="49%">
@@ -177,8 +251,8 @@ data. How to make them again: [docs/screenshots/README.md](docs/screenshots/READ
 | `web/` | Drover: the per-machine daemon (`drover`), its op table, the browser UI, the terminal UI, the `drover_*` MCP server, the bot gateway, the OpenClaw fleet manager. Tests: `cd web && node --test test/*.test.js` |
 | `native/` | Native clients over the daemon's HTTP API (`native/CONTRACT.md`): macOS app, menu bar app, iOS, watchOS, widgets, Chrome and Safari extensions |
 | `skills/` | Agent skills: `drover` (the tools and how to use them) and `drover-manager` (the manager popup) |
-| `integrations/` | The skill a Grok bot uses through the bot gateway, and Drover Deck, the Claude Code mod (`integrations/claude-code/drover-deck`) |
-| `docs/` | The brand marks and the screenshots |
+| `integrations/` | The skill a Grok bot uses through the bot gateway, Drover Deck, the Claude Code mod (`integrations/claude-code/drover-deck`), and `drover-hooks`, the Claude Code plugin that makes a session report its state (`integrations/claude-code/drover-hooks`) |
+| `docs/` | Specs (`docs/specs/`), the brand marks and the screenshots |
 
 ## Install
 

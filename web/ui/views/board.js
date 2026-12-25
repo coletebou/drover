@@ -3,12 +3,14 @@
 // the daemon's compact board (native.board and `board` events) when it has one, else from the fleet summary;
 // they are rendered by key, so an update rebuilds only the strips that changed. A waiting strip with a dialog
 // answers it in place (its keys, sent only to the dialog it shows); a Grok bot's approval request is answered in
-// place too (one button per option). Click a strip for the drawer; j/k move, Enter opens, m talks to the manager.
+// place too (one button per option), and so is a request a session's hook holds (Allow and Deny, or the question's
+// options, by the request's id; one with more to read than a strip shows has Review and answer, which opens it). Click a strip for the drawer; j/k move, Enter opens, m talks to the manager.
 // This is Agents › Lanes: the selected strip is the one Agents › List, Windows, Wall and Space share (ctx.selected());
 // one carried in from them is marked, never answered: the keys row acts only on a click on its own buttons.
-import { h, clear, engine, ago, dot, empty, loading, fmtTime, fmtAgo, plural } from '../dom.js';
+import { h, clear, engine, ago, empty, loading, fmtTime, fmtAgo, plural, stateMark } from '../dom.js';
+import { agentState, STRIP_TONE } from '../agent-view.js';
 import { mountManagerChat } from '../manager-chat.js';
-import { answerModel, pressKey, pressedLabel, pressApproval, oneTap, approvalToast } from '../answer-model.js';
+import { answerModel, pressKey, pressedLabel, pressApproval, oneTap, approvalToast, pressRequest, requestToast, requestOneTap, requestText } from '../answer-model.js';
 import { mdText } from '../markdown.js';
 import { receiptText, approvalText } from '../chat-model.js';
 import { splitText, attentionRows } from '../attention.js';
@@ -16,16 +18,16 @@ import { staleHosts, viewMeta } from '../freshness.js';
 import { identityOf } from '../identity.js';
 
 const LANES = [
-  { id: 'wait', title: 'Waiting on you', hint: 'a dialog is open or the agent stopped and asked', none: 'Nothing needs you.' },
+  { id: 'wait', title: 'Needs you', hint: 'a dialog is open or the agent stopped and asked', none: 'Nothing needs you.' },
   { id: 'work', title: 'Working', hint: 'busy right now', none: 'No one is working.' },
-  { id: 'idle', title: 'Idle', hint: 'finished, at the prompt', none: 'Nothing idle.' },
+  { id: 'idle', title: 'Idle', hint: 'done, failed, or at the prompt', none: 'Nothing idle.' },
 ];
 const DOCK_KEY = 'drover.dock';   // { wide: 'open'|'closed', narrow: ... }: the dock's state per layout, as the owner left it
 const ms = (v) => (v == null ? 0 : typeof v === 'number' ? (v < 1e11 ? v * 1000 : v) : Date.parse(v) || 0);
 
 /** What a strip shows, as one string: an unchanged signature keeps its element. */
 function stripSig(s) {
-  return JSON.stringify([s.lane, s.faded, s.stale, s.identity, s.name, s.engine, s.status, ms(s.since), s.host, s.tmux, s.windowName, s.ask?.label, s.ask?.text, s.finished?.ts, s.tail, s.hash, s.keys, s.dialog?.options?.map((o) => [o.n, o.label, o.selected]), s.unread, s.approval?.id, s.moreApprovals]);
+  return JSON.stringify([s.lane, s.state, s.stateWhy, s.faded, s.stale, s.identity, s.name, s.engine, s.status, ms(s.since), s.host, s.tmux, s.windowName, s.ask?.label, s.ask?.text, s.finished?.ts, s.tail, s.hash, s.keys, s.dialog?.options?.map((o) => [o.n, o.label, o.selected]), s.unread, s.approval?.id, s.moreApprovals, s.request?.id]);
 }
 
 /** One line of the board's recent-events feed. */
@@ -62,8 +64,9 @@ export default {
     // The answered dialog is known by its hash, or by its words: the daemon can read the copy tmux keeps in the
     // scrollback as a dialog still on screen (with another hash), and that copy is not one to answer.
     const dialogWords = (s) => JSON.stringify([s.dialog?.question ?? s.ask?.text ?? null, (s.dialog?.options ?? []).map((o) => o.label)]);
-    // An approval request answered from here is Sent while the board still shows that request (it goes on the next read).
-    const sentFor = (s) => { const x = sent.get(s.key); return Boolean(x && Date.now() - x.at < SENT_MS && (x.approval ? x.approval === s.approval?.id : (x.hash && x.hash === s.hash) || x.words === dialogWords(s))); };
+    // An approval request answered from here is Sent while the board still shows that request (it goes on the next
+    // read); so is a request a session's hook holds, known by its id.
+    const sentFor = (s) => { const x = sent.get(s.key); return Boolean(x && Date.now() - x.at < SENT_MS && (x.approval ? x.approval === s.approval?.id : x.request ? x.request === s.request?.id : (x.hash && x.hash === s.hash) || x.words === dialogWords(s))); };
     const meta = h('span', { class: 'muted small', id: 'board-meta' }, 'loading');
     const attnBtn = h('button', { class: 'chip attn-chip', type: 'button', hidden: true, 'aria-expanded': 'false', title: 'Everything that needs you: waiting on a dialog or question, and stalled work', onclick: () => { attnEl.open = !attnEl.open; } });
     const attnEl = h('details', { class: 'attn card', hidden: true });
@@ -171,10 +174,14 @@ export default {
       ctx.open({ kind: 'session', id: r.id, host: r.host ?? 'local', engine: r.engine, name: r.identity?.title ?? r.name });
     }
     function strip(s, isNew) {
-      const color = s.lane === 'wait' ? 'amber' : s.lane === 'work' ? 'steel' : s.status === 'dead' ? 'brick' : 'moss';
+      // The strip's edge and its badge say the agent's one state (agents.js), the word every view uses for it.
+      const state = agentState(s);
+      const color = STRIP_TONE[state];
       // A dialog answered from here shows its question; the pane's footer ("Esc to cancel") is the buttons now.
       const keys = s.lane === 'wait' ? keysRow(s) : null;
-      const tail = keys ? [s.ask?.text ?? s.dialog?.question].filter(Boolean) : (s.tail?.length ? s.tail : s.aiGist ? [s.aiGist] : s.tail);
+      // A request shows what it asks whole: the command or path it would run on, the question it puts.
+      const req = s.lane === 'wait' ? answerModel(s) : null;
+      const tail = req?.mode === 'request' ? [`${req.kind === 'question' ? '' : `${req.title}: `}${requestOneTap(req) || req.kind === 'question' ? requestText(req) : req.summary}`] : keys ? [s.ask?.text ?? s.dialog?.question].filter(Boolean) : (s.tail?.length ? s.tail : s.aiGist ? [s.aiGist] : s.tail);
       const idn = identityOf(s, { frontHost: ctx.frontHost?.(), window: true });
       const el = h('article', {
         class: `strip ${color}${s.faded ? ' faded' : ''}${s.stale ? ' stale' : ''}${isNew && s.lane === 'wait' ? ' new' : ''}${busy.has(s.key) ? ' sending' : ''}`, tabindex: 0, 'data-key': s.key,
@@ -182,14 +189,14 @@ export default {
         'data-peek': `${idn.primary}: ${(s.ask?.text ?? s.aiGist ?? s.tail?.filter(Boolean).at(-1) ?? s.status ?? '').toString().split('\n').filter(Boolean).at(-1) ?? ''}`,
         onclick: () => open(s), onkeydown: (e) => { if (e.key === 'Enter' && e.target === el) open(s); },
       },
-      h('div', { class: 'title' }, engine(s.engine), h('span', { class: 'name', title: idn.tooltip }, idn.primary), s.status === 'busy' || s.lane === 'work' ? dot('busy', { pulse: true }) : null,
+      h('div', { class: 'title' }, engine(s.engine), h('span', { class: 'name', title: idn.tooltip }, idn.primary), stateMark(state, { why: s.stateWhy ?? null, source: s.stateSource ?? null, pulse: true }),
         // A Grok bot's replies the owner has not read yet (read receipts): opening its chat reads them.
         s.unread ? h('span', { class: 'unread', title: `${plural(s.unread, 'reply', 'replies')} you have not read; open the chat to read them` }, `${s.unread} unread`) : null),
       h('span', { class: 'age', title: s.since ? new Date(ms(s.since)).toLocaleString() : '' }, s.since ? ago(s.since) : ''),
       h('div', { class: 'where' }, [idn.secondary, s.windowName && s.windowName !== s.name && s.windowName !== idn.primary ? s.windowName : null, s.stale ? 'last known' : null].filter(Boolean).join('  ')),
       s.ask ? h('div', { class: 'ask-label' }, s.ask.label) : s.finished ? h('div', { class: 'ask-label quiet' }, 'finished') : null,
       // An approval's question is read whole (its buttons answer all of it): never clipped like a pane's tail.
-      tail?.length ? h('div', { class: s.answer === 'approval' ? 'tail whole' : 'tail' }, tail.join('\n')) : null,
+      tail?.length ? h('div', { class: s.answer === 'approval' || req?.mode === 'request' ? 'tail whole' : 'tail' }, tail.join('\n')) : null,
       keys);
       return el;
     }
@@ -197,6 +204,7 @@ export default {
     function keysRow(s) {
       const m = answerModel(s);
       if (m?.mode === 'approval') return approvalRow(s, m);
+      if (m?.mode === 'request') return requestRow(s, m);
       if (!m || m.mode !== 'keys' || !m.hash) return null;
       if (sentFor(s)) return h('div', { class: 'strip-keys sent', role: 'status' }, h('span', { class: 'muted small' }, 'Sent; waiting for the screen to move on'));
       const row = h('div', { class: 'strip-keys', role: 'group', 'aria-label': `Answer ${s.name}` });
@@ -217,6 +225,37 @@ export default {
       for (const b of m.buttons) row.append(h('button', { class: 'btn sm', type: 'button', disabled: busy.has(s.key) ? true : null, title: `Answer ${b.label}${m.more ? ` (${m.more} more wait after this one)` : ''}`, onclick: (e) => { e.stopPropagation(); answerApproval(s, m, b.n); } }, b.label));
       if (m.more) row.append(h('span', { class: 'muted small' }, `+${m.more} more`));
       return row;
+    }
+    /**
+     * A request a session's hook holds, answered from the board by its id: Allow and Deny, or the question's options,
+     * when the strip shows all of it (requestOneTap); otherwise Review and answer opens its card. No key buttons.
+     */
+    function requestRow(s, m) {
+      if (sentFor(s)) return h('div', { class: 'strip-keys sent', role: 'status' }, h('span', { class: 'muted small' }, 'Answered; waiting for it to move on'));
+      const row = h('div', { class: 'strip-keys request', role: 'group', 'aria-label': `Answer ${s.name}'s request` });
+      const off = busy.has(s.key) ? true : null;
+      if (!requestOneTap(m)) { row.append(h('button', { class: 'btn sm', type: 'button', title: 'It has more to read than this strip shows: read it on its card, and answer there', onclick: (e) => { e.stopPropagation(); open(s); } }, 'Review and answer')); return row; }
+      if (m.kind === 'approval') {
+        row.append(h('button', { class: 'btn sm primary', type: 'button', disabled: off, title: `Allow ${m.tool ?? 'it'}, this once`, onclick: (e) => { e.stopPropagation(); answerRequest(s, m, 'allow'); } }, 'Allow'),
+          h('button', { class: 'btn sm', type: 'button', disabled: off, title: 'Deny it (open it to send a note with the deny)', onclick: (e) => { e.stopPropagation(); answerRequest(s, m, 'deny'); } }, 'Deny'));
+      } else {
+        // Whole labels (they wrap): two options cut to the same words would be one button answering two ways.
+        for (const o of m.questions[0].options) row.append(h('button', { class: 'btn sm', type: 'button', disabled: off, title: `Answer ${o.label}${o.description ? `: ${o.description}` : ''}`, onclick: (e) => { e.stopPropagation(); answerRequest(s, m, { n: o.n }); } }, o.label));
+      }
+      return row;
+    }
+    async function answerRequest(s, m, choice) {
+      if (busy.has(s.key)) return;
+      busy.add(s.key); render();
+      try {
+        const r = await pressRequest((op, args, opts) => ctx.callQuiet(op, args, opts), m, choice);
+        if (!r || r.ok === false || r.refused) { ctx.toast(`${s.name}: not answered, ${r?.reason ?? 'refused'}`, 'error', 7000); busy.delete(s.key); render(); refreshSoon(0); return; }
+        const [text, kind] = requestToast(m, choice, r);
+        ctx.toast(`${s.name}: ${text}`, kind);
+        sent.set(s.key, { request: m.id, at: Date.now() }); setTimeout(() => render(), SENT_MS + 100);
+      } catch (e) { ctx.toast(`${s.name}: not answered, ${e.message}`, 'error', 7000); }
+      busy.delete(s.key); render();
+      refreshSoon(600);
     }
     async function answerApproval(s, m, n) {
       if (busy.has(s.key)) return;
@@ -329,6 +368,11 @@ export default {
       if (a.approval) {
         const st = ctx.strips().find((x) => x.host === host && x.approval?.id === a.approval);
         if (st && !sentFor(st)) { sent.set(st.key, { approval: a.approval, at: Date.now() }); render(); setTimeout(() => render(), SENT_MS + 100); }
+        return;
+      }
+      if (a.request) {
+        const st = ctx.strips().find((x) => x.host === host && x.request?.id === a.request);
+        if (st && !sentFor(st)) { sent.set(st.key, { request: a.request, at: Date.now() }); render(); setTimeout(() => render(), SENT_MS + 100); }
         return;
       }
       const st = ctx.strips().find((x) => x.host === host && x.lane === 'wait' && [a.id, a.target].some((v) => v && (x.id === v || x.sessionId === v || x.tmux === v)) && (!a.hash || a.hash === x.hash));

@@ -42,6 +42,8 @@ enum BoardTests {
             T.eq(BoardFormat.subtitle(snap.sessions[0]), "studio · Claude · work:1")
             T.eq(BoardFormat.subtitle(snap.sessions[3]), "devbox · Headless")
             T.eq(BoardFormat.summaryLine(snap.sessions[4]), "idle")
+            var unknown = snap.sessions[4]; unknown.agentState = .unknown; unknown.stateWhy = "no pane and no recent writes"
+            T.eq(BoardFormat.summaryLine(unknown), "no pane and no recent writes", "why it is in its state, not a raw status that contradicts it")
             T.eq(BoardFormat.shortId("11111111-demo-build"), "11111111")
         }
     }

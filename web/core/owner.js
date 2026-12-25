@@ -18,3 +18,12 @@ export const isOwnerClient = (actor) => CLIENTS.has(String(actor ?? '').toLowerC
 export const ownerActor = (actor) => (actor === undefined || actor === null || actor === '' || String(actor).toLowerCase() === OWNER_ALIAS ? OWNER : actor);
 /** Whether an actor is the owner themself (for showing "you"). */
 export const isOwner = (actor) => { const a = String(actor ?? '').toLowerCase(); return a === OWNER || a === OWNER_ALIAS; };
+/** The owner's delegate as the truth file names it (core/delegates.js actorOf): `delegate:<id>`. */
+export const isDelegateActor = (actor) => /^delegate:[a-z][a-z0-9-]{0,30}$/.test(String(actor ?? ''));
+/**
+ * An actor a call may not give itself (mcp/server.js writeActor): the owner and their clients, which speak in the
+ * owner's own name, and the owner's delegate, which acts only through its own token on /api/delegate (server/http.js),
+ * never through a tool call. Each of them is let past a delegate's hold on a dialog (core/delegate-items.js
+ * answerBlock), so an agent that named one, or a prompt injected into it, would answer what only they may.
+ */
+export const isReservedActor = (actor) => isOwnerClient(actor) || isDelegateActor(actor);
