@@ -83,6 +83,19 @@ test('codexOutputFailed: everything above Output: is header, so a line this vers
   assert.equal(codexOutputFailed('Script failed\nto load, says the log'), false);
 });
 
+test('codexOutputFailed: a call Codex could not run at all is failed, though its message has no header', () => {
+  // tools/handlers/unified_exec.rs (unified_exec/exec_command.rs from 0.130), 0.55 to main: "exec_command failed: {err:?}",
+  // in 0.115 to 0.150 with the command named, which can span lines. 0.80 to 0.120 report a sandbox denial that printed
+  // nothing this way (unified_exec/process.rs check_for_sandbox_denial_with_text).
+  const denied = 'SandboxDenied { message: "Process exited with code 159", output: ExecToolCallOutput { exit_code: 159, timed_out: false } }';
+  assert.equal(codexOutputFailed(`exec_command failed: ${denied}`), true);
+  assert.equal(codexOutputFailed(`exec_command failed for \`/bin/bash -lc 'one\ntwo'\`: ${denied}`), true);
+  assert.equal(codexOutputFailed('exec_command failed: CreateProcess { message: "No such file" }'), true);
+  assert.equal(codexOutputFailed('write_stdin failed: Unknown process id 3'), true);
+  assert.equal(codexOutputFailed('Exit code: 0\nWall time: 0 seconds\nOutput:\nexec_command failed: x'), false, 'printed by the command');
+  assert.equal(codexOutputFailed('notes\nexec_command failed: x'), false, 'not at the start');
+});
+
 test('codexEntries reads a message whose content is a string, and one with no usable content', () => {
   const msg = (role, content) => tx.codexEntries({ type: 'response_item', payload: { type: 'message', role, content } });
   assert.deepEqual(msg('user', 'list files').map((e) => [e.role, e.text]), [['user', 'list files']]);

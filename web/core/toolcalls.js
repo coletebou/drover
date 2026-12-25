@@ -94,17 +94,19 @@ export function resultEntry(toolUseId, content, { isError = false } = {}) {
 // no code yet), a code-mode script "Script failed". None has a blank line in it.
 const CODEX_HEADER = /^(?:Chunk ID|Wall time|Exit code|Total output lines|Original token count|Process (?:exited|running) with\b)/;
 const CODEX_EXIT = /^(?:Exit code:|Process exited with code) (-?\d+)/;
+const CODEX_NOT_RUN = /^(?:exec_command|write_stdin) failed(?:: | for `)/;   // no header: the call itself failed
 const CODEX_HEADER_LINES = 12;   // twice the longest header Codex writes: an "Output:" further down was printed
 
 /**
- * Whether a Codex call's output says it failed: an exit code other than 0 or "Script failed" in its header, or an exit
+ * Whether a Codex call's output says it failed: an exit code other than 0 or "Script failed" in its header, an exit
  * code in a JSON form older versions wrote ({ output, metadata: { exit_code } }, or { output, exit_code } from 0.55's
- * exec_command). Above "Output:" every line is header, one this code does not know too; without that marker only the
- * known lines at the top are. What the command itself printed never counts: a log that quotes "Process exited with
- * code 1" was read by a call that worked.
+ * exec_command), or Codex's own "exec_command failed: ..." in place of a result. Above "Output:" every line is header,
+ * one this code does not know too; without that marker only the known lines at the top are. What the command itself
+ * printed never counts: a log that quotes "Process exited with code 1" was read by a call that worked.
  */
 export function codexOutputFailed(text) {
   const s = String(text ?? '').replace(/^(?:[ \t\r]*\n)+/, '');
+  if (CODEX_NOT_RUN.test(s)) return true;
   if (s.startsWith('{')) {
     try { const d = JSON.parse(s), code = d.metadata?.exit_code ?? d.exit_code; return typeof d.output === 'string' && Number.isInteger(code) && code !== 0; } catch { return false; }
   }
