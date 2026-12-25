@@ -46,3 +46,15 @@ test('markdown blocks: only a bare fence of the same character, at least as long
   assert.deepEqual(markdownBlocks('```md\nx\n```js a\ny'), [{ type: 'code', lang: 'md', text: 'x\n```js a\ny' }]);
   assert.deepEqual(markdownBlocks('```js a\r\nx\r\n```\r\nAfter'), [{ type: 'code', lang: 'js', text: 'x' }, after], 'CRLF');
 });
+
+test('markdown blocks: the tildes under an error in a traceback do not open a code block', () => {
+  const trace = 'Traceback (most recent call last):\n  File "/srv/app/total.py", line 9, in <module>\n    print(rate(3, 0))\n          ~~~~^^^^^^\n  File "/srv/app/total.py", line 4, in rate\n    return a / b\n           ~~^~~\nZeroDivisionError: division by zero';
+  assert.deepEqual(markdownBlocks(`${trace}\n\nThe **fix**:\n\n- one`), [{ type: 'p', text: trace }, { type: 'p', text: 'The **fix**:' }, { type: 'ul', items: ['one'] }]);
+  for (const mark of ["    ~~~~~~~~ expected ';'", '\t~~~^~~~']) {
+    assert.deepEqual(markdownBlocks(`x = 1\n${mark}\n\nAfter`), [{ type: 'p', text: `x = 1\n${mark}` }, { type: 'p', text: 'After' }], mark);
+  }
+  // Up to three spaces in, any info string opens a block; further in (a fence in a list item), one word does.
+  assert.deepEqual(markdownBlocks('   ~~~js title="a"\nx\n~~~\nAfter'), [{ type: 'code', lang: 'js', text: 'x' }, { type: 'p', text: 'After' }]);
+  assert.deepEqual(markdownBlocks('    ~~~js\nx\n    ~~~\nAfter'), [{ type: 'code', lang: 'js', text: 'x' }, { type: 'p', text: 'After' }]);
+  assert.deepEqual(markdownBlocks('    ```js title="a"\nx\n    ```\nAfter'), [{ type: 'code', lang: 'js', text: 'x' }, { type: 'p', text: 'After' }]);
+});
