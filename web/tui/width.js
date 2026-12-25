@@ -138,12 +138,13 @@ function hardBreak(s, width) {
 }
 
 // ESC sequences and the C0 and C1 controls other than tab and newline: text from a transcript or a pane must never
-// reach the terminal as control (an OSC 52 would set the clipboard). A sequence cut off by the end of its line goes
-// too, but none takes the next line, and punctuation after a stray ESC ("ESC ----", "ESC # title") is text.
+// reach the terminal as control (an OSC 52 would set the clipboard). A sequence cut off goes too, without the next
+// line. After a stray ESC the text stays ("ESC ----", "ESC # title") unless it reads as a sequence ("ESC (s", "ESC #3").
 const ESCAPES = new RegExp([
   /\x1b\[[0-?]*[ -\/]*[@-~]/,                                                // CSI
-  /\x1b\[[<-?]?[\d;:]* ?(?![^\r\n])/,                                        // CSI, cut off
-  /\x1b[\]P^_][^\x07\x1b\r\n]*(?:\x07|\x1b\\)?/,                             // OSC, DCS, PM, APC: to BEL, ST or the end of the line
+  /\x1b\[[<-?]?[\d;:]* ?(?![ -~])/,                                          // CSI, cut off (by ESC, "…", the end of the line)
+  /\x1b[P^_][^\x1b]*\x1b\\/,                                                 // DCS, PM, APC, ended: over lines too (sixel images)
+  /\x1b[\]P^_][^\x07\x1b\r\n]*(?:\x07|\x1b\\)?/,                             // OSC, and those three cut off: to BEL, ST or the end of the line
   /\x1b[Xk][^\x1b\r\n]*\x1b\\/,                                              // SOS and tmux's ESC k title, only when ended
   /\x1b(?:[(-+\-.\/](?: @|[!"%&]?(?:[0-~]|(?![^\r\n]))))/,                   // charsets (tput sgr0 prints ESC ( B)
   /\x1b(?:\$(?:[(-+\-.\/][0-~]|[@AB]|[(-+\-.\/]?(?![^\r\n])))/,              // multi-byte charsets
