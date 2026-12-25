@@ -234,6 +234,17 @@ describe('classifyAsk', () => {
     assert.equal(excerpt('use `x` in **bold**'), 'use x in bold');
     assert.deepEqual(classifyAsk({}), { kind: 'finished', label: 'finished, no question pending', text: '', options: [] });
   });
+  test('an excerpt keeps names, paths, globs and numbers as written; only clear Markdown marks go', () => {
+    for (const same of ['Close #138?', 'delete web/test/foo_bar.test.js?', 'Delete "**/*.log"?', 'Raise 2**20 to 2**24?', 'Run it at */5 * * * *?', 'Keep __init__.py, **kwargs and lib/**?', '>=5 nodes?', 'Is (**) or (*) right?', 'Read (**) as (**)?']) assert.equal(excerpt(same), same);
+    for (const [src, want] of [
+      ['Move `src/__tests__/a_b.js` or `lib/**`?', 'Move src/__tests__/a_b.js or lib/**?'],
+      ['**Ready:** merge **PR #12** now?', 'Ready: merge PR #12 now?'],
+      ['**Delete `src/**/*.js`?**', 'Delete src/**/*.js?'],
+      ['## Done\n> quoted\n* one\n* **two**', 'Done quoted one two'],
+      ['Pass **opts, not `x**`?', 'Pass **opts, not x**?'],
+      ['* * * * * is every minute', '* * * * * is every minute'],
+    ]) assert.equal(excerpt(src), want);
+  });
   test('askFromLines finds the last reply and a still-pending AskUserQuestion; an answer clears it', () => {
     const L = (o) => JSON.stringify(o);
     const ask = { type: 'assistant', timestamp: 't2', message: { content: [{ type: 'text', text: 'One question first.' }, { type: 'tool_use', id: 'tu1', name: 'AskUserQuestion', input: { questions: [{ question: 'Ship to dev?', options: [{ label: 'Yes' }, { label: 'No' }] }] } }] } };

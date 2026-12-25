@@ -282,9 +282,14 @@ export function speechFor(group) {
 // Only decision and question belong in "Waiting on you".
 export const ASK_LABELS = { decision: 'needs a decision', question: 'asked you a question', finished: 'finished, no question pending' };
 
+// The marks excerpt takes off: quotes, a heading's hashes or a star bullet at the start of a line (not ">=5" or cron's "* * * * *"),
+// backticks, and ** around plain text. Any other * _ # > may be a glob, a name or a number, so it stays as written.
+const LINE_MARKS = /^(?:[ \t>]*(?:[ \t]|$))?(?:#{1,6}[ \t]+|\*(?![ \t]+\*[ \t])[ \t]+)?/gm;
+const BOLD = /`[^`\n]+`|(?<![\w/*"'=])\*\*(?=[^\s*/),])([^*`\n]*(?:`[^`\n]+`[^*`\n]*){0,20})(?<=[^\s*/(])\*\*(?![\w/*"]|\.\w)/g;   // a code span is matched first, so its stars stay
+
 /** About `max` chars from the end of a reply (where the question or the result is), cut on a word. */
 export function excerpt(text, max = 200) {
-  const t = String(text ?? '').replace(/```[\s\S]*?```/g, ' [code] ').replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim();
+  const t = String(text ?? '').replace(/```[\s\S]*?```/g, ' [code] ').replace(LINE_MARKS, '').replace(BOLD, (m, bold) => bold ?? m).replace(/`/g, '').replace(/\s+/g, ' ').trim();
   if (t.length <= max) return t;
   const tail = t.slice(-max);
   const sp = tail.indexOf(' ');
