@@ -292,6 +292,7 @@ describe('classifyAsk', () => {
       '2**3**4', 'a**n + b**n', 'Delete **/*test*?', 'find . -name "*foo*"', '--include=*foo*', '"**kwargs" and "**opts"', 'def f(*args, **kwargs):', 'f(a,**kw) or g(b,**kw)', 'Use **kwargs and lib/**?',
       'Rename __init__ now', '__init__ and __main__', '__init__.py and src/__tests__?', '_foo_bar_ and _baz_qux_', '*a_b.js* or *c_d.js*',
       'Delete "foo_*" and "*_bak"?', 'Delete "*_bak" and "foo_*"?', 'Delete *_bak and tmp_*?', 'Delete *_bak and tmp_?',
+      'Delete tmp_*/_old_?', 'Delete _a_*___?',   // a star that stays is no closed pair before the slash; an underscore that stays marks a name
       '*.env*', '_.env_', '**/tmp/build/**', '*cut mid', '_cut mid', 'yes/*no*?', '_Approve_/reject?', '*x*s',
     ]) assert.equal(excerpt(same), same);
     for (const [src, want] of [
