@@ -30,15 +30,16 @@ dialog for the user through it.
 
 Run `drover manager popup` from a tmux pane (your Bash tool runs in the user's pane, so the popup opens on the client
 showing it). It returns at once and the popup stays up; the user closes it with Ctrl-C (again if
-the first one only cleared something, such as text in the composer), or with `prefix + g` where that binding is
-installed (below). `q` closes it too, but not while the composer has focus: there it is a letter, and Esc leaves the
-composer first.
+the first one only cleared something, such as text in the composer; if the `?` help is open, Esc closes that first), or
+with `prefix + g` where that binding is installed (below), except in a `--fresh` popup, where those keys go to the TUI.
+`q` closes it too, but not in a text box such as the composer: there it is a letter, and Esc leaves the box first. With
+a waiting agent selected, use Ctrl-C, not Esc: Esc goes to that agent's dialog.
 
 ## Shared or independent
 
 - Shared (default): a persistent tmux session `drover-manager` runs `drover tui --manager` on thread `main`, the
   conversation every client (web UI, Mac app, menu bar) shares. The popup attaches to it, so its scrollback and a
-  half-typed draft are there on every window. Ctrl-C, or `q` outside the composer, hides it
+  half-typed draft are there on every window. Ctrl-C, or `q` outside a text box, hides it
   (the session keeps running). In the composer, Ctrl-C first clears the text, and a window attached with `/look` is
   dropped before it hides.
 - Independent: thread `win-<window id>` (`win-@12`) in session `drover-manager-win-12-<hash>`: a separate gateway
