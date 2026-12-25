@@ -296,6 +296,7 @@ describe('classifyAsk', () => {
       '*.env*', '_.env_', '**/tmp/build/**', '*cut mid', '_cut mid', 'yes/*no*?', '_Approve_/reject?', '*x*s',
     ]) assert.equal(excerpt(same), same);
     for (const [src, want] of [
+      ['**Delete foo_*/**?**', 'Delete foo_*/**?'], ['Delete tmp_*/**old**?', 'Delete tmp_*/old?'],   // after a mark that stays and a slash: ** before a word is bold, else a glob
       ['**Delete **/*.log?**', 'Delete **/*.log?'], ['**#117 lib/** ok**', '#117 lib/** ok'], ['**Is x**2 right?**', 'Is x**2 right?'],
       ['(**(beta)**)', '((beta))'], ['`a`**`b`**', 'ab'], ['**API**s', 'APIs'], ['**注意：**内容', '注意：内容'], ['"**Approve** or **Reject**"', '"Approve or Reject"'], ['**foo_bar.js** is old', 'foo_bar.js is old'],
       // a pair, and a stray backtick, end with their paragraph or list item

@@ -134,6 +134,8 @@ describe('ownerAsk: a final reply that hands the owner a decision', () => {
     for (const [text, line, why] of [
       ['**Should I delete the old cache?**', 'Should I delete the old cache?', 'question'],
       ['Built.\n\n**Should I delete\nthe old cache?**', 'the old cache?', 'question'],
+      ['*Approve*/**Reject**?', '*Approve*/Reject?', 'question'],
+      ['_yes_/**no**?', '_yes_/no?', 'question'],
       ['Built.\n- **Delete `src/**/*.js`?**', 'Delete src/**/*.js?', 'question'],
       ['Built.\n\n**Needs you:** delete lib/**', 'Needs you: delete lib/**', 'handoff'],
       ['Built.\n\n## Needs you\n1. rename __init__.py\n2. then say go', 'rename __init__.py', 'handoff'],

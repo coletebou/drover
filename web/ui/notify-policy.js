@@ -335,7 +335,9 @@ function unmark(s, single = true) {
     const inName = m[0].length === 1 && (mark === '*' ? before === '_' || next === '_'   // *_bak, foo_*: neither mark is emphasis
       : (next === '*' && s[end + 1] !== '*') || (before === '*' && s[start - 2] !== '*'));
     const kept = inName ? 1 : single ? 0 : m[0].length % 2, size = m[0].length - kept;   // marks that stay whatever follows, and those a pair may take
-    const afterPair = before === '/' && previous?.end === start - 1 && previous.size === 0 && !previous.kept;
+    // After a mark that stays, only bold may open, and only on a word: tmp_*/**old** is bold, tmp_*/_old_ and foo_*/** are names.
+    const afterPair = before === '/' && previous?.end === start - 1 && previous.size === 0
+      && (!previous.kept || (m[0].length > 1 && LETTER.test(next)));
     const run = { mark, size, kept, before, next, end, slot: out.length, ...roleOf(mark, size, before, next, s.slice(end, end + 2), afterPair) };
     out.push(''); runs.push(run);
     if (run.closes) {
