@@ -81,6 +81,7 @@ export function createStream({ url, headers = () => ({}), fetchFn, onEvent, onSt
     ctl = new AbortController(); deadFired = false; reader = null; parser.buf = ''; parser.reset();
     arm();   // a stalled tunnel or a half-open socket never answers: the attempt has the same limit as the stream
     const res = await fetchFn(url, { headers: { accept: 'text/event-stream', ...headers() }, signal: ctl.signal, cache: 'no-store' });
+    if (deadFired) throw new Error(error);   // the limit ran out as the answer came: it belongs to an aborted request
     status = res.status;
     if (res.status === 401 || res.status === 403) { error = 'unauthorized: the token was rejected'; closed = true; return; }
     if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);

@@ -52,16 +52,19 @@ function body() {
   };
   function wake() { if (waiting && queue.length) { const w = waiting; waiting = null; w(queue.shift()); } else if (waiting && ended) { const w = waiting; waiting = null; w({ done: true, value: undefined }); } }
 }
+/** What fetch rejects with when its signal aborts. */
+const aborted = () => Object.assign(new Error('This operation was aborted'), { name: 'AbortError' });
 function harness(t) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const requests = []; const states = []; const events = []; let script = [];
   let clock = 1_000_000;
   const fetchFn = async (url, init) => {
     requests.push({ url, init });
+    if (init.signal.aborted) throw aborted();
     const step = script.shift() ?? { status: 503 };
     if (step.throw) throw new Error(step.throw);
     // A connection nobody answers: pending until its signal aborts it, as fetch is. step.answer(res) answers late.
-    if (step.hang) return new Promise((resolve, reject) => { step.answer = resolve; init.signal.addEventListener('abort', () => reject(new Error('This operation was aborted'))); });
+    if (step.hang) return new Promise((resolve, reject) => { step.answer = resolve; init.signal.addEventListener('abort', () => reject(aborted())); });
     const b = step.body ?? body();
     return { status: step.status ?? 200, ok: (step.status ?? 200) < 400, body: step.status && step.status >= 400 ? null : b, _b: b };
   };
@@ -146,6 +149,26 @@ describe('the connection', () => {
     assert.deepEqual([h.states.at(-1)[0], h.requests[2].init.signal.aborted, h.events], ['open', false, [['hello', '{}']]], 'the wait for the answer does not cut the open stream');
     b.end(); await h.flush();
     assert.equal(h.states.at(-1)[1], 1000, 'and the backoff started over');
+    s.close();
+  });
+  test('an answer restarts the 45 s: a stream that opened late gets all of it before silence counts as dead', async (t) => {
+    const h = harness(t); const step = { hang: true }; const b = body(); h.setScript([step]);
+    const s = h.make(); await h.flush();
+    h.tickClock(40_000); step.answer({ status: 200, ok: true, body: b }); await h.flush();
+    assert.equal(h.states.at(-1)[0], 'open');
+    h.tickClock(44_000); await h.flush();
+    assert.deepEqual([h.states.at(-1)[0], b.cancelled], ['open', false], 'open 44 s after the answer, with no data yet');
+    h.tickClock(1000); await h.flush();
+    assert.deepEqual([h.states.at(-1), b.cancelled], [['reconnecting', 1000, 'no ping for 45 s'], true]);
+    s.close();
+  });
+  test('an answer that lands as the 45 s run out is too late: no "open" in between, and the reason is kept', async (t) => {
+    const h = harness(t); const step = { hang: true }; h.setScript([step]);
+    const s = h.make(); await h.flush();
+    step.answer({ status: 200, ok: true, body: body() }); h.tickClock(45_000);   // fetch has resolved, connect() has not run on yet
+    await h.flush();
+    assert.deepEqual(h.states.map((x) => x[0]), ['connecting', 'reconnecting']);
+    assert.deepEqual(h.states.at(-1), ['reconnecting', 1000, 'no answer for 45 s']);
     s.close();
   });
   test('close() while a connection attempt is unanswered: aborted, no timer left, no retry', async (t) => {
