@@ -60,6 +60,8 @@ function harness(t) {
     requests.push({ url, init });
     const step = script.shift() ?? { status: 503 };
     if (step.throw) throw new Error(step.throw);
+    // A connection nobody answers: pending until its signal aborts it, as fetch is. step.answer(res) answers late.
+    if (step.hang) return new Promise((resolve, reject) => { step.answer = resolve; init.signal.addEventListener('abort', () => reject(new Error('This operation was aborted'))); });
     const b = step.body ?? body();
     return { status: step.status ?? 200, ok: (step.status ?? 200) < 400, body: step.status && step.status >= 400 ? null : b, _b: b };
   };
@@ -122,6 +124,39 @@ describe('the connection', () => {
     assert.equal(h.requests.length, 2);
     assert.equal(h.states.at(-1)[0], 'open');
     s.close();
+  });
+  test('a connection attempt nobody answers is cut after 45 s and retried with the same backoff', async (t) => {
+    const h = harness(t); const first = { hang: true }; const b = body(); h.setScript([first, { hang: true }, { body: b }, { status: 503 }]);
+    const s = h.make(); await h.flush();
+    h.tickClock(44_000); await h.flush();
+    assert.deepEqual([h.states.at(-1)[0], h.requests[0].init.signal.aborted], ['connecting', false], 'still waiting at 44 s');
+    h.tickClock(1000); await h.flush();
+    assert.equal(h.requests[0].init.signal.aborted, true, 'the stalled request is aborted, not left open');
+    assert.deepEqual(h.states.at(-1), ['reconnecting', 1000, 'no answer for 45 s']);
+    h.tickClock(1000); await h.flush();
+    assert.equal(h.requests.length, 2, 'retried after the first backoff step');
+    // An answer to the first request now belongs to no connection.
+    const late = body(); first.answer({ status: 200, ok: true, body: late }); late.push('event: board\ndata: {"old":1}\n\n'); await h.flush();
+    assert.deepEqual([h.states.at(-1)[0], h.events], ['reconnecting', []]);
+    h.tickClock(45_000); await h.flush();
+    assert.deepEqual(h.states.at(-1), ['reconnecting', 2000, 'no answer for 45 s'], 'a stalled reconnect too, one step further');
+    h.tickClock(2000); await h.flush();
+    assert.deepEqual([h.requests.length, h.states.at(-1)[0], h.states.at(-1)[2]], [3, 'open', null]);
+    b.push('event: hello\ndata: {}\n\n'); h.tickClock(44_000); await h.flush();
+    assert.deepEqual([h.states.at(-1)[0], h.requests[2].init.signal.aborted, h.events], ['open', false, [['hello', '{}']]], 'the wait for the answer does not cut the open stream');
+    b.end(); await h.flush();
+    assert.equal(h.states.at(-1)[1], 1000, 'and the backoff started over');
+    s.close();
+  });
+  test('close() while a connection attempt is unanswered: aborted, no timer left, no retry', async (t) => {
+    const h = harness(t); h.setScript([{ hang: true }]); const live = new Set();
+    const s = h.make({ timers: { set: (f, ms) => { const x = setTimeout(() => { live.delete(x); f(); }, ms); live.add(x); return x; }, clear: (x) => { live.delete(x); clearTimeout(x); } } });
+    await h.flush();
+    assert.equal(live.size, 1, 'the attempt is timed');
+    s.close(); await h.flush();
+    assert.deepEqual([live.size, h.requests[0].init.signal.aborted, h.states.at(-1)[0]], [0, true, 'closed']);
+    h.tickClock(120_000); await h.flush();
+    assert.deepEqual([h.requests.length, h.states.at(-1)[0]], [1, 'closed']);
   });
   test('a rejected token ends it: closed, no retry', async (t) => {
     const h = harness(t); h.setScript([{ status: 401 }]);
