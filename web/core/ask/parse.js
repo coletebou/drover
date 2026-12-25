@@ -2,7 +2,7 @@
 //
 //   K7 b            option b of ask K7          7b, 7 b     the same, by number (numbers are unique among open asks)
 //   b, yes, ship it the only open ask           K7 ship it  free text for K7
-//   K7 1a 2b 3 yes  a multi-question ask        1a 2b 3 yes the same, when K7 is the only open ask or replied to
+//   K7 1a; 2b; 3 yes  a multi-question ask      1a; 2b; 3 yes  the same, when K7 is the only open ask or replied to
 //   K7 b M8 a       two asks in one reply       7b 8a       the same, by number (7a, 8 Drover: a comma, then words)
 //   K7 1 x; 2 y     two answers, split          one per line  a ; or a line break splits answers the same way
 //   stop | resume | start (after a stop: resume) | pause [asks] [for] 2h | status | help   (Telegram's /stop, /help too)
