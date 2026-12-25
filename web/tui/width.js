@@ -137,9 +137,20 @@ function hardBreak(s, width) {
   return out;
 }
 
-// ESC sequences (CSI, OSC, DCS and the two-byte forms) and the C0 and C1 controls other than tab and newline: text
-// from a transcript or a pane must never reach the terminal as control (an OSC 52 would set the clipboard).
-const ESCAPES = /\x1b\[[0-?]*[ -\/]*[@-~]|\x1b[\]P^_][\s\S]*?(?:\x07|\x1b\\|$)|\x1b[@-Z\\-_]?/g;
+// ESC sequences and the C0 and C1 controls other than tab and newline: text from a transcript or a pane must never
+// reach the terminal as control (an OSC 52 would set the clipboard). A sequence cut off goes too, without the next
+// line. After a stray ESC the text stays ("ESC ----", "ESC # title") unless it reads as a sequence ("ESC (s", "ESC #3").
+const ESCAPES = new RegExp([
+  /\x1b\[[0-?]*[ -\/]*[@-~]/,                                                // CSI
+  /\x1b\[[<-?]?[\d;:]* ?(?![ -~])/,                                          // CSI, cut off (by ESC, "…", the end of the line)
+  /\x1b[P^_][^\x07\x1b]*\x1b\\/,                                             // DCS, PM, APC, ended: over lines too (sixel images)
+  /\x1b[\]P^_][^\x07\x1b\r\n]*(?:\x07|\x1b\\)?/,                             // OSC, and those three cut off: to BEL, ST or the end of the line
+  /\x1b[Xk][^\x1b\r\n]*\x1b\\/,                                              // SOS and tmux's ESC k title, only when ended
+  /\x1b(?:[(-+\-.\/](?: @|[!"%&]?(?:[0-~]|(?![^\r\n]))))/,                   // charsets (tput sgr0 prints ESC ( B)
+  /\x1b(?:\$(?:[(-+\-.\/][0-~]|[@AB]|[(-+\-.\/]?(?![^\r\n])))/,              // multi-byte charsets
+  /\x1b(?:#(?:[3-68]|(?![^\r\n]))|%(?:[@G]|\/[@-L]|(?![^\r\n])))/,           // line size (ESC # 8), UTF-8 on and off
+  /\x1b[0-~]?/,                                                              // ESC and one byte (ESC 7, ESC =, ESC M), or alone
+].map((r) => r.source).join('|'), 'g');
 const CONTROLS = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
 
 /** s without escape sequences or control characters, tabs expanded to tabSize columns. Keeps newlines. */
