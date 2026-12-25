@@ -30,8 +30,11 @@ const delta = (ms, text, itemId = 'msg-1') => ({ ts: at(ms), type: 'item/agentMe
 const whole = (ms, text, id = 'msg-1') => ({ ts: at(ms), type: 'item/completed', params: { threadId, turnId: 't-1', item: { type: 'agentMessage', id, text } } });
 const said = (items) => items.map((i) => [i.kind, i.text]);
 
-/** The turns the drawer holds after reading the thread once per step (each step: the events recorded so far). */
-async function polled(steps) {
+/**
+ * The turns the drawer holds after reading the thread once per step (each step: the events recorded so far). A step
+ * whose index is in `full` is a whole read again: the drawer back on Chat from another tab, or a stream reconnect.
+ */
+async function polled(steps, { full = [] } = {}) {
   const entry = { id: 'cx-1', engine: 'codex', name: 'codex-headless', cwd: '/w', profile: 'p', model: null, status: 'busy', startedAt: at(0), threadId, events: [], subscribers: new Set() };
   launch.headless.set(entry.id, entry);
   try {
@@ -39,7 +42,7 @@ async function polled(steps) {
     for (const [i, events] of steps.entries()) {
       entry.events.push(...events);
       const r = await api.dispatchLocal('sessions.transcript', { id: entry.id, since: i, limit: 300 });
-      turns = i && r.offset ? mergeTurns(turns, r.turns) : rebase(turns, r.turns);   // ui/drawer.js #loadChat
+      turns = i && !full.includes(i) && r.offset ? mergeTurns(turns, r.turns) : rebase(turns, r.turns);   // ui/drawer.js #loadChat
     }
     return turns;
   } finally { launch.headless.delete(entry.id); }
@@ -69,4 +72,21 @@ test('a long streamed reply does not push the question out of the turns the draw
     [whole(900, words.join(''))],
   ]);
   assert.deepEqual(said(chatItems(turns.slice(-400))), [['user', 'explain it'], ['assistant', words.join('')]]);   // ui/drawer.js #updateChat
+});
+
+// The daemon answers with the session's last 300 events, pieces included, so a long reply fills a whole read.
+const history = [{ ts: at(0), type: 'user', text: 'first question' }, whole(5, 'First answer.', 'msg-0'), { ts: at(6), type: 'user', text: 'explain it' }];
+const many = (from, n) => Array.from({ length: n }, (_, i) => delta(from + i, `word${from + i} `));
+const known = [['user', 'first question'], ['assistant', 'First answer.'], ['user', 'explain it']];
+
+test('a full read that holds nothing but streamed pieces keeps the conversation already shown', async () => {
+  const turns = await polled([history, many(10, 200), many(210, 200)], { full: [2] });
+  assert.deepEqual(said(chatItems(turns)), known);
+});
+
+test('a full read that holds pieces and the whole message keeps what came before and adds the message', async () => {
+  const steps = [history, many(10, 200), [...many(210, 200), whole(900, 'The whole answer.')]];
+  assert.deepEqual(said(chatItems(await polled(steps, { full: [2] }))), [...known, ['assistant', 'The whole answer.']]);
+  // Read whole again, then polled: still one copy of everything.
+  assert.deepEqual(said(chatItems(await polled([...steps, [], []], { full: [2, 3] }))), [...known, ['assistant', 'The whole answer.']]);
 });
