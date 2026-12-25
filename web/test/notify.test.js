@@ -248,6 +248,44 @@ describe('classifyAsk', () => {
       assert.ok(ms < 400, `${JSON.stringify(s)} repeated took ${ms.toFixed(0)} ms`);
     }
   });
+  test('an excerpt pairs marks as Markdown does: around code spans, across a slash, and never inside a name', () => {
+    const long = `${'long words '.repeat(60)}end?`;
+    for (const [src, want] of [
+      // a code span inside bold or italic keeps its own stars and underscores
+      ['**Delete `src/**/*.js`?**', 'Delete src/**/*.js?'],
+      ['**Remove `web/**`?**', 'Remove web/**?'],
+      ['**Should `**kwargs` stay?**', 'Should **kwargs stay?'],
+      ['*see `*.js` ok*', 'see *.js ok'],
+      ['_see `a_` ok_', 'see a_ ok'],
+      // marks next to a slash, a letter or each other
+      ['**Approve**/**Reject**?', 'Approve/Reject?'],
+      ['Pick **A**/**B**/**C**?', 'Pick A/B/C?'],
+      ['*a*/*b*', 'a/b'],
+      ['_yes_/_no_', 'yes/no'],
+      ['text**bold**text', 'textboldtext'],
+      ['v**1.2**', 'v1.2'],
+      ['___both___', 'both'],
+      ['*Note: 2 * 3 is 6*', 'Note: 2 * 3 is 6'],
+      ['_/api/a_b is down_', '/api/a_b is down'],
+      // names and globs
+      ['Should I delete *.log and build/*?', 'Should I delete *.log and build/*?'],
+      ['grep "*.js" "*.ts"', 'grep "*.js" "*.ts"'],
+      ['Match *.js or `*.ts`?', 'Match *.js or *.ts?'],
+      ['Use _id or `rev_`?', 'Use _id or rev_?'],
+      ['Move src/__tests__/a.js to src/__tests__?', 'Move src/__tests__/a.js to src/__tests__?'],
+      ['文件_测试_版本.txt', '文件_测试_版本.txt'],
+      ['été_à_é.txt', 'été_à_é.txt'],
+      // headings
+      ['#### four ####', 'four'],
+      ['- # h', '- h'],
+      ['1. # t', '1. t'],
+    ]) assert.equal(excerpt(src), want, src);
+    assert.equal(excerpt(`**${long}**`, 2000), long, 'bold of any length');
+    for (const s of ['a*b', '**a `', '`` a ', 'a** ', '*a **b ***c ', '_a/', '- # ', '# a #x', '* * x']) {
+      const t0 = performance.now(); excerpt(s.repeat(Math.ceil(100_000 / s.length))); const ms = performance.now() - t0;
+      assert.ok(ms < 800, `${JSON.stringify(s)} repeated took ${ms.toFixed(0)} ms`);
+    }
+  });
   test('askFromLines finds the last reply and a still-pending AskUserQuestion; an answer clears it', () => {
     const L = (o) => JSON.stringify(o);
     const ask = { type: 'assistant', timestamp: 't2', message: { content: [{ type: 'text', text: 'One question first.' }, { type: 'tool_use', id: 'tu1', name: 'AskUserQuestion', input: { questions: [{ question: 'Ship to dev?', options: [{ label: 'Yes' }, { label: 'No' }] }] } }] } };

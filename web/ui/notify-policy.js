@@ -282,15 +282,53 @@ export function speechFor(group) {
 // Only decision and question belong in "Waiting on you".
 export const ASK_LABELS = { decision: 'needs a decision', question: 'asked you a question', finished: 'finished, no question pending' };
 
-// Markdown's marks: those that open a line (quote, heading, star bullet, rule), then the pairs inside it (code, whose
-// text stays as written, bold, italic). Spans are bounded, so a mark without its pair costs one short scan.
-const LINE_MARKS = /^[ \t]*(?:>[ \t]*)*(?:#{1,6}[ \t]+|\*[ \t]+|[*_]{3,}[ \t]*$)?/gm;
-const PAIR_MARKS = /(`{1,3})([^`]{1,500})\1|(?<![\w/*])\*\*(?=\S)(.{0,500}?\S)\*\*(?!\*)|(?<![\w/*])\*(?=[^\s*])([^*]{0,500}?[^\s*])\*(?![\w*])|(?<![\w/])(_{1,2})(?=[^\s_])(.{0,500}?[^\s_])\5(?!\.?\w)|`+|(?<![^\s([{"'])\*\*(?=\w)/g;
-const unmark = (s) => s.replace(PAIR_MARKS, (_m, _tick, code, bold, star, _under, under) => code ?? unmark(bold ?? star ?? under ?? ''));
+// Markdown's marks at the start of a line: a heading's hashes (a list item can hold one), then quotes, a star bullet, a rule.
+const HEADING = /^([ \t>]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)?)#{1,6}[ \t]+(.*)$/gm;
+const LINE_MARKS = /^[ \t]*(?:>[ \t]*)*(?:(?:[*_][ \t]*){3,}$|\*[ \t]+)?/gm;
+const RUNS = /(`+)(?!`)(.{0,1000}?[^`])\1(?!`)|`+|\*+|_+/g;   // a code span, a stray backtick, a run of stars or underscores
+const LETTER = /[\p{L}\p{N}\p{M}]/u;
+const OPENERS_MAX = 64;   // open marks a closing one looks back through: hostile text costs a fixed amount per mark
+
+/**
+ * Text on one line without its inline marks: code spans keep their text as written, and a run of * or _ goes when it pairs, as
+ * Markdown pairs them, with a run before it. Stricter than Markdown where the text is a name: *.js, src/**, a*b,
+ * foo_bar, __init__.py and src/__tests__ stay. A ** left without its pair (a cut reply) goes too.
+ */
+function unmark(s) {
+  const out = []; const runs = []; const open = []; let at = 0;
+  for (const m of s.matchAll(RUNS)) {
+    const end = m.index + m[0].length;
+    out.push(s.slice(at, m.index)); at = end;
+    if (m[0][0] === '`') { out.push(m[2] ?? ''); continue; }
+    const p = s[m.index - 1] ?? ' ', q = s[end] ?? ' ', after = s.slice(end, end + 2);   // the characters around the run
+    const r = { ch: m[0][0], n: m[0].length, p, q, i: out.length, opens: q !== ' ', closes: p !== ' ' && !/[([{]/.test(p) };
+    out.push(''); runs.push(r);
+    if (p === q && !LETTER.test(p)) r.opens = r.closes = false;   // "*", /**/
+    else if (r.ch === '*' && r.n > 1) r.opens &&= !/[,;:)\]}]/.test(q);
+    else {
+      const inPath = p === '/' && !/[*_`]/.test(s[m.index - 2] ?? ' ');   // src/*, src/__tests__; not the slash of *a*/*b*
+      r.opens &&= !LETTER.test(p) && !inPath && !/[.,;:)\]}]/.test(q) && !(r.ch === '*' && q === '/');
+      r.closes &&= !LETTER.test(q) && (r.ch === '*' ? p !== '/' && (LETTER.test(p) || !/^[./]\S/.test(after)) : !/^(?:\.[\p{L}\p{N}]|\/[^*_`])/u.test(after));
+    }
+    if (r.closes) {
+      for (let k = open.length - 1; k >= Math.max(0, open.length - OPENERS_MAX) && r.n; k--) {
+        const o = open[k];
+        const n = o.ch !== r.ch || (o.q === '/' && p === '/') ? 0 : o.n === r.n ? r.n : o.n === 3 || r.n === 3 ? Math.min(o.n, r.n) : 0;
+        if (n) { o.n -= n; r.n -= n; open.length = o.n ? k + 1 : k; }
+      }
+    }
+    if (r.n && r.opens) open.push(r);
+  }
+  for (const r of runs) {
+    const cut = r.ch === '*' && r.n > 1 && ((r.opens && !LETTER.test(r.p) && /[\p{L}\p{N}`"'([]/u.test(r.q)) || (r.closes && r.p !== '/' && !LETTER.test(r.q)));
+    out[r.i] = cut ? '' : r.ch.repeat(r.n);
+  }
+  return out.join('') + s.slice(at);
+}
 
 /** About `max` chars from the end of a reply (where the question or the result is), cut on a word. Its marks go; foo_bar.js, #12 and a > b stay. */
 export function excerpt(text, max = 200) {
-  const t = unmark(String(text ?? '').replace(/```[\s\S]*?```/g, ' [code] ').replace(LINE_MARKS, '').replace(/\s+/g, ' ')).replace(/\s+/g, ' ').trim();
+  const t = unmark(String(text ?? '').replace(/```[\s\S]*?```/g, ' [code] ').replace(HEADING, (_m, lead, title) => lead + title.replace(/(?<=[ \t])#+[ \t]*$/, '')).replace(LINE_MARKS, '').replace(/\s+/g, ' ')).replace(/\s+/g, ' ').trim();
   if (t.length <= max) return t;
   const tail = t.slice(-max);
   const sp = tail.indexOf(' ');
