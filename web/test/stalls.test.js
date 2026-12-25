@@ -127,6 +127,19 @@ describe('ownerAsk: a final reply that hands the owner a decision', () => {
     '',
   ];
   for (const text of reports) test(`reports, no ask: ${JSON.stringify(text.slice(0, 50))}`, () => assert.equal(ownerAsk(text), null));
+  test('the asking line keeps its paths, numbers and names as written; only real emphasis goes', () => {
+    for (const same of ['Delete "**/*.log"?', 'Raise 2**20 to 2**24?', 'Rename __init__.py?', '**/*.log can go?', 'Delete lib/** (all of it?)', '#117 first?']) assert.deepEqual(ownerAsk(`Done.\n\n${same}`), { line: same, why: 'question' });
+    for (const [text, line, why] of [
+      ['**Should I delete the old cache?**', 'Should I delete the old cache?', 'question'],
+      ['Built.\n\n**Should I delete\nthe old cache?**', 'the old cache?', 'question'],
+      ['Built.\n- **Delete `src/**/*.js`?**', 'Delete src/**/*.js?', 'question'],
+      ['Built.\n\n**Needs you:** delete lib/**', 'Needs you: delete lib/**', 'handoff'],
+      ['Built.\n\n## Needs you\n1. rename __init__.py\n2. then say go', 'rename __init__.py', 'handoff'],
+      ['Built.\n\n**Decisions for you:**\n- drop "**/*.log"', 'drop "**/*.log"', 'handoff'],
+      ['Built.\n\n**Decisions for you (in NEEDS.md):**\n- drop "**/*.log"', 'Decisions for you (in NEEDS.md): drop "**/*.log"', 'handoff'],
+      ['Built.\nRaise it to 2**24?\n**Say go.**', 'Raise it to 2**24? Say go.', 'go'],
+    ]) assert.deepEqual(ownerAsk(text), { line, why }, text);
+  });
   test('the asking line is cut to 300 characters', () => assert.equal(ownerAsk(`Decision for you: ${'x'.repeat(400)}`).line.length, 300));
 });
 
