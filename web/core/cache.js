@@ -88,6 +88,8 @@ async function hydrate(key) {
 }
 async function persist(key, entry) {
   try { await ensureDir(); await writeFile(fileFor(key), JSON.stringify({ key, ts: entry.ts, ms: entry.ms, value: entry.value }), 'utf8'); } catch { /* cache is best effort */ }
+  // Evicted or dropped while the write ran: its unlink came first, and nothing in memory would find this file again.
+  if (!mem.has(key)) unlink(fileFor(key)).catch(() => {});
 }
 
 async function refresh(key, loader, { persistIt = true } = {}) {

@@ -108,6 +108,13 @@ describe('bounds', () => {
     assert.equal(cache.peek(cache.keyFor('test.bound.get', { id: total - 1 })).value, total - 1);
     assert.equal(hotLoads, 1, 'a key read all along was never evicted');
   });
+  test('a key evicted before its write lands leaves no file behind (a burst of reads)', async () => {
+    const total = cache.MEM_MAX + 300;
+    await Promise.all(Array.from({ length: total }, (_, i) => cache.get(cache.keyFor('test.bound.burst', { id: i }), async () => i, { ttl: 60_000 })));
+    await tick(300);   // the writes are not awaited by the reads
+    const s = await cache.stats();
+    assert.ok(s.persistedFiles <= cache.MEM_MAX, `${s.persistedFiles} files kept for ${s.entries.length} entries`);
+  });
   test('a key whose load is running is not evicted: a refresh that then fails still has the last value', async () => {
     const key = cache.keyFor('test.bound.loading', {}); let fail;
     await cache.get(key, async () => 'kept');
