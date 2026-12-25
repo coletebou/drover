@@ -1,7 +1,7 @@
 // Keeps this host's search index current. One pass (tick) reads what changed:
 //   claude    ~/.claude/projects/<slug>/<session>.jsonl        (appended JSONL: read from the stored offset)
 //   subagent  ~/.claude/projects/<slug>/<session>/subagents/*.jsonl
-//   codex     ~/.codex/sessions/**/rollout-*.jsonl
+//   codex     ~/.codex/sessions/**/rollout-*.jsonl           (a finished one compressed in place, .jsonl.zst, is read whole)
 //   wal       the truth file (git merge=union can insert lines anywhere: new events are found by id)
 //   memory    *.md under every memory home of this machine's identity (memory-homes.conf): re-read whole when changed
 //   doc       documents (DEFAULT_DOCS: Codex memories and their dotfiles snapshots, dotfiles specs and docs): re-read
@@ -18,7 +18,7 @@
 import { readdir, stat, open, readFile } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { createZstdDecompress } from 'node:zlib';
+import zlib from 'node:zlib';
 import { createReadStream } from 'node:fs';
 import { claudeLine, codexLine, codexAttribute, codexState, PENDING, walEvent, memoryDoc, docSections, reflectionItem, projectOf } from './extract.js';
 import { chunkText } from './chunk.js';
@@ -202,19 +202,25 @@ export function archiveRoots(env = process.env) {
 }
 
 const ARCHIVE_HOST = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/;
-// A transcript's name without its extension: <id>.jsonl, or <id>.jsonl.zst in an archive.
+// A transcript's name without its extension: <id>.jsonl, or <id>.jsonl.zst when compressed.
 const stem = (name) => name.replace(/\.jsonl(\.zst)?$/, '');
+/** Whether this Node reads zstd (22.15+ or 23.8+). Without it compressed transcripts are not listed, and what was indexed of them stays. */
+const hasZstd = () => typeof zlib.createZstdDecompress === 'function';
 const isTranscript = (name, zst) => name.endsWith('.jsonl') || (zst && name.endsWith('.jsonl.zst'));
 
 /**
  * Every file to index with its kind, newest first. homes: the memory homes ({repo: dir}); scope: { identity, dotfiles }
- * keeps them to this machine's identity; docs: doc patterns (docPatterns()).
+ * keeps them to this machine's identity; docs: doc patterns (docPatterns()). compressed also lists this host's own Codex
+ * rollouts that Codex compressed in place (rollout-*.jsonl.zst): only for a caller that reads them with
+ * readCompressedLines (core/prompts.js reads every file it is given as plain lines).
  */
-export async function listSources(roots, { homes = {}, scope = {}, docs = [] } = {}) {
-  const out = [], seen = new Set();
+export async function listSources(roots, { homes = {}, scope = {}, docs = [], compressed = false } = {}) {
+  const out = [], seen = new Set(), zstd = hasZstd();
+  /** Adds one file; false when it is gone (or no file). */
   const add = async (file, kind, extra = {}) => {
-    if (seen.has(file)) return;
-    try { const s = await stat(file); if (s.isFile()) { seen.add(file); out.push({ path: file, kind, size: s.size, mtime_ms: s.mtimeMs, ino: String(s.ino), ...extra }); } } catch { /* vanished */ }
+    if (seen.has(file)) return true;
+    try { const s = await stat(file); if (s.isFile()) { seen.add(file); out.push({ path: file, kind, size: s.size, mtime_ms: s.mtimeMs, ino: String(s.ino), ...extra }); return true; } } catch { /* vanished */ }
+    return false;
   };
   // A Claude Code projects tree: <slug>/<session>.jsonl and <slug>/<session>/subagents/*.jsonl. In an archive (zst) a
   // file may be compressed; when a session is there both ways (a resumed session pushed again beside its old
@@ -237,24 +243,26 @@ export async function listSources(roots, { homes = {}, scope = {}, docs = [] } =
     if (!root || !existsSync(root)) return;
     const walk = async (dir, depth) => {
       const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
-      const names = entries.filter((e) => e.isFile()).map((e) => e.name);
+      const names = new Set(entries.filter((e) => e.isFile()).map((e) => e.name));
       for (const e of entries) {
         const f = path.join(dir, e.name);
         if (e.isDirectory()) { if (depth < 5) await walk(f, depth + 1); }
-        else if (/^rollout-/.test(e.name) && isTranscript(e.name, zst) && !(e.name.endsWith('.zst') && names.includes(e.name.slice(0, -4)))) {
-          await add(f, 'codex', { session_id: stem(e.name).match(/([0-9a-f]{8}-[0-9a-f-]{27,})$/)?.[1] ?? null, ...extra });
+        else if (/^rollout-/.test(e.name) && isTranscript(e.name, zst) && !(e.name.endsWith('.zst') && names.has(e.name.slice(0, -4)))) {
+          const of = { session_id: stem(e.name).match(/([0-9a-f]{8}-[0-9a-f-]{27,})$/)?.[1] ?? null, ...extra };
+          // There both ways (Codex is compressing it), the plain file is the one read, unless it went since the readdir.
+          if (!(await add(f, 'codex', of)) && zst && names.has(`${e.name}.zst`)) await add(`${f}.zst`, 'codex', of);
         }
       }
     };
     await walk(root, 0);
   };
   await claudeTree(roots.claude);
-  await codexTree(roots.codex);
+  await codexTree(roots.codex, {}, compressed && zstd);
   for (const dir of roots.archive ?? []) {
     for (const e of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
       if (!e.isDirectory() || !ARCHIVE_HOST.test(e.name)) continue;
-      await claudeTree(path.join(dir, e.name, 'claude-projects'), { host: e.name }, true);
-      await codexTree(path.join(dir, e.name, 'codex-sessions'), { host: e.name }, true);
+      await claudeTree(path.join(dir, e.name, 'claude-projects'), { host: e.name }, zstd);
+      await codexTree(path.join(dir, e.name, 'codex-sessions'), { host: e.name }, zstd);
     }
   }
   // The truth file and its daily segments (claude/drover-events/<day>.jsonl, core/events.js): each is its own source.
@@ -303,31 +311,57 @@ export async function* readNewLines(file, offset, size, { window = READ_WINDOW }
   } finally { await fh.close(); }
 }
 
+/** The most one compressed transcript may unpack to (a real rollout has reached 581 MiB), and the longest line in one. */
+const MAX_UNPACKED = 2 * 1024 * 1024 * 1024;
+const MAX_LINE = 128 * 1024 * 1024;
+
+/** A compressed transcript that could not be read. damaged: its bytes are at fault (or it is too big), so reading it again gives the same. */
+class UnreadableTranscript extends Error {
+  constructor(message, { damaged, cause } = {}) { super(message, { cause }); this.damaged = Boolean(damaged); }
+}
+
 /**
- * readNewLines for a zstd-compressed transcript (<name>.jsonl.zst in an archive). An archived session no longer
- * changes, so it is read from the start, decompressed as a stream a window at a time (a long Codex rollout runs past
- * half a gigabyte, more than one string can hold). Only the last window reports the file's (compressed) size as its
- * end; the ones before it report 0, so a pass that stops partway leaves the file to be read again from the start
+ * readNewLines for a zstd-compressed transcript (<name>.jsonl.zst: a finished Codex rollout, or a file in an archive).
+ * It no longer changes, so it is read from the start, decompressed as a stream a window at a time (a long Codex rollout
+ * runs past half a gigabyte, more than one string can hold). Only the last window reports the file's (compressed) size
+ * as its end; the ones before it report 0, so a pass that stops partway leaves the file to be read again from the start
  * (indexSource drops what that partial read added) rather than resumed at a position that means nothing in it.
+ * Throws UnreadableTranscript for a file that is cut, corrupt, gone, or past maxBytes or maxLine once unpacked.
  */
-export async function* readCompressedLines(file, offset, size, { window = READ_WINDOW } = {}) {
+export async function* readCompressedLines(file, offset, size, { window = READ_WINDOW, maxBytes = MAX_UNPACKED, maxLine = MAX_LINE } = {}) {
   if (offset >= size) return;
-  let carry = Buffer.alloc(0), pending = [], pendingBytes = 0;
-  for await (const chunk of createReadStream(file).pipe(createZstdDecompress())) {
-    const data = carry.length ? Buffer.concat([carry, chunk]) : chunk;
-    const cut = data.lastIndexOf(0x0a);
-    if (cut < 0) { carry = Buffer.from(data); continue; }
-    pending.push(data.subarray(0, cut + 1));   // with its newline, so two parts joined below keep their boundary
-    pendingBytes += cut + 1;
-    carry = Buffer.from(data.subarray(cut + 1));
-    if (pendingBytes >= window) {
-      yield { lines: Buffer.concat(pending).toString('utf8').split('\n').filter(Boolean), end: 0 };
-      pending = []; pendingBytes = 0;
+  let carry = [], carryBytes = 0, pending = [], pendingBytes = 0, total = 0;
+  const src = createReadStream(file), z = zlib.createZstdDecompress();
+  // pipe() passes no error on: without this a file that cannot be opened is an uncaught error, which ends the process.
+  src.on('error', (e) => z.destroy(e));
+  const chunks = src.pipe(z)[Symbol.asyncIterator]();
+  try {
+    for (;;) {
+      let next;
+      // Only what reading throws is the file's fault: an error of the caller's, thrown in at a yield, stays as it is.
+      try { next = await chunks.next(); }
+      catch (e) { throw new UnreadableTranscript(e.message, { damaged: /^(ZSTD_|Z_)/.test(e.code ?? ''), cause: e }); }
+      if (next.done) break;
+      const chunk = next.value;
+      total += chunk.length;
+      if (total > maxBytes) throw new UnreadableTranscript(`unpacks to more than ${maxBytes} bytes`, { damaged: true });
+      const cut = chunk.lastIndexOf(0x0a);
+      if (cut >= 0) {
+        pending.push(...carry, chunk.subarray(0, cut + 1));   // with its newline, so two parts joined below keep their boundary
+        pendingBytes += carryBytes + cut + 1;
+        carry = []; carryBytes = 0;
+      }
+      const rest = chunk.subarray(cut + 1);
+      if (rest.length) { carry.push(rest); carryBytes += rest.length; }
+      if (carryBytes > maxLine) throw new UnreadableTranscript(`has a line of more than ${maxLine} bytes`, { damaged: true });
+      if (pendingBytes >= window) {
+        yield { lines: Buffer.concat(pending).toString('utf8').split('\n').filter(Boolean), end: 0 };
+        pending = []; pendingBytes = 0;
+      }
     }
-  }
-  if (carry.length) pending.push(carry);
-  const tail = pending.length ? Buffer.concat(pending).toString('utf8').split('\n').filter(Boolean) : [];
-  yield { lines: tail, end: size };
+  } finally { src.destroy(); z.destroy(); }
+  pending.push(...carry);
+  yield { lines: Buffer.concat(pending).toString('utf8').split('\n').filter(Boolean), end: size };
 }
 
 export class Indexer {
@@ -347,6 +381,7 @@ export class Indexer {
     this.docs = docs; this.identity = identity; this.kinds = kinds;
     this.scope = null;     // what the last pass covered (#scope)
     this.busy = false;
+    this.unread = new Map();   // compressed transcripts that could not be read: path -> why, so each is logged once
     this.state = { ticks: 0, lastTick: null, lastMs: null, lastError: null, scanned: 0, readBytes: 0, added: 0, embedded: 0, purged: 0, vectorsDropped: false,
       reflections: { lastRun: null, lastFull: null, full: null, exported: 0, changed: 0, removed: 0, ms: null, lastError: null },
       openclaw: { dirs: [], rejected: [], stores: 0, windows: 0, failed: [], ms: null, lastError: null },
@@ -367,7 +402,7 @@ export class Indexer {
         this.store.setMeta('wal_xv', String(WAL_VERSION));
       }
       const homes = this.memoryHomes ? await this.memoryHomes().catch(() => null) : null;
-      let list = (await listSources(this.roots, { homes, scope, docs: scope.docs })).filter((s) => scope.kinds.has(s.kind));
+      let list = (await listSources(this.roots, { homes, scope, docs: scope.docs, compressed: true })).filter((s) => scope.kinds.has(s.kind));
       // OpenClaw windows are rows, not files: a store whose listing failed keeps every window it had (held), since its
       // virtual paths would otherwise read as deleted and cost a full re-read and re-embed once it answers again.
       const held = new Set();
@@ -377,6 +412,7 @@ export class Indexer {
         for (const s of this.store.sourcesOfKind(oc.KIND)) if (got.failed.has(oc.parseWindowPath(s.path)?.file)) held.add(s.path);
       }
       run.purged = this.store.purgeMissing(new Set([...list.map((s) => s.path), ...held]));
+      run.purged += this.#purgeShadowed(list);
       run.purged += this.#purgeOutOfScope(scope, homes);
       // Reflections first: one quick export, so they are searchable after the first pass even while a large
       // transcript backfill is still reading (and a transcript that fails to read does not keep them out).
@@ -391,7 +427,8 @@ export class Indexer {
         const stale = Boolean(prev && !prev.skipped && ((TRANSCRIPTS.has(src.kind) && (prev.xv ?? 1) < EXTRACT_VERSION) || (src.kind === oc.KIND && (prev.xv ?? 1) < OPENCLAW_VERSION)));
         if (prev && !stale && prev.size === src.size && prev.mtime_ms === src.mtime_ms && prev.ino === src.ino) continue;
         run.changed++;
-        run.added += await this.#indexSource(src, prev);
+        try { run.added += await this.#indexSource(src, prev); this.unread.delete(src.path); }
+        catch (e) { this.#unreadable(src, e); }
         if (Date.now() - lastYield > 40) { await yieldNow(); lastYield = Date.now(); }
       }
       if (this.store.dirty) run.collected = this.store.gcVectors();
@@ -433,6 +470,33 @@ export class Indexer {
     const docRes = scope.docs.map(globRe);
     for (const s of this.store.sourcesOfKind('doc')) if (!docRes.some((re) => re.test(s.path))) { this.store.purgeSource(s.path); n++; }
     return n;
+  }
+
+  /**
+   * Forget a compressed transcript whose plain twin is listed: the plain one is what is read (a session resumed after its
+   * rollout was compressed is unpacked again), and the compressed file, still there, is not missing (purgeMissing).
+   */
+  #purgeShadowed(list) {
+    const plain = new Set(list.filter((s) => TRANSCRIPTS.has(s.kind)).map((s) => s.path));
+    let n = 0;
+    for (const kind of TRANSCRIPTS) {
+      for (const s of this.store.sourcesOfKind(kind)) if (s.path.endsWith('.zst') && plain.has(s.path.slice(0, -4))) { this.store.purgeSource(s.path); n++; }
+    }
+    return n;
+  }
+
+  /**
+   * One transcript that could not be read must not end the pass for every other. A damaged compressed one keeps nothing
+   * and is marked read as it is, so it is tried again only once the file changes; one that failed to read for another
+   * reason (no permission, too many open files) is tried again next pass. A rollout gone since the listing was
+   * compressed meanwhile: the next pass lists its .zst. Any other error (the store's) is thrown on.
+   */
+  #unreadable(src, e) {
+    if (src.kind === 'codex' && (e.code ?? e.cause?.code) === 'ENOENT') return;
+    if (!(e instanceof UnreadableTranscript)) throw e;
+    if (e.damaged) { this.store.purgeSource(src.path); this.store.upsertSource({ ...src, offset: 0, xv: EXTRACT_VERSION }); }
+    if (this.unread.get(src.path) !== e.message) this.log(`search: ${src.path} not read: ${e.message}`);
+    this.unread.set(src.path, e.message);
   }
 
   async #indexSource(src, prev) {
