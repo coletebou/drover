@@ -713,13 +713,18 @@ async function codeFor(stack, { reader, images, config = dockerConfig() }) {
   // only where its services do not mount the source: those are listed; the rest are counted.
   const headAt = source?.committedAt ? Date.parse(source.committedAt) : NaN;
   const imageMeta = await images;
-  const builtImages = new Map();   // image name -> { image, created, services, stale, fromTree }
-  for (const s of stack.services) {
-    const img = imageMeta.get(stack.raw?.get(s.containers[0]?.id)?.imageId);
-    if (!img || !builtImage(img, s.image, stack.project)) continue;
+  // One entry per image a container runs, by name and id: after a rebuild the tag names the new image, and a container not
+  // recreated since (another service on that tag, another replica) still runs the old one under the same name.
+  const builtImages = new Map();   // image name and id -> { image, created, services, stale, fromTree }
+  for (const s of stack.services) for (const c of s.containers) {
+    const full = stack.raw?.get(c.id);
+    const img = imageMeta.get(full?.imageId);
+    if (!img || !builtImage(img, full.image, stack.project)) continue;
     const created = Date.parse(img.created ?? '');
-    if (!builtImages.has(s.image)) builtImages.set(s.image, { image: s.image, created: img.created ?? null, services: [], stale: Number.isFinite(headAt) && Number.isFinite(created) && created < headAt });
-    builtImages.get(s.image).services.push(s.service);
+    const k = `${full.image}\0${full.imageId}`;
+    if (!builtImages.has(k)) builtImages.set(k, { image: full.image, created: img.created ?? null, services: [], stale: Number.isFinite(headAt) && Number.isFinite(created) && created < headAt });
+    const x = builtImages.get(k);
+    if (!x.services.includes(s.service)) x.services.push(s.service);
   }
   const built = [...builtImages.values()].map((x) => ({ ...x, fromTree: x.services.every((sv) => fromTree.has(sv)) }));
   const stale = built.filter((x) => x.stale);
