@@ -285,50 +285,92 @@ export const ASK_LABELS = { decision: 'needs a decision', question: 'asked you a
 // Markdown's marks at the start of a line: a heading's hashes (a list item can hold one), then quotes, a star bullet, a rule.
 const HEADING = /^([ \t>]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)?)#{1,6}[ \t]+(.*)$/gm;
 const LINE_MARKS = /^[ \t]*(?:>[ \t]*)*(?:(?:[*_][ \t]*){3,}$|\*[ \t]+)?/gm;
+const BLOCK = /\n\s*\n|\n(?=[ \t]*(?:[-+*]|\d{1,9}[.)]|#{1,6})[ \t])/;   // where a paragraph, a list item or a heading starts: no pair crosses it
 const RUNS = /(`+)(?!`)(.{0,1000}?[^`])\1(?!`)|`+|\*+|_+/g;   // a code span, a stray backtick, a run of stars or underscores
 const LETTER = /[\p{L}\p{N}\p{M}]/u;
+const DIGIT = /\d/;
+const QUOTE = /["']/;
+const CUT_OFF = /^(?:`|\p{L}[\p{L}\p{N}'’-]*(?: |$))/u;   // what follows a ** whose closing mark was cut off: a plain word or code
 const OPENERS_MAX = 64;   // open marks a closing one looks back through: hostile text costs a fixed amount per mark
 
+/** What the characters around a run of * or _ allow it to be: { opens, closes, inWord }. afterPair: the slash before it follows a pair that closed (the second mark of *a*\/*b*). */
+function roleOf(mark, size, before, next, after, afterPair) {
+  const inWord = (LETTER.test(before) || before === '`') && (LETTER.test(next) || next === '`');
+  const strong = mark === '*' && size > 1;
+  if (before === next && !LETTER.test(before) && !/[`()[\]{}]/.test(before)) return { opens: false, closes: false, inWord };   // " * ", "*", /**/
+  const opens = next !== ' ' && !/[,;:)\]}]/.test(next)
+    && !(mark === '*' && next === '/')                        // **/dist
+    && before !== '=' && (before !== '/' || afterPair)        // --exclude=*x, src/**, src/__tests__
+    && !(DIGIT.test(before) && inWord)                        // 2**20
+    && (strong || (!LETTER.test(before) && next !== '.'));    // a*b, foo_bar, *.js
+  const closes = !/[ ([{=/]/.test(before)                     // lib/**
+    && !(/["',]/.test(before) && LETTER.test(next))           // "**kwargs", (a,**kw)
+    && !(next === '/' && !/[\p{L}\p{N}\p{M})?.`]/u.test(before))   // "**/x", !**/x
+    && !(inWord && (DIGIT.test(before) || DIGIT.test(next)))  // x**2
+    && (strong || (!LETTER.test(next)                         // a*b, foo_bar
+      && (mark === '*' ? LETTER.test(before) || !/^[./]\S/.test(after)   // "*.js".x
+        : !/^(?:\.[\p{L}\p{N}]|\/[^*_`])/u.test(after))));    // __init__.py, __tests__/a
+  return { opens, closes, inWord };
+}
+
 /**
- * Text on one line without its inline marks: code spans keep their text as written, and a run of * or _ goes when it pairs, as
- * Markdown pairs them, with a run before it. Stricter than Markdown where the text is a name: *.js, src/**, a*b,
- * foo_bar, __init__.py and src/__tests__ stay. A ** left without its pair (a cut reply) goes too.
+ * Text on one line without its inline marks. The rule: a mark left in the text is cosmetic, a character removed can turn
+ * one path or number into another in a question the owner is about to approve. So a run of * or _ goes only when it is
+ * clearly emphasis, paired with a run before it; everything else (globs, 2**20, foo_bar, __init__) stays as written, and
+ * so does all code. One exception: the last ** goes without its pair before a plain word, for a reply cut off inside bold.
  */
 function unmark(s) {
-  const out = []; const runs = []; const open = []; let at = 0;
+  const out = []; const runs = []; const open = [];
+  const last = { ' ': -1, '"': -1, "'": -1, name: -1 };   // where each was last seen outside code; name: a / or _ or .x, as in a file name
+  let at = 0; let previous = null;
   for (const m of s.matchAll(RUNS)) {
-    const end = m.index + m[0].length;
-    out.push(s.slice(at, m.index)); at = end;
+    const start = m.index, end = start + m[0].length;
+    const between = s.slice(at, start);
+    for (const c of [' ', '"', "'"]) { const i = between.lastIndexOf(c); if (i >= 0) last[c] = at + i; }
+    if (/[/_]|\.\p{L}/u.test(between)) last.name = at;
+    out.push(between); at = end;
     if (m[0][0] === '`') { out.push(m[2] ?? ''); continue; }
-    const p = s[m.index - 1] ?? ' ', q = s[end] ?? ' ', after = s.slice(end, end + 2);   // the characters around the run
-    const r = { ch: m[0][0], n: m[0].length, p, q, i: out.length, opens: q !== ' ', closes: p !== ' ' && !/[([{]/.test(p) };
-    out.push(''); runs.push(r);
-    if (p === q && !LETTER.test(p)) r.opens = r.closes = false;   // "*", /**/
-    else if (r.ch === '*' && r.n > 1) r.opens &&= !/[,;:)\]}]/.test(q);
-    else {
-      const inPath = p === '/' && !/[*_`]/.test(s[m.index - 2] ?? ' ');   // src/*, src/__tests__; not the slash of *a*/*b*
-      r.opens &&= !LETTER.test(p) && !inPath && !/[.,;:)\]}]/.test(q) && !(r.ch === '*' && q === '/');
-      r.closes &&= !LETTER.test(q) && (r.ch === '*' ? p !== '/' && (LETTER.test(p) || !/^[./]\S/.test(after)) : !/^(?:\.[\p{L}\p{N}]|\/[^*_`])/u.test(after));
-    }
-    if (r.closes) {
-      for (let k = open.length - 1; k >= Math.max(0, open.length - OPENERS_MAX) && r.n; k--) {
-        const o = open[k];
-        const n = o.ch !== r.ch || (o.q === '/' && p === '/') ? 0 : o.n === r.n ? r.n : o.n === 3 || r.n === 3 ? Math.min(o.n, r.n) : 0;
-        if (n) { o.n -= n; r.n -= n; open.length = o.n ? k + 1 : k; }
+    const mark = m[0][0], before = s[start - 1] ?? ' ', next = s[end] ?? ' ';
+    const afterPair = before === '/' && previous?.end === start - 1 && previous.size === 0;
+    const run = { mark, size: m[0].length, before, next, end, slot: out.length, ...roleOf(mark, m[0].length, before, next, s.slice(end, end + 2), afterPair) };
+    out.push(''); runs.push(run);
+    if (run.closes) {
+      for (let k = open.length - 1; k >= Math.max(0, open.length - OPENERS_MAX) && run.size; k--) {
+        const size = pairSize(open[k], run, last);
+        if (size < 0) open.splice(k, 1);
+        else if (size) { open[k].size -= size; run.size -= size; open.length = open[k].size ? k + 1 : k; }
       }
     }
-    if (r.n && r.opens) open.push(r);
+    if (run.size && run.opens) open.push(run);
+    if (mark === '_' && run.size && !run.opens) last.name = start;
+    previous = run;
   }
-  for (const r of runs) {
-    const cut = r.ch === '*' && r.n > 1 && ((r.opens && !LETTER.test(r.p) && /[\p{L}\p{N}`"'([]/u.test(r.q)) || (r.closes && r.p !== '/' && !LETTER.test(r.q)));
-    out[r.i] = cut ? '' : r.ch.repeat(r.n);
+  const lastStrong = runs.findLast((run) => run.mark === '*' && run.size > 1);
+  for (const run of runs) {
+    const cutOff = run === lastStrong && run.opens && run.before === ' ' && CUT_OFF.test(s.slice(run.end, run.end + 40));
+    out[run.slot] = cutOff ? '' : run.mark.repeat(run.size);
   }
   return out.join('') + s.slice(at);
+}
+/** How many marks an opening and a closing run take from each other: 0 when they are not clearly one pair, -1 when the two stand around a name, so the opening one pairs with nothing later either. */
+function pairSize(a, b, last) {
+  if (a.mark !== b.mark) return 0;
+  const size = a.size === b.size ? a.size : a.size === 3 || b.size === 3 ? Math.min(a.size, b.size) : 0;   // ***both***, **bold *it***
+  const oneWord = last[' '] < a.end;
+  if ((a.inWord || b.inWord) && !oneWord) return 0;                                     // x**n + y**n
+  if (QUOTE.test(a.before) && last[a.before] >= a.end) return 0;                        // "**foo" "bar**"
+  if (QUOTE.test(b.next) && last[b.next] >= a.end) return 0;                            // **Use "foo**"
+  if (oneWord && size === 1 && a.size === 1 && last.name >= a.end) return -1;           // *foo_bar.js*, _foo_bar_
+  if (oneWord && size === 1 && a.mark === '*' && QUOTE.test(a.before) && a.before === b.next) return -1;   // "*foo*"
+  if (a.mark === '_' && size === 2 && (oneWord || last.name >= a.end)) return oneWord ? -1 : 0;   // __init__, __init__.py and src/__tests__
+  return size;
 }
 
 /** About `max` chars from the end of a reply (where the question or the result is), cut on a word. Its marks go; foo_bar.js, #12 and a > b stay. */
 export function excerpt(text, max = 200) {
-  const t = unmark(String(text ?? '').replace(/```[\s\S]*?```/g, ' [code] ').replace(HEADING, (_m, lead, title) => lead + title.replace(/(?<=[ \t])#+[ \t]*$/, '')).replace(LINE_MARKS, '').replace(/\s+/g, ' ')).replace(/\s+/g, ' ').trim();
+  const t = String(text ?? '').replace(/```[\s\S]*?```/g, ' [code] ').split(BLOCK).map((block) => unmark(block
+    .replace(HEADING, (_m, lead, title) => lead + title.replace(/(?<=[ \t])#+[ \t]*$/, '')).replace(LINE_MARKS, '').replace(/\s+/g, ' ')))
+    .join(' ').replace(/\s+/g, ' ').trim();
   if (t.length <= max) return t;
   const tail = t.slice(-max);
   const sp = tail.indexOf(' ');
