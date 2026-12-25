@@ -14,6 +14,18 @@ await mkdir(process.env.DROVER_CACHE, { recursive: true });
 const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
 let n = 0;
 const fresh = () => cache.keyFor(`test.op${++n}`, {});   // a key of its own per test (op test.opN)
+const fileOf = (key) => createHash('sha1').update(key).digest('hex').slice(0, 24) + '.json';   // as the cache names it
+/**
+ * stats() once the cache directory holds exactly the files of the entries in memory, or what is there after 20 s: reads
+ * do not await their writes and unlinks, which take over 300 ms on a loaded machine. Not just "few enough files": right
+ * after a burst that is true because the writes have not started.
+ */
+async function settled() {
+  for (const end = Date.now() + 20_000; ; await tick(20)) {
+    const want = (await cache.stats()).entries.map((e) => fileOf(e.key)).sort().join(), have = (await readdir(process.env.DROVER_CACHE)).sort().join();
+    if (want === have || Date.now() > end) return cache.stats();
+  }
+}
 
 describe('reads', () => {
   test('in a long-lived process: a miss loads; a hit within ttl is served without loading; past ttl it is served stale and refreshed behind', async (t) => {
@@ -90,5 +102,46 @@ describe('invalidation', () => {
     assert.equal(cache.invalidate('test.drop.'), 1);
     assert.ok(cache.peek(a)); assert.equal(cache.peek(b), null);
     assert.ok((await readdir(process.env.DROVER_CACHE)).length >= 1);
+  });
+});
+
+describe('bounds', () => {
+  test('keys nobody reads again leave memory and disk, the least recently read first; one still being read stays', async () => {
+    const hot = cache.keyFor('test.bound.hot', {}); let hotLoads = 0;
+    const readHot = () => cache.get(hot, async () => ++hotLoads, { ttl: 60_000 });
+    await readHot();
+    const total = cache.MEM_MAX + 200;
+    for (let i = 0; i < total; i++) { await cache.get(cache.keyFor('test.bound.get', { id: i }), async () => i, { ttl: 60_000 }); if (i % 50 === 0) await readHot(); }
+    const s = await settled();
+    assert.equal(s.entries.length, cache.MEM_MAX);
+    assert.ok(s.persistedFiles <= cache.MEM_MAX + 20, `${s.persistedFiles} files kept for ${cache.MEM_MAX} entries`);
+    assert.equal(cache.peek(cache.keyFor('test.bound.get', { id: 0 })), null);
+    assert.equal(cache.peek(cache.keyFor('test.bound.get', { id: total - 1 })).value, total - 1);
+    assert.equal(hotLoads, 1, 'a key read all along was never evicted');
+  });
+  test('a key evicted before its write lands leaves no file behind (a burst of reads)', async () => {
+    const total = cache.MEM_MAX + 300;
+    await Promise.all(Array.from({ length: total }, (_, i) => cache.get(cache.keyFor('test.bound.burst', { id: i }), async () => i, { ttl: 60_000 })));
+    const s = await settled();
+    assert.ok(s.persistedFiles <= cache.MEM_MAX, `${s.persistedFiles} files kept for ${s.entries.length} entries`);
+  });
+  test('a key whose load is running is not evicted: a refresh that then fails still has the last value', async () => {
+    const key = cache.keyFor('test.bound.loading', {}); let fail;
+    await cache.get(key, async () => 'kept');
+    const running = cache.get(key, () => new Promise((_, rej) => { fail = rej; }), { fresh: true });
+    for (let i = 0; i < cache.MEM_MAX + 10; i++) await cache.get(cache.keyFor('test.bound.fill', { id: i }), async () => i, { persist: false });
+    fail(new Error('boom'));
+    const r = await running;
+    assert.equal(r.value, 'kept'); assert.equal(r.meta.error, 'boom');
+  });
+  test('a load from before a drop is still not stored when a later load of its key settles first', async () => {
+    const key = fresh(); let release;
+    const old = cache.get(key, () => new Promise((r) => { release = r; }), { fresh: true });
+    await tick();
+    cache.invalidate(`test.op${n}`);
+    await cache.get(key, async () => 'new', { fresh: true });   // settles while the old load still runs
+    release('old');
+    assert.equal((await old).value, 'old');
+    assert.equal(cache.peek(key).value, 'new');
   });
 });
