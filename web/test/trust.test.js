@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile, rm, symlink, stat, lstat, chmod, utimes, rmdir } from 'node:fs/promises';
 import { existsSync, realpathSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -565,6 +566,18 @@ describe('Claude Code: ~/.claude.json customApiKeyResponses (the "Detected a cus
       after(() => rm(creds, { force: true }));
       test('a login in the Keychain still rejects', async () => { await fake('exit 0'); assert.equal((await run({})).answer, 'rejected'); assert.deepEqual((await responses()).rejected, [SUFFIX]); });
       test('none in the Keychain: skipped, nothing recorded (the file may have held one)', async () => { await fake('exit 44'); await undecided(/subscription login.*does not parse/); });
+    });
+    test('under CLAUDE_CONFIG_DIR the item Claude Code keeps for that folder is looked up', async () => {
+      const dir = await freshDir('claude-config'), saw = path.join(bin, 'saw'), file = path.join(dir, '.claude.json');
+      const suffix = createHash('sha256').update(dir).digest('hex').slice(0, 8);
+      for (const [code, answer] of [[0, 'rejected'], [44, 'approved'], [36, undefined]]) {
+        await writeFile(file, '{}');
+        await fake(`echo "$*" > '${saw}'\nexit ${code}`);
+        const r = await trust.answerClaudeApiKey({ env: { CLAUDE_CONFIG_DIR: dir }, childEnv: { ANTHROPIC_API_KEY: KEY } });
+        assert.equal(r.answer, answer, `exit ${code}`);
+        assert.equal((await readFile(saw, 'utf8')).trim(), `find-generic-password -s Claude Code-credentials-${suffix}`);
+      }
+      assert.equal(await readFile(file, 'utf8'), '{}', 'nothing recorded');
     });
     for (const code of [1, 36, 51]) test(`exit ${code}: skipped, nothing recorded`, async () => { await fake(`exit ${code}`); await undecided(/subscription login.*exited/); });
     test('killed by a signal: skipped, nothing recorded', async () => { await fake('kill -9 $$'); await undecided(/subscription login.*signal/); });

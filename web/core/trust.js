@@ -42,6 +42,7 @@
 import { readFile, writeFile, rename, stat, lstat, chmod, mkdir, rmdir, realpath, unlink } from 'node:fs/promises';
 import { readFileSync, statSync, realpathSync, existsSync } from 'node:fs';
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { run } from './proc.js';
 
@@ -372,9 +373,11 @@ async function hasSubscriptionLogin(env, home) {
   try { if (JSON.parse(readFileSync(path.join(dir, '.credentials.json'), 'utf8'))?.claudeAiOauth?.accessToken) return true; } catch (e) {
     if (e.code !== 'ENOENT') fileUnknown = unknown(`its credentials file ${e.code ? `cannot be read: ${e.code}` : 'does not parse'}`);   // never e.message: a parse error quotes the file
   }
-  if (process.platform === 'darwin' && !env.CLAUDE_CONFIG_DIR) {
+  if (process.platform === 'darwin') {
+    // Under CLAUDE_CONFIG_DIR Claude Code names the item after that folder: the first 8 hex digits of its SHA-256 (2.1.322 to 2.1.330).
+    const item = `Claude Code-credentials${env.CLAUDE_CONFIG_DIR ? `-${createHash('sha256').update(env.CLAUDE_CONFIG_DIR.normalize('NFC')).digest('hex').slice(0, 8)}` : ''}`;
     try {
-      if ((await run('security', ['find-generic-password', '-s', 'Claude Code-credentials'], { timeoutMs: _deps.keychainTimeoutMs, okCodes: [0, 44] })).code === 0) return true;   // no -w: existence only
+      if ((await run('security', ['find-generic-password', '-s', item], { timeoutMs: _deps.keychainTimeoutMs, okCodes: [0, 44] })).code === 0) return true;   // no -w: existence only
     } catch (e) {
       const why = e.timedOut ? 'timed out' : typeof e.code === 'number' ? `exited ${e.code}` : e.code ? `failed: ${e.code}` : 'was ended by a signal';
       throw unknown(`the Keychain lookup ${why}`);
