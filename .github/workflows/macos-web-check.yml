@@ -1,0 +1,58 @@
+# Throwaway: runs the web suite on a hosted macOS runner, once for master and once for the combined tree, so that
+# failures can be attributed. It lives only on the branch wip/macos-web-check and must never be merged.
+name: macos web check (throwaway, never merge)
+
+on:
+  push:
+    branches: ['wip/macos-web-check']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-web-check
+  cancel-in-progress: true
+
+jobs:
+  web:
+    name: ${{ matrix.tree }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { tree: master, ref: 8bca056b9337fa699dae86cb00eef9d967bf8a9c }
+          - { tree: combined, ref: bcaf735a120e114364269422570b5d5b348680f1 }
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: '${{ matrix.ref }}', persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: 24, package-manager-cache: false }
+      # As build.yml: tmux, so the real-tmux tests run. ripgrep and zstd only un-skip tests there, so they are not installed.
+      - run: command -v tmux || brew install tmux
+      - name: Versions
+        run: sw_vers; node -v; sh --version || true; which tmux git sqlite3 zstd rg docker || true; git log -1 --format=%H
+      - name: Drover tests
+        working-directory: web
+        timeout-minutes: 14
+        run: |
+          set +e
+          node --test test/*.test.js 2>&1 | tee web-test.log
+          echo "${PIPESTATUS[0]}" > web-test.code
+          exit 0
+      # Each new or changed test file by itself: the suite's output does not name the file of a test that passed.
+      - name: New files alone
+        if: ${{ !cancelled() && matrix.tree == 'combined' }}
+        working-directory: web
+        timeout-minutes: 5
+        run: |
+          for f in search-index-zst events-robust docker-robust proc-resources files-containment uploads-containment ask-page-fit ask-reply-sample ask-escalated-fit transcript-robust ask-model; do
+            echo "FILE $f"; node --test "test/$f.test.js" 2>&1 | grep -E '^ *(✖|﹣)|^ℹ (tests|pass|fail|cancelled|skipped)' || true
+          done
+      - name: SUMMARY
+        if: ${{ !cancelled() }}
+        working-directory: web
+        run: |
+          echo "exit code: $(cat web-test.code || echo 'none, the suite did not finish')"
+          grep -E '^ℹ |^test at |^ *(✖|﹣)' web-test.log || true
