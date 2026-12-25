@@ -60,8 +60,14 @@ export async function put({ session, name, mime, data, actor = OWNER } = {}) {
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+$/, '');
   const file = path.join(realDir, `${stamp}-${safeName(name, mime)}`);
   let final = file; let i = 1;
-  while (existsSync(final)) { const ext = path.extname(file); final = `${file.slice(0, -ext.length || undefined)}-${i++}${ext}`; }
-  await writeFile(final, buf, { mode: 0o600, flag: 'wx' });
+  // The exclusive create is what claims a name. Looking first and writing after let two uploads of one name
+  // in the same second (two pasted images are both image.png) pick one path, and the later one was lost.
+  for (;;) {
+    try { await writeFile(final, buf, { mode: 0o600, flag: 'wx' }); break; } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      const ext = path.extname(file); final = `${file.slice(0, -ext.length || undefined)}-${i++}${ext}`;
+    }
+  }
   const sha256 = createHash('sha256').update(buf).digest('hex');
   await _deps.appendEvent({ type: 'upload', path: final, bytes: buf.length, session: dirName, mime: typeof mime === 'string' ? mime.slice(0, 100) : null, sha256 }, { actor });
   return { ok: true, path: final, bytes: buf.length, name: path.basename(final), mime: mime ?? null, sha256 };
