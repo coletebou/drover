@@ -57,13 +57,15 @@ const MAX_SUGGESTIONS = 5;
 export function suggestionsFor(sessions, text) {
   const { query, host, message } = parseInput(text);
   const matches = matchSessions(sessions, { query, host });
+  // Counted over every session, not just the matches: choosing a suggestion looks its content up among them all.
+  const all = sessions ?? [];
   const counts = new Map();
-  for (const s of matches) counts.set(lc(s.name), (counts.get(lc(s.name)) ?? 0) + 1);
+  for (const s of all) counts.set(lc(s.name), (counts.get(lc(s.name)) ?? 0) + 1);
   return matches.slice(0, MAX_SUGGESTIONS).map((s) => {
     // The content is parsed again when chosen, so it must name exactly this session:
     // a name with spaces (or a duplicate name on the same host) falls back to the id.
     const plain = /^\S+$/.test(s.name) && !s.name.includes('@');
-    const label = !plain || matches.some((o) => o !== s && lc(o.name) === lc(s.name) && lc(o.host) === lc(s.host)) ? `${s.id}@${s.host}`
+    const label = !plain || all.some((o) => o !== s && lc(o.name) === lc(s.name) && lc(o.host) === lc(s.host)) ? `${s.id}@${s.host}`
       : counts.get(lc(s.name)) > 1 ? `${s.name}@${s.host}` : s.name;
     const content = `${label} ${message}`.trimEnd() + (message ? '' : ' ');
     let description = `<match>${escapeXml(s.name)}</match> <dim>${escapeXml(s.host)} · ${escapeXml(s.state === 'waiting' ? 'waiting' : 'working')}${s.headline ? ' · ' + escapeXml(truncate(s.headline, 60)) : ''}</dim>`;

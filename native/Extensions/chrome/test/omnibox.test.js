@@ -74,3 +74,18 @@ test('escapeXml and default suggestion', () => {
   assert.equal(escapeXml(`&<>"'`), '&amp;&lt;&gt;&quot;&apos;');
   assert.ok(escapeXml(DEFAULT_SUGGESTION).includes('&lt;session&gt;'));
 });
+
+test('a suggestion found by host or by id still names one session when another has the same name', () => {
+  const same = [
+    { host: 'box-a', id: '1111aaaa', name: 'api', state: 'working' },
+    { host: 'box-b', id: '2222bbbb', name: 'api', state: 'working' },
+    { host: 'box-b', id: '3333cccc', name: 'api', state: 'working' },
+  ];
+  for (const [typed, id] of [['api@box-a hi', '1111aaaa'], ['1111 hi', '1111aaaa'], ['2222 hi', '2222bbbb']]) {
+    const [s] = suggestionsFor(same, typed);
+    const r = resolveInput(same, s.content);
+    assert.equal(r.error, undefined, `${typed} -> ${s.content}`);
+    assert.equal(r.session.id, id);
+    assert.equal(r.message, 'hi');
+  }
+});
