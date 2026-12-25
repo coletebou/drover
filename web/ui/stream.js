@@ -3,7 +3,8 @@
 //
 //   SseParser      text chunks in, { event, data, id } and comment lines out (the SSE wire format, \n, \r\n or \r)
 //   createStream   the connection: connecting -> open -> reconnecting (1 s doubling to 30 s, back to 1 s once data
-//                  flows again), a missing ping for 45 s counts as dead, close() stops it for good
+//                  flows again), a missing ping for 45 s counts as dead, and so does an attempt nobody answers
+//                  for as long; close() stops it for good
 //
 // Everything outside the wire (fetch, timers, clock) is injected, so test/ui-stream.test.js runs it with fakes. The
 // daemon pings every 20 s (": ping" comment lines), so 45 s of silence is two missed pings.
@@ -65,7 +66,7 @@ export function createStream({ url, headers = () => ({}), fetchFn, onEvent, onSt
   const arm = () => {
     disarm();
     deadTimer = timers.set(() => {
-      deadTimer = null; deadFired = true; error = `no ping for ${Math.round(deadMs / 1000)} s`;
+      deadTimer = null; deadFired = true; error = `no ${state === 'open' ? 'ping' : 'answer'} for ${Math.round(deadMs / 1000)} s`;
       try { ctl?.abort(); } catch { /* already */ }
       Promise.resolve(reader?.cancel?.()).catch(() => {});
     }, deadMs);
@@ -78,7 +79,9 @@ export function createStream({ url, headers = () => ({}), fetchFn, onEvent, onSt
 
   async function connect() {
     ctl = new AbortController(); deadFired = false; reader = null; parser.buf = ''; parser.reset();
+    arm();   // a stalled tunnel or a half-open socket never answers: the attempt has the same limit as the stream
     const res = await fetchFn(url, { headers: { accept: 'text/event-stream', ...headers() }, signal: ctl.signal, cache: 'no-store' });
+    if (deadFired) throw new Error(error);   // the limit ran out as the answer came: it belongs to an aborted request
     status = res.status;
     if (res.status === 401 || res.status === 403) { error = 'unauthorized: the token was rejected'; closed = true; return; }
     if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
