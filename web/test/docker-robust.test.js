@@ -7,20 +7,23 @@ import assert from 'node:assert/strict';
 import { statSync } from 'node:fs';
 
 const d = await import('../core/docker.js');
+const { isWarning } = await import('../ui/stacks-text.js');
 const real = { ...d._deps };
 const restore = () => { Object.assign(d._deps, real); d._reset(); };
 
 const DOCKER = process.execPath;   // any executable file: _deps.run is replaced, so it never starts
 const WD = '/home/dev/code/webapp', HEAD = '1'.repeat(40), HEAD_AT = '2026-10-20T12:00:00Z';
-const OLD = `sha256:${'a'.repeat(64)}`, NEW = `sha256:${'b'.repeat(64)}`;
-const BUILT = { [OLD]: '2026-10-18T09:00:00Z', [NEW]: '2026-10-20T13:00:00Z' };   // before and after the HEAD commit
+const OLD = `sha256:${'a'.repeat(64)}`, NEW = `sha256:${'b'.repeat(64)}`, OLDER = `sha256:${'c'.repeat(64)}`;
+const BUILT = { [OLDER]: '2026-10-15T09:00:00Z', [OLD]: '2026-10-18T09:00:00Z', [NEW]: '2026-10-20T13:00:00Z' };   // NEW is after the HEAD commit
+const bind = (dir) => ({ Type: 'bind', Source: `${WD}/${dir}`, Destination: `/app/${dir}`, RW: true });
+const SRC = [bind('src')];
 
 let seq = 0;
 /** One running compose container of webapp as docker inspect prints it (INSPECT_FORMAT). */
-const container = (service, imageId, { image = 'webapp-app', number = 1, mounts = [] } = {}) => ({
+const container = (service, imageId, { image = 'webapp-app', number = 1, mounts = [], status = 'running' } = {}) => ({
   id: (++seq).toString(16).padStart(12, '0').padEnd(64, 'c'), name: `/webapp-${service}-${number}`, created: '2026-10-20T13:05:00Z', image, imageId,
   labels: { 'com.docker.compose.project': 'webapp', 'com.docker.compose.service': service, 'com.docker.compose.oneoff': 'False', 'com.docker.compose.container-number': String(number), 'com.docker.compose.project.working_dir': WD },
-  status: 'running', exitCode: 0, error: '', startedAt: '2026-10-20T13:05:01Z', finishedAt: '0001-01-01T00:00:00Z', oomKilled: false, health: null, restartCount: 0, restartPolicy: 'no', ports: {}, mounts,
+  status, exitCode: 0, error: '', startedAt: '2026-10-20T13:05:01Z', finishedAt: '0001-01-01T00:00:00Z', oomKilled: false, health: null, restartCount: 0, restartPolicy: 'no', ports: {}, mounts,
 });
 
 /** The webapp stack's code line, from a docker holding these containers and a checkout whose HEAD is HEAD_AT. */
@@ -29,8 +32,8 @@ async function codeOf(raws) {
   const ok = (stdout) => ({ code: 0, signal: null, stdout, stderr: '', truncated: false, timedOut: false });
   Object.assign(d._deps, {
     env: () => ({ HOME: '/home/dev', DROVER_DOCKER: DOCKER, PATH: '' }), host: () => 'box-a',
-    exists: (p) => p === WD || p === `${WD}/src`,
-    stat: (p) => (p === DOCKER ? statSync(DOCKER) : p === `${WD}/src` ? { isDirectory: () => true, isFile: () => false } : null),
+    exists: (p) => p === WD || p.startsWith(`${WD}/`),
+    stat: (p) => (p === DOCKER ? statSync(DOCKER) : p.startsWith(`${WD}/`) ? { isDirectory: () => true, isFile: () => false } : null),
     run: async (file, argv) => {
       if (file === 'git') {
         const a = argv.slice(argv.indexOf('-C') + 2);
@@ -61,7 +64,6 @@ describe('stale images are judged by the image each container runs', () => {
       const code = await codeOf([container(fresh, NEW), container(old, OLD)]);
       assert.deepEqual(staleOf(code), [['webapp-app', BUILT[OLD], [old]]], `${old} was not recreated after the rebuild, ${fresh} was`);
       assert.equal(code.images.built, 2); assert.equal(code.images.stale, 1); assert.equal(code.images.oldest, BUILT[OLD]);
-      assert.match(code.notes.join('\n'), /1 built image predates HEAD 1111111111 without mounting the source \(webapp-app\): likely stale/);
     }
   });
 
@@ -73,8 +75,7 @@ describe('stale images are judged by the image each container runs', () => {
   });
 
   test('a service that mounts the source does not hide or excuse an old image under the same tag', async () => {
-    const src = [{ Type: 'bind', Source: `${WD}/src`, Destination: '/app/src', RW: true }];
-    const code = await codeOf([container('api', NEW, { mounts: src }), container('worker', OLD)]);
+    const code = await codeOf([container('api', NEW, { mounts: SRC }), container('worker', OLD)]);
     assert.deepEqual(staleOf(code), [['webapp-app', BUILT[OLD], ['worker']]]);
     assert.equal(code.images.staleFromTree, 0);
   });
@@ -85,5 +86,60 @@ describe('stale images are judged by the image each container runs', () => {
     assert.deepEqual(staleOf(old), [['webapp-app', BUILT[OLD], ['api', 'worker']]]);
     const fresh = await codeOf([container('api', NEW), container('worker', NEW)]);
     assert.deepEqual([fresh.images.built, fresh.images.stale, staleOf(fresh)], [1, 0, []]);
+  });
+
+  test('replicas on two old images come in one order, however docker lists them', async () => {
+    const want = [['webapp-app', BUILT[OLDER], ['worker']], ['webapp-app', BUILT[OLD], ['worker']], ['webapp-ml', BUILT[OLD], ['ranker']]];
+    const all = [container('worker', OLD), container('worker', OLDER, { number: 2 }), container('ranker', OLD, { image: 'webapp-ml' })];
+    for (const order of [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]) assert.deepEqual(staleOf(await codeOf(order.map((i) => all[i]))), want, order.join());
+  });
+
+  test('an exited leftover beside a running container of its service is not judged; an exited job on its own is', async () => {
+    const left = await codeOf([container('worker', OLD, { status: 'exited' }), container('worker', NEW, { number: 2 })]);
+    assert.deepEqual([left.images.built, left.images.stale, left.notes], [1, 0, []]);
+    const job = await codeOf([container('migrate', OLD, { status: 'exited' }), container('api', NEW)]);
+    assert.deepEqual(staleOf(job), [['webapp-app', BUILT[OLD], ['migrate']]]);
+  });
+
+  test('mounting the source is a fact of a container, not of its service', async () => {
+    const mixed = await codeOf([container('worker', NEW, { mounts: SRC }), container('worker', OLD, { number: 2 })]);
+    assert.deepEqual([mixed.images.staleFromTree, staleOf(mixed)], [0, [['webapp-app', BUILT[OLD], ['worker']]]]);
+    const shared = await codeOf([container('api', OLD, { mounts: SRC }), container('worker', OLD)]);
+    assert.deepEqual(staleOf(shared), [['webapp-app', BUILT[OLD], ['worker']]], 'api runs the working tree, so only worker is named');
+    const both = await codeOf([container('worker', NEW), container('worker', OLD, { number: 2, mounts: SRC })]);
+    assert.deepEqual([both.images.staleFromTree, staleOf(both)], [1, []]);
+    assert.match(both.notes.join('\n'), /^1 built image predates HEAD 1111111111; its services bind-mount the working tree/);
+  });
+
+  test('past the cap on bind directories, a mount of one already seen still counts', async () => {
+    const many = Array.from({ length: 250 }, (_, i) => bind(`data${i}`));
+    const code = await codeOf([container('api', OLD, { mounts: [...SRC, ...many] }), container('worker', OLD, { mounts: SRC })]);
+    assert.deepEqual([code.images.staleFromTree, code.fromTree, staleOf(code)], [1, 2, []]);
+  });
+});
+
+describe('the stale-image note names the services and the remedy that works', () => {
+  beforeEach(restore);
+  after(restore);
+  const noteOf = async (raws) => { const { notes } = await codeOf(raws); assert.equal(notes.length, 1); assert.ok(isWarning(notes[0]), 'shown as a warning'); return notes[0]; };
+
+  test('one stale image and nothing newer under its tag: rebuild and recreate', async () => {
+    assert.equal(await noteOf([container('api', OLD)]), '1 built image predates HEAD 1111111111 without mounting the source (webapp-app: api): likely stale, rebuild and recreate to run HEAD');
+  });
+  test('the tag was rebuilt and one service was not recreated: recreate that one', async () => {
+    assert.equal(await noteOf([container('api', NEW), container('worker', OLD)]), '1 built image predates HEAD 1111111111 without mounting the source (webapp-app: worker): likely stale, already rebuilt: recreate to run HEAD');
+  });
+  test('two old images under one tag: the tag once, with every service on either', async () => {
+    const old = [container('worker', OLD), container('api', OLDER), container('worker', OLDER, { number: 2 })];
+    assert.equal(await noteOf(old), '2 built images predate HEAD 1111111111 without mounting the source (webapp-app: api, worker): likely stale, rebuild and recreate to run HEAD');
+    assert.equal(await noteOf([...old, container('cron', NEW)]), '2 built images predate HEAD 1111111111 without mounting the source (webapp-app: api, worker): likely stale, already rebuilt: recreate to run HEAD');
+  });
+  test('tags that need different things: each remedy with its tags', async () => {
+    assert.equal(await noteOf([container('api', NEW), container('worker', OLD), container('ranker', OLD, { image: 'webapp-ml' })]),
+      '2 built images predate HEAD 1111111111 without mounting the source (webapp-app: worker; webapp-ml: ranker): likely stale, rebuild and recreate to run HEAD (webapp-app is already rebuilt: recreate only)');
+  });
+  test('long lists are cut', async () => {
+    assert.match(await noteOf('abcdefg'.split('').map((s) => container(s, OLD))), / \(webapp-app: a, b, c, d, e, \.\.\.\): likely stale/);
+    assert.match(await noteOf('abcdefg'.split('').map((s) => container(s, OLD, { image: `webapp-${s}` }))), /webapp-e: e; \.\.\.\): likely stale/);
   });
 });

@@ -648,6 +648,27 @@ const COMMIT_RE = /^[0-9a-f]{7,64}$/;   // a commit label value: a commit sha, f
 /** True when a commit label value names the HEAD sha (either one may be the abbreviation of the other). */
 const sameCommit = (head, value) => Boolean(head) && (head.startsWith(value) || value.startsWith(head));
 
+/** The first n of list joined by sep, then an ellipsis when there are more. */
+const firstOf = (list, n, sep) => `${list.slice(0, n).join(sep)}${list.length > n ? `${sep}...` : ''}`;
+
+/** Stale images as a note names them: each tag once, with the services to act on ("webapp-app: api, worker"). */
+function staleTags(stale) {
+  const tags = new Map();   // image name -> services
+  for (const x of stale) tags.set(x.image, [...new Set([...(tags.get(x.image) ?? []), ...x.unmounted])].sort());
+  return firstOf([...tags].map(([image, services]) => `${image}: ${firstOf(services, 5, ', ')}`), 5, '; ');
+}
+
+/**
+ * What brings stale images to HEAD. A tag under which another container (built: every built image) has an image newer
+ * than HEAD is rebuilt already, and building it again changes nothing: its old containers only need recreating.
+ */
+function remedy(stale, built) {
+  const tags = [...new Set(stale.map((x) => x.image))];
+  const rebuilt = tags.filter((t) => built.some((x) => x.image === t && !x.stale));
+  if (rebuilt.length === tags.length) return 'already rebuilt: recreate to run HEAD';
+  return `rebuild and recreate to run HEAD${rebuilt.length ? ` (${firstOf(rebuilt, 5, ', ')} ${rebuilt.length === 1 ? 'is' : 'are'} already rebuilt: recreate only)` : ''}`;
+}
+
 /**
  * What code a stack runs. The working dir's git state; the repos behind its bind mounts when they differ (a generated
  * runtime dir is no repo at all); which services run straight from a work tree (they bind a source directory); the
@@ -659,21 +680,26 @@ async function codeFor(stack, { reader, images, config = dockerConfig() }) {
   const wd = stack.workingDir;
   const wdLoc = wd && _deps.exists(wd) ? await reader.where(wd) : null;
   const dir = wd ? { path: wd, exists: _deps.exists(wd), git: wdLoc ? await reader.state(wdLoc) : null } : null;
-  // Bind sources -> the directory each lives in, and which services mount a directory (not just a file) from it.
-  const dirs = new Map();   // dir -> { services: Set, dirMount: Set }
+  // Bind sources -> the directory each lives in, and which services and containers mount a directory (not just a file)
+  // from it. At most 200 directories are looked up in git; a mount of one already listed always counts.
+  const dirs = new Map();   // dir -> { services: Set, dirMount: Set, containers: Set of ids }
   for (const s of stack.services) for (const c of s.containers) {
     const full = stack.raw?.get(c.id);
     for (const b of full?.binds ?? []) {
-      if (SYSTEM_BIND.test(b.source) || dirs.size >= 200) continue;
+      if (SYSTEM_BIND.test(b.source)) continue;
       const st = _deps.stat(b.source);
       if (!st) continue;
       const d = st.isDirectory() ? b.source : path.dirname(b.source);
-      if (!dirs.has(d)) dirs.set(d, { services: new Set(), dirMount: new Set() });
+      if (!dirs.has(d)) {
+        if (dirs.size >= 200) continue;
+        dirs.set(d, { services: new Set(), dirMount: new Set(), containers: new Set() });
+      }
       dirs.get(d).services.add(s.service);
-      if (st.isDirectory()) dirs.get(d).dirMount.add(s.service);
+      if (st.isDirectory()) { dirs.get(d).dirMount.add(s.service); dirs.get(d).containers.add(c.id); }
     }
   }
   const repos = new Map();   // toplevel -> { loc, services: Set, fromTree: Set }
+  const mounted = new Set();   // ids of the containers that mount a directory of some work tree
   await Promise.all([...dirs.entries()].map(async ([d, use]) => {
     const loc = await reader.where(d);
     if (!loc) return;
@@ -681,6 +707,7 @@ async function codeFor(stack, { reader, images, config = dockerConfig() }) {
     const r = repos.get(loc.toplevel);
     for (const s of use.services) r.services.add(s);
     for (const s of use.dirMount) r.fromTree.add(s);
+    for (const id of use.containers) mounted.add(id);
   }));
   const fromTree = new Set([...repos.values()].flatMap((r) => [...r.fromTree]));
   const others = [...repos.values()].filter((r) => r.loc.toplevel !== wdLoc?.toplevel).sort((a, b) => b.services.size - a.services.size).slice(0, 8);
@@ -710,35 +737,37 @@ async function codeFor(stack, { reader, images, config = dockerConfig() }) {
     }
   }
   // Built images (from this stack's source) and the ones older than the commit the source is at. A stale image matters
-  // only where its services do not mount the source: those are listed; the rest are counted.
+  // only where a container on it does not mount the source: those are listed; the rest are counted.
   const headAt = source?.committedAt ? Date.parse(source.committedAt) : NaN;
   const imageMeta = await images;
-  // One entry per image a container runs, by name and id: after a rebuild the tag names the new image, and a container not
-  // recreated since (another service on that tag, another replica) still runs the old one under the same name.
-  const builtImages = new Map();   // image name and id -> { image, created, services, stale, fromTree }
+  // One entry per image, by name and id: after a rebuild the tag names the new image, and a container not recreated since
+  // (another service on that tag, another replica) keeps the old one under the same name. An exited container counts only
+  // when its service has none running (a one-shot job, a stopped service): beside a running one it is a leftover.
+  const builtImages = new Map();   // image name and id -> { image, id, created, stale, unmounted: services that run it without the source }
   for (const s of stack.services) for (const c of s.containers) {
+    if (c.status === 'exited' && s.containers.some((x) => x.status === 'running')) continue;
     const full = stack.raw?.get(c.id);
     const img = imageMeta.get(full?.imageId);
     if (!img || !builtImage(img, full.image, stack.project)) continue;
     const created = Date.parse(img.created ?? '');
     const k = `${full.image}\0${full.imageId}`;
-    if (!builtImages.has(k)) builtImages.set(k, { image: full.image, created: img.created ?? null, services: [], stale: Number.isFinite(headAt) && Number.isFinite(created) && created < headAt });
-    const x = builtImages.get(k);
-    if (!x.services.includes(s.service)) x.services.push(s.service);
+    if (!builtImages.has(k)) builtImages.set(k, { image: full.image, id: full.imageId, created: img.created ?? null, unmounted: [], stale: Number.isFinite(headAt) && Number.isFinite(created) && created < headAt });
+    const { unmounted } = builtImages.get(k);
+    if (!mounted.has(c.id) && !unmounted.includes(s.service)) unmounted.push(s.service);
   }
-  const built = [...builtImages.values()].map((x) => ({ ...x, fromTree: x.services.every((sv) => fromTree.has(sv)) }));
+  const built = [...builtImages.values()].sort((a, b) => String(a.image).localeCompare(String(b.image)) || String(a.created).localeCompare(String(b.created)) || a.id.localeCompare(b.id));
   const stale = built.filter((x) => x.stale);
-  const staleNotMounted = stale.filter((x) => !x.fromTree);
+  const staleNotMounted = stale.filter((x) => x.unmounted.length);
   const imageSummary = {
     built: built.length, stale: stale.length, staleFromTree: stale.length - staleNotMounted.length,
     oldest: built.map((x) => x.created).filter(Boolean).sort()[0] ?? null,
-    staleNotMounted: staleNotMounted.slice(0, 20).map(({ image, created, services }) => ({ image, created, services })),
+    staleNotMounted: staleNotMounted.slice(0, 20).map(({ image, created, unmounted }) => ({ image, created, services: unmounted })),
   };
   if (stale.length) {
     const n = stale.length, m = staleNotMounted.length;
     notes.push(m === 0
       ? `${n} built image${n === 1 ? ' predates' : 's predate'} HEAD ${source.short}; ${n === 1 ? 'its services bind-mount' : 'their services bind-mount'} the working tree, so the running code is the working tree and the images mostly hold dependencies`
-      : `${m} built image${m === 1 ? ' predates' : 's predate'} HEAD ${source.short} without mounting the source (${staleNotMounted.slice(0, 5).map((x) => x.image).join(', ')}${m > 5 ? ', ...' : ''}): likely stale, rebuild to run HEAD${n > m ? `; ${n - m} more run the bind-mounted working tree` : ''}`);
+      : `${m} built image${m === 1 ? ' predates' : 's predate'} HEAD ${source.short} without mounting the source (${staleTags(staleNotMounted)}): likely stale, ${remedy(staleNotMounted, built)}${n > m ? `; ${n - m} more run the bind-mounted working tree` : ''}`);
   }
   return { dir, sources, source: source ? { toplevel: source.toplevel, head: source.head, short: source.short } : null, fromTree: fromTree.size, services: stack.services.length, commitLabel, images: imageSummary, notes };
 }
