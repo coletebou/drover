@@ -115,3 +115,13 @@ test('health: an op that keeps timing out is not hidden by the ones that work', 
   hl.reset();
   assert.equal(hl.failure(), null);
 });
+
+test('health: once the daemon answers any op, an earlier "Cannot reach" from an op nobody repeats is over', () => {
+  const hl = createHealth();
+  // The daemon restarts just as the owner sends a message: that op is not retried, the board poll is.
+  hl.fail('sessions.message', new ApiError(ErrorKind.UNREACHABLE, 'Cannot reach http://box-a:7337.', { op: 'sessions.message', timeout: false }), NOW - 30_000);
+  assert.equal(connectionState({ ...base, failure: hl.failure() }).kind, 'error');
+  hl.ok('native.board', NOW - 5000);
+  const c = connectionState({ ...base, failure: hl.failure() });
+  assert.deepEqual([c.kind, c.label], ['live', 'Live']);
+});

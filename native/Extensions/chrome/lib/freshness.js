@@ -72,16 +72,21 @@ export function isConnectionFailure(err) {
 
 /**
  * Tracks the outcome of the latest request of each op, so one op that keeps timing out is not hidden by the
- * others that work. `failure()` is the newest unresolved connection failure, or null.
+ * others that work. "Cannot reach" is about the daemon, not the op: any answer ends it, since a one-off op (a send, a
+ * focus) may never run again to clear its own. `failure()` is the newest unresolved connection failure, or null.
  */
 export function createHealth() {
-  const failing = new Map(); // op -> { op, message, kind, at }
+  const failing = new Map(); // op -> { op, message, kind, timeout, at }
   let lastOkAt = null;
   return {
-    ok(op, now = Date.now()) { failing.delete(op || '?'); lastOkAt = now; },
+    ok(op, now = Date.now()) {
+      failing.delete(op || '?');
+      for (const [k, f] of failing) if (f.kind === ErrorKind.UNREACHABLE && !f.timeout) failing.delete(k);
+      lastOkAt = now;
+    },
     fail(op, err, now = Date.now()) {
       if (!isConnectionFailure(err)) { failing.delete(op || '?'); return; }
-      failing.set(op || '?', { op: op || '?', message: String(err?.message ?? 'The daemon did not answer.'), kind: err?.kind ?? null, at: now });
+      failing.set(op || '?', { op: op || '?', message: String(err?.message ?? 'The daemon did not answer.'), kind: err?.kind ?? null, timeout: err?.timeout === true, at: now });
     },
     failure() {
       let worst = null;
