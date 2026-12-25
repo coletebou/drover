@@ -98,14 +98,15 @@ const CODEX_HEADER_LINES = 12;   // twice the longest header Codex writes: an "O
 
 /**
  * Whether a Codex call's output says it failed: an exit code other than 0 or "Script failed" in its header, or an exit
- * code in the JSON form older versions wrote ({ output, metadata: { exit_code } }). Above "Output:" every line is
- * header, one this code does not know too; without that marker only the known lines at the top are. What the command
- * itself printed never counts: a log that quotes "Process exited with code 1" was read by a call that worked.
+ * code in a JSON form older versions wrote ({ output, metadata: { exit_code } }, or { output, exit_code } from 0.55's
+ * exec_command). Above "Output:" every line is header, one this code does not know too; without that marker only the
+ * known lines at the top are. What the command itself printed never counts: a log that quotes "Process exited with
+ * code 1" was read by a call that worked.
  */
 export function codexOutputFailed(text) {
   const s = String(text ?? '').replace(/^(?:[ \t\r]*\n)+/, '');
   if (s.startsWith('{')) {
-    try { const d = JSON.parse(s), code = d.metadata?.exit_code; return typeof d.output === 'string' && Number.isInteger(code) && code !== 0; } catch { return false; }
+    try { const d = JSON.parse(s), code = d.metadata?.exit_code ?? d.exit_code; return typeof d.output === 'string' && Number.isInteger(code) && code !== 0; } catch { return false; }
   }
   const top = [];
   let marked = false;

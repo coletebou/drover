@@ -7,13 +7,17 @@
 //           Exit code, Wall time, Total output lines (only when cut), Output:
 //   exec    tools/context.rs ExecCommandToolOutput::response_header (tools/handlers/unified_exec.rs format_response in
 //           0.80 and 0.100): Chunk ID, Wall time, Process exited with code or Process running with session ID, Original
-//           token count, Output:
+//           token count, Output:. 0.46 exec_command/session_manager.rs to_text_output: Wall time, the exit or session
+//           line, "Warning: truncated output (original token count: N)" when cut, Output:
 //   json    tools/mod.rs format_exec_output_for_model_structured in 0.80 to 0.130, format_exec_output_apply_patch in
 //           0.46, codex.rs format_exec_output in 0.20: { output, metadata: { exit_code, duration_seconds } }; gone in 0.140
+//   flat    tools/handlers/unified_exec.rs serialize_response in 0.55: { chunk_id, wall_time_seconds, output, session_id?,
+//           exit_code?, original_token_count? }
 //   script  tools/code_mode/mod.rs format_script_status and code_mode/output.rs CodeModeToolOutput: Script completed,
 //           failed, terminated or running with cell ID, Wall time, Output:, as a text block of its own
 //   mcp     tools/context.rs McpToolOutput::response_payload: Wall time, Output:, and no code at all
-// None of them writes a blank or a warning line above its header; a cut output's warning goes below Output:.
+// None of them writes a blank or a warning line above its header. A cut output's warning goes below Output:, except in
+// 0.46, where it is the header's last line.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -35,12 +39,14 @@ test('codex: a call that failed is an error in the shell, unified exec, JSON and
     call('shell'), output('shell', 'Exit code: 1\nWall time: 0.4 seconds\nOutput:\n1 failing'),
     call('exec'), output('exec', 'Chunk ID: 0a1b2c\nWall time: 0.4000 seconds\nProcess exited with code 1\nOriginal token count: 3\nOutput:\n1 failing'),
     call('json'), output('json', L({ output: '1 failing', metadata: { exit_code: 1, duration_seconds: 0.4 } }), 'custom_tool_call_output'),
+    call('flat'), output('flat', L({ chunk_id: '0a1b2c', wall_time_seconds: 0.4, output: '1 failing', exit_code: 1 })),
+    call('warned'), output('warned', 'Wall time: 1.234 seconds\nProcess exited with code 1\nWarning: truncated output (original token count: 1000)\nOutput:\n1 failing'),
     call('blocks'), output('blocks', [{ type: 'input_text', text: 'Exit code: 127\nWall time: 0 seconds\nOutput:\nnot found' }]),
     call('script'), output('script', [{ type: 'input_text', text: 'Script failed\nWall time 0.8 seconds\nOutput:\n' }, { type: 'input_text', text: 'Script error:\nboom' }], 'custom_tool_call_output'),
     call('timed'), output('timed', 'Script failed\nWall time 1.250 seconds (code-mode 0.750 seconds; overhead 0.500 seconds)\nOutput:\n', 'custom_tool_call_output'),
   ]);
   const r = await tx.readEntries(f, 'codex', { format: 'full' });
-  assert.deepEqual(r.entries.filter((e) => e.role === 'result').map((e) => [e.id, e.isError]), [['shell', true], ['exec', true], ['json', true], ['blocks', true], ['script', true], ['timed', true]]);
+  assert.deepEqual(r.entries.filter((e) => e.role === 'result').map((e) => [e.id, e.isError]), [['shell', true], ['exec', true], ['json', true], ['flat', true], ['warned', true], ['blocks', true], ['script', true], ['timed', true]]);
 });
 
 test('codex: a call that succeeded is no error, whatever the output it printed says', async () => {
@@ -49,6 +55,9 @@ test('codex: a call that succeeded is no error, whatever the output it printed s
     { type: 'session_meta', payload: { id: 't' } },
     call('shell'), output('shell', `Exit code: 0\nWall time: 0.1 seconds\nTotal output lines: 3\nOutput:\n${log}`),
     call('json'), output('json', L({ output: log, metadata: { exit_code: 0, duration_seconds: 0.1 } })),
+    call('flat'), output('flat', L({ chunk_id: '0a1b2c', wall_time_seconds: 0.1, output: log, exit_code: 0 })),
+    call('flat-running'), output('flat-running', L({ chunk_id: '0a1b2c', wall_time_seconds: 10, output: log, session_id: 42 })),
+    call('warned'), output('warned', `Wall time: 1.234 seconds\nProcess exited with code 0\nWarning: truncated output (original token count: 1000)\nOutput:\n${log}`),
     call('running'), output('running', `Chunk ID: 0a1b2c\nWall time: 10.0 seconds\nProcess running with session ID 42\nOutput:\n${log}`),
     call('bare'), output('bare', log),
     call('mcp'), output('mcp', `Wall time: 1.2500 seconds\nOutput:\n${log}`),
@@ -56,7 +65,7 @@ test('codex: a call that succeeded is no error, whatever the output it printed s
     call('cut'), output('cut', `Total output lines: 900\n\n${log}\nOutput:\nx`),   // 0.46 tools/mod.rs format_exec_output: no code, then what was printed
   ]);
   const r = await tx.readEntries(f, 'codex', { format: 'full' });
-  assert.deepEqual(r.entries.filter((e) => e.role === 'result').map((e) => [e.id, e.isError]), [['shell', false], ['json', false], ['running', false], ['bare', false], ['mcp', false],
+  assert.deepEqual(r.entries.filter((e) => e.role === 'result').map((e) => [e.id, e.isError]), [['shell', false], ['json', false], ['flat', false], ['flat-running', false], ['warned', false], ['running', false], ['bare', false], ['mcp', false],
     ['completed', false], ['terminated', false], ['running with cell ID 3', false], ['cut', false]]);
 });
 
@@ -83,7 +92,7 @@ test('codexEntries reads a message whose content is a string, and one with no us
 });
 
 test('codexOutputFailed takes any output: none, JSON that is no command result, a signal\'s negative code', () => {
-  for (const t of [null, undefined, '', 'null', '{"exit_code":', '[1]', '{"metadata":null}', '{"output":"x"}', '{"metadata":{"exit_code":1}}']) assert.equal(codexOutputFailed(t), false, String(t));
+  for (const t of [null, undefined, '', 'null', '{"exit_code":', '[1]', '{"metadata":null}', '{"output":"x"}', '{"metadata":{"exit_code":1}}', '{"exit_code":1}', '{"exit_code":1,"output":null}']) assert.equal(codexOutputFailed(t), false, String(t));
   assert.equal(codexOutputFailed('Process exited with code -1\nOutput:\n'), true);
 });
 
