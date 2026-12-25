@@ -165,8 +165,9 @@ export function markdownBlocks(text) {
     // The info string after a fence is free text ("c#", 'js title="x"', "12:20:src/a.ts"); after ``` it has no backtick.
     const fence = line.match(/^(\s*)(?:(```+)([^`]*)|(~~~+)([^\n]*))$/);
     const info = (fence?.[3] ?? fence?.[5])?.trim();
-    // Tildes more than three spaces in take one word at most: "    ~~~~^^^^" marks an error in a traceback.
-    if (fence && (fence[2] || /^ {0,3}$/.test(fence[1]) || /^[\w+#.-]*$/.test(info))) {
+    // Tildes also mark an error ("  ~~~~^^^^", "  ~~~ ^ ~~~"): no info string starts with "^" or "~", and more than three
+    // spaces in they take one word at most.
+    if (fence && (fence[2] || (/^ {0,3}$/.test(fence[1]) && !/^[~^]/.test(info)) || /^[\w+#.-]*$/.test(info))) {
       flush();
       const open = fence[2] ?? fence[4];
       // Closed by a bare fence: the same character, at least as many, nothing after it but spaces.

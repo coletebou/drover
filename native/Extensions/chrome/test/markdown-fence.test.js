@@ -53,7 +53,11 @@ test('markdown blocks: the tildes under an error in a traceback do not open a co
   for (const mark of ["    ~~~~~~~~ expected ';'", '\t~~~^~~~']) {
     assert.deepEqual(markdownBlocks(`x = 1\n${mark}\n\nAfter`), [{ type: 'p', text: `x = 1\n${mark}` }, { type: 'p', text: 'After' }], mark);
   }
-  // Up to three spaces in, any info string opens a block; further in (a fence in a list item), one word does.
+  // At the left margin too: a dedented traceback, a compiler's range underline, one that starts with a caret.
+  for (const [src, mark] of [['  rate(3, 0)', '  ~~~~^^^^^^'], ['  abc = def', '  ~~~ ^ ~~~'], ['  x = y', '  ^~~~~'], ['x', '~~~~^^^^']]) {
+    assert.deepEqual(markdownBlocks(`${src}\n${mark}\nErr\n\nAfter **b**\n\n- one`), [{ type: 'p', text: `${src}\n${mark}\nErr` }, { type: 'p', text: 'After **b**' }, { type: 'ul', items: ['one'] }], mark);
+  }
+  // Up to three spaces in, any other info string opens a block; further in (a fence in a list item), one word does.
   assert.deepEqual(markdownBlocks('   ~~~js title="a"\nx\n~~~\nAfter'), [{ type: 'code', lang: 'js', text: 'x' }, { type: 'p', text: 'After' }]);
   assert.deepEqual(markdownBlocks('    ~~~js\nx\n    ~~~\nAfter'), [{ type: 'code', lang: 'js', text: 'x' }, { type: 'p', text: 'After' }]);
   assert.deepEqual(markdownBlocks('    ```js title="a"\nx\n    ```\nAfter'), [{ type: 'code', lang: 'js', text: 'x' }, { type: 'p', text: 'After' }]);
