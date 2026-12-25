@@ -67,7 +67,12 @@ class RemotePeer {
     const child = _deps.spawn(argv[0], argv.slice(1), { stdio: ['pipe', 'pipe', 'pipe'] });
     child.droverPending = new Map(); child.droverBuf = ''; child.droverStderr = '';
     this.child = child;
-    child.stdout.setEncoding('utf8').on('data', (d) => {
+    // Its last 4000 characters; once cut, its first line is incomplete (see the relay below).
+    const note = (t) => { const all = child.droverStderr + t; if (all.length > 4000) child.droverStderrCut = true; child.droverStderr = all.slice(-4000); };
+    // Heard before the pipes are touched: out of file descriptors (EMFILE) the child comes without them. Its 'close'
+    // follows and clears this.child, so the next call starts a fresh one.
+    child.on('error', (e) => note(`\nspawn: ${e.message}`));
+    child.stdout?.setEncoding('utf8').on('data', (d) => {
       child.droverBuf += d; let i;
       while ((i = child.droverBuf.indexOf('\n')) >= 0) {
         const line = child.droverBuf.slice(0, i); child.droverBuf = child.droverBuf.slice(i + 1);
@@ -89,13 +94,10 @@ class RemotePeer {
         msg.ok ? p.resolve(msg.result) : p.reject(Object.assign(new Error(redactEnvText(msg.error ?? 'remote error')), { remote: true, host: this.host }));
       }
     });
-    // Its last 4000 characters; once cut, its first line is incomplete (see the relay below).
-    const note = (t) => { const all = child.droverStderr + t; if (all.length > 4000) child.droverStderrCut = true; child.droverStderr = all.slice(-4000); };
     // A remote that dies between our write and its exit makes stdin emit EPIPE;
     // without a listener that is an uncaught 'error' and takes the daemon down.
-    child.stdin.on?.('error', (e) => note(`\nstdin: ${e.code ?? e.message}`));
-    child.on('error', (e) => note(`\nspawn: ${e.message}`));
-    child.stderr.setEncoding('utf8').on('data', (d) => note(d));
+    child.stdin?.on?.('error', (e) => note(`\nstdin: ${e.code ?? e.message}`));
+    child.stderr?.setEncoding('utf8').on('data', (d) => note(d));
     child.on('close', (code) => {
       clearTimeout(child.droverKillTimer);
       this.retired.delete(child);
