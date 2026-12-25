@@ -15,6 +15,6 @@ and keeps it together; that is what Drover does for the agent fleet.
 Colours: ink `#20242e` to `#11141a`, amber `#f6c25a` to `#df8b25`, cream `#f3ead6`, steel `#8db6df`, moss `#8ebd87`.
 The wordmark is set in Fraunces SemiBold, falling back to Georgia.
 
-`render.sh` regenerates every derived icon from these sources: the six Apple icon sets (through
-`native/script/app-icons.py`), the Chrome extension icons (Safari's web extension builds from the same folder)
-and the browser UI's icon, favicon and home-screen PNG. Edit the SVGs, run it, commit the outputs.
+`render.sh` regenerates every derived icon from these sources: the four Apple icon sets (iOS, watch, macOS and menu
+bar, through `native/script/app-icons.py`), the Chrome extension icons (Safari's web extension builds from the same
+folder) and the browser UI's icon, favicon and home-screen PNG. Edit the SVGs, run it, commit the outputs.

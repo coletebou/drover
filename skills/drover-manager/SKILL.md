@@ -29,13 +29,15 @@ dialog for the user through it.
 | The full TUI in this terminal | `drover tui` (`--thread T`, `--view board`, `--url http://127.0.0.1:7338`) |
 
 Run `drover manager popup` from a tmux pane (your Bash tool runs in the user's pane, so the popup opens on the client
-showing it). It returns at once and the popup stays up; the user closes it with `q` (or `prefix + g`).
+showing it). It returns at once and the popup stays up; the user closes it with Esc, then `q` (it
+opens in the composer, where `q` is a letter), or with `prefix + g`.
 
 ## Shared or independent
 
 - Shared (default): a persistent tmux session `drover-manager` runs `drover tui --manager` on thread `main`, the
   conversation every client (web UI, Mac app, menu bar) shares. The popup attaches to it, so its scrollback and a
-  half-typed draft are there on every window. `q` or Ctrl-C in it hides it (the session keeps running).
+  half-typed draft are there on every window. `q` (after Esc) or Ctrl-C in it hides it (the session
+  keeps running); with text in the composer the first Ctrl-C clears the text.
 - Independent: thread `win-<window id>` (`win-@12`) in session `drover-manager-win-12-<hash>`: a separate gateway
   conversation for that window, as persistent as the shared one. `--thread <name>` does the same for any name
   (`[A-Za-z0-9_.:@%-]`, up to 64).

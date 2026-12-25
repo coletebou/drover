@@ -100,9 +100,9 @@ things changed that:
   is under 10 MB, a margin of more than ten times on the 100 MB limit.
 
 The existing `drover-events.jsonl` (72.8 MB) stays where it is as the **base**: read on
-every load, no longer appended to. Nothing is copied or moved out of it, so this adds no
-blobs to git history and needs no history rewrite. Its last version in git stays under
-100 MB.
+every load, no longer appended to (except by the `apx-events.jsonl` import, "Related"
+below). Nothing is copied or moved out of it, so this adds no blobs to git history and
+needs no history rewrite. Its last version in git stays under 100 MB.
 
 **The switch is the directory.** Drover appends to segments only when
 `claude/drover-events/` exists; the dotfiles repository tracks it (with a README), along
@@ -162,4 +162,3 @@ destructive and fleet-wide; decide it separately, after the growth is fixed.
   2026-11-15 (`syncLegacyEvents`). That date has passed and the import still runs;
   the file is removed by hand when the apxw shim goes (`web/README.md`,
   "Renamed from apx-web").
-- `docs/agent-memory.md` says "~21k events in two weeks"; it is now ~62k in 23 days.
