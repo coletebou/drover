@@ -215,13 +215,18 @@ export async function signature(file = EVENTS_PATH) {
  * Append one line. A file that does not end in a newline (a writer died part way, or something saved it without one)
  * gets one first: glued to that end, this line and the one before it would never parse again. Two writers that both
  * see it leave a blank line, which every reader skips.
+ * The line goes out in one write, which O_APPEND keeps whole among other processes' appends. appendFile would cut it
+ * into 512 KiB writes, and another line could land between two of them.
  */
 async function appendLine(file, line) {
   const fh = await open(file, 'a+');
   try {
     const { size } = await fh.stat();
     const unended = size > 0 && (await readRange(fh, size - 1, 1))[0] !== 0x0a;
-    await fh.appendFile(`${unended ? '\n' : ''}${line}\n`, 'utf8');
+    const buf = Buffer.from(`${unended ? '\n' : ''}${line}\n`, 'utf8');
+    let { bytesWritten: done } = await fh.write(buf, 0, buf.length);
+    // A short write (the disk nearly full): the rest cannot be atomic with it, but is written rather than dropped.
+    while (done < buf.length) done += (await fh.write(buf, done, buf.length - done)).bytesWritten;
   } finally { await fh.close(); }
 }
 

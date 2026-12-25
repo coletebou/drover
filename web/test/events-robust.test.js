@@ -1,6 +1,8 @@
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFile, mkdtemp, mkdir, writeFile, readFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { appendFile, mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { append, readAll, fold } from '../core/events.js';
@@ -11,8 +13,12 @@ const line = (id, ts) => JSON.stringify({ id, ts, host: 'box-a', actor: 't', typ
 const A = line('a', '2026-01-01T00:00:01Z'), B = line('b', '2026-01-01T00:00:02Z');
 const NEW = { type: 'note', about: 'x', text: 'new', ts: '2026-01-01T00:00:03Z' };
 const texts = (evs) => evs.map((e) => e.text);
+const dirs = [];
+after(() => Promise.all(dirs.map((d) => rm(d, { recursive: true, force: true }))));
 async function setup(body) {
-  const file = path.join(await mkdtemp(path.join(tmpdir(), 'drover-robust-')), 'events.jsonl');
+  const dir = await mkdtemp(path.join(tmpdir(), 'drover-robust-'));
+  dirs.push(dir);
+  const file = path.join(dir, 'events.jsonl');
   if (body !== undefined) await writeFile(file, body);
   return file;
 }
@@ -144,4 +150,40 @@ test('a byte-order mark at the start of the file does not drop the first event',
   assert.deepEqual(texts(await bothWays('', `\ufeff${A}\n${B}\n`)), ['a', 'b']);
   // Read before its newline arrived, then again from the start of the file.
   assert.deepEqual(texts(await bothWays(`\ufeff${A}`, `\n${B}\n`)), ['a', 'b']);
+});
+
+// Several processes append to one truth file (the daemon, the CLI, MCP servers). Each event has to reach the file in one
+// write: an event over 512 KiB written in pieces lets another process's line land inside it, and both are lost.
+const WRITER = `
+  const [url, file, name, count, size] = process.argv.slice(1);
+  const { append } = await import(url);
+  process.stdout.write('ready');
+  await new Promise((go) => process.stdin.once('data', go));
+  for (let i = 0; i < Number(count); i++) await append({ id: name + '-' + i, type: 'note', about: 'x', text: 't'.repeat(Number(size)) }, { file });
+  process.exit(0);
+`;
+test('large and small events appended by several processes at once are all kept, once each', { timeout: 60_000 }, async () => {
+  const file = await setup('');
+  const writers = [['big-a', 20, 700_000], ['big-b', 20, 700_000], ['small-a', 300, 100], ['small-b', 300, 100]];
+  const url = new URL('../core/events.js', import.meta.url).href;
+  const children = writers.map(([name, count, size]) => spawn(process.execPath, ['--input-type=module', '-e', WRITER, url, file, name, String(count), String(size)], { stdio: ['pipe', 'pipe', 'inherit'] }));
+  const exits = children.map((c) => once(c, 'exit'));
+  try {
+    // Start together, once every process has loaded; one that dies before that fails the test instead of hanging it.
+    await Promise.all(children.map((c, i) => Promise.race([once(c.stdout, 'data'), exits[i].then(([code]) => { throw new Error(`writer exited early (${code})`); })])));
+    for (const c of children) c.stdin.write('go');
+    assert.deepEqual((await Promise.all(exits)).map(([code]) => code), [0, 0, 0, 0]);
+    const lines = (await readFile(file, 'utf8')).split('\n').filter(Boolean);
+    const whole = lines.filter((l) => { try { JSON.parse(l); return true; } catch { return false; } });
+    const want = writers.flatMap(([name, count]) => Array.from({ length: count }, (_, i) => `${name}-${i}`)).sort();
+    const got = (await readAll(file)).map((e) => e.id).sort();
+    const lost = want.filter((id) => !got.includes(id));
+    assert.equal(lost.length, 0, `${lost.length} of ${want.length} events lost (${lost.filter((id) => id.startsWith('big')).length} of 40 large), ${lines.length - whole.length} broken lines`);
+    assert.deepEqual(got, want);
+    assert.deepEqual(whole.map((l) => JSON.parse(l).id).sort(), want); // once each in the file itself, not only after the reader's dedupe
+    assert.equal(whole.length, lines.length);
+  } finally {
+    for (const c of children) if (c.exitCode === null && c.signalCode === null) c.kill('SIGKILL');
+    await Promise.allSettled(exits);
+  }
 });
