@@ -340,7 +340,8 @@ function policyCwds(db, ids) {
 /** The conversation a row belongs to: its lineage owner, else the root of its compression chain (a compressed session goes on in a child row). */
 function conversationOf(db, id, lin) {
   if (lin.owners.has(id)) return lin.owners.get(id);
-  const parentOf = db.prepare('SELECT s.parent_session_id AS parent, p.end_reason AS reason FROM sessions s LEFT JOIN sessions p ON p.id = s.parent_session_id WHERE s.id = ?');
+  // Prepared once per handle (lin is read from one): a listing resolves every row it shows.
+  const parentOf = lin.parentOf ??= db.prepare('SELECT s.parent_session_id AS parent, p.end_reason AS reason FROM sessions s LEFT JOIN sessions p ON p.id = s.parent_session_id WHERE s.id = ?');
   let cur = id;
   for (let i = 0; i < 100; i++) {
     const r = parentOf.get(cur);
@@ -385,6 +386,7 @@ export function conversationIdOf(id) {
 
 /** id -> the conversation it belongs to, for ids the gateway names (a live one may be a later segment). */
 export function conversationsOf(home, ids) {
+  if (!ids.length) return new Map();
   return withDb(home, (db) => { const lin = lineages(db); return new Map(ids.map((id) => [id, conversationOf(db, id, lin)])); }, new Map(ids.map((id) => [id, id])));
 }
 
@@ -452,8 +454,9 @@ export function storedSessions(home, { profile = null, days = 4, limit = 200, id
 /** Conversations with a turn queued or running (session_admissions), from the database: what is live with no gateway to ask. */
 function inFlight(home) {
   return withDb(home, (db) => {
-    const lin = lineages(db);
     const rows = db.prepare("SELECT target_session_id AS id, status FROM session_admissions WHERE status IN ('queued', 'started')").all();
+    if (!rows.length) return new Map();
+    const lin = lineages(db);
     return new Map(rows.map((r) => [conversationOf(db, r.id, lin), r.status]));
   }, new Map());
 }
@@ -713,6 +716,8 @@ async function listSessionsUncached({ includeRecent = true, days = 4, limit = 20
     if (gw && (await mayPoll(gw, { busy: busy.size > 0 }).catch(() => false))) live = await gatewayLive(gw).catch(() => null);
     if (!live) live = new Map([...busy].map(([id]) => [id, { status: 'busy', source: null, prompts: [] }]));
     live = foldLive(live, conversationsOf(home, [...live.keys()]));
+    // Nothing live and only live ones asked for (the daemon's own poll, most of the time): no stored row would be shown.
+    if (!includeRecent && !live.size) continue;
     const stored = storedSessions(home, { profile, days, limit });
     const byId = new Map(stored.map((s) => [s.id, s]));
     const missing = [...live.keys()].filter((id) => !byId.has(id));

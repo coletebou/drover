@@ -11,6 +11,7 @@ import { mkdtemp, mkdir, writeFile, readFile, chmod, rm } from 'node:fs/promises
 import { chmodSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { makeHome, startFakeHermes, sid } from './fake-hermes.js';
 import { fakePeer } from './fake-peer.js';
 
@@ -204,6 +205,26 @@ describe('state.db: conversations, transcripts, last replies', () => {
     assert.equal(byId.get(S.oneshot).name, 'a one-shot prompt that names the session', 'no title: its first prompt');
     assert.ok(list.every((s) => s.engine === 'hermes' && s.live === false));
     assert.doesNotMatch(JSON.stringify(list), /never-read|SECRET_TOKEN|system prompt/, 'the client environment and system prompts are never read');
+  });
+
+  test('a live-only listing with nothing live reads no stored conversation, and still sees a turn that starts; a listing prepares its parent lookup once, not per row', async (t) => {
+    const sql = [], prepare = DatabaseSync.prototype.prepare;
+    t.mock.method(DatabaseSync.prototype, 'prepare', function (q) { sql.push(q); return prepare.call(this, q); });
+    const storedReads = () => sql.filter((q) => /FROM sessions WHERE .* LIMIT \?/.test(q)).length;
+    reset();
+    assert.deepEqual(await hermes.listSessions({ includeRecent: false }), []);
+    assert.equal(storedReads(), 0);
+    assert.equal(sql.filter((q) => q.includes('$.lineage')).length, 0, 'no lineage scan either');
+    assert.equal((await hermes.listSessions()).length, 7);
+    assert.equal(storedReads(), 1);
+    assert.equal(sql.filter((q) => q.includes('AS parent')).length, 1);
+    const db = new DatabaseSync(path.join(HOME, 'state.db'));
+    try {
+      db.exec(`INSERT INTO session_admissions (admission_id, request_id, principal_id, target_session_id, lineage_json, payload_json, payload_digest, intent, status) VALUES ('a', 'r', 'uid:1', '${S.compChild}', '[]', '{}', 'x', 'queue', 'started')`);
+      hermes.clearCaches();
+      const live = await hermes.listSessions({ includeRecent: false });
+      assert.deepEqual(live.map((s) => [s.id, s.live, s.status, s.cwd, s.messageCount]), [[S.comp, true, 'busy', '/work/b', 4]]);
+    } finally { db.exec('DELETE FROM session_admissions'); db.close(); hermes.clearCaches(); }
   });
 
   test('a transcript spans the conversation\'s rows, leaves out rewound rows and compression summaries, and reads on from an offset', () => {
