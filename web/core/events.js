@@ -167,8 +167,8 @@ export async function syncLegacyEvents({ file = EVENTS_PATH, legacy = LEGACY_EVE
 }
 
 function idOf(line) {
-  if (!line.trim()) return null;
-  try { const id = JSON.parse(line).id; return typeof id === 'string' && id ? id : null; } catch { return null; }
+  const id = parseLine(line)?.id;
+  return typeof id === 'string' && id ? id : null;
 }
 
 // Only the default truth file has a legacy twin; tests and explicit files never do.
@@ -245,19 +245,36 @@ export async function append(ev, { actor = 'drover', file = EVENTS_PATH } = {}) 
 // both ends of the part already read are unchanged; anything else is a full parse.
 const CHECK_BYTES = 4096;
 const RACY_MS = 2000;
-const readCache = new Map(); // file -> { dev, ino, size, mtimeMs, stable, offset, head, tail, events, seen, lastTs }
+const readCache = new Map(); // file -> { dev, ino, size, mtimeMs, stable, offset, head, tail, events, seen, carry, lastTs }
 
-function parseLines(text, events, seen) {
-  for (const line of text.split('\n')) {
-    if (!line.trim()) continue;
-    let e; try { e = JSON.parse(line); } catch { continue; } // a torn line from a concurrent append; skip
-    // Two processes importing the same legacy lines at once, or a union merge, can repeat a line.
-    if (e?.id) { if (seen.has(e.id)) continue; seen.add(e.id); }
-    events.push(e);
-  }
+/** The event on a line, or null for one that holds none: blank, torn (a concurrent append), or JSON that is not an object. */
+function parseLine(line) {
+  if (!line.trim()) return null;
+  // An editor that saves the file "with BOM" puts one before the first line; JSON.parse refuses it.
+  let e; try { e = JSON.parse(line.charCodeAt(0) === 0xfeff ? line.slice(1) : line); } catch { return null; }
+  return e && typeof e === 'object' && !Array.isArray(e) ? e : null;
 }
 
-const byTs = (a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0);
+// Where an event sorts: its ts. One without a ts string sorts with the line before it in its file, so it stays where
+// it was written; compared as it is, it would equal every other event and leave the ones around it unsorted.
+const carriedTs = new WeakMap(); // event without a ts string -> the ts it sorts by
+const sortTs = (e) => (typeof e.ts === 'string' ? e.ts : carriedTs.get(e) ?? '');
+
+/** Adds the events of these lines to events. carry is the sort ts of the line before them; returns that of the last. */
+function parseLines(text, events, seen, carry) {
+  for (const line of text.split('\n')) {
+    const e = parseLine(line);
+    if (!e) continue;
+    if (typeof e.ts === 'string') carry = e.ts; else carriedTs.set(e, carry);
+    // Two processes importing the same legacy lines at once, or a union merge, can repeat a line.
+    if (e.id) { if (seen.has(e.id)) continue; seen.add(e.id); }
+    events.push(e);
+  }
+  return carry;
+}
+
+const byTs = (a, b) => { const x = sortTs(a), y = sortTs(b); return x < y ? -1 : x > y ? 1 : 0; };
+const lastSortTs = (events) => (events.length ? sortTs(events.at(-1)) : '');
 
 async function readRange(fh, start, length) {
   const buf = Buffer.alloc(length);
@@ -274,7 +291,9 @@ async function fullRead(file, fh, size) {
   const buf = await readRange(fh, 0, size);
   const events = [];
   const seen = new Set();
-  parseLines(buf.toString('utf8'), events, seen);
+  // Before the first line of a daily segment comes its day, so an event without a ts there stays in that day.
+  const name = path.basename(file);
+  const carry = parseLines(buf.toString('utf8'), events, seen, SEGMENT_RE.test(name) ? name.slice(0, 10) : '');
   events.sort(byTs);
   // Resume after the last complete line. A final line still being written is parsed
   // again next time (its id is in seen if it already parsed, so it is not doubled).
@@ -283,8 +302,8 @@ async function fullRead(file, fh, size) {
     offset,
     head: Buffer.from(buf.subarray(0, Math.min(CHECK_BYTES, offset))),
     tail: Buffer.from(buf.subarray(Math.max(0, offset - CHECK_BYTES), offset)),
-    events, seen,
-    lastTs: events.at(-1)?.ts ?? '',
+    events, seen, carry,
+    lastTs: lastSortTs(events),
   };
 }
 
@@ -324,12 +343,12 @@ async function readOne(file) {
       const buf = await readRange(fh, c.offset, st.size - c.offset);
       const end = buf.lastIndexOf(0x0a) + 1;
       if (end > 0) {
-        parseLines(buf.subarray(0, end).toString('utf8'), added, c.seen);
+        c.carry = parseLines(buf.subarray(0, end).toString('utf8'), added, c.seen, c.carry);
         if (added.length) {
           c.events.push(...added);
           // Appends are almost always newer; a host with a skewed clock is not.
-          if (added.some((e) => e.ts < c.lastTs) || added.some((e, i) => i && e.ts < added[i - 1].ts)) c.events.sort(byTs);
-          c.lastTs = c.events.at(-1)?.ts ?? '';
+          if (added.some((e) => sortTs(e) < c.lastTs) || added.some((e, i) => i && sortTs(e) < sortTs(added[i - 1]))) c.events.sort(byTs);
+          c.lastTs = lastSortTs(c.events);
         }
         c.offset += end;
         c.tail = Buffer.from((await readRange(fh, Math.max(0, c.offset - CHECK_BYTES), Math.min(CHECK_BYTES, c.offset))));
@@ -353,12 +372,12 @@ function mergeParts(parts) {
   const events = [], seen = new Set();
   for (const c of parts.values()) {
     for (const e of c.events) {
-      if (e?.id) { if (seen.has(e.id)) continue; seen.add(e.id); }
+      if (e.id) { if (seen.has(e.id)) continue; seen.add(e.id); }
       events.push(e);
     }
   }
   if (parts.size > 1) events.sort(byTs);
-  return { parts, events, seen, lastTs: events.at(-1)?.ts ?? '' };
+  return { parts, events, seen, lastTs: lastSortTs(events) };
 }
 
 async function readStoreOnce(file) {
@@ -380,13 +399,14 @@ async function readStoreOnce(file) {
     for (const [f, r] of adds) {
       // A file this merge has not seen yet (the first event of a day) brings all its events.
       for (const e of s.parts.has(f) ? r.added : r.c.events) {
-        if (e?.id) { if (s.seen.has(e.id)) continue; s.seen.add(e.id); }
-        if (e.ts < s.lastTs) late = true;
+        if (e.id) { if (s.seen.has(e.id)) continue; s.seen.add(e.id); }
+        const ts = sortTs(e);
+        if (ts < s.lastTs) late = true;
         s.events.push(e);
-        if (!late) s.lastTs = e.ts;
+        if (!late) s.lastTs = ts;
       }
     }
-    if (late) { s.events.sort(byTs); s.lastTs = s.events.at(-1)?.ts ?? ''; }
+    if (late) { s.events.sort(byTs); s.lastTs = lastSortTs(s.events); }
     s.parts = parts;
   }
   return s.events.slice();
@@ -423,7 +443,7 @@ export function fold(events) {
         const addLinks = [...(Array.isArray(e.links) ? e.links : []), ...(Array.isArray(e.addLinks) ? e.addLinks : [])];
         features.set(e.fid, {
           ...prev,
-          updated: e.ts,
+          updated: typeof e.ts === 'string' ? e.ts : prev.updated,
           ...(e.state !== undefined && { state: e.state }),
           ...(e.title !== undefined && { title: e.title }),
           ...(e.repo !== undefined && { repo: e.repo }),
@@ -458,7 +478,7 @@ export function fold(events) {
     }
   }
   return {
-    features: [...features.values()].sort((a, b) => (a.updated < b.updated ? 1 : -1)),
+    features: [...features.values()].sort((a, b) => ((a.updated ?? '') < (b.updated ?? '') ? 1 : -1)),
     notes: Object.fromEntries(notes),
     pins: [...pins],
     chats: Object.fromEntries(chats),
