@@ -118,7 +118,7 @@ export function onAppend(fn) { appendListeners.add(fn); return () => appendListe
 // The first run on a box copies claude/apx-events.jsonl to drover-events.jsonl
 // byte for byte. After that, whenever the legacy file's size or mtime changes (a
 // laggard box appended and dotsync brought it here), every legacy line whose id
-// the new file lacks is appended to the new file verbatim. The legacy file is
+// the new file lacks is appended to the new file as it is (less a byte-order mark). The legacy file is
 // only ever read: changing or deleting it on one box while laggards append to it
 // would turn every dotsync into a rebase conflict. It is removed from dotfiles
 // by hand when the apxw shim goes. An explicit DROVER_EVENTS skips all of this.
@@ -159,7 +159,7 @@ export async function syncLegacyEvents({ file = EVENTS_PATH, legacy = LEGACY_EVE
   for (const line of (await readFile(legacy, 'utf8')).split('\n')) {
     const id = idOf(line);
     if (!id || ids.has(id)) continue; // blank, torn (picked up once complete) or already here
-    ids.add(id); add.push(line);
+    ids.add(id); add.push(line.replace(/^\ufeff/, '')); // a byte-order mark belongs to the start of that file, not here
   }
   if (add.length) await appendFile(file, (current && !current.endsWith('\n') ? '\n' : '') + add.join('\n') + '\n', 'utf8');
   legacySeen.set(key, sig); await writeMark(markFile, key, sig);
@@ -167,8 +167,8 @@ export async function syncLegacyEvents({ file = EVENTS_PATH, legacy = LEGACY_EVE
 }
 
 function idOf(line) {
-  if (!line.trim()) return null;
-  try { const id = JSON.parse(line).id; return typeof id === 'string' && id ? id : null; } catch { return null; }
+  const id = parseLine(line)?.id;
+  return typeof id === 'string' && id ? id : null;
 }
 
 // Only the default truth file has a legacy twin; tests and explicit files never do.
@@ -211,13 +211,35 @@ export async function signature(file = EVENTS_PATH) {
   return parts.length ? parts.join('|') : null;
 }
 
+/**
+ * Append one line. A file that does not end in a newline (a writer died part way, or something saved it without one)
+ * gets one first: glued to that end, this line and the one before it would never parse again. Two writers that both
+ * see it leave a blank line, which every reader skips.
+ * The line goes out in one write, which O_APPEND keeps whole among other processes' appends. appendFile would cut it
+ * into 512 KiB writes, and another line could land between two of them.
+ */
+async function appendLine(file, line) {
+  const fh = await open(file, 'a+');
+  try {
+    const { size } = await fh.stat();
+    const unended = size > 0 && (await readRange(fh, size - 1, 1))[0] !== 0x0a;
+    const buf = Buffer.from(`${unended ? '\n' : ''}${line}\n`, 'utf8');
+    // A short write (the disk nearly full): the rest cannot be atomic with it, but is written rather than dropped.
+    for (let done = 0; done < buf.length;) {
+      const { bytesWritten } = await fh.write(buf, done, buf.length - done);
+      if (!bytesWritten) throw new Error(`append to ${file} stopped after ${done} of ${buf.length} bytes`);
+      done += bytesWritten;
+    }
+  } finally { await fh.close(); }
+}
+
 /** Append one event. Returns the stored event (with id, ts, host, actor). */
 export async function append(ev, { actor = 'drover', file = EVENTS_PATH } = {}) {
   validateEvent(ev);
   await maybeSyncLegacy(file);
   // A client that sends the generic "owner" is recorded as the configured owner (core/owner.js).
   const stored = { id: uuidv7(), ts: new Date().toISOString(), host: shortHost(), actor: ownerActor(actor), ...ev };
-  await appendFile((await segmented(file)) ? segmentFor(stored.ts, file) : file, JSON.stringify(stored) + '\n', 'utf8');
+  await appendLine((await segmented(file)) ? segmentFor(stored.ts, file) : file, JSON.stringify(stored));
   if (file === EVENTS_PATH) for (const l of appendListeners) { try { l(stored); } catch { /* a listener must never break an append */ } }
   return stored;
 }
@@ -231,19 +253,36 @@ export async function append(ev, { actor = 'drover', file = EVENTS_PATH } = {}) 
 // both ends of the part already read are unchanged; anything else is a full parse.
 const CHECK_BYTES = 4096;
 const RACY_MS = 2000;
-const readCache = new Map(); // file -> { dev, ino, size, mtimeMs, stable, offset, head, tail, events, seen, lastTs }
+const readCache = new Map(); // file -> { dev, ino, size, mtimeMs, stable, offset, head, tail, events, seen, carry, lastTs }
 
-function parseLines(text, events, seen) {
-  for (const line of text.split('\n')) {
-    if (!line.trim()) continue;
-    let e; try { e = JSON.parse(line); } catch { continue; } // a torn line from a concurrent append; skip
-    // Two processes importing the same legacy lines at once, or a union merge, can repeat a line.
-    if (e?.id) { if (seen.has(e.id)) continue; seen.add(e.id); }
-    events.push(e);
-  }
+/** The event on a line, or null for one that holds none: blank, torn (a concurrent append), or JSON that is not an object. */
+function parseLine(line) {
+  if (!line.trim()) return null;
+  // An editor that saves the file "with BOM" puts one before the first line; JSON.parse refuses it.
+  let e; try { e = JSON.parse(line.charCodeAt(0) === 0xfeff ? line.slice(1) : line); } catch { return null; }
+  return e && typeof e === 'object' && !Array.isArray(e) ? e : null;
 }
 
-const byTs = (a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0);
+// Where an event sorts: its ts. One without a ts string sorts with the line before it in its file, so it stays where
+// it was written; compared as it is, it would equal every other event and leave the ones around it unsorted.
+const carriedTs = new WeakMap(); // event without a ts string -> the ts it sorts by
+const sortTs = (e) => (typeof e.ts === 'string' ? e.ts : carriedTs.get(e) ?? '');
+
+/** Adds the events of these lines to events. carry is the sort ts of the line before them; returns that of the last. */
+function parseLines(text, events, seen, carry) {
+  for (const line of text.split('\n')) {
+    const e = parseLine(line);
+    if (!e) continue;
+    if (typeof e.ts === 'string') carry = e.ts; else carriedTs.set(e, carry);
+    // Two processes importing the same legacy lines at once, or a union merge, can repeat a line.
+    if (e.id) { if (seen.has(e.id)) continue; seen.add(e.id); }
+    events.push(e);
+  }
+  return carry;
+}
+
+const byTs = (a, b) => { const x = sortTs(a), y = sortTs(b); return x < y ? -1 : x > y ? 1 : 0; };
+const lastSortTs = (events) => (events.length ? sortTs(events.at(-1)) : '');
 
 async function readRange(fh, start, length) {
   const buf = Buffer.alloc(length);
@@ -260,7 +299,9 @@ async function fullRead(file, fh, size) {
   const buf = await readRange(fh, 0, size);
   const events = [];
   const seen = new Set();
-  parseLines(buf.toString('utf8'), events, seen);
+  // Before the first line of a daily segment comes its day, so an event without a ts there stays in that day.
+  const name = path.basename(file);
+  const carry = parseLines(buf.toString('utf8'), events, seen, SEGMENT_RE.test(name) ? name.slice(0, 10) : '');
   events.sort(byTs);
   // Resume after the last complete line. A final line still being written is parsed
   // again next time (its id is in seen if it already parsed, so it is not doubled).
@@ -269,8 +310,8 @@ async function fullRead(file, fh, size) {
     offset,
     head: Buffer.from(buf.subarray(0, Math.min(CHECK_BYTES, offset))),
     tail: Buffer.from(buf.subarray(Math.max(0, offset - CHECK_BYTES), offset)),
-    events, seen,
-    lastTs: events.at(-1)?.ts ?? '',
+    events, seen, carry,
+    lastTs: lastSortTs(events),
   };
 }
 
@@ -310,12 +351,12 @@ async function readOne(file) {
       const buf = await readRange(fh, c.offset, st.size - c.offset);
       const end = buf.lastIndexOf(0x0a) + 1;
       if (end > 0) {
-        parseLines(buf.subarray(0, end).toString('utf8'), added, c.seen);
+        c.carry = parseLines(buf.subarray(0, end).toString('utf8'), added, c.seen, c.carry);
         if (added.length) {
           c.events.push(...added);
           // Appends are almost always newer; a host with a skewed clock is not.
-          if (added.some((e) => e.ts < c.lastTs) || added.some((e, i) => i && e.ts < added[i - 1].ts)) c.events.sort(byTs);
-          c.lastTs = c.events.at(-1)?.ts ?? '';
+          if (added.some((e) => sortTs(e) < c.lastTs) || added.some((e, i) => i && sortTs(e) < sortTs(added[i - 1]))) c.events.sort(byTs);
+          c.lastTs = lastSortTs(c.events);
         }
         c.offset += end;
         c.tail = Buffer.from((await readRange(fh, Math.max(0, c.offset - CHECK_BYTES), Math.min(CHECK_BYTES, c.offset))));
@@ -339,12 +380,12 @@ function mergeParts(parts) {
   const events = [], seen = new Set();
   for (const c of parts.values()) {
     for (const e of c.events) {
-      if (e?.id) { if (seen.has(e.id)) continue; seen.add(e.id); }
+      if (e.id) { if (seen.has(e.id)) continue; seen.add(e.id); }
       events.push(e);
     }
   }
   if (parts.size > 1) events.sort(byTs);
-  return { parts, events, seen, lastTs: events.at(-1)?.ts ?? '' };
+  return { parts, events, seen, lastTs: lastSortTs(events) };
 }
 
 async function readStoreOnce(file) {
@@ -366,13 +407,14 @@ async function readStoreOnce(file) {
     for (const [f, r] of adds) {
       // A file this merge has not seen yet (the first event of a day) brings all its events.
       for (const e of s.parts.has(f) ? r.added : r.c.events) {
-        if (e?.id) { if (s.seen.has(e.id)) continue; s.seen.add(e.id); }
-        if (e.ts < s.lastTs) late = true;
+        if (e.id) { if (s.seen.has(e.id)) continue; s.seen.add(e.id); }
+        const ts = sortTs(e);
+        if (ts < s.lastTs) late = true;
         s.events.push(e);
-        if (!late) s.lastTs = e.ts;
+        if (!late) s.lastTs = ts;
       }
     }
-    if (late) { s.events.sort(byTs); s.lastTs = s.events.at(-1)?.ts ?? ''; }
+    if (late) { s.events.sort(byTs); s.lastTs = lastSortTs(s.events); }
     s.parts = parts;
   }
   return s.events.slice();
@@ -402,14 +444,14 @@ export function fold(events) {
   for (const e of events) {
     switch (e.type) {
       case 'feature': {
-        const prev = features.get(e.fid) ?? { fid: e.fid, created: e.ts, state: 'not-started', title: '', repo: '', notes: '', links: [] };
+        const prev = features.get(e.fid) ?? { fid: e.fid, created: typeof e.ts === 'string' ? e.ts : undefined, state: 'not-started', title: '', repo: '', notes: '', links: [] };
         // notes replaces, then appendNotes adds a line under whatever the notes are now (so one event can do both).
         const notesNow = e.notes !== undefined ? e.notes : prev.notes;
         const appended = typeof e.appendNotes === 'string' && e.appendNotes !== '' ? (notesNow ? `${notesNow}\n${e.appendNotes}` : e.appendNotes) : undefined;
         const addLinks = [...(Array.isArray(e.links) ? e.links : []), ...(Array.isArray(e.addLinks) ? e.addLinks : [])];
         features.set(e.fid, {
           ...prev,
-          updated: e.ts,
+          updated: typeof e.ts === 'string' ? e.ts : prev.updated,
           ...(e.state !== undefined && { state: e.state }),
           ...(e.title !== undefined && { title: e.title }),
           ...(e.repo !== undefined && { repo: e.repo }),
@@ -444,7 +486,7 @@ export function fold(events) {
     }
   }
   return {
-    features: [...features.values()].sort((a, b) => (a.updated < b.updated ? 1 : -1)),
+    features: [...features.values()].sort((a, b) => ((a.updated ?? '') < (b.updated ?? '') ? 1 : -1)),
     notes: Object.fromEntries(notes),
     pins: [...pins],
     chats: Object.fromEntries(chats),
@@ -542,8 +584,8 @@ export async function importLegacyFeatureLog({ legacy = LEGACY_FEATURE_LOG, file
   let imported = 0, skipped = 0;
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
-    let row; try { row = JSON.parse(line); } catch { skipped++; continue; }
-    if (!row.id) { skipped++; continue; }
+    const row = parseLine(line);
+    if (!row?.id) { skipped++; continue; }
     const key = `${row.id}|${row.ts}`;
     if (seen.has(key)) { skipped++; continue; }
     await append({ type: 'feature', fid: row.id, legacyTs: row.ts, state: FEATURE_STATES.includes(row.state) ? row.state : undefined, title: row.title, repo: row.repo, notes: row.notes }, { actor: 'import:feature-log', file });
