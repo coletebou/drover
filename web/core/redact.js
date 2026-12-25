@@ -57,9 +57,35 @@ const WORDISH = (m) => {
   return parts.length >= 3 && !/[+=]/.test(m) && parts.every((p) => p.length <= 20 && LEXICAL.test(p)) && parts.some((p) => /[a-z]{3,}/i.test(p) && !/^\d+$/.test(p));
 };
 
+// A short commit in a folder name (fix-b71e3f0): up to 12 hex, or 20 after a word of the same segment (agent-<17 hex>).
+const SHORT_SHA = /^[0-9a-f]{7,20}$/;
+const LONG_HEX = /^[0-9a-f-]{32,}$/;
+/** Words joined by - or _, with at most one short commit among them: a file or folder name, not a piece of a token. */
+const pathSegment = (seg) => {
+  let shas = 0;
+  return seg.split(/[-_]+/).every((p, i) => p.length <= 20 && (p === '' || LEXICAL.test(p) || (SHORT_SHA.test(p) && (i > 0 || p.length <= 12) && ++shas === 1)));
+};
+/**
+ * A long run holding / (base64 has it too) that reads as a file path, with its secrets out; null when it does not.
+ * Every segment has to be a file name, or a long hex token or UUID, which goes alone (it holds no /, so nothing of it is
+ * left in the next segment). One segment that is neither (a piece of base64) and the run is a token, whole, as is one
+ * with fewer than two words, or one that names a credential (/access_key/<value>): its value can be short.
+ */
+function redactPath(run, long) {
+  if (!run.includes('/') || /[+=]/.test(run) || SECRET_WORD.test(run)) return null;
+  const segments = run.split('/');
+  let words = 0;
+  for (const [i, seg] of segments.entries()) {
+    if (LONG_HEX.test(seg)) segments[i] = long(seg);
+    else if (pathSegment(seg)) { if (/[a-z]{3,}/i.test(seg)) words++; }
+    else return null;
+  }
+  return words >= 2 ? segments.join('/') : null;
+}
+
 /**
  * The secret redactions alone (bearer tokens, API keys, key=value secrets, long letter+digit runs); layout and
- * paths are kept. hexSafe (the search index) also keeps what a search must still find: lowercase hex runs
+ * paths are kept (redactPath). hexSafe (the search index) also keeps what a search must still find: lowercase hex runs
  * (session and event UUIDs) and identifiers or paths made of word-like segments (project_42_triage_20261013).
  * Known key shapes (sk-, ghp_, glpat-, xox, AKIA, ABSK, Bearer, key=value) and long single-segment tokens
  * (base64, JWT parts, fine-grained PAT bodies) are redacted either way.
@@ -68,7 +94,8 @@ export function redactSecrets(text, { hexSafe = false } = {}) {
   if (text == null) return '';
   let s = String(text);
   for (const [re, to] of REDACTIONS) s = s.replace(re, to);
-  return s.replace(LONG_RUN, (m) => (/[A-Za-z]/.test(m) && /\d/.test(m) && !(hexSafe && (UUIDISH.test(m) || WORDISH(m))) ? '[redacted]' : m));
+  const long = (m) => (/[A-Za-z]/.test(m) && /\d/.test(m) && !(hexSafe && (UUIDISH.test(m) || WORDISH(m))) ? '[redacted]' : m);
+  return s.replace(LONG_RUN, (m) => redactPath(m, long) ?? long(m));
 }
 
 // A command-line flag that names a secret; its value is the next argv item (--password hunter2). The --flag=value form
