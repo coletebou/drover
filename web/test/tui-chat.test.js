@@ -134,8 +134,11 @@ test('a code fence opens whatever its info string says, so the text after the bl
     assert.deepEqual(rows[3].at(-1), ['# a comment', 'code'], `${open}: the block is code`);
     assert.deepEqual(rows[6].at(-1), ['bold', 'bold'], `${open}: the text after it is Markdown again`);
   }
-  const long = renderMarkdown(`\`\`\`1:9:${'src/deep/'.repeat(9)}app.js\nx\n\`\`\``, 24);
-  assert.ok(long.every((r) => r.reduce((w, [t]) => w + strWidth(t), 0) <= 24), 'a long label is cut to the width');
+  for (const indent of ['', ' ', '      ']) {
+    const long = renderMarkdown(`\`\`\`1:9:${'src/deep/'.repeat(9)}app.js\nx\n\`\`\``, 24, { indent });
+    assert.ok(long.every((r) => r.reduce((w, [t]) => w + strWidth(t), 0) <= 24), `a long label is cut to the width, indent ${indent.length}`);
+  }
+  for (const sep of ['\u2028', '\u2029']) assert.deepEqual(rowsText(renderMarkdown(`\`\`\`js${sep}\n# c\n\`\`\`\nafter **b**`, 40)), ['  js', '  # c', 'after b'], 'a Unicode line separator in the fence line does not hide the fence');
   assert.deepEqual(rowsText(renderMarkdown('```npm test``` runs it\n\nAfter **bold**', 40)), ['npm test runs it', '', 'After bold'], 'backticks closed on the same line are inline code, not a fence');
 });
 

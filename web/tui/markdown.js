@@ -181,7 +181,7 @@ export function renderMarkdown(text, width, { indent = '', base = null } = {}) {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     // Any info string opens a block ("12:14:src/app.js", `ts title="a.ts"`), but no backtick after backticks: that is inline code.
-    const fence = line.match(/^(\s*)(`{3,}(?=[^`]*$)|~{3,})(.*)$/);
+    const fence = line.match(/^(\s*)(`{3,}(?=[^`]*$)|~{3,})([^]*)$/);
     if (fence) {
       const close = fence[2][0].repeat(fence[2].length);
       const code = [], info = fence[3].trim();
