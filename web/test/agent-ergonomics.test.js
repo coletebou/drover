@@ -4,7 +4,7 @@
 // HOME with made-up hosts, sessions and features; no ssh, no real tmux server, no real agent.
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, rm, utimes } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, rm, utimes } from 'node:fs/promises';
 import { createServer as netServer } from 'node:net';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -234,7 +234,23 @@ describe('sessions: status filter, and live never lists an ended row', () => {
       assert.deepEqual([by['cli-done-0001'], by['cli-fail-0001'], by['cli-run-0001']], [false, false, true]);
       const listed = (await api.dispatch('sessions.list', { includeRecent: false, live: true })).sessions.map((s) => s.id);
       assert.ok(listed.includes('cli-run-0001') && !listed.includes('cli-done-0001') && !listed.includes('cli-fail-0001'));
-    } finally { await writeFile(fake, '#!/bin/sh\necho "[]"\n', { mode: 0o755 }); }
+    } finally { await writeFile(fake, '#!/bin/sh\necho "[]"\n', { mode: 0o755 }); claude.resetAgentsCliPause(); }
+  });
+  test('sessions.list runs `claude agents` once for a minute of listings, with the login left alone, and fresh runs it again', async () => {
+    const fake = path.join(bin, 'claude'), count = path.join(tmp, 'agents-runs');
+    await writeFile(count, '');
+    await writeFile(fake, `#!/bin/sh\necho "simple=$CLAUDE_CODE_SIMPLE" >> '${count}'\necho '${JSON.stringify([{ sessionId: 'cli-share-0001', state: 'running', cwd: '/w' }])}'\n`, { mode: 0o755 });
+    const runs = async () => (await readFile(count, 'utf8')).split('\n').filter(Boolean);
+    try {
+      claude.resetAgentsCliPause();
+      const ids = (r) => r.result.sessions.map((s) => s.id);
+      assert.ok(ids(await api.dispatchCached('sessions.list', { includeRecent: false })).includes('cli-share-0001'));
+      // other arguments are another op-cache key, so they reach the listing again: the CLI is still not run again
+      assert.ok(ids(await api.dispatchCached('sessions.list', { includeRecent: false, compact: true })).includes('cli-share-0001'));
+      assert.deepEqual(await runs(), ['simple=1']);
+      await api.dispatchCached('sessions.list', { includeRecent: false, fresh: true });
+      assert.deepEqual(await runs(), ['simple=1', 'simple=1'], 'fresh reaches the CLI');
+    } finally { await writeFile(fake, '#!/bin/sh\necho "[]"\n', { mode: 0o755 }); claude.resetAgentsCliPause(); }
   });
   test('MCP drover_sessions applies status and live again over an answer from a host that ignored them', async () => {
     const s = mcp.createServer({ dispatch: async () => ({ sessions: rows, matched: rows.length }), log: () => {} });

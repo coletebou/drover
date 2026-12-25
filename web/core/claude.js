@@ -73,15 +73,23 @@ export async function listRegistry() {
 // After a timed-out `claude agents` (a hung keychain makes every call hang), skip the CLI for a doubling pause
 // (1 min up to 15 min) instead of starting another one on every 10 s poll; the registry files still list sessions.
 const AGENTS_PAUSE_MIN_MS = 60_000, AGENTS_PAUSE_MAX_MS = 15 * 60_000;
-const agentsCli = { pausedUntil: 0, pauseMs: 0 };
-/** Test hook: forget the timeout pause. */
-export function resetAgentsCliPause() { agentsCli.pausedUntil = 0; agentsCli.pauseMs = 0; }
+// Every caller within this long of a run shares its answer (or its run, while that is still going). Only background
+// sessions come from the CLI, and one that shows up a minute late is fine; the registry lists interactive ones live.
+const AGENTS_TTL_MS = 60_000;
+const agentsCli = { pausedUntil: 0, pauseMs: 0, shared: null };   // shared: { at, value: Promise<array> }
+/** Test hook: forget the timeout pause and the shared answer. */
+export function resetAgentsCliPause() { agentsCli.pausedUntil = 0; agentsCli.pauseMs = 0; agentsCli.shared = null; }
 
-/** `claude agents --json` also lists background (headless) sessions; merge for completeness. */
-export async function listAgentsCli({ runner = run, now = Date.now } = {}) {
-  if (now() < agentsCli.pausedUntil) return [];
+// This poll must never touch the Claude login. With an access token that is expired or within about five minutes of
+// expiry, `claude agents` starts an OAuth refresh and exits (after ~90 ms) without waiting for the answer. Refresh
+// tokens are single use, so a reply nobody saves kills the login, and each run leaks a .oauth_refresh.lock.owner.tmp.*
+// file (33,045 on one box). CLAUDE_CODE_SIMPLE=1 (what `--bare` sets) skips keychain and OAuth reads: measured on
+// Claude Code 2.1.358 with fake credentials, no connection and no lock file, and the same list as without it.
+const agentsEnv = () => ({ ...process.env, CLAUDE_CODE_SIMPLE: '1' });
+
+async function runAgentsCli(runner, now) {
   try {
-    const { stdout } = await runner('claude', ['agents', '--json', '--all'], { timeoutMs: 15_000, group: true });
+    const { stdout } = await runner('claude', ['agents', '--json', '--all'], { timeoutMs: 15_000, group: true, env: agentsEnv() });
     agentsCli.pauseMs = 0;
     const arr = JSON.parse(stdout);
     return Array.isArray(arr) ? arr : [];
@@ -94,11 +102,25 @@ export async function listAgentsCli({ runner = run, now = Date.now } = {}) {
   }
 }
 
+/**
+ * `claude agents --json` also lists background (headless) sessions; merge for completeness. Concurrent and repeated
+ * callers share one run for a minute (a failed run's empty answer too, so a broken CLI is not started on every poll);
+ * fresh: true starts a new run regardless.
+ */
+export async function listAgentsCli({ runner = run, now = Date.now, fresh = false } = {}) {
+  if (now() < agentsCli.pausedUntil) return [];
+  const at = now(), shared = agentsCli.shared;
+  if (!fresh && shared && at - shared.at < AGENTS_TTL_MS) return shared.value;
+  const value = runAgentsCli(runner, now);
+  agentsCli.shared = { at, value };
+  return value;
+}
+
 /** A session whose process runs: a pid, and that pid alive (a `claude agents` entry without one is not). */
 export const running = (s) => Boolean(s?.pid) && s.alive === true;
 
-export async function listSessions() {
-  const [reg, cli] = await Promise.all([listRegistry(), listAgentsCli()]);
+export async function listSessions({ fresh = false } = {}) {
+  const [reg, cli] = await Promise.all([listRegistry(), listAgentsCli({ fresh })]);
   // One entry per session id. A session started again under its id can leave its earlier process's registry file
   // behind: the running entry stands for it, else the one that started last.
   const byId = new Map();

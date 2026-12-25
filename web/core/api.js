@@ -133,10 +133,10 @@ const stopHeadless = (id) => (isOwnHeadless(id) ? launchMod.headlessStop(id)
   : preferDaemon('headless.stop', { id }, () => launchMod.headlessStop(id)));
 
 /** Merge Claude registry, Codex threads, headless sessions, the OpenClaw manager, the Grok bots, Hermes and Antigravity sessions into one list. */
-async function listSessionsLocal({ includeRecent = true } = {}) {
+async function listSessionsLocal({ includeRecent = true, fresh = false } = {}) {
   const [cl, cx, recent, rollouts, manager, bots, hermesSessions, agySessions, rawHeadless] = await Promise.all([
     // A Claude session stuck "busy" in its registry for an hour with an idle screen is listed idle (claude.reconcileStaleBusy).
-    claude.listSessions().then((list) => claude.reconcileStaleBusy(list)),
+    claude.listSessions({ fresh: fresh === true || fresh === 'true' }).then((list) => claude.reconcileStaleBusy(list)),
     readCodexThreads({ limit: 60 }).catch((e) => ({ error: e.message })),
     includeRecent ? claude.recentTranscripts({ days: 4, limit: 200 }) : [],
     includeRecent ? codex.recentRollouts({ days: 4, limit: 100 }) : [],
@@ -2096,7 +2096,7 @@ export async function dispatchCached(op, args = {}) {
 // Lookups whose cached "nothing" (null) is loaded again instead of served (dispatchCached).
 const MISS_RELOAD = new Set(['sessions.get']);
 // Cached ops that keep an inner cache of their own, which a forced read passes fresh on to (dispatchCached).
-const FRESH_THROUGH = new Set(['native.board', 'native.summary']);
+const FRESH_THROUGH = new Set(['native.board', 'native.summary', 'sessions.list']);
 
 Object.assign(local, survey.ops, credentialOps, settingsOps, notifyOps, uploadOps, fileOps, fileWaitOps, openclaw.consoleOps, native.ops, searchOps, docker.ops, askOps, prs.ops, prompts.ops);
 // The mailbox for hosts that take no inbound ssh (core/mailbox.js): the puller on such a host calls these over rpc.

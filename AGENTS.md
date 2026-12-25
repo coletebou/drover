@@ -96,6 +96,9 @@ are made from it).
   `securityd` hangs, and those orphans filled a Mac's process table on 2026-11-10. `group` stays off
   for `ssh`, which needs a controlling terminal to ask for a passphrase. After one timeout the agents
   poll pauses from 1 minute up to 15 minutes (`web/README.md`, "How it talks to agents").
+  That poll runs with `CLAUDE_CODE_SIMPLE=1`, and its result is shared for a minute: without the variable, a
+  login token near expiry makes each run start an OAuth refresh it never waits for, which can kill the login.
+  Keep every `claude` call that only reads a listing on that variable.
 - The repo was renamed from apx-web (CLI `apxw`) on 2026-10-15. The compatibility shim (`apxw` symlink,
   `APXW_*` env fallbacks, importing `claude/apx-events.jsonl`) was scheduled to be removed 2026-11-15.
   That date has passed and, as of 2026-11-16, the shim is still in `web/bin/drover`, `core/envvars.js`,

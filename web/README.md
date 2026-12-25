@@ -92,6 +92,18 @@ Drover was called apx-web (CLI `apxw`) until 2026-10-15. The compatibility shim 
   list sessions during the pause. A call that returns clears the pause, so
   the next timeout starts again at one minute. Any other error does not
   start a pause.
+  The poll never touches the Claude login. `claude agents` runs with
+  `CLAUDE_CODE_SIMPLE=1` (what `--bare` sets: no keychain or OAuth reads). Without
+  it, an access token that is expired or within about five minutes of expiry
+  makes the CLI start an OAuth refresh and exit after ~90 ms without waiting
+  for the answer. Refresh tokens are single use, so a reply nobody saves can
+  kill the machine's login, and every run leaks a `.oauth_refresh.lock.owner.tmp.*`
+  file in the config dir. The listing is the same with it (checked on Claude
+  Code 2.1.358). Callers also share one run: concurrent `sessions.list` calls
+  use the same one, and its answer (an empty one after a failure too) is kept
+  for a minute, so background sessions can show up a minute late. `fresh: true`
+  on `sessions.list` runs it again. The sharing is per process: each `drover rpc`
+  and the daemon keep their own.
 - Codex: the daemon owns the one read-only `codex app-server` for the host.
   `drover rpc`, `drover op` and the MCP server read threads through it
   (`codex.threads`, `codex.thread` in `core/api.js` `preferDaemon`) and share

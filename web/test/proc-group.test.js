@@ -52,11 +52,13 @@ test('listAgentsCli pauses the CLI after a timeout, doubling the pause, and rese
     calls++;
     assert.equal(file, 'claude'); assert.deepEqual(argv, ['agents', '--json', '--all']);
     assert.equal(opts.group, true, 'claude must run in its own process group');
+    assert.equal(opts.env.CLAUDE_CODE_SIMPLE, '1', 'the poll must not read or refresh the login');
     if (mode === 'hang') throw Object.assign(new Error('timed out'), { timedOut: true });
     if (mode === 'fail') throw Object.assign(new Error('exit 1'), { code: 1 });
     return { stdout: JSON.stringify([{ sessionId: 's1' }]) };
   };
-  const list = () => claude.listAgentsCli({ runner, now });
+  // fresh: the one-minute shared answer is tested below; this test is about the pause.
+  const list = () => claude.listAgentsCli({ runner, now, fresh: true });
 
   assert.deepEqual(await list(), []); assert.equal(calls, 1);
   t += 59_000; assert.deepEqual(await list(), []); assert.equal(calls, 1, 'paused for 1 min after the first timeout');
@@ -69,5 +71,54 @@ test('listAgentsCli pauses the CLI after a timeout, doubling the pause, and rese
   for (let i = 0; i < 10; i++) { t += 16 * 60_000; await list(); }
   const before = calls; t += 14 * 60_000; await list(); assert.equal(calls, before, 'pause caps at 15 min');
   t += 2 * 60_000; await list(); assert.equal(calls, before + 1);
+  claude.resetAgentsCliPause();
+});
+
+test('listAgentsCli runs claude with CLAUDE_CODE_SIMPLE=1 on top of the inherited environment, and does not change this process\'s', async () => {
+  const home = await mkdtemp(path.join(tmpdir(), 'drover-cc-'));
+  process.env.CLAUDE_CONFIG_DIR = home;
+  process.env.DROVER_TEST_INHERITED = 'kept';
+  delete process.env.CLAUDE_CODE_SIMPLE;
+  const claude = await import('../core/claude.js');
+  claude.resetAgentsCliPause();
+  let seen;
+  try {
+    await claude.listAgentsCli({ runner: async (_f, _a, opts) => { seen = opts.env; return { stdout: '[]' }; } });
+    assert.equal(seen.CLAUDE_CODE_SIMPLE, '1');
+    assert.equal(seen.DROVER_TEST_INHERITED, 'kept');
+    assert.equal(seen.CLAUDE_CONFIG_DIR, home);
+    assert.equal(process.env.CLAUDE_CODE_SIMPLE, undefined);
+  } finally { delete process.env.DROVER_TEST_INHERITED; claude.resetAgentsCliPause(); }
+});
+
+test('listAgentsCli shares one run between concurrent callers and keeps its answer for a minute; fresh runs again', async () => {
+  const home = await mkdtemp(path.join(tmpdir(), 'drover-cc-'));
+  process.env.CLAUDE_CONFIG_DIR = home;
+  const claude = await import('../core/claude.js');
+  claude.resetAgentsCliPause();
+  let t = 5_000_000, calls = 0, mode = 'ok';
+  const now = () => t;
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const runner = async () => {
+    calls++;
+    await gate;
+    if (mode === 'fail') throw Object.assign(new Error('exit 1'), { code: 1 });
+    return { stdout: JSON.stringify([{ sessionId: `s${calls}` }]) };
+  };
+  const list = (extra) => claude.listAgentsCli({ runner, now, ...extra });
+
+  const callers = Promise.all([list(), list(), list()]);   // three peers at once, while the first run is still going
+  release();
+  assert.deepEqual(await callers, [[{ sessionId: 's1' }], [{ sessionId: 's1' }], [{ sessionId: 's1' }]]);
+  assert.equal(calls, 1, 'concurrent callers share one run');
+
+  t += 59_000; assert.deepEqual(await list(), [{ sessionId: 's1' }]); assert.equal(calls, 1, 'answer kept for a minute');
+  assert.deepEqual(await list({ fresh: true }), [{ sessionId: 's2' }]); assert.equal(calls, 2, 'fresh runs again');
+  t += 59_000; assert.deepEqual(await list(), [{ sessionId: 's2' }]); assert.equal(calls, 2, 'and its answer is the one shared now');
+  t += 2_000; assert.deepEqual(await list(), [{ sessionId: 's3' }]); assert.equal(calls, 3, 'a run starts again once the minute is up');
+
+  mode = 'fail'; t += 61_000;
+  assert.deepEqual(await list(), []); assert.deepEqual(await list(), []); assert.equal(calls, 4, 'a failed run is shared too, not repeated on every poll');
   claude.resetAgentsCliPause();
 });
