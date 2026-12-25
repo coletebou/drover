@@ -97,7 +97,8 @@ export function promptsSection(deps) {
       if (isUnknownPromptsOp(e)) { unsupported = true; list = []; more = false; error = null; }
       else error = { message: String(e?.message ?? 'Could not read prompts.'), options: deps.needsOptions(e) };
     } finally {
-      if (my === seq) { loading = false; loaded = true; stopTicker(); draw(); }
+      // An older page this read overtook leaves its button to us.
+      if (my === seq) { loading = false; loaded = true; moreBtn.disabled = false; stopTicker(); draw(); }
     }
   }
 

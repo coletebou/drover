@@ -43,7 +43,7 @@ function fromServer(t) {
     turnId: t.turnId ?? null,
     pending: t.pending === true,
     streaming: t.pending === true,
-    error: role === 'system' && /fail|error/i.test(t.text ?? '') ? String(t.text) : null,
+    error: role === 'system' && (t.error || /fail|error/i.test(t.text ?? '')) ? String(t.text) : null,
     thread: t.thread ?? MAIN,
   };
 }
@@ -78,8 +78,16 @@ function upsert(turns, turn) {
       return out;
     }
   }
-  if (turn.role === 'assistant') {
-    const i = findReply(out, turn);
+  // A recorded failure (a system turn that answers a question) ends the reply as an answer does.
+  if (turn.role === 'assistant' || (turn.role === 'system' && turn.inReplyTo)) {
+    let i = findReply(out, turn);
+    if (i >= 0 && turn.role === 'system' && !out[i].pending) i = -1; // never over a reply that settled
+    // The stream's error already ended this reply: the server's copy, or a reply that landed after all, replaces it.
+    // It also wins over a slot with no link yet, which waits for a newer question's answer.
+    if (turn.inReplyTo && (i < 0 || !out[i].inReplyTo)) {
+      const e = out.findIndex((t) => t.role === 'system' && !t.id && t.inReplyTo === turn.inReplyTo);
+      if (e >= 0) i = e;
+    }
     if (i >= 0) {
       const settled = !turn.pending;
       out[i] = { ...out[i], ...turn, key: out[i].key, local: false, streaming: !settled && (out[i].streaming || turn.pending), pending: !settled };

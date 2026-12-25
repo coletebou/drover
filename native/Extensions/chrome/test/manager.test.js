@@ -98,3 +98,42 @@ test('empty sends do nothing; a late delta cannot reopen a settled reply', () =>
   s = managerReduce(s, stream('delta', { delta: ' late' }));
   assert.equal(lastExchange(s).reply.text, 'Final.');
 });
+
+// The daemon ends a failed reply with the stream's error event, then the recorded failure as a system turn.
+const failure = { id: 'ev-2', role: 'system', text: 'The manager did not answer: gateway 502', error: 'gateway 502', inReplyTo: 'ev-1', thread: 'main' };
+const asked = [{ type: 'send', text: 'Q' }, { type: 'sent', res: { pending: true, event: 'ev-1', turnId: 't-1' } }];
+
+test('a failed reply shows once: the recorded failure replaces the streamed error', () => {
+  const s = run([...asked, stream('error', { error: 'gateway 502', id: 'ev-2' }), turn(failure)]);
+  assert.deepEqual(s.turns.map((t) => [t.role, t.id, t.text]), [['user', 'ev-1', 'Q'], ['system', 'ev-2', failure.text]]);
+  assert.equal(s.turns[1].error, failure.text);
+});
+
+test('a failure read from the transcript ends the reply when the stream sent nothing', () => {
+  const s = run([...asked, { type: 'transcript', res: { turns: [{ id: 'ev-1', role: 'user', text: 'Q', thread: 'main' }, failure] } }]);
+  assert.equal(managerBusy(s), false);
+  assert.deepEqual(s.turns.map((t) => t.id), ['ev-1', 'ev-2']);
+});
+
+test('a reply that lands after its link was lost replaces the error', () => {
+  const s = run([...asked, stream('error', { error: 'lost the link', linkLost: true }), { type: 'transcript', res: { turns: [
+    { id: 'ev-1', role: 'user', text: 'Q', thread: 'main' }, { id: 'ev-3', role: 'assistant', text: 'A', inReplyTo: 'ev-1', thread: 'main' }] } }]);
+  assert.deepEqual(s.turns.map((t) => [t.role, t.text, t.error ?? null]), [['user', 'Q', null], ['assistant', 'A', null]]);
+});
+
+test('a failure turn never overwrites a reply that already settled', () => {
+  const s = run([...asked, turn({ id: 'ev-3', role: 'assistant', text: 'A', inReplyTo: 'ev-1' }), turn(failure)]);
+  assert.deepEqual(s.turns.map((t) => t.text), ['Q', 'A', failure.text]);
+});
+
+test('a recorded failure replaces its own error, not the reply to a question still being sent', () => {
+  const s = run([...asked, stream('error', { error: 'gateway 502' }), { type: 'send', text: 'Q2' }, turn(failure)]);
+  assert.deepEqual(s.turns.map((t) => [t.role, t.text, t.pending ?? false]), [['user', 'Q', false], ['system', failure.text, false], ['user', 'Q2', false], ['assistant', '', true]]);
+  assert.equal(managerBusy(s), true);
+});
+
+test('a reply that streams again after its link was lost settles in its own slot', () => {
+  const s = run([...asked, stream('error', { error: 'lost the link', linkLost: true }), stream('delta', { text: 'A' }), turn({ id: 'ev-3', role: 'assistant', text: 'A, all of it.', inReplyTo: 'ev-1' })]);
+  assert.equal(managerBusy(s), false);
+  assert.deepEqual(s.turns.filter((t) => t.role === 'assistant').map((t) => t.text), ['A, all of it.']);
+});
