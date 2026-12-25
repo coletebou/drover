@@ -319,7 +319,7 @@ function lineages(db) {
   try {
     rows = db.prepare(`SELECT json_extract(value, '$.session_id') AS owner, json_extract(value, '$.lineage') AS lineage FROM state_meta
       WHERE key GLOB ? AND json_valid(value) AND json_type(value, '$.lineage') = 'array' AND json_array_length(value, '$.lineage') > 1`).all(`${POLICY_PREFIX}*`);
-  } catch { return { owners, chains }; }
+  } catch { return { owners, chains, failed: true }; }
   for (const r of rows) {
     let ids;
     try { ids = JSON.parse(r.lineage); } catch { continue; }
@@ -331,8 +331,16 @@ function lineages(db) {
   return { owners, chains };
 }
 
-/** The lineages of an open handle, scanned once and gone with it: the scan parses every policy row. */
-const lineagesOf = (at) => at.lin ??= lineages(at.db);
+/**
+ * The lineages of an open handle, scanned once and gone with it: the scan parses every policy row. A scan whose query
+ * failed is not kept, so the next read on the handle asks again, as each read did when it scanned for itself.
+ */
+function lineagesOf(at) {
+  if (at.lin) return at.lin;
+  const lin = lineages(at.db);
+  if (!lin.failed) at.lin = lin;
+  return lin;
+}
 
 /**
  * The working directory the gateway recorded for conversations whose row has none yet (a TUI session leaves the
