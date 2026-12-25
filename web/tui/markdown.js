@@ -2,7 +2,7 @@
 // headings, bullet and numbered lists with hanging indents, block quotes, fenced code (kept verbatim, broken at
 // the width), rules, pipe tables (drawn in boxes, see renderTable), and inline code, bold, italic, strikethrough and
 // links. Rows are segment arrays (screen.js) no wider than the width. Pure; tests in test/tui-chat.test.js.
-import { strWidth, clusters, clusterWidth, sanitize } from './width.js';
+import { strWidth, clusters, clusterWidth, sanitize, truncate } from './width.js';
 import { THEME } from './style.js';
 
 /** Inline markup to segments [[text, style]]. base is the style of plain text. */
@@ -180,12 +180,16 @@ export function renderMarkdown(text, width, { indent = '', base = null } = {}) {
   let blank = false;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const fence = line.match(/^(\s*)(```+|~~~+)\s*([\w+#.-]*)\s*$/);
-    if (fence) {
+    // Any info string opens a block ("12:14:src/app.js", `ts title="a.ts"`), but no backtick after backticks: that is inline code.
+    const fence = line.match(/^(\s*)(`{3,}(?=[^`]*$)|~{3,})([^]*)$/);
+    const info = fence?.[3].trim();
+    // Tildes also underline an error ("  ~~~~^^^^", "  ~~~ ^ ~~~"): no info string starts with "^" or "~", and indented past
+    // Markdown's three columns they take one word at most.
+    if (fence && (fence[2][0] === '`' || (fence[1].length <= 3 && !/^[~^]/.test(info)) || /^[\w+#.-]*$/.test(info))) {
       const close = fence[2][0].repeat(fence[2].length);
       const code = [];
       for (i++; i < lines.length && !new RegExp(`^\\s*${close[0] === '`' ? '`' : '~'}{${close.length},}\\s*$`).test(lines[i]); i++) code.push(lines[i].slice(Math.min(fence[1].length, lines[i].length - lines[i].trimStart().length)));
-      if (fence[3]) rows.push([...ind, ['  ', null], [fence[3], 'dim']]);
+      if (info) rows.push([...ind, ['  ', null], [truncate(info, w - strWidth(indent) - 2), 'dim']]);
       for (const c of code) rows.push(...verbatim(c, w, [...ind, ['  ', null]], 'code'));
       blank = false; continue;
     }

@@ -127,6 +127,38 @@ test('Markdown: headings, lists with hanging indents, verbatim code, quotes, inl
   assert.deepEqual(inline('a **b** `c` _d_ snake_case_x [e](http://u)'), [['a ', null], ['b', 'bold'], [' ', null], ['c', 'code'], [' ', null], ['d', 'italic'], [' snake_case_x ', null], ['e', 'link'], [' (http://u)', 'dim']]);
 });
 
+test('a code fence opens whatever its info string says, so the text after the block is not swallowed as code', () => {
+  for (const [open, label] of [['```12:14:src/app.js', '12:14:src/app.js'], ['```ts title="a.ts"', 'ts title="a.ts"'], ['``` js {1,3}', 'js {1,3}'], ['~~~sh `x`', 'sh `x`']]) {
+    const rows = renderMarkdown(`Before\n\n${open}\n# a comment\nconst a = b * c * d;\n${open.slice(0, 3)}\n\nAfter **bold**\n\n- item`, 40);
+    assert.deepEqual(rowsText(rows), ['Before', '', `  ${label}`, '  # a comment', '  const a = b * c * d;', '', 'After bold', '', '• item'], open);
+    assert.deepEqual(rows[3].at(-1), ['# a comment', 'code'], `${open}: the block is code`);
+    assert.deepEqual(rows[6].at(-1), ['bold', 'bold'], `${open}: the text after it is Markdown again`);
+  }
+  for (const indent of ['', ' ', '      ']) {
+    const long = renderMarkdown(`\`\`\`1:9:${'src/deep/'.repeat(9)}app.js\nx\n\`\`\``, 24, { indent });
+    assert.ok(long.every((r) => r.reduce((w, [t]) => w + strWidth(t), 0) <= 24), `a long label is cut to the width, indent ${indent.length}`);
+  }
+  for (const sep of ['\u2028', '\u2029']) assert.deepEqual(rowsText(renderMarkdown(`\`\`\`js${sep}\n# c\n\`\`\`\nafter **b**`, 40)), ['  js', '  # c', 'after b'], 'a Unicode line separator in the fence line does not hide the fence');
+  assert.deepEqual(rowsText(renderMarkdown('```npm test``` runs it\n\nAfter **bold**', 40)), ['npm test runs it', '', 'After bold'], 'backticks closed on the same line are inline code, not a fence');
+});
+
+test('the tildes that underline an error in a traceback or a compiler message open no code block', () => {
+  const trace = ['  File "total.py", line 4, in rate', '    return a / b', '           ~~^~~', '    print(rate(3, 0))', '          ~~~~^^^^^^'];
+  const rows = renderMarkdown([...trace, 'ZeroDivisionError', '', 'The **fix**'].join('\n'), 60);
+  assert.deepEqual([rowsText(rows)[4], ...rowsText(rows).slice(5)], [trace[4], 'ZeroDivisionError', '', 'The fix']);
+  assert.ok(!rows.flat().some(([, style]) => style === 'code'), 'nothing in it is code');
+  assert.deepEqual(rowsText(renderMarkdown('- step\n\n    ~~~sh\n    # c\n    ~~~\n\nafter **b**', 40)), ['• step', '', '  sh', '  # c', '', 'after b'], 'a one-word tilde fence in a nested block still opens');
+  // At the left margin too: a dedented traceback, a compiler's range underline, one that starts with a caret.
+  for (const [src, mark] of [['  rate(3, 0)', '  ~~~~^^^^^^'], ['  abc = def', '  ~~~ ^ ~~~'], ['  x = y', '  ^~~~~'], ['x', '~~~~^^^^'], ['    a / b', '    ~~~~^^^^']]) {
+    const got = renderMarkdown(`${src}\n${mark}\nErr **b**\n\nAfter **b**`, 60);
+    assert.deepEqual([rowsText(got)[0], ...rowsText(got).slice(2)], [src, 'Err b', '', 'After b'], `${mark}: the text after it is Markdown`);
+    assert.ok(!got.flat().some(([, style]) => style === 'code'), `${mark}: nothing is code`);
+  }
+  // Up to three columns in, any other info string opens a block; from the fourth, one word at most does.
+  assert.deepEqual(rowsText(renderMarkdown('   ~~~js title="a.js"\n   # c\n   ~~~\nafter **b**', 40)), ['  js title="a.js"', '  # c', 'after b']);
+  assert.deepEqual(rowsText(renderMarkdown('    ~~~js title="a.js"\n    x **b**', 40)), ['    ~~~js title="a.js"', '    x b']);
+});
+
 test('a long wrapped paragraph keeps every word once, in order: continuation rows do not share their prefix', () => {
   const words = Array.from({ length: 120 }, (_, i) => `w${i}`);
   for (const md of [`- ${words.join(' ')}`, `  ${words.join(' ')}`, `> ${words.join(' ')}`, words.join(' ')]) {
