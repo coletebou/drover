@@ -349,7 +349,7 @@ function askLines(a, reason, { channel, reminder, escalation }) {
     a.questions.forEach((q, i) => lines.push(`${i + 1}) ${q.question}${q.options.length ? `  ${optionLine(q.options)}` : ''}`));
     const sample = a.questions.map((q, i) => `${i + 1}${q.options.length ? letter(Math.min(1, q.options.length - 1)) : ' yes'}`).join('; ');
     // A ; or a line break splits one answer from the next, so a free-text answer does not swallow a later question.
-    lines.push(`Reply like: ${a.code} ${sample} (or one answer per line)`);
+    lines.push(`Reply like: ${a.code} ${sample} (or as numbered lines)`);
   }
   if (a.expiresAt && !reminder) lines.push(`Expires ${shortTime(a.expiresAt)}`);
   return forChannel(lines.join('\n'), channel);

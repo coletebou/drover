@@ -26,6 +26,13 @@ describe('the sample reply a text shows', () => {
       assert.equal(wrong.length, 0, `${wrong.length} samples misread, first: ${wrong[0]}`);
     });
   }
+  test('the hint after the sample says the lines are numbered: a line without its number is question 1\'s words', () => {
+    const a = ask('K7', ['free', 'yesno', 'free']);
+    for (const channel of ['sms', 'telegram', 'imessage']) assert.match(askText(a, { channel }), /^Reply like: K7 1 yes; 2b; 3 yes \(or as numbered lines\)$/m);
+    const read = (reply) => parseReply(reply, { asks: [a] }).answers[0].answers;
+    assert.deepEqual(read('1 Lantern\n2 yes\n3 tomorrow'), [{ q: 0, option: null, text: 'Lantern' }, { q: 1, option: 0, text: '' }, { q: 2, option: null, text: 'tomorrow' }]);
+    assert.deepEqual(read('Lantern\nyes\ntomorrow'), [{ q: 0, option: null, text: 'Lantern; yes; tomorrow' }], 'why the hint has to say so');
+  });
   test('several asks in one text: the sample answers both, whatever the first one takes', () => {
     for (const first of Object.keys(KINDS)) for (const second of Object.keys(KINDS)) {
       const list = [ask('K7', [first]), ask('M8', [second])];
