@@ -11,8 +11,14 @@ import * as files from '../core/files.js';
 
 const MARK = 'EXAMPLE_private_value';
 const CREDENTIAL_FILES = ['credentials', '.credentials', 'credential', 'credentials.toml', 'credentials.yaml', 'credentials.ini', 'Credentials.csv',
-  'credentials.bak', 'aws-credentials.ini', 'auth.json.bak', 'credentials.json.old', 'server.key~', 'application_default_credentials.json', 'credentials.json', '.credentials.json'];
-const ORDINARY_FILES = ['credentials.md', 'credentials.js', 'credentials-setup.sh', 'show-credentials', 'notes.md.bak', 'pick-credentials.test.js'];
+  'credentials.bak', 'aws-credentials.ini', 'aws_credentials.yml', 'auth.json.bak', 'credentials.json.old', 'server.key~', 'application_default_credentials.json', 'credentials.json', '.credentials.json',
+  // copies: by hand, by a file manager, by an editor
+  'credentials-backup.json', 'credentials 2.json', 'credentials copy.json', 'credentials copy 2.json', 'credentials (1).json', 'Copy of credentials.json', 'auth-backup.json', 'auth 2.json',
+  'credentials.json.20261201', 'credentials.json.bak1', 'credentials.json.bak-20261201', 'credentials.json.bak-before-move', 'auth.json.20261201', 'auth.json.tmp', 'auth.json.disabled',
+  'credentials.old.toml', 'credentials.local.yaml', 'credentials-backup', 'id_rsa.old', '.netrc.bak',
+  '#auth.json#', 'auth.json.swp', '.auth.json.swp', '.auth.json.swo', '.auth.json.un~', '.credentials.json.swp', '.id_ed25519.swp'];
+const ORDINARY_FILES = ['credentials.md', 'credentials.js', 'credentials.sh', 'credentials.test.js', 'credentials.md.bak', 'credentials-2.md', 'credentials-setup.sh', 'show-credentials', 'rotate-credentials.yml',
+  'pick-credentials.test.js', 'README.old', 'notes.md.bak', 'notes.txt.bak', 'settings.json.bak', 'settings.json.20261201', 'settings.local.json', '.notes.md.swp', '#notes.md#'];
 
 describe('files containment', () => {
   let home; const realHome = process.env.HOME; const realAppend = files._deps.appendEvent;
@@ -21,9 +27,10 @@ describe('files containment', () => {
     home = await mkdtemp(path.join(tmpdir(), 'drover-files-'));
     process.env.HOME = home;
     files._deps.appendEvent = async (ev) => ({ id: 'f-1', ...ev });
-    for (const d of [['.dotfiles', 'aws'], ['.claude', 'skills', 'credentials'], ['.codex'], ['code', 'webapp'], ['.claude-other'], ['outside', 'sub']]) await mkdir(at(...d), { recursive: true });
+    for (const d of [['.dotfiles', 'aws'], ['.claude', 'skills', 'credentials'], ['.claude', 'skills', 'credential-helper'], ['.codex'], ['code', 'webapp'], ['.claude-other'], ['outside', 'sub']]) await mkdir(at(...d), { recursive: true });
     for (const n of [...CREDENTIAL_FILES, ...ORDINARY_FILES]) await writeFile(at('.dotfiles', 'aws', n), MARK);
     await writeFile(at('.claude', 'skills', 'credentials', 'SKILL.md'), 'how to pick one\n');
+    await writeFile(at('.claude', 'skills', 'credential-helper', 'SKILL.md'), 'helper\n');
     await writeFile(at('.claude-other', 'notes.md'), MARK);
     await writeFile(at('outside', 'target.md'), MARK);
     await symlink(at('outside'), at('.claude', 'out'));
@@ -52,12 +59,28 @@ describe('files containment', () => {
     assert.deepEqual(found, ORDINARY_FILES.filter((n) => n.includes('credential')).sort());
     for (const n of ORDINARY_FILES) assert.equal((await files.read({ path: `~/.dotfiles/aws/${n}` })).text, MARK);
     assert.equal((await files.read({ path: '~/.claude/skills/credentials/SKILL.md' })).text, 'how to pick one\n');
+    assert.equal((await files.read({ path: '~/.claude/skills/credential-helper/SKILL.md' })).text, 'helper\n');
   });
   test('a directory named credentials still shows in list and find', async () => {
     assert.ok((await files.list({ dir: '~/.claude/skills' })).entries.some((e) => e.name === 'credentials' && e.type === 'dir'));
     assert.deepEqual((await files.list({ dir: '~/.claude/skills/credentials' })).entries.map((e) => e.name), ['SKILL.md']);
     assert.deepEqual((await files.find({ query: 'skills credentials' })).items.map((i) => i.name), ['SKILL.md']);
   });
+
+  const KB100 = 100 * 1024;
+  for (const [label, name] of [['~ repeated, then x', '~'.repeat(KB100) + 'x'], ['.bak repeated, then x', '.bak'.repeat(KB100 / 4) + 'x'], ['.bak repeated', '.bak'.repeat(KB100 / 4)],
+    ['~ repeated', '~'.repeat(KB100)], ['a repeated', 'a'.repeat(KB100)], ['-credentials repeated, then .x', '-credentials'.repeat(KB100 / 12) + '.x'], ['-2 repeated, then .json', '-2'.repeat(KB100 / 2) + '.json']]) {
+    test(`a 100 KB name is judged in linear time: ${label}`, async () => {
+      const t0 = performance.now();
+      files.secretLooking(path.join(home, '.claude', name));
+      const judged = performance.now() - t0;
+      assert.ok(judged < 500, `secretLooking took ${Math.round(judged)} ms`);
+      const t1 = performance.now();
+      await assert.rejects(() => files.read({ path: `~/.claude/${name}` }), /not found|looks like a secret/);
+      const read = performance.now() - t1;
+      assert.ok(read < 500, `files.read took ${Math.round(read)} ms`);
+    });
+  }
 
   test('a linked directory inside a root does not open what it points to', async () => {
     await refused(() => files.read({ path: '~/.claude/out/target.md' }), /resolves outside/);

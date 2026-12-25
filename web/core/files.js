@@ -7,12 +7,15 @@
 // Every path is ~-expanded, normalized and resolved through symlinks; both the
 // path asked for and the real file must sit inside an allowed root, so `..` and
 // a symlink that points out of the roots are both refused. Secret-looking files
-// (auth.json, credentials, .env*, keys, copies of those such as auth.json.bak,
-// ~/.claude/sessions, .git, .ssh) are refused for reading and writing, so an
-// agent cannot pull a token into a transcript through this op. Writes are atomic
-// (temp file + rename onto the real path, mode preserved), refuse when the file
-// changed since it was read (expectSha256), and land in the WAL as a `file-write`
-// event with the path, byte count and hashes, never the content.
+// (auth.json, credentials data files, .env*, keys, ~/.claude/sessions, .git,
+// .ssh) are refused for reading and writing, so an agent cannot pull a token into
+// a transcript through this op. So are their copies under the usual names (.bak*,
+// .old, .tmp, .swp, `~`, a number or date stamp, ` copy`, `-backup`: COPY_MARK).
+// It goes by name only: a secret in a file called notes.md is not
+// noticed. Writes are atomic (temp file + rename onto the real path, mode
+// preserved), refuse when the file changed since it was read (expectSha256), and
+// land in the WAL as a `file-write` event with the path, byte count and hashes,
+// never the content.
 import { readFile, writeFile, stat, readdir, realpath, rename, mkdir, lstat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -41,27 +44,63 @@ const SECRET_NAME = [
 ];
 const SECRET_SEGMENT = new Set(['.git', '.ssh', '.gnupg', 'sessions', 'node_modules', 'shell-snapshots', 'statsig']);
 
-/**
- * Credential stores that are not `credentials.json`: the bare name (as the AWS CLI
- * writes it) and data files of any prefix. Files only: a directory called
- * `credentials` (a skill, say) is ordinary, and so are docs and code about them.
- */
-const CREDENTIAL_FILE = [
-  /^\.?credentials?$/i,
-  /^(.*[._-])?credentials?\.(json|jsonl|toml|ya?ml|ini|cfg|conf|csv|txt|xml|properties|env|db|sqlite)$/i,
-];
-/** What an editor or a person adds to a copy: `auth.json.bak` holds what auth.json held. */
-const BACKUP_SUFFIX = /(~|\.(bak|old|orig|backup|save))+$/i;
+/** Extensions of files that hold data, so `credentials.toml` is a credential store and `credentials.md` is a document. */
+const DATA_EXT = new Set(['json', 'jsonl', 'toml', 'yaml', 'yml', 'ini', 'cfg', 'conf', 'csv', 'txt', 'xml', 'properties', 'env', 'db', 'sqlite']);
+/** `rotate-credentials.yml` is a workflow about credentials; `aws_credentials.yml` holds them. */
+const WORKFLOW = /^(rotate|refresh|renew|sync|check|verify|validate|scan|configure)[-_].*\.ya?ml$/;
 
-/** Pass dir: true when the path is known to be a directory. */
+/**
+ * One mark of a copy at the end of a name: `.bak` plus anything short, or a word, number or date stamp after a
+ * separator (`.old`, `.swp`, ` copy`, ` 2`, ` (1)`, `-backup`, `.20261201`). Only ever run on COPY_TAIL characters.
+ */
+const COPY_MARK = /(\.bak[^.]{0,16}|[ ._-](copy|bak|backup|old|orig|save|local|tmp|temp|disabled|sw[op]|un|\d{1,14}|\(\d{1,3}\)))$/;
+const COPY_TAIL = 24;
+
+/**
+ * A lowercased name without its copy marks. Each step looks at a bounded tail and takes at least one character off,
+ * so the time is linear in the name, which comes from the caller and can be megabytes long.
+ */
+function withoutCopyMarks(name) {
+  let end = name.length;
+  while (end > 0) {
+    if (name[end - 1] === '~') { end--; continue; }
+    const m = COPY_MARK.exec(name.slice(Math.max(0, end - COPY_TAIL), end));
+    if (!m) break;
+    end -= m[0].length;
+  }
+  return name.slice(0, end);
+}
+
+/** The name a copy was made from: `#auth.json#` (Emacs) and `auth.json.bak` give `auth.json`; Vim's `.auth.json.swp` keeps its dot. */
+function originalName(name) {
+  let n = name.toLowerCase();
+  if (n.length > 2 && n.startsWith('#') && n.endsWith('#')) n = n.slice(1, -1);
+  return withoutCopyMarks(n);
+}
+
+/** `credentials` itself, or auth / credentials data files, also with a copy mark before the extension (`auth 2.json`). */
+function credentialFile(original) {
+  if (/^credentials?$/.test(original)) return true;
+  const dot = original.lastIndexOf('.');
+  const ext = original.slice(dot + 1);
+  if (dot < 1 || !DATA_EXT.has(ext)) return false;
+  const stem = withoutCopyMarks(original.slice(0, dot));
+  return (stem === 'auth' && ext === 'json') || (/(^|[ ._-])credentials?$/.test(stem) && !WORKFLOW.test(original));
+}
+
+/**
+ * Does the path name a secret or private state? Pass dir: true when it is known to be a directory: the rules for
+ * copies and credential stores are about files, and a directory called `credentials` (a skill, say) is ordinary.
+ */
 export function secretLooking(p, { dir = false } = {}) {
   const parts = p.split(path.sep).filter(Boolean);
   if (parts.some((s) => SECRET_SEGMENT.has(s))) return true;
   const name = parts.at(-1) ?? '';
   if (SECRET_NAME.some((re) => re.test(name))) return true;
   if (dir) return false;
-  const original = name.replace(BACKUP_SUFFIX, '');
-  return [...SECRET_NAME, ...CREDENTIAL_FILE].some((re) => re.test(original));
+  const original = originalName(name);
+  const undotted = original.replace(/^\./, '');
+  return SECRET_NAME.some((re) => re.test(original) || re.test(undotted)) || credentialFile(undotted);
 }
 
 export function expand(p) {
