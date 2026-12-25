@@ -1,7 +1,7 @@
 // Keeps this host's search index current. One pass (tick) reads what changed:
 //   claude    ~/.claude/projects/<slug>/<session>.jsonl        (appended JSONL: read from the stored offset)
 //   subagent  ~/.claude/projects/<slug>/<session>/subagents/*.jsonl
-//   codex     ~/.codex/sessions/**/rollout-*.jsonl
+//   codex     ~/.codex/sessions/**/rollout-*.jsonl           (a finished one compressed in place, .jsonl.zst, is read whole)
 //   wal       the truth file (git merge=union can insert lines anywhere: new events are found by id)
 //   memory    *.md under every memory home of this machine's identity (memory-homes.conf): re-read whole when changed
 //   doc       documents (DEFAULT_DOCS: Codex memories and their dotfiles snapshots, dotfiles specs and docs): re-read
@@ -18,7 +18,7 @@
 import { readdir, stat, open, readFile } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { createZstdDecompress } from 'node:zlib';
+import zlib from 'node:zlib';
 import { createReadStream } from 'node:fs';
 import { claudeLine, codexLine, codexAttribute, codexState, PENDING, walEvent, memoryDoc, docSections, reflectionItem, projectOf } from './extract.js';
 import { chunkText } from './chunk.js';
@@ -144,7 +144,7 @@ function docLabel(file, codexHome) {
 const yieldNow = () => new Promise((r) => setImmediate(r));
 /** How many backlog rows one embed round asks the store for. */
 const PENDING_PAGE = 64;
-const READ_WINDOW = 4 * 1024 * 1024;
+export const READ_WINDOW = 4 * 1024 * 1024;
 // Each pass re-reads a day of reflections behind its cursor: an item another host wrote keeps that host's
 // timestamp, and dotsync can bring it in well after this host's cursor moved past it.
 const REFLECTIONS_LOOKBACK_MS = 24 * 3600_000;
@@ -202,19 +202,27 @@ export function archiveRoots(env = process.env) {
 }
 
 const ARCHIVE_HOST = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/;
-// A transcript's name without its extension: <id>.jsonl, or <id>.jsonl.zst in an archive.
+// A transcript's name without its extension: <id>.jsonl, or <id>.jsonl.zst when compressed.
 const stem = (name) => name.replace(/\.jsonl(\.zst)?$/, '');
+/** Whether this Node reads zstd (22.15+ or 23.8+). Without it compressed transcripts are not listed, and what was indexed of them stays. */
+const hasZstd = () => typeof zlib.createZstdDecompress === 'function';
+/** The other form of a transcript: <name>.jsonl for <name>.jsonl.zst, and the reverse. */
+const twinOf = (file) => (file.endsWith('.zst') ? file.slice(0, -4) : `${file}.zst`);
 const isTranscript = (name, zst) => name.endsWith('.jsonl') || (zst && name.endsWith('.jsonl.zst'));
 
 /**
  * Every file to index with its kind, newest first. homes: the memory homes ({repo: dir}); scope: { identity, dotfiles }
- * keeps them to this machine's identity; docs: doc patterns (docPatterns()).
+ * keeps them to this machine's identity; docs: doc patterns (docPatterns()). compressed also lists this host's own Codex
+ * rollouts that Codex compressed in place (rollout-*.jsonl.zst): only for a caller that reads them with
+ * readCompressedLines (core/prompts.js reads every file it is given as plain lines).
  */
-export async function listSources(roots, { homes = {}, scope = {}, docs = [] } = {}) {
-  const out = [], seen = new Set();
+export async function listSources(roots, { homes = {}, scope = {}, docs = [], compressed = false } = {}) {
+  const out = [], seen = new Set(), zstd = hasZstd();
+  /** Adds one file; false when it is gone (or no file). */
   const add = async (file, kind, extra = {}) => {
-    if (seen.has(file)) return;
-    try { const s = await stat(file); if (s.isFile()) { seen.add(file); out.push({ path: file, kind, size: s.size, mtime_ms: s.mtimeMs, ino: String(s.ino), ...extra }); } } catch { /* vanished */ }
+    if (seen.has(file)) return true;
+    try { const s = await stat(file); if (s.isFile()) { seen.add(file); out.push({ path: file, kind, size: s.size, mtime_ms: s.mtimeMs, ino: String(s.ino), ...extra }); return true; } } catch { /* vanished */ }
+    return false;
   };
   // A Claude Code projects tree: <slug>/<session>.jsonl and <slug>/<session>/subagents/*.jsonl. In an archive (zst) a
   // file may be compressed; when a session is there both ways (a resumed session pushed again beside its old
@@ -237,24 +245,26 @@ export async function listSources(roots, { homes = {}, scope = {}, docs = [] } =
     if (!root || !existsSync(root)) return;
     const walk = async (dir, depth) => {
       const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
-      const names = entries.filter((e) => e.isFile()).map((e) => e.name);
+      const names = new Set(entries.filter((e) => e.isFile()).map((e) => e.name));
       for (const e of entries) {
         const f = path.join(dir, e.name);
         if (e.isDirectory()) { if (depth < 5) await walk(f, depth + 1); }
-        else if (/^rollout-/.test(e.name) && isTranscript(e.name, zst) && !(e.name.endsWith('.zst') && names.includes(e.name.slice(0, -4)))) {
-          await add(f, 'codex', { session_id: stem(e.name).match(/([0-9a-f]{8}-[0-9a-f-]{27,})$/)?.[1] ?? null, ...extra });
+        else if (/^rollout-/.test(e.name) && isTranscript(e.name, zst) && !(e.name.endsWith('.zst') && names.has(e.name.slice(0, -4)))) {
+          const of = { session_id: stem(e.name).match(/([0-9a-f]{8}-[0-9a-f-]{27,})$/)?.[1] ?? null, ...extra };
+          // There both ways (Codex is compressing it), the plain file is the one read, unless it went since the readdir.
+          if (!(await add(f, 'codex', of)) && zst && names.has(`${e.name}.zst`)) await add(`${f}.zst`, 'codex', of);
         }
       }
     };
     await walk(root, 0);
   };
   await claudeTree(roots.claude);
-  await codexTree(roots.codex);
+  await codexTree(roots.codex, {}, compressed && zstd);
   for (const dir of roots.archive ?? []) {
     for (const e of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
       if (!e.isDirectory() || !ARCHIVE_HOST.test(e.name)) continue;
-      await claudeTree(path.join(dir, e.name, 'claude-projects'), { host: e.name }, true);
-      await codexTree(path.join(dir, e.name, 'codex-sessions'), { host: e.name }, true);
+      await claudeTree(path.join(dir, e.name, 'claude-projects'), { host: e.name }, zstd);
+      await codexTree(path.join(dir, e.name, 'codex-sessions'), { host: e.name }, zstd);
     }
   }
   // The truth file and its daily segments (claude/drover-events/<day>.jsonl, core/events.js): each is its own source.
@@ -303,31 +313,65 @@ export async function* readNewLines(file, offset, size, { window = READ_WINDOW }
   } finally { await fh.close(); }
 }
 
+/** The most one compressed transcript may unpack to (a real rollout has reached 581 MiB), and the longest line in one. */
+const MAX_UNPACKED = 2 * 1024 * 1024 * 1024;
+const MAX_LINE = 128 * 1024 * 1024;
+
+/** Whether a transcript's row says it was read to its end: size is -1 while reading, offset 0 on one marked damaged. */
+const wasRead = (row) => Boolean(row && row.size > 0 && row.offset > 0);
+
+/** zlib codes that say the bytes are wrong. Running out of memory says nothing about the file. */
+const badBytes = (code) => /^(ZSTD_|Z_)/.test(code ?? '') && !['ZSTD_error_memory_allocation', 'Z_MEM_ERROR'].includes(code);
+
+/** A compressed transcript that could not be read. damaged: its bytes are at fault (or it is too big), so reading it again gives the same. */
+class UnreadableTranscript extends Error {
+  constructor(message, { damaged, cause } = {}) { super(message, { cause }); this.damaged = Boolean(damaged); }
+}
+
 /**
- * readNewLines for a zstd-compressed transcript (<name>.jsonl.zst in an archive). An archived session no longer
- * changes, so it is read from the start, decompressed as a stream a window at a time (a long Codex rollout runs past
- * half a gigabyte, more than one string can hold). Only the last window reports the file's (compressed) size as its
- * end; the ones before it report 0, so a pass that stops partway leaves the file to be read again from the start
+ * readNewLines for a zstd-compressed transcript (<name>.jsonl.zst: a finished Codex rollout, or a file in an archive).
+ * It no longer changes, so it is read from the start, decompressed as a stream a window at a time (a long Codex rollout
+ * runs past half a gigabyte, more than one string can hold). Only the last window reports the file's (compressed) size
+ * as its end; the ones before it report 0, so a pass that stops partway leaves the file to be read again from the start
  * (indexSource drops what that partial read added) rather than resumed at a position that means nothing in it.
+ * Throws UnreadableTranscript for a file that is cut, corrupt, gone, or past maxBytes or maxLine once unpacked.
  */
-export async function* readCompressedLines(file, offset, size, { window = READ_WINDOW } = {}) {
+export async function* readCompressedLines(file, offset, size, { window = READ_WINDOW, maxBytes = MAX_UNPACKED, maxLine = MAX_LINE } = {}) {
   if (offset >= size) return;
-  let carry = Buffer.alloc(0), pending = [], pendingBytes = 0;
-  for await (const chunk of createReadStream(file).pipe(createZstdDecompress())) {
-    const data = carry.length ? Buffer.concat([carry, chunk]) : chunk;
-    const cut = data.lastIndexOf(0x0a);
-    if (cut < 0) { carry = Buffer.from(data); continue; }
-    pending.push(data.subarray(0, cut + 1));   // with its newline, so two parts joined below keep their boundary
-    pendingBytes += cut + 1;
-    carry = Buffer.from(data.subarray(cut + 1));
-    if (pendingBytes >= window) {
-      yield { lines: Buffer.concat(pending).toString('utf8').split('\n').filter(Boolean), end: 0 };
-      pending = []; pendingBytes = 0;
+  let carry = [], carryBytes = 0, pending = [], pendingBytes = 0, total = 0;
+  let z;
+  try { z = zlib.createZstdDecompress(); } catch (e) { throw new UnreadableTranscript(e.message, { cause: e }); }   // no memory for it
+  const src = createReadStream(file);
+  // pipe() passes no error on: without this a file that cannot be opened is an uncaught error, which ends the process.
+  src.on('error', (e) => z.destroy(e));
+  const chunks = src.pipe(z)[Symbol.asyncIterator]();
+  try {
+    for (;;) {
+      let next;
+      // Only what reading throws is the file's fault: an error of the caller's, thrown in at a yield, stays as it is.
+      try { next = await chunks.next(); }
+      catch (e) { throw new UnreadableTranscript(e.message, { damaged: badBytes(e.code), cause: e }); }
+      if (next.done) break;
+      const chunk = next.value;
+      total += chunk.length;
+      if (total > maxBytes) throw new UnreadableTranscript(`unpacks to more than ${maxBytes} bytes`, { damaged: true });
+      const cut = chunk.lastIndexOf(0x0a);
+      if (cut >= 0) {
+        pending.push(...carry, chunk.subarray(0, cut + 1));   // with its newline, so two parts joined below keep their boundary
+        pendingBytes += carryBytes + cut + 1;
+        carry = []; carryBytes = 0;
+      }
+      const rest = chunk.subarray(cut + 1);
+      if (rest.length) { carry.push(rest); carryBytes += rest.length; }
+      if (carryBytes > maxLine) throw new UnreadableTranscript(`has a line of more than ${maxLine} bytes`, { damaged: true });
+      if (pendingBytes >= window) {
+        yield { lines: Buffer.concat(pending).toString('utf8').split('\n').filter(Boolean), end: 0 };
+        pending = []; pendingBytes = 0;
+      }
     }
-  }
-  if (carry.length) pending.push(carry);
-  const tail = pending.length ? Buffer.concat(pending).toString('utf8').split('\n').filter(Boolean) : [];
-  yield { lines: tail, end: size };
+  } finally { src.destroy(); z.destroy(); }
+  pending.push(...carry);
+  yield { lines: Buffer.concat(pending).toString('utf8').split('\n').filter(Boolean), end: size };
 }
 
 export class Indexer {
@@ -347,6 +391,7 @@ export class Indexer {
     this.docs = docs; this.identity = identity; this.kinds = kinds;
     this.scope = null;     // what the last pass covered (#scope)
     this.busy = false;
+    this.unread = new Map();   // compressed transcripts that could not be read: path -> why, so each is logged once
     this.state = { ticks: 0, lastTick: null, lastMs: null, lastError: null, scanned: 0, readBytes: 0, added: 0, embedded: 0, purged: 0, vectorsDropped: false,
       reflections: { lastRun: null, lastFull: null, full: null, exported: 0, changed: 0, removed: 0, ms: null, lastError: null },
       openclaw: { dirs: [], rejected: [], stores: 0, windows: 0, failed: [], ms: null, lastError: null },
@@ -367,7 +412,7 @@ export class Indexer {
         this.store.setMeta('wal_xv', String(WAL_VERSION));
       }
       const homes = this.memoryHomes ? await this.memoryHomes().catch(() => null) : null;
-      let list = (await listSources(this.roots, { homes, scope, docs: scope.docs })).filter((s) => scope.kinds.has(s.kind));
+      let list = (await listSources(this.roots, { homes, scope, docs: scope.docs, compressed: true })).filter((s) => scope.kinds.has(s.kind));
       // OpenClaw windows are rows, not files: a store whose listing failed keeps every window it had (held), since its
       // virtual paths would otherwise read as deleted and cost a full re-read and re-embed once it answers again.
       const held = new Set();
@@ -376,7 +421,15 @@ export class Indexer {
         list = list.concat(got.sources).sort((a, b) => b.mtime_ms - a.mtime_ms);
         for (const s of this.store.sourcesOfKind(oc.KIND)) if (got.failed.has(oc.parseWindowPath(s.path)?.file)) held.add(s.path);
       }
-      run.purged = this.store.purgeMissing(new Set([...list.map((s) => s.path), ...held]));
+      const present = new Set([...list.map((s) => s.path), ...held]);
+      // A plain transcript replaced by its compressed copy keeps what was indexed until that copy has been read
+      // (#dropTwin): it may be damaged, unreadable for now, outside DROVER_SEARCH_DAYS, or this Node may have no zstd.
+      for (const kind of TRANSCRIPTS) {
+        for (const s of this.store.sourcesOfKind(kind)) {
+          if (!present.has(s.path) && !s.path.endsWith('.zst') && existsSync(`${s.path}.zst`) && !wasRead(this.store.source(`${s.path}.zst`))) present.add(s.path);
+        }
+      }
+      run.purged = this.store.purgeMissing(present);
       run.purged += this.#purgeOutOfScope(scope, homes);
       // Reflections first: one quick export, so they are searchable after the first pass even while a large
       // transcript backfill is still reading (and a transcript that fails to read does not keep them out).
@@ -389,9 +442,15 @@ export class Indexer {
         const prev = this.store.source(src.path);
         // A transcript read by an older extractor is read again once, even though the file did not change.
         const stale = Boolean(prev && !prev.skipped && ((TRANSCRIPTS.has(src.kind) && (prev.xv ?? 1) < EXTRACT_VERSION) || (src.kind === oc.KIND && (prev.xv ?? 1) < OPENCLAW_VERSION)));
-        if (prev && !stale && prev.size === src.size && prev.mtime_ms === src.mtime_ms && prev.ino === src.ino) continue;
+        if (prev && !stale && prev.size === src.size && prev.mtime_ms === src.mtime_ms && prev.ino === src.ino) { run.purged += this.#dropTwin(src); continue; }
         run.changed++;
-        run.added += await this.#indexSource(src, prev);
+        try {
+          // Opened once before anything of it is dropped: a file that cannot be opened now keeps what was indexed.
+          if (TRANSCRIPTS.has(src.kind)) await (await open(src.path, 'r')).close();
+          run.added += await this.#indexSource(src, prev);
+          this.unread.delete(src.path);
+          run.purged += this.#dropTwin(src);
+        } catch (e) { this.#unreadable(src, e); }
         if (Date.now() - lastYield > 40) { await yieldNow(); lastYield = Date.now(); }
       }
       if (this.store.dirty) run.collected = this.store.gcVectors();
@@ -435,6 +494,36 @@ export class Indexer {
     return n;
   }
 
+  /**
+   * Forget the other form of a transcript (<name>.jsonl and <name>.jsonl.zst) once the one listed has been read: the
+   * plain copy Codex compressed, or the compressed copy of a session unpacked again to be resumed. Until then the other
+   * keeps answering; while both are in the index a search shows a text once (it is keyed by text and session).
+   */
+  #dropTwin(src) {
+    if (!TRANSCRIPTS.has(src.kind)) return 0;
+    const twin = twinOf(src.path);
+    if (!this.store.source(twin) || !wasRead(this.store.source(src.path))) return 0;
+    this.store.purgeSource(twin);
+    return 1;
+  }
+
+  /**
+   * One transcript that could not be read must not end the pass for every other. A damaged compressed one keeps nothing
+   * and is marked read as it is, so it is tried again only once the file changes; one that failed to read for another
+   * reason (no permission, too many open files, memory) is tried again next pass. A rollout gone since the listing was
+   * compressed meanwhile: the next pass lists its .zst. Any other error (the store's) is thrown on.
+   */
+  #unreadable(src, e) {
+    if (src.kind === 'codex' && (e.code ?? e.cause?.code) === 'ENOENT') return;
+    const fsError = TRANSCRIPTS.has(src.kind) && typeof e.syscall === 'string';
+    if (!(e instanceof UnreadableTranscript) && !fsError) throw e;
+    // What a partial read of a compressed one added goes: it is read again from the start.
+    if (e instanceof UnreadableTranscript) this.store.purgeSource(src.path);
+    if (e.damaged) this.store.upsertSource({ ...src, offset: 0, xv: EXTRACT_VERSION });
+    if (this.unread.get(src.path) !== e.message) this.log(`search: ${src.path} not read: ${e.message}`);
+    this.unread.set(src.path, e.message);
+  }
+
   async #indexSource(src, prev) {
     if (src.kind === 'memory') return this.#indexMemory(src);
     if (src.kind === 'doc') return this.#indexDoc(src);
@@ -461,6 +550,10 @@ export class Indexer {
     // The same file under a newer extractor keeps its title, directory and skip decision: its chunks come back with the
     // title their vectors were made with, so no retitle drops those vectors and nothing is embedded twice.
     else if (prev && (prev.xv ?? 1) < xv) { this.store.purgeSource(src.path); offset = 0; meta.last_cwd = null; meta.cwd_state = null; }
+    // While the other form of the file (#dropTwin) is indexed, chunks are stored with its title: this file's own may
+    // come in a later window, and retitling the first chunks then drops the vectors both forms share. meta.title stays
+    // the file's own, and is what every chunk ends with (the retitle below) should the two differ.
+    const lent = this.store.source(twinOf(src.path))?.title ?? null;
     const parse = src.kind === 'codex' ? codexLine : claudeLine;
     const codex = src.kind === 'codex';
     let att = null;
@@ -518,7 +611,7 @@ export class Indexer {
         if (src.kind === 'claude') this.store.skipUnder(path.join(path.dirname(src.path), stem(path.basename(src.path)), 'subagents') + path.sep, `parent session skipped: ${skipped}`);
         this.store.upsertSource({ ...src, ...meta, size: -1, offset: end, skipped, decided: true, xv }); await yieldNow(); continue;
       }
-      for (const row of rows) { row.title = meta.title; row.project = meta.project; row.session_id = meta.session_id; row.host = src.host ?? null; if (row.cwd === PENDING) { row.cwd = null; row.pending = true; } }
+      for (const row of rows) { row.title = lent ?? meta.title; row.project = meta.project; row.session_id = meta.session_id; row.host = src.host ?? null; if (row.cwd === PENDING) { row.cwd = null; row.pending = true; } }
       keep();
       n += this.store.addChunks(rows);
       this.state.readBytes += win.end - end;
@@ -528,8 +621,9 @@ export class Indexer {
       await yieldNow();
     }
     // A title that arrived after earlier chunks were indexed (ai-title, or the first prompt) is applied to them too.
-    // A replaced file's chunks all come from this pass, so its old title says nothing about theirs.
-    if (!skipped && meta.title && (replaced || meta.title !== prev?.title)) this.store.retitle(src.path, meta.title);
+    // A replaced file's chunks all come from this pass, so its old title says nothing about theirs; neither does the
+    // title saved by a pass that stopped partway (size -1), nor one lent by the other form.
+    if (!skipped && (lent || prev?.size === -1 || (meta.title && (replaced || meta.title !== prev?.title)))) this.store.retitle(src.path, meta.title);
     this.store.upsertSource({ ...src, ...meta, offset: end, skipped, decided, xv });
     return n;
   }
