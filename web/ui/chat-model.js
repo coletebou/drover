@@ -8,12 +8,17 @@
 //  - chatItems turns a list into what a chat shows: consecutive tool-only assistant turns become one group with
 //    a verb line ("Ran 3 commands, read 2 files"), each result under its call (by id, else in order); thinking,
 //    titles, whitespace-only text and (unless asked) meta turns are hidden; user turns name who sent them.
+//  - A headless Codex session lists each streamed piece of a reply as its own turn (delta: true) and then the whole
+//    message: only the whole one is kept and shown (as the macOS app does).
 //  - withReceipts brings a Grok bot thread's read receipts (sessions.transcript receipts) onto turns already shown:
 //    a client that reads only new turns still sees an older message get read or answered.
 import { owner, isOwner } from './owner.js';
 
 const norm = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
 const HOME = /\/(?:Users|home)\/[^/\s]+/g;
+
+/** A streamed piece of a reply (a headless Codex delta): the whole message follows as its own turn. */
+const isPiece = (t) => t?.delta === true;
 
 /** The identity of a turn across reads and events. */
 export function turnKey(t) {
@@ -80,7 +85,7 @@ export function mergeTurns(list, incoming) {
   let at = new Map(out.map((t, i) => [turnKey(t), i]));
   const reindex = () => { at = new Map(out.map((t, i) => [turnKey(t), i])); };
   for (const s of incoming ?? []) {
-    if (!s || typeof s !== 'object') continue;
+    if (!s || typeof s !== 'object' || isPiece(s)) continue;
     const k = turnKey(s);
     let i = at.get(k);
     if (i !== undefined) {
@@ -125,9 +130,11 @@ export function mergeTurns(list, incoming) {
 /**
  * A full read (since 0) of a conversation this client already shows: the server's turns in the server's order,
  * deduplicated against what is here, then only what the server could not have yet: echoes still unanswered, a
- * reply still streaming, and turns that arrived after the read was taken.
+ * reply still streaming, and turns that arrived after the read was taken. A read with streamed pieces in it only adds,
+ * as a poll does: they fill the daemon's window (a session's last events), so what it lacks is not gone.
  */
 export function rebase(current, server) {
+  if (server?.some(isPiece)) return mergeTurns(current, server);
   const srv = (server ?? []).filter((t) => t && typeof t === 'object');
   if (!current?.length) return mergeTurns([], srv);
   const merged = mergeTurns(current, srv);
@@ -246,7 +253,7 @@ export function chatItems(turns, { showMeta = false } = {}) {
   const oldest = () => group?.calls.find((c) => open.has(c)) ?? open.values().next().value;
   for (const raw of turns ?? []) {
     const t = raw?.role === 'tool' ? legacyToolTurn(raw) ?? raw : raw;
-    if (!t) continue;
+    if (!t || isPiece(t)) continue;
     const role = t.role;
     if (role === 'assistant') {
       const text = typeof t.text === 'string' ? t.text : '';
