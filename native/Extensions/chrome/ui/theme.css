@@ -42,6 +42,7 @@ button:disabled { opacity: .55; cursor: default; }
 button.primary { border-color: var(--steel); color: var(--steel); }
 button.ghost { background: transparent; border-color: transparent; color: var(--ink-2); }
 input, textarea, select { font: inherit; color: var(--ink); background: var(--bg-4); border: 1px solid var(--line-2); border-radius: var(--r); padding: 6px 8px; }
+::placeholder { color: var(--ink-3); opacity: 1; }
 textarea { resize: vertical; width: 100%; }
 /* State colours */
 .state-waiting { color: var(--amber); } .bg-waiting { background: var(--amber-bg); }
