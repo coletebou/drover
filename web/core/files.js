@@ -52,47 +52,53 @@ const DATA_EXT = new Set(['json', 'jsonl', 'toml', 'yaml', 'yml', 'ini', 'cfg', 
 const WORKFLOW = /^(rotate|refresh|renew|sync|check|verify|validate|scan|configure)[-_].*\.ya?ml$/;
 
 /**
- * One mark of a copy at the end of a name: `.bak` plus anything short, or a word, number or date stamp after a
+ * One mark of a copy at the end of a name: `.bak` plus anything short (BAK_MARK), or a word, number or date stamp after a
  * separator (`.old`, `.swp`, ` copy`, ` 2`, ` (1)`, `-backup`, `.20261201T101500Z`). Only ever run on COPY_TAIL characters.
  * A dashed stamp (`.2026-12-01T10-15-00Z`) comes off as several marks. Also ` - Copy` (Windows), ` (copy)` and ` (3rd copy)`
  * (GNOME), `(1)` with no space (Firefox), and `.~1~` (cp --backup=numbered, Emacs), whose last `~` is off by then.
  */
-const COPY_MARK = /(\.bak[^.]{0,40}|\.~\d{1,5}|( - |[ ._:-])(copy|bak|backup|old|new|orig|save|local|tmp|temp|disabled|sw[op]|un|\d{1,14}(t\d{2,6})?z?)|[ ._:-]?\((\d{1,3}|((another|\d{1,3}[a-z]{2}) )?copy( \d{1,3})?)\))$/;
+const COPY_MARK = /(\.~\d{1,5}|( - |[ ._:-])(copy|bak|backup|old|new|orig|save|local|tmp|temp|disabled|sw[op]|un|\d{1,14}(t\d{2,6})?z?)|[ ._:-]?\((\d{1,3}|((another|\d{1,3}[a-z]{2}) )?copy( \d{1,3})?)\))$/;
+const BAK_MARK = /\.bak[^.]{0,40}$/;
 const COPY_TAIL = 48;
 
 /**
- * A lowercased name without its copy marks. Each step looks at a bounded tail and takes at least one character off,
- * so the time is linear in the name.
+ * A lowercased name, then the same name after each copy mark comes off its end, down to the name without any. The small
+ * marks go first, so what a `.bak` note ends in is seen before the note goes. Each step looks at a bounded tail and takes
+ * at least one character off, so the time is linear in the name.
  */
-function withoutCopyMarks(name) {
+function* peeled(name) {
   let end = name.length;
-  while (end > 0) {
+  for (;;) {
+    yield name.slice(0, end);
     if (name[end - 1] === '~') { end--; continue; }
-    const m = COPY_MARK.exec(name.slice(Math.max(0, end - COPY_TAIL), end));
-    if (!m) break;
+    const tail = name.slice(Math.max(0, end - COPY_TAIL), end);
+    const m = COPY_MARK.exec(tail) ?? BAK_MARK.exec(tail);
+    if (!m) return;
     end -= m[0].length;
   }
-  return name.slice(0, end);
 }
 
 /** The name a copy was made from: `#auth.json#` (Emacs) and `auth.json.bak` give `auth.json`; Vim's `.auth.json.swp` keeps its dot. */
 function originalName(name) {
   let n = name.toLowerCase();
   if (n.length > 2 && n.startsWith('#') && n.endsWith('#')) n = n.slice(1, -1);
-  return withoutCopyMarks(n.replace(/^copy of /, ''));
+  return [...peeled(n.replace(/^(copy (\(\d{1,3}\) )?of )+/, ''))].at(-1);
 }
 
 /** The end of a data file's stem: `aws_credentials`, or `credentials` and one word (`credentials-prod`) that does not say it is a specimen, a document or a workflow. */
 const CREDENTIAL_STEM = /(^|[ ._-])(credentials?|credentials[._-](?!(example|sample|template|dist|schema|notes?|readme|docs?|policy|rotation|setup|check|helper)$)[a-z0-9]+)$/;
 
-/** `credentials` itself, or auth / credentials data files, also with a copy mark before the extension (`auth 2.json`). */
+/**
+ * `credentials` itself, or auth / credentials data files, also with a copy mark before the extension (`auth 2.json`). Every
+ * step of the peeling counts: in `server.bak-aws-credentials.json` the word is inside the note that comes off.
+ */
 function credentialFile(original) {
   if (/^credentials?$/.test(original)) return true;
   const dot = original.lastIndexOf('.');
   const ext = original.slice(dot + 1);
   if (dot < 1 || !DATA_EXT.has(ext)) return false;
-  const stem = withoutCopyMarks(original.slice(0, dot));
-  return (stem === 'auth' && ext === 'json') || (CREDENTIAL_STEM.test(stem) && !WORKFLOW.test(original));
+  const stems = [...peeled(original.slice(0, dot))];
+  return (stems.at(-1) === 'auth' && ext === 'json') || (stems.some((s) => CREDENTIAL_STEM.test(s)) && !WORKFLOW.test(original));
 }
 
 /** No file system in use takes a longer name, and a caller can send megabytes: only this much of the end is judged. */

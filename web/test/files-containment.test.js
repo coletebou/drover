@@ -19,6 +19,9 @@ const CREDENTIAL_FILES = ['credentials', '.credentials', 'credential', 'credenti
   'auth.json.new', 'credentials-test.json', 'credentials-config.json', 'credentials-prod.json', 'credentials.prod.toml', 'aws_credentials_prod.ini', 'credentials-prod.json.bak',
   // Windows Explorer, GNOME Files, Firefox, cp --backup=numbered and Emacs, and a long note after .bak
   'credentials - Copy.json', 'auth - Copy (2).json', 'credentials (copy).json', 'auth (Copy 2).json', 'auth (another copy).json', 'auth (3rd copy).json', 'credentials(1).json', 'credentials_(1).json', 'Copy of auth.json',
+  'Copy of Copy of auth.json', 'Copy (2) of auth.json', 'Copy (2) of Copy of id_rsa',
+  // `.bak` earlier in the name, and the word that matters after it
+  'server.bak-20261201-aws-credentials.json', 'notes.bak_from_the_old_laptop_credentials.json', 'app.bak-aws-credentials.json', 'server.bak-20261201-aws-credentials copy 2.json', 'credentials.bak-credentials x.json',
   'auth.json.~1~', 'credentials.json.~12~', 'credentials.json.bak-20261201-before-the-big-migration',
   'credentials.old.toml', 'credentials.local.yaml', 'credentials-backup', 'id_rsa.old', '.netrc.bak',
   '#auth.json#', 'auth.json.swp', '.auth.json.swp', '.auth.json.swo', '.auth.json.un~', '.credentials.json.swp', '.id_ed25519.swp'];
@@ -26,7 +29,7 @@ const ORDINARY_FILES = ['credentials.md', 'credentials.js', 'credentials.sh', 'c
   'pick-credentials.test.js', 'README.old', 'notes.md.bak', 'notes.txt.bak', 'settings.json.bak', 'settings.json.20261201', 'settings.json.20261201T101500Z', 'settings.local.json', '.notes.md.swp', '#notes.md#',
   'auth-flow.json', 'authentication.json', 'oauth.json', 'authors.json.bak', 'author 2.json', 'credential-helper.json', 'credentials.example.toml',
   'credentials-notes.txt', 'credentials-readme.txt', 'credentials-schema.json', 'credentials-rotation.yml', 'credentials-setup.yml', 'credentials-check.yml', 'credentials-policy.yaml', 'credentials-helper.json',
-  'credentials - Copy.md', 'notes (copy).md', 'Copy of notes.md', 'settings - Copy.json', 'settings(1).json', 'settings.json.~1~',
+  'credentials - Copy.md', 'notes (copy).md', 'Copy of notes.md', 'Copy of Copy of notes.md', 'settings.bak-20261201-from-old-laptop.json', 'notes.bak_from_the_old_laptop.md', 'settings - Copy.json', 'settings(1).json', 'settings.json.~1~',
   'credentials.dist.toml', 'settings.json.2026-12-01T10-15-00Z', 'notes.2026-12-01.md'];
 
 describe('files containment', () => {
@@ -74,6 +77,20 @@ describe('files containment', () => {
     assert.ok((await files.list({ dir: '~/.claude/skills' })).entries.some((e) => e.name === 'credentials' && e.type === 'dir'));
     assert.deepEqual((await files.list({ dir: '~/.claude/skills/credentials' })).entries.map((e) => e.name), ['SKILL.md']);
     assert.deepEqual((await files.find({ query: 'skills credentials' })).items.map((i) => i.name), ['SKILL.md']);
+  });
+
+  test('no `.bak` note, whatever it says, hides that a name is a credentials file', () => {
+    let seed = 20261201; const rnd = (n) => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return (seed >>> 8) % n; };
+    const words = ['credentials', 'credential', 'auth', 'token', 'secret', 'key', 'aws', 'old', 'copy', '2', '20261201', 'from', 'the', 'laptop', 'x', 'before'];
+    const note = (max) => { let t = ''; for (let n = rnd(9); n > 0; n--) t += ['-', '_', ' '][rnd(3)] + words[rnd(words.length)]; return t.slice(0, rnd(max + 1)); };
+    const known = CREDENTIAL_FILES.filter((n) => !n.startsWith('#'));
+    const visible = [];
+    for (let i = 0; i < 1500; i++) {
+      for (const n of [`${known[rnd(known.length)]}.bak${note(40)}`, `credentials.bak${note(40)}.json`, `auth.bak${note(40)}.json`, `server.bak${note(45)}-aws-credentials.json`, `server.bak${note(45)}_credentials copy 2.toml`]) {
+        if (!files.secretLooking(path.join(home, '.claude', n))) visible.push(n);
+      }
+    }
+    assert.deepEqual(visible, []);
   });
 
   /** The quickest of up to five runs, in ms: on a loaded machine any single run can sit waiting for a CPU. Stops at a quick one, or after 2 s. */
