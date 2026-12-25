@@ -7,12 +7,17 @@
 // Every path is ~-expanded, normalized and resolved through symlinks; both the
 // path asked for and the real file must sit inside an allowed root, so `..` and
 // a symlink that points out of the roots are both refused. Secret-looking files
-// (auth.json, credentials, .env*, keys, ~/.claude/sessions, .git, .ssh) are
-// refused for reading and writing, so an agent cannot pull a token into a
-// transcript through this op. Writes are atomic (temp file + rename onto the
-// real path, mode preserved), refuse when the file changed since it was read
-// (expectSha256), and land in the WAL as a `file-write` event with the path,
-// byte count and hashes, never the content.
+// (auth.json; data files named credentials, with any prefix and one word after it,
+// except example-like words such as credentials-schema.json and verb-prefixed YAML
+// workflows such as rotate-credentials.yml; .env*, keys, ~/.claude/sessions, .git,
+// .ssh) are refused for reading and writing, so an agent cannot pull a token into
+// a transcript through this op. So are their copies under the usual names (.bak*,
+// .old, .new, .tmp, .swp, `~`, a number or date stamp, ` copy`, `-backup`:
+// COPY_MARK). It goes by name only: a secret in a file called notes.md is not
+// noticed. Writes are atomic (temp file + rename onto the real path, mode
+// preserved), refuse when the file changed since it was read (expectSha256), and
+// land in the WAL as a `file-write` event with the path, byte count and hashes,
+// never the content.
 import { readFile, writeFile, stat, readdir, realpath, rename, mkdir, lstat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -41,10 +46,71 @@ const SECRET_NAME = [
 ];
 const SECRET_SEGMENT = new Set(['.git', '.ssh', '.gnupg', 'sessions', 'node_modules', 'shell-snapshots', 'statsig']);
 
-export function secretLooking(p) {
+/** Extensions of files that hold data, so `credentials.toml` is a credential store and `credentials.md` is a document. */
+const DATA_EXT = new Set(['json', 'jsonl', 'toml', 'yaml', 'yml', 'ini', 'cfg', 'conf', 'csv', 'txt', 'xml', 'properties', 'env', 'db', 'sqlite']);
+/** `rotate-credentials.yml` is a workflow about credentials; `aws_credentials.yml` holds them. */
+const WORKFLOW = /^(rotate|refresh|renew|sync|check|verify|validate|scan|configure)[-_].*\.ya?ml$/;
+
+/**
+ * One mark of a copy at the end of a name: `.bak` plus anything short, or a word, number or date stamp after a
+ * separator (`.old`, `.swp`, ` copy`, ` 2`, ` (1)`, `-backup`, `.20261201T101500Z`). Only ever run on COPY_TAIL characters.
+ * A dashed stamp (`.2026-12-01T10-15-00Z`) comes off as several marks. Also ` - Copy` (Windows), ` (copy)` and ` (3rd copy)`
+ * (GNOME), `(1)` with no space (Firefox), and `.~1~` (cp --backup=numbered, Emacs), whose last `~` is off by then.
+ */
+const COPY_MARK = /(\.bak[^.]{0,40}|\.~\d{1,5}|( - |[ ._:-])(copy|bak|backup|old|new|orig|save|local|tmp|temp|disabled|sw[op]|un|\d{1,14}(t\d{2,6})?z?)|[ ._:-]?\((\d{1,3}|((another|\d{1,3}[a-z]{2}) )?copy( \d{1,3})?)\))$/;
+const COPY_TAIL = 48;
+
+/**
+ * A lowercased name without its copy marks. Each step looks at a bounded tail and takes at least one character off,
+ * so the time is linear in the name.
+ */
+function withoutCopyMarks(name) {
+  let end = name.length;
+  while (end > 0) {
+    if (name[end - 1] === '~') { end--; continue; }
+    const m = COPY_MARK.exec(name.slice(Math.max(0, end - COPY_TAIL), end));
+    if (!m) break;
+    end -= m[0].length;
+  }
+  return name.slice(0, end);
+}
+
+/** The name a copy was made from: `#auth.json#` (Emacs) and `auth.json.bak` give `auth.json`; Vim's `.auth.json.swp` keeps its dot. */
+function originalName(name) {
+  let n = name.toLowerCase();
+  if (n.length > 2 && n.startsWith('#') && n.endsWith('#')) n = n.slice(1, -1);
+  return withoutCopyMarks(n.replace(/^copy of /, ''));
+}
+
+/** The end of a data file's stem: `aws_credentials`, or `credentials` and one word (`credentials-prod`) that does not say it is a specimen, a document or a workflow. */
+const CREDENTIAL_STEM = /(^|[ ._-])(credentials?|credentials[._-](?!(example|sample|template|dist|schema|notes?|readme|docs?|policy|rotation|setup|check|helper)$)[a-z0-9]+)$/;
+
+/** `credentials` itself, or auth / credentials data files, also with a copy mark before the extension (`auth 2.json`). */
+function credentialFile(original) {
+  if (/^credentials?$/.test(original)) return true;
+  const dot = original.lastIndexOf('.');
+  const ext = original.slice(dot + 1);
+  if (dot < 1 || !DATA_EXT.has(ext)) return false;
+  const stem = withoutCopyMarks(original.slice(0, dot));
+  return (stem === 'auth' && ext === 'json') || (CREDENTIAL_STEM.test(stem) && !WORKFLOW.test(original));
+}
+
+/** No file system in use takes a longer name, and a caller can send megabytes: only this much of the end is judged. */
+const MAX_NAME = 255;
+
+/**
+ * Does the path name a secret or private state? Pass dir: true when it is known to be a directory: the rules for
+ * copies and credential stores are about files, and a directory called `credentials` (a skill, say) is ordinary.
+ */
+export function secretLooking(p, { dir = false } = {}) {
   const parts = p.split(path.sep).filter(Boolean);
   if (parts.some((s) => SECRET_SEGMENT.has(s))) return true;
-  return SECRET_NAME.some((re) => re.test(parts.at(-1) ?? ''));
+  const name = (parts.at(-1) ?? '').slice(-MAX_NAME);
+  if (SECRET_NAME.some((re) => re.test(name))) return true;
+  if (dir) return false;
+  const original = originalName(name);
+  const undotted = original.replace(/^\./, '');
+  return SECRET_NAME.some((re) => re.test(original) || re.test(undotted)) || credentialFile(undotted);
 }
 
 export function expand(p) {
@@ -79,7 +145,8 @@ export async function resolveAllowed(requested, { forWrite = false } = {}) {
   const p = expand(requested);
   const lexical = allowedPath(p);
   if (!lexical.ok) throw new Error(`outside the editable roots (~/.dotfiles, ~/.claude, ~/.codex, ~/code/*/CLAUDE.md, ~/code/*/AGENTS.md): ${requested}`);
-  if (secretLooking(p)) throw new Error(`refused: ${path.basename(p)} looks like a secret or private state`);
+  const dir = await stat(p).then((s) => s.isDirectory(), () => false);
+  if (secretLooking(p, { dir })) throw new Error(`refused: ${path.basename(p)} looks like a secret or private state`);
   const roots = await realRoots();
   let real;
   if (existsSync(p)) real = await realpath(p);
@@ -91,7 +158,7 @@ export async function resolveAllowed(requested, { forWrite = false } = {}) {
   }
   const realOk = allowedPath(real, { realRoots: roots }).ok || allowedPath(real, { realRoots: { dirs: roots.dirs, code: roots.codeLexical } }).ok;
   if (!realOk) throw new Error(`refused: ${requested} resolves outside the editable roots (${real})`);
-  if (secretLooking(real)) throw new Error(`refused: ${path.basename(real)} looks like a secret or private state`);
+  if (secretLooking(real, { dir })) throw new Error(`refused: ${path.basename(real)} looks like a secret or private state`);
   return { path: p, real, kind: lexical.kind };
 }
 
@@ -138,8 +205,8 @@ export async function list({ dir } = {}) {
   const entries = [];
   for (const name of (await readdir(real)).sort((a, b) => a.localeCompare(b))) {
     const full = path.join(target, name);
-    if (secretLooking(full)) continue;
     let st; try { st = await stat(path.join(real, name)); } catch { continue; }   // dangling link
+    if (secretLooking(full, { dir: st.isDirectory() })) continue;
     const ls = await lstat(path.join(real, name)).catch(() => null);
     entries.push({ name, path: full, type: st.isDirectory() ? 'dir' : 'file', bytes: st.isDirectory() ? null : st.size, mtime: st.mtime.toISOString(), link: Boolean(ls?.isSymbolicLink()) });
   }
@@ -185,7 +252,7 @@ export async function find({ query, limit = 60 } = {}) {
       if (out.length >= lim) return;
       visited++;
       const full = path.join(dir, d.name);
-      if (secretLooking(full) || d.name === 'projects' || d.name === 'file-history' || d.name === 'todos' || d.name === '.cache') continue;
+      if (secretLooking(full, { dir: d.isDirectory() }) || d.name === 'projects' || d.name === 'file-history' || d.name === 'todos' || d.name === '.cache') continue;
       if (d.isDirectory()) { await walk(full, depth + 1); continue; }
       if (!d.isFile()) continue;
       const rel = full.replace(HOME(), '~').toLowerCase();
