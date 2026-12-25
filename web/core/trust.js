@@ -40,7 +40,7 @@
 // matches the cwd exactly: a trusted parent, or a trusted git root, does not cover a folder below it, and a symlinked
 // cwd is asked about again. A folder written into that array ahead of time starts at the prompt.
 import { readFile, writeFile, rename, stat, lstat, chmod, mkdir, rmdir, realpath, unlink } from 'node:fs/promises';
-import { readFileSync, statSync, realpathSync, existsSync } from 'node:fs';
+import { readFileSync, statSync, lstatSync, realpathSync, existsSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
@@ -364,14 +364,20 @@ export async function trustFolder(engine, dir, opts = {}) {
 /** Claude Code's normalization of a key for customApiKeyResponses: trimmed, last 20 characters. */
 const normalizeKey = (key) => key.trim().slice(-20);
 
-/** Whether this host has a Claude subscription login: CLAUDE_CODE_OAUTH_TOKEN, a credentials file with claudeAiOauth.accessToken, or (macOS) the Keychain item. Reads no secret into memory beyond the file's JSON check. Throws (unknownLogin) when the file exists but cannot be read or parsed, or when the Keychain gives no definite answer: only exit 44, item not found, means there is none. A missing `security` is no answer either: every Mac has one, and a host with no Keychain never gets that far. */
+/** Whether this host has a Claude subscription login: CLAUDE_CODE_OAUTH_TOKEN, a credentials file with claudeAiOauth.accessToken, or (macOS) the Keychain item. Reads no secret into memory beyond the file's JSON check. Throws (unknownLogin) when the file exists but cannot be read or parsed, is behind a link to something missing or holds a login that has ended, or when the Keychain gives no definite answer: only exit 44, item not found, means there is none. A missing `security` is no answer either: every Mac has one, and a host with no Keychain never gets that far. */
 async function hasSubscriptionLogin(env, home) {
   const unknown = (why) => Object.assign(new Error(`could not tell whether this host has a subscription login (${why}); the dialog is left to the session`), { unknownLogin: true });
   if (env.CLAUDE_CODE_OAUTH_TOKEN) return true;
   const dir = path.isAbsolute(env.CLAUDE_CONFIG_DIR ?? '') ? env.CLAUDE_CONFIG_DIR : path.join(home, '.claude');
   let fileUnknown = null;   // a file that says nothing is no answer, but a login in the Keychain still is one
-  try { if (JSON.parse(readFileSync(path.join(dir, '.credentials.json'), 'utf8'))?.claudeAiOauth?.accessToken) return true; } catch (e) {
-    if (e.code !== 'ENOENT') fileUnknown = unknown(`its credentials file ${e.code ? `cannot be read: ${e.code}` : 'does not parse'}`);   // never e.message: a parse error quotes the file
+  const file = path.join(dir, '.credentials.json'), missingTarget = (p) => lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink() && !existsSync(p);
+  try {
+    const login = JSON.parse(readFileSync(file, 'utf8'))?.claudeAiOauth;
+    if (login?.accessToken) return true;
+    if (login?.accessToken === '') fileUnknown = unknown('the login in its credentials file has ended');   // Claude Code blanks the tokens and keeps the entry
+  } catch (e) {
+    if (e.code === 'ENOENT') { if (missingTarget(dir) || missingTarget(file)) fileUnknown = unknown('its credentials file is behind a link to something missing'); }
+    else fileUnknown = unknown(`its credentials file ${e.code ? `cannot be read: ${e.code}` : 'does not parse'}`);   // never e.message: a parse error quotes the file
   }
   if (process.platform === 'darwin') {
     // Under CLAUDE_CONFIG_DIR Claude Code names the item after that folder: the first 8 hex digits of its SHA-256 (2.1.322 to 2.1.330).

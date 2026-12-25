@@ -427,7 +427,7 @@ focused (a launched implementer on hz-forge sat at it on 2026-11-07). A tmux Cla
 own `ANTHROPIC_API_KEY`, else the tmux server's global environment, else the daemon's. Policy: an approved key on the host
 means approve (a rotated key); else a rejected key means reject (the host uses its subscription); on a host with no answers,
 reject when it has a subscription login (a token in the tmux server's environment counts) and approve when it has none; when its credentials file exists
-but cannot be read or parsed, or the macOS Keychain lookup times out or fails, nothing is written and the session asks.
+but cannot be read or parsed, is behind a link to something missing or holds a login that has ended, or the macOS Keychain lookup times out or fails, nothing is written and the session asks.
 It never approves on a subscription host, because that would
 move every session there to API billing. `apiKey: approve|reject|ask` (launch.start, `drover_launch`) overrides this; `ask`
 leaves the dialog. The result and event carry `apiKey: { file, answer, changed, reason }` only when it wrote, and never the

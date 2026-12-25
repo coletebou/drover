@@ -5,7 +5,7 @@
 // Run: node --test test/trust.test.js
 import { test, describe, before, beforeEach, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, rm, symlink, stat, lstat, chmod, utimes, rmdir } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, rm, symlink, stat, lstat, chmod, utimes, rmdir, rename } from 'node:fs/promises';
 import { existsSync, realpathSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -625,6 +625,13 @@ describe('Claude Code: ~/.claude.json customApiKeyResponses (the "Detected a cus
     for (const text of ['{}', 'null', '{"claudeAiOauth":{}}']) test(`${text}, no login in it: approved`, async () => { await writeFile(CREDS, text); assert.equal((await run({})).answer, 'approved'); });
     for (const [name, text] of [['truncated', `{"claudeAiOauth":{"accessToken":"${FAKE}`], ['malformed', FAKE], ['empty', '']]) test(`${name}: skipped, nothing recorded`, async () => { await writeFile(CREDS, text); await undecided(/subscription login.*does not parse/); });
     test('a read error: skipped, nothing recorded', async () => { await mkdir(CREDS); await undecided(/subscription login.*EISDIR/); });
+    test('a link to a missing file, or in a folder that is one: skipped, nothing recorded', async () => {
+      await symlink(path.join(T, 'not-mounted', 'credentials.json'), CREDS); await undecided(/subscription login.*missing/);
+      const dir = path.dirname(CREDS), aside = `${dir}-aside`;
+      await rename(dir, aside); await symlink(path.join(T, 'not-mounted'), dir);
+      try { await undecided(/subscription login.*missing/); } finally { await rm(dir); await rename(aside, dir); }
+    });
+    test('a login that has ended (Claude Code blanks its tokens and keeps the entry): skipped, nothing recorded', async () => { await writeFile(CREDS, JSON.stringify({ claudeAiOauth: { accessToken: '', refreshToken: '', expiresAt: 0, scopes: [] } })); await undecided(/subscription login.*ended/); });
     test('no read permission: skipped, nothing recorded', { skip: process.getuid?.() === 0 && 'root reads it anyway' }, async () => { await writeFile(CREDS, '{}'); await chmod(CREDS, 0); await undecided(/subscription login.*EACCES/); });
   });
 
