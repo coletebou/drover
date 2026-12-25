@@ -42,11 +42,11 @@ export async function serverUp() {
 /**
  * Stdout of a listing across the whole server, or null when no server answers. One spawn, no serverUp first: the daemon
  * polls these, and the listing itself says when there is no server. Any other failure asks serverUp, so an error of a
- * server that is up still throws. A hung server counts as none, without a second wait on it.
+ * server that is up still throws, a listing that timed out included.
  */
 async function listAll(argv) {
   try { return (await run('tmux', argv)).stdout; } catch (e) {
-    if (e.timedOut || e.code === 'ENOENT' || /^(no server running on|error connecting to) /.test(e.stderr ?? '')) return null;
+    if (e.code === 'ENOENT' || /^(no server running on|error connecting to) /.test(e.stderr ?? '')) return null;
     if (!(await serverUp())) return null;
     throw e;
   }
