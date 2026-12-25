@@ -25,10 +25,9 @@ One event type, `ask`, with a `phase`: `created` (on the asking host), `routed` 
 `sent`, `answered`, `delivered`, `cancelled`, `expired`, `escalated` (a delegate sent the ask on to the owner),
 `inbound` (a reply that answered nothing), `control` (the owner's pause, stop, resume, an SMS opt-in, a delegate turned
 off or on, and the undo of a delegate's policy change), `page` (a heads-up, below). The fold is order-tolerant (dotsync
-merges the asking host's file with the hub's): the first answer, cancel or expiry wins, later replies are follow-ups (so is the part of a reply that
-answers a question already answered: the session gets it labelled, the first answer standing), one provider message
-counts once. `events.append`
-refuses `type: ask`.
+merges the asking host's file with the hub's): the first answer, cancel or expiry wins, later replies are follow-ups (so
+is the part of a reply that answers a question already answered: the session gets it labelled, the first answer
+standing), one provider message counts once. `events.append` refuses `type: ask`.
 
 ## Routing
 
