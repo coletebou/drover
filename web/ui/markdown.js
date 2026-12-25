@@ -134,8 +134,9 @@ export function safeHref(href) {
   return /^(https?:\/\/|mailto:)[^\s]+$/i.test(s) ? s : null;
 }
 
-/** Inline tokens: text, code, strong, em, del, link {href, children}; text keeps its newlines (the renderer breaks lines). */
-export function parseInline(src, depth = 0) {
+/** Inline tokens: text, code, strong, em, del, link {href, children}; text keeps its newlines (the renderer breaks lines).
+ *  inLink: the text is a link's label, where a URL stays text. A link inside a link would take the click and open the label's address. */
+export function parseInline(src, depth = 0, inLink = false) {
   const s = String(src ?? '');
   const out = [];
   const text = (v) => { if (!v) return; const last = out.at(-1); if (last?.t === 'text') last.v += v; else out.push({ t: 'text', v }); };
@@ -154,12 +155,12 @@ export function parseInline(src, depth = 0) {
     const { t, m } = best;
     text(s.slice(pos, m.index));
     let end = m.index + m[0].length;
-    const inner = (v) => (depth < 8 ? parseInline(v, depth + 1) : [{ t: 'text', v }]);
+    const inner = (v, label = inLink) => (depth < 8 ? parseInline(v, depth + 1, label) : [{ t: 'text', v }]);
     if (t === 'code') out.push({ t: 'code', v: m[2].length > 2 && m[2].startsWith(' ') && m[2].endsWith(' ') && m[2].trim() ? m[2].slice(1, -1) : m[2] });
     else if (t === 'esc') text(m[1]);
-    else if (t === 'auto') { const href = safeHref(m[1]); if (href) out.push({ t: 'link', href, children: [{ t: 'text', v: m[1].replace(/^mailto:/i, '') }] }); else text(m[0]); }
-    else if (t === 'link') { const href = safeHref(m[2]); const kids = inner(m[1]); if (href) out.push({ t: 'link', href, children: kids.length ? kids : [{ t: 'text', v: href }] }); else out.push(...kids); }
-    else if (t === 'url') { const u = trimUrl(m[0]); end = m.index + u.length; const href = safeHref(u); if (href && u.length > (u.startsWith('www.') ? 4 : 8)) out.push({ t: 'link', href, children: [{ t: 'text', v: u }] }); else text(u); }
+    else if (t === 'auto') { const href = safeHref(m[1]); if (inLink) text(m[1].replace(/^mailto:/i, '')); else if (href) out.push({ t: 'link', href, children: [{ t: 'text', v: m[1].replace(/^mailto:/i, '') }] }); else text(m[0]); }
+    else if (t === 'link') { const href = safeHref(m[2]); const kids = inner(m[1], !!href); if (href) out.push({ t: 'link', href, children: kids.length ? kids : [{ t: 'text', v: href }] }); else out.push(...kids); }
+    else if (t === 'url') { const u = trimUrl(m[0]); end = m.index + u.length; const href = safeHref(u); if (!inLink && href && u.length > (u.startsWith('www.') ? 4 : 8)) out.push({ t: 'link', href, children: [{ t: 'text', v: u }] }); else text(u); }
     else out.push({ t, children: inner(m[1] ?? m[2] ?? '') });
     pos = end;
   }
