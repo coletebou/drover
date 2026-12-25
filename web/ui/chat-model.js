@@ -130,12 +130,12 @@ export function mergeTurns(list, incoming) {
 /**
  * A full read (since 0) of a conversation this client already shows: the server's turns in the server's order,
  * deduplicated against what is here, then only what the server could not have yet: echoes still unanswered, a
- * reply still streaming, and turns that arrived after the read was taken. A read with streamed pieces in it only adds,
- * as a poll does: they fill the daemon's window (a session's last events), so what it lacks is not gone.
+ * reply still streaming, and turns that arrived after the read was taken. Streamed pieces fill the daemon's window (a
+ * headless session's last events): the older turns they pushed out of a read are kept, above the ones it brings.
  */
 export function rebase(current, server) {
-  if (server?.some(isPiece)) return mergeTurns(current, server);
-  const srv = (server ?? []).filter((t) => t && typeof t === 'object');
+  const read = (server ?? []).filter((t) => t && typeof t === 'object');
+  const srv = read.filter((t) => !isPiece(t));
   if (!current?.length) return mergeTurns([], srv);
   const merged = mergeTurns(current, srv);
   const byKey = new Map(merged.map((t) => [turnKey(t), t]));
@@ -143,11 +143,13 @@ export function rebase(current, server) {
   // Where the read ends in what this client had: what came after that here is newer than the read. When the read
   // knows none of it, time decides (older turns are outside the read's window and drop).
   let lastKnown = -1; current.forEach((t, i) => { if (keys.has(turnKey(t))) lastKnown = i; });
-  const firstTs = srv.find((t) => t.ts)?.ts ?? '';
+  const firstTs = read.find((t) => t.ts)?.ts ?? '';
   const newer = new Set(current.filter((t, i) => !keys.has(turnKey(t)) && (lastKnown >= 0 ? i > lastKnown : !firstTs || !t.ts || t.ts >= firstTs)).map(turnKey));
   const rest = merged.filter((t) => !keys.has(turnKey(t)) && (t.local || t.streamed || t.localReply || t.pending || newer.has(turnKey(t))));
+  const after = new Set(rest);
+  const older = srv.length < read.length ? merged.filter((t) => !keys.has(turnKey(t)) && !after.has(t)) : [];
   // A server turn that merging dropped (a stale pending copy of a reply already here) stays dropped.
-  return [...srv.map((s) => byKey.get(turnKey(s))).filter(Boolean), ...rest];
+  return [...older, ...srv.map((s) => byKey.get(turnKey(s))).filter(Boolean), ...rest];
 }
 
 // ---------------------------------------------------------------- tool calls

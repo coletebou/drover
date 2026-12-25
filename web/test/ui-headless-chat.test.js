@@ -90,3 +90,19 @@ test('a full read that holds pieces and the whole message keeps what came before
   // Read whole again, then polled: still one copy of everything.
   assert.deepEqual(said(chatItems(await polled([...steps, [], []], { full: [2, 3] }))), [...known, ['assistant', 'The whole answer.']]);
 });
+
+test('a message sent while a full read is under way stays under the older turns the read brings', async () => {
+  const entry = { id: 'cx-3', engine: 'codex', cwd: '/w', status: 'busy', startedAt: at(0), threadId, events: [{ ts: at(0), type: 'user', text: 'old q' }, whole(5, 'old a', 'msg-0'), ...many(10, 20)], subscribers: new Set() };
+  launch.headless.set(entry.id, entry);
+  try {
+    const echo = { role: 'user', text: 'my new question', ts: at(100), local: true, localId: 'local:1' };   // sent from here, not in the read
+    const read = async () => (await api.dispatchLocal('sessions.transcript', { id: entry.id, limit: 300 })).turns;
+    const old = [['user', 'old q'], ['assistant', 'old a']];
+    let turns = rebase([echo], await read());   // the first read of a chat just opened
+    assert.deepEqual(said(chatItems(turns)), [...old, ['user', 'my new question']]);
+    // The reply that was streaming completes before the message reaches the session: a full read brings it above the echo.
+    entry.events.push(whole(200, 'streamed a'));
+    turns = rebase(turns, await read());
+    assert.deepEqual(said(chatItems(turns)), [...old, ['assistant', 'streamed a'], ['user', 'my new question']]);
+  } finally { launch.headless.delete(entry.id); }
+});
