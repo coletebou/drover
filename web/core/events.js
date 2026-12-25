@@ -211,13 +211,27 @@ export async function signature(file = EVENTS_PATH) {
   return parts.length ? parts.join('|') : null;
 }
 
+/**
+ * Append one line. A file that does not end in a newline (a writer died part way, or something saved it without one)
+ * gets one first: glued to that end, this line and the one before it would never parse again. Two writers that both
+ * see it leave a blank line, which every reader skips.
+ */
+async function appendLine(file, line) {
+  const fh = await open(file, 'a+');
+  try {
+    const { size } = await fh.stat();
+    const unended = size > 0 && (await readRange(fh, size - 1, 1))[0] !== 0x0a;
+    await fh.appendFile(`${unended ? '\n' : ''}${line}\n`, 'utf8');
+  } finally { await fh.close(); }
+}
+
 /** Append one event. Returns the stored event (with id, ts, host, actor). */
 export async function append(ev, { actor = 'drover', file = EVENTS_PATH } = {}) {
   validateEvent(ev);
   await maybeSyncLegacy(file);
   // A client that sends the generic "owner" is recorded as the configured owner (core/owner.js).
   const stored = { id: uuidv7(), ts: new Date().toISOString(), host: shortHost(), actor: ownerActor(actor), ...ev };
-  await appendFile((await segmented(file)) ? segmentFor(stored.ts, file) : file, JSON.stringify(stored) + '\n', 'utf8');
+  await appendLine((await segmented(file)) ? segmentFor(stored.ts, file) : file, JSON.stringify(stored));
   if (file === EVENTS_PATH) for (const l of appendListeners) { try { l(stored); } catch { /* a listener must never break an append */ } }
   return stored;
 }
