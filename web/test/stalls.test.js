@@ -129,6 +129,8 @@ describe('ownerAsk: a final reply that hands the owner a decision', () => {
   for (const text of reports) test(`reports, no ask: ${JSON.stringify(text.slice(0, 50))}`, () => assert.equal(ownerAsk(text), null));
   test('the asking line keeps its paths, numbers and names as written; only real emphasis goes', () => {
     for (const same of ['Delete "**/*.log"?', 'Raise 2**20 to 2**24?', 'Rename __init__.py?', '**/*.log can go?', 'Delete lib/** (all of it?)', '#117 first?']) assert.deepEqual(ownerAsk(`Done.\n\n${same}`), { line: same, why: 'question' });
+    // A lone * or _ is a glob or a name as often as it is italics: in the line that asks, it stays.
+    for (const same of ['Delete *_bak and tmp_*?', 'Delete *foo*?', 'Drop _tmp_?', 'Delete "foo_*" and "*_bak"?', 'Is *this* ok?', 'Drop ***foo* and _x_?']) assert.equal(ownerAsk(`Done.\n\n${same}`)?.line, same);
     for (const [text, line, why] of [
       ['**Should I delete the old cache?**', 'Should I delete the old cache?', 'question'],
       ['Built.\n\n**Should I delete\nthe old cache?**', 'the old cache?', 'question'],

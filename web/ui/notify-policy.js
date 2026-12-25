@@ -318,8 +318,9 @@ function roleOf(mark, size, before, next, after, afterPair) {
  * one path or number into another in a question the owner is about to approve. So a run of * or _ goes only when it is
  * clearly emphasis, paired with a run before it; everything else (globs, 2**20, foo_bar, __init__) stays as written, and
  * so does all code. One exception: the last ** goes without its pair before a plain word, for a reply cut off inside bold.
+ * single false: marks go two by two only (**bold**, never *italic*), so the odd one of a run always stays.
  */
-function unmark(s) {
+function unmark(s, single = true) {
   const out = []; const runs = []; const open = [];
   const last = { ' ': -1, '"': -1, "'": -1, name: -1 };   // where each was last seen outside code; name: a / or _ or .x, as in a file name
   let at = 0; let previous = null;
@@ -331,8 +332,11 @@ function unmark(s) {
     out.push(between); at = end;
     if (m[0][0] === '`') { out.push(m[2] ?? ''); continue; }
     const mark = m[0][0], before = s[start - 1] ?? ' ', next = s[end] ?? ' ';
+    const inName = m[0].length === 1 && (mark === '*' ? before === '_' || next === '_'   // *_bak, foo_*: neither mark is emphasis
+      : (next === '*' && s[end + 1] !== '*') || (before === '*' && s[start - 2] !== '*'));
+    const kept = inName ? 1 : single ? 0 : m[0].length % 2, size = m[0].length - kept;   // marks that stay whatever follows, and those a pair may take
     const afterPair = before === '/' && previous?.end === start - 1 && previous.size === 0;
-    const run = { mark, size: m[0].length, before, next, end, slot: out.length, ...roleOf(mark, m[0].length, before, next, s.slice(end, end + 2), afterPair) };
+    const run = { mark, size, kept, before, next, end, slot: out.length, ...roleOf(mark, size, before, next, s.slice(end, end + 2), afterPair) };
     out.push(''); runs.push(run);
     if (run.closes) {
       for (let k = open.length - 1; k >= Math.max(0, open.length - OPENERS_MAX) && run.size; k--) {
@@ -342,13 +346,13 @@ function unmark(s) {
       }
     }
     if (run.size && run.opens) open.push(run);
-    if (mark === '_' && run.size && !run.opens) last.name = start;
+    if (mark === '_' && (kept || (run.size && !run.opens))) last.name = start;
     previous = run;
   }
   const lastStrong = runs.findLast((run) => run.mark === '*' && run.size > 1);
   for (const run of runs) {
     const cutOff = run === lastStrong && run.opens && run.before === ' ' && CUT_OFF.test(s.slice(run.end, run.end + 40));
-    out[run.slot] = cutOff ? '' : run.mark.repeat(run.size);
+    out[run.slot] = run.mark.repeat(cutOff ? run.kept : run.kept + run.size);
   }
   return out.join('') + s.slice(at);
 }
@@ -366,14 +370,14 @@ function pairSize(a, b, last) {
   return size;
 }
 
-/** The lines of one block (BLOCK) without their marks. A pair may run over a line end; the lines stay as many as they were. */
-const plainLines = (block) => unmark(block
+/** The lines of one block (BLOCK) without their marks (single: unmark). A pair may run over a line end; the lines stay as many as they were. */
+const plainLines = (block, single = true) => unmark(block
   .replace(HEADING, (_m, lead, title) => lead + title.replace(/(?<=[ \t])#+[ \t]*$/, '')).replace(LINE_MARKS, '')
-  .split('\n').map((l) => l.replace(/\s+/g, ' ').trim()).join(' \n ')).split('\n');   // a space on both sides: unmark sees a line end as one
+  .split('\n').map((l) => l.replace(/\s+/g, ' ').trim()).join(' \n '), single).split('\n');   // a space on both sides: unmark sees a line end as one
 
 /** About `max` chars from the end of a reply (where the question or the result is), cut on a word. Its marks go; foo_bar.js, #12 and a > b stay. */
 export function excerpt(text, max = 200) {
-  const t = String(text ?? '').replace(/```[\s\S]*?```/g, ' [code] ').split(BLOCK).flatMap(plainLines).join(' ').replace(/\s+/g, ' ').trim();
+  const t = String(text ?? '').replace(/```[\s\S]*?```/g, ' [code] ').split(BLOCK).flatMap((block) => plainLines(block)).join(' ').replace(/\s+/g, ' ').trim();
   if (t.length <= max) return t;
   const tail = t.slice(-max);
   const sp = tail.indexOf(' ');
@@ -389,10 +393,11 @@ export function endsWithQuestion(text) {
 
 /**
  * A reply's meaningful lines, code blocks out: { bare, shown }. bare has every mark off, as endsWithQuestion reads it: it
- * only says what a line is. shown is what the owner reads, so its paths and numbers stay as written (unmark).
+ * only says what a line is. shown is what the owner reads, so its paths and numbers stay as written: only ** and __ pairs
+ * and backticks go, because a lone * or _ in a question is a glob or a name as often as it is italics.
  */
 const replyLines = (text) => String(text ?? '').replace(/```[\s\S]*?```/g, '').split(BLOCK).flatMap((block) => {
-  const shown = plainLines(block);
+  const shown = plainLines(block, false);
   return block.split('\n').map((l, i) => ({ bare: l.replace(/[*_`>#\s]+$/g, '').replace(/^[#>*\-\s]+/, '').replace(/\*\*|__/g, '').trim(), shown: shown[i].replace(/^\s*(?:-\s+)*/, '').trim() }));
 }).filter((l) => l.bare);
 const unnumbered = (l) => l && { bare: l.bare.replace(/^\d+[.)]\s+/, ''), shown: l.shown.replace(/^\d+[.)]\s+/, '') };

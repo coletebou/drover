@@ -291,6 +291,7 @@ describe('classifyAsk', () => {
       'Delete "**/*.log"?', "Run eslint '**/*.ts'?", 'Set --exclude=**/dist?', 'Add "src/**/*.js" and "lib/**"?', 'Raise 2**20 to 2**24?', 'Use 10**6 or 10**9?', 'x**2 + y**2',
       '2**3**4', 'a**n + b**n', 'Delete **/*test*?', 'find . -name "*foo*"', '--include=*foo*', '"**kwargs" and "**opts"', 'def f(*args, **kwargs):', 'f(a,**kw) or g(b,**kw)', 'Use **kwargs and lib/**?',
       'Rename __init__ now', '__init__ and __main__', '__init__.py and src/__tests__?', '_foo_bar_ and _baz_qux_', '*a_b.js* or *c_d.js*',
+      'Delete "foo_*" and "*_bak"?', 'Delete "*_bak" and "foo_*"?', 'Delete *_bak and tmp_*?', 'Delete *_bak and tmp_?',
       '*.env*', '_.env_', '**/tmp/build/**', '*cut mid', '_cut mid', 'yes/*no*?', '_Approve_/reject?', '*x*s',
     ]) assert.equal(excerpt(same), same);
     for (const [src, want] of [
@@ -299,7 +300,7 @@ describe('classifyAsk', () => {
       // a pair, and a stray backtick, end with their paragraph or list item
       ['The stray ` tick.\n\n**Ship it now?**\n\nUse the ` key.', 'The stray tick. Ship it now? Use the key.'], ['- a ` b\n- **c**\n- d `', '- a b - c - d'],
     ]) assert.equal(excerpt(src), want, src);
-    const names = ['**/*.log', 'src/**/*.js', 'lib/**', '*.ts', 'foo_bar.js', '__init__.py', '2**20', '**/dist', '**kwargs', '*foo*', 'x**2', '_private', 'src/__tests__', 'a_b_', '**', 'build/*'];
+    const names = ['**/*.log', 'src/**/*.js', 'lib/**', '*.ts', 'foo_bar.js', '__init__.py', 'foo_*', '*_bak', '2**20', '**/dist', '**kwargs', '*foo*', 'x**2', '_private', 'src/__tests__', 'a_b_', '**', 'build/*'];
     const wrong = [];
     for (const [l, r] of [['"', '"'], ["'", "'"], ['=', '']]) for (const a of names) for (const b of names) { const t = `Use ${l}${a}${r} and ${l}${b}${r}?`; if (excerpt(t) !== t) wrong.push(t); }
     assert.deepEqual(wrong, []);
