@@ -71,3 +71,18 @@ test('canIncrement', () => {
   assert.equal(canIncrement({ engine: 'claude', offset: 0 }), false);
   assert.equal(canIncrement({ engine: 'codex', offset: 5 }), false);
 });
+
+// sessions.transcript for a headless Codex agent (web/core/api.js headlessTurns): a turn per streamed chunk, marked
+// delta, then the whole message.
+const chunk = (text) => ({ role: 'assistant', ts: '2026-10-11T18:00:01.000Z', text, delta: true });
+const headless = (turns) => ({ engine: 'codex', headless: true, offset: turns.length, turns });
+
+test('a streamed headless reply is one turn, and the whole message replaces its chunks', () => {
+  const user = { role: 'user', ts: '2026-10-11T18:00:00.000Z', text: 'Run the tests' };
+  const streaming = [user, ...['Two', ' ', 'tests', ' failed.'].map(chunk)];
+  const s1 = mergeTranscript(null, headless(streaming));
+  assert.deepEqual(s1.turns.map((t) => [t.role, t.text]), [['user', 'Run the tests'], ['assistant', 'Two tests failed.']]);
+  const whole = { role: 'assistant', ts: '2026-10-11T18:00:02.000Z', text: 'Two tests failed.' };
+  const s2 = mergeTranscript(s1, headless([...streaming, whole, chunk('Fixing'), chunk(' them.')]));
+  assert.deepEqual(s2.turns.map((t) => [t.role, t.text]), [['user', 'Run the tests'], ['assistant', 'Two tests failed.'], ['assistant', 'Fixing them.']]);
+});

@@ -24,13 +24,30 @@ function result(x) {
 }
 
 /**
+ * A headless Codex reply arrives as one turn per streamed chunk (delta: true), then once more whole. Chunks in a row
+ * are one turn, and the whole message takes their place.
+ */
+function joinDeltas(rawTurns) {
+  const out = [];
+  for (const t of rawTurns) {
+    const last = out.at(-1);
+    if (last?.delta === true && t?.role === 'assistant') {
+      if (t.delta === true) { out[out.length - 1] = { ...last, text: `${last.text ?? ''}${t.text ?? ''}` }; continue; }
+      if (typeof t.text === 'string' && t.text.trim()) { out[out.length - 1] = t; continue; }
+    }
+    out.push(t);
+  }
+  return out;
+}
+
+/**
  * @param {any[]} rawTurns
  * @returns {{role:string, ts:string|null, text:string, tools:string[], calls:object[], results?:object[], uuid?:string, id?:string, meta?:boolean, queued?:boolean, via?:string, actor?:string, from?:string, pending?:boolean, inReplyTo?:string, thread?:string}[]}
  */
 export function normalizeTurns(rawTurns) {
   if (!Array.isArray(rawTurns)) return [];
   const out = [];
-  for (const t of rawTurns) {
+  for (const t of joinDeltas(rawTurns)) {
     if (!t || typeof t !== 'object' || t.role === 'thinking' || t.role === 'title' || t.role === 'queue') continue;
     const role = ROLE[t.role] ?? 'system';
     const text = typeof t.text === 'string' ? t.text : t.text == null ? '' : String(t.text);
