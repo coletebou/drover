@@ -426,7 +426,8 @@ focused (a launched implementer on hz-forge sat at it on 2026-11-07). A tmux Cla
 `customApiKeyResponses.approved` or `.rejected` in the global config, exactly as Claude Code does. The key is the launch's
 own `ANTHROPIC_API_KEY`, else the tmux server's global environment, else the daemon's. Policy: an approved key on the host
 means approve (a rotated key); else a rejected key means reject (the host uses its subscription); on a host with no answers,
-reject when it has a subscription login and approve otherwise. It never approves on a subscription host, because that would
+reject when it has a subscription login and approve when it has none; when the macOS Keychain lookup times out or fails,
+nothing is written and the session asks. It never approves on a subscription host, because that would
 move every session there to API billing. `apiKey: approve|reject|ask` (launch.start, `drover_launch`) overrides this; `ask`
 leaves the dialog. The result and event carry `apiKey: { file, answer, changed, reason }` only when it wrote, and never the
 key or any part of it.

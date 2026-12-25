@@ -539,6 +539,47 @@ describe('Claude Code: ~/.claude.json customApiKeyResponses (the "Detected a cus
     } finally { clearInterval(timer); Object.defineProperty(process, 'platform', platform); process.env.PATH = PATH; trust._deps.hasSubscription = stub; }
   });
 
+  describe('the Keychain lookup (macOS) approves only on a definite "item not found"', () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform'), PATH = process.env.PATH, bound = trust._deps.keychainTimeoutMs;
+    let bin, stub;
+    before(async () => {
+      bin = await freshDir('bin'); stub = trust._deps.hasSubscription;
+      Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' });
+      process.env.PATH = `${bin}:${PATH}`;
+      trust._deps.hasSubscription = real.sub;
+    });
+    after(() => { Object.defineProperty(process, 'platform', platform); process.env.PATH = PATH; trust._deps.hasSubscription = stub; });
+    const fake = (body) => writeFile(path.join(bin, 'security'), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    const undecided = async (why) => {
+      const r = await run({});
+      assert.equal(r.answer, undefined, 'neither approved nor rejected');
+      assert.match(r.skipped, why);
+      assert.equal(await readFile(CLAUDE, 'utf8'), '{}', 'nothing recorded');
+    };
+
+    test('found: rejected', async () => { await fake('exit 0'); assert.equal((await run({})).answer, 'rejected'); assert.deepEqual((await responses()).rejected, [SUFFIX]); });
+    test('exit 44 (item not found): approved', async () => { await fake('exit 44'); assert.equal((await run({})).answer, 'approved'); assert.deepEqual((await responses()).approved, [SUFFIX]); });
+    for (const code of [1, 36, 51]) test(`exit ${code}: skipped, nothing recorded`, async () => { await fake(`exit ${code}`); await undecided(/subscription login.*exited/); });
+    test('killed by a signal: skipped, nothing recorded', async () => { await fake('kill -9 $$'); await undecided(/subscription login.*signal/); });
+    test('a timeout: skipped, nothing recorded, and the lookup is killed', async () => {
+      const pidFile = path.join(bin, 'pid');
+      await fake(`echo $$ > '${pidFile}'\nexec sleep 30`);
+      trust._deps.keychainTimeoutMs = 1000;
+      try { await undecided(/subscription login.*timed out/); } finally { trust._deps.keychainTimeoutMs = bound; }
+      const pid = Number(await readFile(pidFile, 'utf8')), alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+      for (let i = 0; i < 100 && alive(); i++) await new Promise((r) => setTimeout(r, 20));
+      assert.ok(!alive(), 'the hung `security` is gone');
+    });
+    test('`security` not on PATH: skipped on macOS, approved elsewhere (no Keychain there)', async () => {
+      process.env.PATH = await freshDir('empty');
+      try {
+        await undecided(/subscription login.*ENOENT/);
+        Object.defineProperty(process, 'platform', { ...platform, value: 'linux' });
+        assert.equal((await run({})).answer, 'approved');
+      } finally { process.env.PATH = `${bin}:${PATH}`; Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' }); }
+    });
+  });
+
   test('an answer recorded while the subscription lookup runs is kept', async () => {
     const stub = trust._deps.hasSubscription;
     trust._deps.hasSubscription = async () => { await writeFile(CLAUDE, JSON.stringify({ customApiKeyResponses: { approved: [], rejected: [SUFFIX] } })); return false; };

@@ -28,7 +28,9 @@
 // rejected; No does the reverse. answerClaudeApiKey answers it the way the host already answers: any approved key means
 // the host runs on API keys (a rotated key is approved); else any rejected key means it uses its subscription (reject,
 // Claude Code's own recommendation); on a host with no answers yet, a subscription login means reject and none means
-// approve, because the key is then the only way in. An explicit per-launch apiKey of approve, reject or ask wins.
+// approve, because the key is then the only way in; when the Keychain lookup cannot tell (it times out, or fails with
+// anything but "item not found"), nothing is written and the session asks. An explicit per-launch apiKey of approve,
+// reject or ask wins.
 // This must never default to approve: approving a key silently moves every session on a subscription host (the Mac mini)
 // from the subscription to API billing. The key and its suffix are never logged, returned, or put in an event or error.
 // Codex 0.163.0 asks only inside a git repository ("Trusting will apply to the repository root") and writes
@@ -41,12 +43,12 @@ import { readFile, writeFile, rename, stat, lstat, chmod, mkdir, rmdir, realpath
 import { readFileSync, statSync, realpathSync, existsSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import path from 'node:path';
-import { tryRun } from './proc.js';
+import { run } from './proc.js';
 
-export const _deps = { home: () => process.env.HOME, log: (m) => console.error(`[trust] ${m}`), now: () => Date.now(), lockWaitMs: 3000,
+export const _deps = { home: () => process.env.HOME, log: (m) => console.error(`[trust] ${m}`), now: () => Date.now(), lockWaitMs: 3000, keychainTimeoutMs: 5000,
   /** The tmux server's global environment as text (NAME=value lines), or null when no server is up. Test seam. */
   tmuxGlobalEnv: () => new Promise((resolve) => execFile('tmux', ['show-environment', '-g'], { encoding: 'utf8', timeout: 5000, maxBuffer: 4 << 20 }, (err, out) => resolve(err ? null : out))),
-  /** True when this host has a Claude subscription login. Existence only: the secret is never read. Test seam. */
+  /** Whether this host has a Claude subscription login; throws when it cannot tell. Existence only: the secret is never read. Test seam. */
   hasSubscription: (env, home) => hasSubscriptionLogin(env, home) };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -361,13 +363,18 @@ export async function trustFolder(engine, dir, opts = {}) {
 /** Claude Code's normalization of a key for customApiKeyResponses: trimmed, last 20 characters. */
 const normalizeKey = (key) => key.trim().slice(-20);
 
-/** Whether this host has a Claude subscription login: CLAUDE_CODE_OAUTH_TOKEN, a credentials file with claudeAiOauth.accessToken, or (macOS) the Keychain item. Reads no secret into memory beyond the file's JSON check. */
+/** Whether this host has a Claude subscription login: CLAUDE_CODE_OAUTH_TOKEN, a credentials file with claudeAiOauth.accessToken, or (macOS) the Keychain item. Reads no secret into memory beyond the file's JSON check. Throws (unknownLogin) when the Keychain gives no definite answer: only exit 44, item not found, means there is none. A missing `security` is no answer either: every Mac has one, and a host with no Keychain never gets that far. */
 async function hasSubscriptionLogin(env, home) {
   if (env.CLAUDE_CODE_OAUTH_TOKEN) return true;
   const dir = path.isAbsolute(env.CLAUDE_CONFIG_DIR ?? '') ? env.CLAUDE_CONFIG_DIR : path.join(home, '.claude');
   try { if (JSON.parse(readFileSync(path.join(dir, '.credentials.json'), 'utf8'))?.claudeAiOauth?.accessToken) return true; } catch { /* none */ }
   if (process.platform === 'darwin' && !env.CLAUDE_CONFIG_DIR) {
-    return (await tryRun('security', ['find-generic-password', '-s', 'Claude Code-credentials'], { timeoutMs: 5000 })).code === 0;   // no -w: existence only
+    try {
+      return (await run('security', ['find-generic-password', '-s', 'Claude Code-credentials'], { timeoutMs: _deps.keychainTimeoutMs, okCodes: [0, 44] })).code === 0;   // no -w: existence only
+    } catch (e) {
+      const why = e.timedOut ? 'timed out' : typeof e.code === 'number' ? `exited ${e.code}` : e.code ? `failed: ${e.code}` : 'was ended by a signal';
+      throw Object.assign(new Error(`could not tell whether this host has a subscription login (the Keychain lookup ${why}); the dialog is left to the session`), { unknownLogin: true });
+    }
   }
   return false;
 }
@@ -425,7 +432,7 @@ export async function answerClaudeApiKey({ env = process.env, childEnv = {}, api
     });
     return await attempt() ?? await attempt(Boolean(await _deps.hasSubscription(env, home)));
   } catch (e) {
-    _deps.log(`claude API key answer: ${e.code ?? 'error'}`);
-    return { skipped: e.busy ? e.message : `${e.code ?? 'error'}: could not answer the API key question` };
+    _deps.log(`claude API key answer: ${e.unknownLogin ? e.message : e.code ?? 'error'}`);
+    return { skipped: e.busy || e.unknownLogin ? e.message : `${e.code ?? 'error'}: could not answer the API key question` };
   }
 }
