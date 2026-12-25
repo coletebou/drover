@@ -3,7 +3,7 @@
 // .hasTrustDialogAccepted; Codex: config.toml [projects."<root>"] trust_level), and changes nothing else.
 // Everything runs in a temp HOME with fake configs; the git repositories and worktrees are real ones made there.
 // Run: node --test test/trust.test.js
-import { test, describe, before, after } from 'node:test';
+import { test, describe, before, beforeEach, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile, rm, symlink, stat, lstat, chmod, utimes, rmdir } from 'node:fs/promises';
 import { existsSync, realpathSync } from 'node:fs';
@@ -578,6 +578,34 @@ describe('Claude Code: ~/.claude.json customApiKeyResponses (the "Detected a cus
         assert.equal((await run({})).answer, 'approved');
       } finally { process.env.PATH = `${bin}:${PATH}`; Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' }); }
     });
+  });
+
+  describe('the credentials file approves only when it is absent or holds no login', () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform'), CREDS = path.join(HOME, '.claude', '.credentials.json');
+    const FAKE = 'fake-placeholder-token';
+    let stub;
+    before(async () => {
+      stub = trust._deps.hasSubscription;
+      Object.defineProperty(process, 'platform', { ...platform, value: 'linux' });
+      trust._deps.hasSubscription = real.sub;
+      await mkdir(path.dirname(CREDS), { recursive: true });
+    });
+    beforeEach(() => rm(CREDS, { recursive: true, force: true }));
+    after(async () => { await rm(CREDS, { recursive: true, force: true }); Object.defineProperty(process, 'platform', platform); trust._deps.hasSubscription = stub; });
+    const undecided = async (why) => {
+      const r = await run({});
+      assert.equal(r.answer, undefined, 'neither approved nor rejected');
+      assert.match(r.skipped, why);
+      assert.equal(await readFile(CLAUDE, 'utf8'), '{}', 'nothing recorded');
+      assert.ok(!`${r.skipped}\n${logs.join('\n')}`.includes(FAKE.slice(0, 8)), 'no part of the file in the result or the log');
+    };
+
+    test('absent: approved', async () => { assert.equal((await run({})).answer, 'approved'); assert.deepEqual((await responses()).approved, [SUFFIX]); });
+    test('a login: rejected', async () => { await writeFile(CREDS, JSON.stringify({ claudeAiOauth: { accessToken: FAKE } })); assert.equal((await run({})).answer, 'rejected'); assert.deepEqual((await responses()).rejected, [SUFFIX]); });
+    for (const text of ['{}', 'null', '{"claudeAiOauth":{}}']) test(`${text}, no login in it: approved`, async () => { await writeFile(CREDS, text); assert.equal((await run({})).answer, 'approved'); });
+    for (const [name, text] of [['truncated', `{"claudeAiOauth":{"accessToken":"${FAKE}`], ['malformed', FAKE], ['empty', '']]) test(`${name}: skipped, nothing recorded`, async () => { await writeFile(CREDS, text); await undecided(/subscription login.*does not parse/); });
+    test('a read error: skipped, nothing recorded', async () => { await mkdir(CREDS); await undecided(/subscription login.*EISDIR/); });
+    test('no read permission: skipped, nothing recorded', { skip: process.getuid?.() === 0 && 'root reads it anyway' }, async () => { await writeFile(CREDS, '{}'); await chmod(CREDS, 0); await undecided(/subscription login.*EACCES/); });
   });
 
   test('an answer recorded while the subscription lookup runs is kept', async () => {
