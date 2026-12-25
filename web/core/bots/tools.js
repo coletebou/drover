@@ -18,7 +18,7 @@ import { SHARED_BOT, publicBase, botPrefix } from './oauth.js';
 import { accessForGrant } from './access.js';
 import { tenantTools } from './tenant-tools.js';
 import * as askPages from '../ask/ops.js';
-import { sanitizeSearchHits, sanitizeFeatures, sanitizeSession, projectMatches, clean, cleanLabel, cleanLabels, cleanError } from './policy.js';
+import { sanitizeSearchHits, sanitizeFeatures, sanitizeSession, projectMatches, outbound, cleanLabel, cleanLabels, cleanError } from './policy.js';
 
 const N = grok.NEEDS_OWNER;
 
@@ -102,7 +102,7 @@ async function wholeBrainEntry(dispatch, slug) {
     body += next.body;
     e = { ...e, hasMore: Boolean(next.hasMore) };
   }
-  return { ...e, body: clean(body, Infinity), truncated: Boolean(e.hasMore) };
+  return { ...e, body: outbound(body, Infinity), truncated: Boolean(e.hasMore) };
 }
 
 /** A project argument: a repo directory name like webapp (its worktrees and sibling checkouts match it). */
@@ -196,7 +196,7 @@ export function botTools(grant, { dispatch, host = eventsMod.shortHost(), readEv
           const count = (st) => sessions.filter((s) => s.status === st).length;
           return { host: h.host, up: h.ok !== false, counts: { total: sessions.length, busy: count('busy'), idle: count('idle'), waiting: count('waiting') }, sessions };
         });
-        return { ts: fleet?.ts ?? null, hosts, bots: bots.map((b) => ({ id: b.id, name: b.name, state: b.state, summary: clean(b.summary, 500), task: clean(b.task, 200), status: b.status, live: b.live, lastSeenAt: b.lastSeenAt, routine: b.routine, ...(b.stale ? { stale: { since: b.stale.since, reason: clean(b.stale.reason, 700) } } : {}) })) };
+        return { ts: fleet?.ts ?? null, hosts, bots: bots.map((b) => ({ id: b.id, name: b.name, state: b.state, summary: outbound(b.summary, 500), task: outbound(b.task, 200), status: b.status, live: b.live, lastSeenAt: b.lastSeenAt, routine: b.routine, ...(b.stale ? { stale: { since: b.stale.since, reason: outbound(b.stale.reason, 700) } } : {}) })) };
       },
     },
     {
@@ -239,7 +239,7 @@ export function botTools(grant, { dispatch, host = eventsMod.shortHost(), readEv
           const now = new Date().toISOString();
           msgs = msgs.map((m) => (m.readAt ? m : { ...m, readAt: now }));
         }
-        return { you: grok.idFor(me), messages: msgs.map((m) => ({ ...m, text: clean(m.text, 20_000) })) };
+        return { you: grok.idFor(me), messages: msgs.map((m) => ({ ...m, text: outbound(m.text, 20_000) })) };
       },
     },
     {
@@ -248,7 +248,7 @@ export function botTools(grant, { dispatch, host = eventsMod.shortHost(), readEv
       inputSchema: schema({ since: STR('event id or ISO time to start after'), limit: NUM('max items, default 20') }), annotations: READ_HINTS,
       async run(args) {
         const { evs, idx } = await grok.threadState();
-        return { you: grok.idFor(me), owner: OWNER, sent: grok.sentFrom(evs, me, { since: args.since, limit: args.limit, idx }).map((c) => ({ event: c.event, ts: c.ts, inReplyTo: c.inReplyTo, to: c.to, state: c.state, read: c.read, text: clean(c.text, 600) })) };
+        return { you: grok.idFor(me), owner: OWNER, sent: grok.sentFrom(evs, me, { since: args.since, limit: args.limit, idx }).map((c) => ({ event: c.event, ts: c.ts, inReplyTo: c.inReplyTo, to: c.to, state: c.state, read: c.read, text: outbound(c.text, 600) })) };
       },
     },
     {
@@ -346,7 +346,7 @@ export function botTools(grant, { dispatch, host = eventsMod.shortHost(), readEv
       }, ['action']), annotations: READ_HINTS,
       async run(args) {
         const lim = Math.max(1, Math.min(50, Number(args.limit) || 20));
-        const view = (x) => ({ id: x.id, kind: x.kind ?? null, status: x.status ?? null, repo: cleanLabel(x.repo) ?? null, title: clean(x.title, 300), body: clean(x.body ?? x.snippet ?? '', 4000), tags: cleanLabels(x.tags), created_at: x.created_at ?? null, updated_at: x.updated_at ?? null });
+        const view = (x) => ({ id: x.id, kind: x.kind ?? null, status: x.status ?? null, repo: cleanLabel(x.repo) ?? null, title: outbound(x.title, 300), body: outbound(x.body ?? x.snippet ?? '', 4000), tags: cleanLabels(x.tags), created_at: x.created_at ?? null, updated_at: x.updated_at ?? null });
         const filters = { ...(args.status ? { status: args.status } : {}), ...(args.kind ? { kind: args.kind } : {}) };
         if (args.action === 'show') {
           if (typeof args.id !== 'string' || !args.id.trim()) throw new Error('id is required for show');
@@ -371,7 +371,7 @@ export function botTools(grant, { dispatch, host = eventsMod.shortHost(), readEv
       annotations: READ_HINTS,
       async run(args) {
         const r = await dispatch('brain.search', { query: args.query, ...(args.limit ? { limit: args.limit } : {}), ...(args.kinds ? { kinds: args.kinds } : {}) });
-        return { hits: (r?.hits ?? []).map((h) => ({ slug: h.slug, title: clean(h.title, 200), kind: h.kind, namespace: h.namespace, author: h.authorAgent ?? null, updatedAt: h.updatedAt ?? null, snippet: clean(h.snippet, 600), score: h.score ?? null })) };
+        return { hits: (r?.hits ?? []).map((h) => ({ slug: h.slug, title: outbound(h.title, 200), kind: h.kind, namespace: h.namespace, author: h.authorAgent ?? null, updatedAt: h.updatedAt ?? null, snippet: outbound(h.snippet, 600), score: h.score ?? null })) };
       },
     },
     {
@@ -382,7 +382,7 @@ export function botTools(grant, { dispatch, host = eventsMod.shortHost(), readEv
         const e = await wholeBrainEntry(dispatch, args.slug);
         if (!e) throw new Error('no brain entry with that slug');
         const from = Math.max(0, Math.floor(Number(args.offset) || 0));
-        return { slug: e.slug, title: clean(e.title, 200), kind: e.kind, namespace: e.namespace, author: e.authorAgent ?? null, updatedAt: e.updatedAt ?? null, body: e.body.slice(from, from + BRAIN_WINDOW), offset: from, bodyChars: e.body.length, hasMore: from + BRAIN_WINDOW < e.body.length, ...(e.truncated ? { truncated: true } : {}) };
+        return { slug: e.slug, title: outbound(e.title, 200), kind: e.kind, namespace: e.namespace, author: e.authorAgent ?? null, updatedAt: e.updatedAt ?? null, body: e.body.slice(from, from + BRAIN_WINDOW), offset: from, bodyChars: e.body.length, hasMore: from + BRAIN_WINDOW < e.body.length, ...(e.truncated ? { truncated: true } : {}) };
       },
     },
     {

@@ -3,22 +3,36 @@
 // is no content filter: a bot sees what the owner's agents see. Every string that goes out is cleaned on the way:
 // secrets redacted (core/native.js redactSecrets), home paths shortened to ~ (any machine's: a hit, a session or a note
 // comes from the whole fleet), long text cut. That holds for the labels a record carries and for the text of a failed
-// call as much as for its prose (cleanLabel, cleanError).
+// call as much as for its prose (cleanLabel, cleanError). Two cleanings: outbound() for what a tool returns, clean()
+// for what is stored, sent to a routine or put to the owner, where only this machine's own home is shortened.
 import { redactSecrets } from '../native.js';
 
-const HOME_RE = new RegExp(`${(process.env.HOME ?? '/nonexistent').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=/|\\b)`, 'g');
-// Any account's home on any machine: /home/<name>, /Users/<name>, and where those sit under /var (ostree systems), a
-// WSL drive or the Mac's data volume. Not the same words inside a URL or a relative path (example.com/home/page), but a
-// letter in front that is no path's does not hide one: an escaped line break in serialized text, a one-letter flag, a colour.
-const ANY_HOME_RE = /(?:(?<![\p{L}\p{N}_.~-])|(?<=\\[nrt]|\s-[A-Za-z]|\x1b\[[\d;]{0,16}m))(?:\/var|\/mnt\/[a-z]|\/System\/Volumes\/Data)?\/(?:home|Users)\/[\p{L}\p{N}_.@+-]*[\p{L}\p{N}_]/gu;
-// The gateway's own home goes second: it may sit elsewhere (/root), and alone it would leave the rest of a longer name.
-const homesToTilde = (s) => s.replace(ANY_HOME_RE, '~').replace(HOME_RE, '~');
+const HOME = (process.env.HOME ?? '/nonexistent').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const HOME_RE = new RegExp(`${HOME}(?=/|\\b)`, 'g');
+// The gateway's own home as a whole name: /home/dev-two is another account's, left to ANY_HOME.
+const OWN_HOME = new RegExp(`${HOME}(?![\\w.-])`, 'g');
+
+// Any account's home on any machine. /home/<word> is also how web routes read, so what counts is:
+const NAME = String.raw`[\p{L}\p{N}_.@+-]*[\p{L}\p{N}_]`;
+// - under a mount no route has (/var on ostree systems, a WSL drive, the Mac's data volume): always;
+const MOUNTED = String.raw`(?:\/var|\/mnt\/[a-z]|\/System\/Volumes\/Data)\/(?:home|Users)\/${NAME}`;
+// - /Users/<name>, with or without more after it, a name of two or three capitalized words when more follows;
+const MAC = String.raw`\/Users\/${NAME}(?:(?:\\? \p{Lu}[\p{L}\p{N}_.'-]*){1,2}(?=\/[^\s\/]))?`;
+// - /home/<name>/ and more;
+const LINUX = String.raw`\/home\/${NAME}(?=\/[^\s\/"'\x60)])`;
+// - /home/<name> alone only where the text says it is a folder: cwd=, box-b:, file://, cd, "cwd": (not ?next=).
+const ALONE = String.raw`(?<=[\w.-]:|file:\/\/|(?<![?&][\w.-]{0,40})=|\b(?:cd|ls|pushd|cwd|HOME|PWD)["']?\s?[:=]?\s?["'\x60]?)\/home\/${NAME}`;
+// Never inside a URL or a relative path (example.com/home/page/2) nor after an HTTP method; but an escaped line break in
+// serialized text, a one-letter flag or a colour code right in front does not hide one.
+const ANY_HOME = new RegExp(String.raw`(?:(?<![\p{L}\p{N}_.~-])|(?<=\\[nrt]|(?:^|\s)-[A-Za-z]|\x1b\[[\d;]{0,16}m))(?<!\b(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)\s{1,4})(?:${MOUNTED}|${MAC}|${LINUX}|${ALONE})`, 'gu');
+// A value that is a path and nothing else (a cwd, a repo): its leading home, whoever's.
+const LEADING_HOME = /^(?:\/var|\/mnt\/[a-z]|\/System\/Volumes\/Data)?\/(?:home|Users)\/[^\/]+(?=\/|$)/;
 
 /** The project names a path or a session's project field stands for: its repo directory, worktrees folded in. */
 export function projectOf(value) {
   if (typeof value !== 'string' || !value.trim()) return null;
   // Home paths first: an agent running in a home folder itself is in project ~, not one named after the account.
-  const parts = homesToTilde(value.trim()).replace(/\\/g, '/').split('/').map((s) => s.trim()).filter(Boolean);
+  const parts = value.trim().replace(OWN_HOME, '~').replace(LEADING_HOME, '~').replace(/\\/g, '/').split('/').map((s) => s.trim()).filter(Boolean);
   if (!parts.length) return null;
   // <repo>/.claude/worktrees/<slug> belongs to <repo>.
   const wt = parts.lastIndexOf('.claude');
@@ -33,10 +47,13 @@ export function projectMatches(repo, value) {
   return Boolean(name && p) && (name === p || name.startsWith(`${p}-`) || name.startsWith(`${p}.`));
 }
 
-/** A string fit to leave: secrets redacted, home paths as ~, cut to max characters. */
+/**
+ * A string without secrets: redacted, this machine's home as ~, cut to max characters. Another account's home stays, so
+ * two of them stay apart: an approval request (approvals.js) is told from the next by its cleaned text.
+ */
 export function clean(value, max = 2000) {
   if (value === undefined || value === null) return value;
-  const s = redactSecrets(homesToTilde(String(value)));
+  const s = redactSecrets(String(value).replace(HOME_RE, '~'));
   return s.length > max ? `${s.slice(0, max)}…` : s;
 }
 
@@ -46,23 +63,34 @@ export function clean(value, max = 2000) {
  */
 export function cleanId(value, max = 120) {
   if (value === undefined || value === null) return value;
-  const s = redactSecrets(homesToTilde(String(value)), { hexSafe: true });
+  const s = redactSecrets(String(value).replace(HOME_RE, '~'), { hexSafe: true });
   return s.length > max ? `${s.slice(0, max)}…` : s;
 }
 
-/** A label an agent chose for a record (a repo, which may be a checkout path; a tag): cleaned, its word-like names kept. */
-export const cleanLabel = (value, max = 200) => cleanId(value, max);
+/**
+ * A string as a tool returns it: clean(), and every machine's home paths as ~. Those go after the redactor, which knows
+ * an unprefixed token by the length of the run it stands in: a path shortened first would leave a short, visible one.
+ * hexSafe: ids and word-like names stay, as cleanId() keeps them.
+ */
+export function outbound(value, max = 2000, { hexSafe = false } = {}) {
+  if (value === undefined || value === null) return value;
+  const s = redactSecrets(String(value).replace(OWN_HOME, '~'), { hexSafe }).replace(ANY_HOME, '~').replace(HOME_RE, '~');
+  return s.length > max ? `${s.slice(0, max)}…` : s;
+}
+
+/** A label an agent chose for a record (a repo, which may be a checkout path; a tag), as a tool returns it. */
+export const cleanLabel = (value, max = 200) => outbound(value, max, { hexSafe: true })?.replace(LEADING_HOME, '~');
 /** The labels of a list field (tags), each cleaned; a missing one is an empty list. */
 export const cleanLabels = (value) => [value ?? []].flat().filter((x) => typeof x === 'string').map((x) => cleanLabel(x));
 
 /** What a failed call says to a bot: an adapter's error may name paths, a command's output or a key. Cleaned, a new error. */
-export const cleanError = (e) => new Error(cleanId(e instanceof Error ? e.message : String(e), 2000));
+export const cleanError = (e) => new Error(outbound(e instanceof Error ? e.message : String(e), 2000, { hexSafe: true }));
 
 /** Search hits as a bot sees them: what it needs to read a hit and follow it up, cleaned. */
 export function sanitizeSearchHits(hits = []) {
   return hits.map((h) => ({
-    score: h.score ?? null, kind: h.kind ?? null, title: clean(h.title, 200), project: projectOf(h.project ?? h.repo ?? h.cwd ?? null) ?? null,
-    role: h.role ?? null, ts: h.ts ?? null, snippet: clean(h.snippet, 600), host: h.host ?? null,
+    score: h.score ?? null, kind: h.kind ?? null, title: outbound(h.title, 200), project: projectOf(h.project ?? h.repo ?? h.cwd ?? null) ?? null,
+    role: h.role ?? null, ts: h.ts ?? null, snippet: outbound(h.snippet, 600), host: h.host ?? null,
     ...(h.sessionId ? { sessionId: h.sessionId } : {}), ...(h.kind === 'reflection' && h.id ? { id: h.id, status: h.status ?? null } : {}),
   }));
 }
@@ -70,7 +98,7 @@ export function sanitizeSearchHits(hits = []) {
 /** Features from the folded truth file, cleaned. */
 export function sanitizeFeatures(features = []) {
   return features.map((f) => ({
-    fid: f.fid, state: f.state, title: clean(f.title, 300), repo: cleanLabel(f.repo), notes: clean(f.notes, 2000), links: (f.links ?? []).map((l) => clean(l, 300)), created: f.created ?? null, updated: f.updated ?? null,
+    fid: f.fid, state: f.state, title: outbound(f.title, 300), repo: cleanLabel(f.repo), notes: outbound(f.notes, 2000), links: (f.links ?? []).map((l) => outbound(l, 300)), created: f.created ?? null, updated: f.updated ?? null,
     ...(f.untrusted ? { untrusted: true, untrustedBy: f.untrustedBy ?? [] } : {}),
   }));
 }
@@ -79,7 +107,7 @@ export function sanitizeFeatures(features = []) {
 export function sanitizeSession(s, { host } = {}) {
   return {
     host: host ?? s.host ?? null, engine: s.engine ?? null, status: s.status ?? null, live: Boolean(s.live),
-    id: s.id ?? null, name: clean(s.name ?? null, 120), project: projectOf(s.cwd ?? s.project ?? null),
-    ...(s.headline ? { headline: clean(s.headline, 200) } : {}), ...(s.summary ? { summary: clean(s.summary, 500) } : {}),
+    id: s.id ?? null, name: outbound(s.name ?? null, 120), project: projectOf(s.cwd ?? s.project ?? null),
+    ...(s.headline ? { headline: outbound(s.headline, 200) } : {}), ...(s.summary ? { summary: outbound(s.summary, 500) } : {}),
   };
 }
