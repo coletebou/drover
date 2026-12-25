@@ -9,7 +9,7 @@ import zlib from 'node:zlib';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Store } from '../core/search/store.js';
-import { Indexer, listSources, readCompressedLines } from '../core/search/indexer.js';
+import { Indexer, listSources, readCompressedLines, readNewLines, READ_WINDOW } from '../core/search/indexer.js';
 import { search } from '../core/search/query.js';
 
 const skip = typeof zlib.zstdCompressSync === 'function' ? false : 'this Node has no zstd (22.15+ or 23.8+)';
@@ -29,6 +29,11 @@ const rollout = (id, words) => [
 const pack = (text) => zlib.zstdCompressSync(Buffer.from(text));
 /** Text zstd cannot shrink to one block, so that cutting its compressed form leaves whole lines before the cut. */
 const longRollout = (id, words) => rollout(id, words) + Array.from({ length: 3000 }, (_, i) => said('2026-12-01T09:01:00Z', 'assistant', `step ${i} ${Math.sin(i)} ${Math.cos(i)}`)).join('');
+/** A rollout whose first prompt comes after the first window read, so its title is known only once its first chunks are stored. */
+const lateRollout = (id, words) => {
+  const quiet = j({ type: 'event_msg', timestamp: '2026-12-01T08:00:01Z', payload: { type: 'token_count', pad: 'x'.repeat(4000) } });
+  return said('2026-12-01T08:00:00Z', 'assistant', 'Starting from the ocelot notes.') + quiet.repeat(Math.ceil((READ_WINDOW * 1.2) / quiet.length)) + rollout(id, words);
+};
 
 let dir, codex, store, embedder, logs, idx;
 const fileOf = (id) => path.join(codex, '2026', '12', '01', `rollout-2026-12-01T09-00-00-${id}.jsonl`);
@@ -99,10 +104,14 @@ describe('Codex rollouts compressed in place', { skip }, () => {
   });
 
   test('a session whose first prompt comes after the first window read is not embedded again either, in both directions', async () => {
-    // Its title (the first prompt) is only known a window later than its first chunks.
-    const quiet = j({ type: 'event_msg', timestamp: '2026-12-01T08:00:01Z', payload: { type: 'token_count', pad: 'x'.repeat(4000) } }).repeat(1200);
-    const text = said('2026-12-01T08:00:00Z', 'assistant', 'Starting from the ocelot notes.') + quiet + rollout(SID, 'marmot scheduler');
-    assert.ok(Buffer.byteLength(text) > 4 * 1024 * 1024);
+    const text = lateRollout(SID, 'marmot scheduler');
+    const probe = path.join(dir, 'probe.jsonl');
+    await writeFile(probe, text); await writeFile(`${probe}.zst`, pack(text));
+    for (const [read, f] of [[readNewLines, probe], [readCompressedLines, `${probe}.zst`]]) {
+      const at = [];
+      for await (const w of read(f, 0, (await stat(f)).size)) at.push(w.lines.some((l) => l.includes('Please look at')));
+      assert.deepEqual([at[0], at.at(-1)], [false, true], `${path.basename(f)}: the prompt is not in the first window`);
+    }
     await writeFile(fileOf(SID), text);
     await idx.tick();
     const before = held();
@@ -115,6 +124,48 @@ describe('Codex rollouts compressed in place', { skip }, () => {
     await idx.tick();
     assert.deepEqual(paths(), [fileOf(SID)]);
     assert.deepEqual(held(), before);
+  });
+
+  // The two forms are the same session as a rule; a rollout rewritten under the same name is titled by its own prompt.
+  for (const [late, make] of [['', rollout], [', found after the first window', lateRollout]]) {
+    for (const [from, to] of [['.zst', ''], ['', '.zst']]) {
+      test(`a ${to || 'plain'} copy with another first prompt than the indexed ${from || 'plain'} one takes its title from its own${late}`, async () => {
+        const put = (ext, text) => writeFile(`${fileOf(SID)}${ext}`, ext ? pack(text) : text);
+        await put(from, make(SID, 'marmot scheduler'));
+        await idx.tick();
+        await put(to, make(SID, 'pelican importer'));
+        if (to) await rm(fileOf(SID));
+        await idx.tick();
+        assert.deepEqual(paths(), [`${fileOf(SID)}${to}`]);
+        assert.deepEqual([...new Set(chunks().map((c) => c.title))], ['Please look at the pelican importer']);
+        assert.equal(store.source(`${fileOf(SID)}${to}`).title, 'Please look at the pelican importer');
+        assert.ok(chunks().every((c) => !c.text.includes('marmot')));
+        assert.equal(store.pendingCount(), 0);
+      });
+    }
+  }
+
+  test('a read that stopped partway still ends with the title of the file\'s own prompt, or none', async () => {
+    await writeFile(`${fileOf(SID)}.zst`, pack(rollout(SID, 'marmot scheduler')));
+    for (const [text, title, stopAt] of [
+      [lateRollout(SID, 'pelican importer'), 'Please look at the pelican importer', (s) => s.title === null],
+      [lateRollout(SID, 'pelican importer'), 'Please look at the pelican importer', (s) => s.title !== null],
+      [lateRollout(SID, 'x').split('\n').filter((l) => !l.includes('"user"')).join('\n') + '\n', null, (s) => s.size === -1],
+    ]) {
+      await rm(fileOf(SID), { force: true });
+      await idx.tick();
+      await writeFile(fileOf(SID), text);
+      const save = store.upsertSource.bind(store);
+      let stopped = false;
+      store.upsertSource = (s) => { save(s); if (!stopped && s.path === fileOf(SID) && s.size === -1 && stopAt(s)) { stopped = true; throw new Error('stopped here'); } };
+      await idx.tick();
+      delete store.upsertSource;
+      assert.ok(stopped && idx.state.lastError === 'stopped here');
+      await idx.tick();
+      assert.deepEqual(paths(), [fileOf(SID)]);
+      assert.deepEqual([...new Set(chunks().map((c) => c.title))], [title]);
+      assert.equal(store.source(fileOf(SID)).title, title);
+    }
   });
 
   test('a rollout unpacked again for a resumed session replaces the compressed copy while both are there', async () => {

@@ -144,7 +144,7 @@ function docLabel(file, codexHome) {
 const yieldNow = () => new Promise((r) => setImmediate(r));
 /** How many backlog rows one embed round asks the store for. */
 const PENDING_PAGE = 64;
-const READ_WINDOW = 4 * 1024 * 1024;
+export const READ_WINDOW = 4 * 1024 * 1024;
 // Each pass re-reads a day of reflections behind its cursor: an item another host wrote keeps that host's
 // timestamp, and dotsync can bring it in well after this host's cursor moved past it.
 const REFLECTIONS_LOOKBACK_MS = 24 * 3600_000;
@@ -543,15 +543,17 @@ export class Indexer {
     // meta.cwd is the session's first working directory (its skip decision and label); last_cwd the one in effect where
     // reading stopped and cwd_state the rest of a Codex reader's attribution state there (extract.js codexAttribute),
     // so the next pass, and the next window, carry on exactly where this one stopped.
-    // The title is taken over from the other form of the file (#dropTwin) when that one is indexed: one found only in a
-    // later window would retitle the first chunks, which drops the vectors both forms share.
-    let meta = { session_id: prev?.session_id ?? src.session_id, title: prev?.title ?? this.store.source(twinOf(src.path))?.title ?? null, cwd: prev?.cwd ?? null, project: prev?.project ?? null, last_cwd: prev?.last_cwd ?? null, cwd_state: prev?.cwd_state ?? null };
+    let meta = { session_id: prev?.session_id ?? src.session_id, title: prev?.title ?? null, cwd: prev?.cwd ?? null, project: prev?.project ?? null, last_cwd: prev?.last_cwd ?? null, cwd_state: prev?.cwd_state ?? null };
     let decided = Boolean(prev?.decided);
     const replaced = Boolean(prev && (src.size < prev.offset || (prev.ino && prev.ino !== src.ino)));
     if (replaced) { this.store.purgeSource(src.path); offset = 0; meta = { session_id: src.session_id, title: null, cwd: null, project: null, last_cwd: null, cwd_state: null }; decided = false; }
     // The same file under a newer extractor keeps its title, directory and skip decision: its chunks come back with the
     // title their vectors were made with, so no retitle drops those vectors and nothing is embedded twice.
     else if (prev && (prev.xv ?? 1) < xv) { this.store.purgeSource(src.path); offset = 0; meta.last_cwd = null; meta.cwd_state = null; }
+    // While the other form of the file (#dropTwin) is indexed, chunks are stored with its title: this file's own may
+    // come in a later window, and retitling the first chunks then drops the vectors both forms share. meta.title stays
+    // the file's own, and is what every chunk ends with (the retitle below) should the two differ.
+    const lent = this.store.source(twinOf(src.path))?.title ?? null;
     const parse = src.kind === 'codex' ? codexLine : claudeLine;
     const codex = src.kind === 'codex';
     let att = null;
@@ -609,7 +611,7 @@ export class Indexer {
         if (src.kind === 'claude') this.store.skipUnder(path.join(path.dirname(src.path), stem(path.basename(src.path)), 'subagents') + path.sep, `parent session skipped: ${skipped}`);
         this.store.upsertSource({ ...src, ...meta, size: -1, offset: end, skipped, decided: true, xv }); await yieldNow(); continue;
       }
-      for (const row of rows) { row.title = meta.title; row.project = meta.project; row.session_id = meta.session_id; row.host = src.host ?? null; if (row.cwd === PENDING) { row.cwd = null; row.pending = true; } }
+      for (const row of rows) { row.title = lent ?? meta.title; row.project = meta.project; row.session_id = meta.session_id; row.host = src.host ?? null; if (row.cwd === PENDING) { row.cwd = null; row.pending = true; } }
       keep();
       n += this.store.addChunks(rows);
       this.state.readBytes += win.end - end;
@@ -619,8 +621,9 @@ export class Indexer {
       await yieldNow();
     }
     // A title that arrived after earlier chunks were indexed (ai-title, or the first prompt) is applied to them too.
-    // A replaced file's chunks all come from this pass, so its old title says nothing about theirs.
-    if (!skipped && meta.title && (replaced || meta.title !== prev?.title)) this.store.retitle(src.path, meta.title);
+    // A replaced file's chunks all come from this pass, so its old title says nothing about theirs; neither does the
+    // title saved by a pass that stopped partway (size -1), nor one lent by the other form.
+    if (!skipped && (lent || prev?.size === -1 || (meta.title && (replaced || meta.title !== prev?.title)))) this.store.retitle(src.path, meta.title);
     this.store.upsertSource({ ...src, ...meta, offset: end, skipped, decided, xv });
     return n;
   }
