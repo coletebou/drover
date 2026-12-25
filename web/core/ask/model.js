@@ -304,12 +304,42 @@ export function whoLabel(a) {
   return name && a.origin ? `${name} on ${a.origin}` : name || a.origin || 'an agent';
 }
 
-/** One ask as a text. */
+// The least of a session's name kept in an ask's text while a delegate's reason can still give way, and after it.
+const NAME_FIRST = 60, NAME_LEAST = 8;
+/** words cut (to `least` characters at the least) until make(words), a text in the form its channel sends, fits limit. */
+function cutToFit(words, least, limit, make) {
+  let n = words.length;
+  const cut = () => (n ? clip(words, n) : '');
+  for (;;) {
+    const over = make(cut()).length - limit;
+    if (over <= 0 || n <= least) return cut();
+    n = Math.max(least, n - over);
+  }
+}
+
+/**
+ * One ask as a text. The words around the question give way when the text is over the channel's limit as sent: a long
+ * session name, then a delegate's reason, then the rest of the name. The questions, their options, the code and the
+ * reply line are never cut (normalizeQuestions bounds them, counted as written).
+ */
 export function askText(a, { channel = 'telegram', reminder = false, escalation = false } = {}) {
+  const limit = TEXT_LIMITS[channel] ?? 1600;
+  let name = a.sessionName ? String(a.sessionName) : '';
+  let reason = a.escalation ? clip(oneLine(a.escalation.reason), 200) : '';
+  const text = () => askLines(name ? { ...a, sessionName: name } : a, reason, { channel, reminder, escalation });
+  if (text().length <= limit) return text();
+  const fitName = (least) => { name = cutToFit(name, least, limit, (x) => { name = x; return text(); }); };
+  fitName(NAME_FIRST);
+  reason = cutToFit(reason, 0, limit, (x) => { reason = x; return text(); });
+  fitName(NAME_LEAST);
+  return text();
+}
+
+function askLines(a, reason, { channel, reminder, escalation }) {
   const head = `${reminder ? 'Reminder: ' : escalation ? 'Still waiting: ' : ''}Drover ask ${a.code} · ${whoLabel(a)}${a.urgency === 'urgent' ? ' (urgent)' : ''}${a.questions.length > 1 ? ` · ${a.questions.length} questions` : ''}`;
   const lines = [head];
   // Sent on by a delegate: its reason first (its own words, so marked as the delegate's).
-  if (a.escalation) lines.push(`(${String(a.escalation.by).replace(/^delegate:/, '')} sends this to you: ${clip(oneLine(a.escalation.reason), 200)})`);
+  if (a.escalation) lines.push(`(${String(a.escalation.by).replace(/^delegate:/, '')} sends this to you${reason ? `: ${reason}` : ''})`);
   if (a.questions.length === 1) {
     const q = a.questions[0];
     lines.push(q.question);
