@@ -24,6 +24,7 @@ export const PairErrorKind = Object.freeze({
 const LABEL_MAX = 64;     // the daemon refuses longer labels
 const POLL_MS = Object.freeze({ min: 500, max: 10_000, fallback: 1500 });
 const RETRIES = 2;        // failed status checks in a row tolerated while waiting
+const MAX_WAIT_MS = 15 * 60_000; // longest wait accepted, whatever an answer says; same cap as DroverKit
 const DEFAULT_TIMEOUT_MS = 15_000;
 const REQUEST_ID = /^[A-Za-z0-9_-]{16,128}$/;
 const CODE = /^\d{4,12}$/;
@@ -80,7 +81,7 @@ async function send(fetchImpl, origin, path, init, { signal, timeoutMs = DEFAULT
     }
     let body = null;
     try { body = await res.json(); } catch { /* not JSON: callers check the shape */ }
-    return { status: res.status, ok: res.ok, body };
+    return { status: res.status, ok: res.ok, body, date: Date.parse(res.headers?.get('date') ?? '') };
   } finally {
     clearTimeout(t);
     signal?.removeEventListener('abort', onAbort);
@@ -100,12 +101,17 @@ const unexpected = (status) => new ApiError(ErrorKind.BAD_RESPONSE, `Unexpected 
 
 const pollInterval = (v) => (typeof v === 'number' && Number.isFinite(v) ? Math.min(POLL_MS.max, Math.max(POLL_MS.min, v)) : POLL_MS.fallback);
 
+/** Failures the next check may not meet: no answer, or a busy or restarting daemon (or the proxy in front of it). */
+const isTransient = (e) => e?.kind === ErrorKind.UNREACHABLE || e?.status === 408 || e?.status === 429 || e?.status >= 500;
+
 /**
  * POST /api/pair/request, with no Authorization header: pairing is how the extension gets a token.
- * @param {{ baseUrl: string, device?: string, fetch?: typeof fetch, signal?: AbortSignal, timeoutMs?: number }} opts
- * @returns {Promise<{ requestId: string, code: string, expiresAt: number, pollMs: number }>} expiresAt in epoch ms
+ * @param {{ baseUrl: string, device?: string, fetch?: typeof fetch, signal?: AbortSignal, timeoutMs?: number, now?: () => number }} opts
+ * @returns {Promise<{ requestId: string, code: string, expiresAt: number, pollMs: number }>} expiresAt in epoch ms on
+ *   this browser's clock: measured against the answer's Date header when there is one, so a clock that is off does not matter,
+ *   and at most 15 minutes from now
  */
-export async function requestPairing({ baseUrl, device = '', fetch: fetchImpl = globalThis.fetch, signal, timeoutMs }) {
+export async function requestPairing({ baseUrl, device = '', fetch: fetchImpl = globalThis.fetch, signal, timeoutMs, now = Date.now }) {
   const origin = normalizeBaseUrl(baseUrl);
   const r = await send(fetchImpl, origin, PAIR_REQUEST_PATH, {
     method: 'POST',
@@ -118,7 +124,7 @@ export async function requestPairing({ baseUrl, device = '', fetch: fetchImpl = 
   const b = r.body ?? {};
   const expiresAt = typeof b.expiresAt === 'string' ? Date.parse(b.expiresAt) : NaN;
   if (typeof b.requestId !== 'string' || !REQUEST_ID.test(b.requestId) || typeof b.code !== 'string' || !CODE.test(b.code) || !Number.isFinite(expiresAt)) throw unexpected(r.status);
-  return { requestId: b.requestId, code: b.code, expiresAt, pollMs: pollInterval(b.pollMs) };
+  return { requestId: b.requestId, code: b.code, expiresAt: Math.min(Number.isFinite(r.date) ? now() + expiresAt - r.date : expiresAt, now() + MAX_WAIT_MS), pollMs: pollInterval(b.pollMs) };
 }
 
 /**
@@ -199,7 +205,7 @@ export function startPairing({ baseUrl, device = '', saveToken, onUpdate = () =>
     } catch (e) {
       if (over) return;
       // A network blip while someone walks to the Mac should not end pairing.
-      if (e?.kind === ErrorKind.UNREACHABLE && ++failures <= RETRIES && now() < deadline) return schedule();
+      if (isTransient(e) && ++failures <= RETRIES && now() < deadline) return schedule();
       return fail(e);
     }
     if (over) return;
@@ -227,7 +233,7 @@ export function startPairing({ baseUrl, device = '', saveToken, onUpdate = () =>
     emit({ state: 'requesting', origin });
     let r;
     try {
-      r = await requestPairing({ ...net, device });
+      r = await requestPairing({ ...net, device, now });
     } catch (e) {
       return fail(e); // a no-op after cancel()
     }
