@@ -27,8 +27,11 @@
 // (the session falls back to its login), one in neither is "new" and asks. Yes appends to approved and removes it from
 // rejected; No does the reverse. answerClaudeApiKey answers it the way the host already answers: any approved key means
 // the host runs on API keys (a rotated key is approved); else any rejected key means it uses its subscription (reject,
-// Claude Code's own recommendation); on a host with no answers yet, a subscription login means reject and none means
-// approve, because the key is then the only way in. An explicit per-launch apiKey of approve, reject or ask wins.
+// Claude Code's own recommendation); on a host with no answers yet, a subscription login (a token in the tmux server's
+// environment is one) means reject and none means approve, because the key is then the only way in. Nothing is written,
+// and the session asks, when that cannot be told: the credentials file cannot be read or parsed, is behind a link to
+// something missing or holds a login that has ended; the Keychain lookup times out or fails with anything but "item not
+// found"; tmux does not reply. An explicit per-launch apiKey of approve, reject or ask wins.
 // This must never default to approve: approving a key silently moves every session on a subscription host (the Mac mini)
 // from the subscription to API billing. The key and its suffix are never logged, returned, or put in an event or error.
 // Codex 0.163.0 asks only inside a git repository ("Trusting will apply to the repository root") and writes
@@ -38,15 +41,26 @@
 // matches the cwd exactly: a trusted parent, or a trusted git root, does not cover a folder below it, and a symlinked
 // cwd is asked about again. A folder written into that array ahead of time starts at the prompt.
 import { readFile, writeFile, rename, stat, lstat, chmod, mkdir, rmdir, realpath, unlink } from 'node:fs/promises';
-import { readFileSync, statSync, realpathSync, existsSync } from 'node:fs';
-import { execFile, spawnSync } from 'node:child_process';
+import { readFileSync, statSync, lstatSync, realpathSync, existsSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
+import { run } from './proc.js';
 
-export const _deps = { home: () => process.env.HOME, log: (m) => console.error(`[trust] ${m}`), now: () => Date.now(), lockWaitMs: 3000,
-  /** The tmux server's global environment as text (NAME=value lines), or null when no server is up. Test seam. */
-  tmuxGlobalEnv: () => new Promise((resolve) => execFile('tmux', ['show-environment', '-g'], { encoding: 'utf8', timeout: 5000, maxBuffer: 4 << 20 }, (err, out) => resolve(err ? null : out))),
-  /** True when this host has a Claude subscription login. Existence only: the secret is never read. Test seam. */
+export const _deps = { home: () => process.env.HOME, log: (m) => console.error(`[trust] ${m}`), now: () => Date.now(), lockWaitMs: 3000, keychainTimeoutMs: 5000, tmuxTimeoutMs: 5000,
+  /** The tmux server's global environment as text (NAME=value lines), or null when no server is up (tmux exits non-zero) or tmux is not installed; throws (unknownLogin) when tmux gives no answer. Test seam. */
+  tmuxGlobalEnv: () => new Promise((resolve, reject) => execFile('tmux', ['show-environment', '-g'], { encoding: 'utf8', timeout: _deps.tmuxTimeoutMs, killSignal: 'SIGKILL', maxBuffer: 4 << 20 }, (err, out) => {   // SIGKILL: the callback waits for the exit
+    if (!err) resolve(out);
+    else if (err.code === 'ENOENT' || (typeof err.code === 'number' && !err.killed)) resolve(null);
+    else reject(unknownLogin(`tmux ${typeof err.code === 'string' ? `failed: ${err.code}` : err.killed ? 'timed out' : 'was ended by a signal'}`));
+  })),
+  /** Whether this host has a Claude subscription login; throws when it cannot tell. Existence only: the secret is never read. Test seam. */
   hasSubscription: (env, home) => hasSubscriptionLogin(env, home) };
+
+/** The error for "cannot tell whether there is a login": answerClaudeApiKey writes nothing and the session asks. why goes to the log and the result, so it never quotes a file, an environment or a command's output. */
+function unknownLogin(why) {
+  return Object.assign(new Error(`could not tell whether this host has a subscription login (${why}); the dialog is left to the session`), { unknownLogin: true });
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -360,14 +374,31 @@ export async function trustFolder(engine, dir, opts = {}) {
 /** Claude Code's normalization of a key for customApiKeyResponses: trimmed, last 20 characters. */
 const normalizeKey = (key) => key.trim().slice(-20);
 
-/** Whether this host has a Claude subscription login: CLAUDE_CODE_OAUTH_TOKEN, a credentials file with claudeAiOauth.accessToken, or (macOS) the Keychain item. Reads no secret into memory beyond the file's JSON check. */
-function hasSubscriptionLogin(env, home) {
+/** Whether this host has a Claude subscription login: CLAUDE_CODE_OAUTH_TOKEN, a credentials file with claudeAiOauth.accessToken, or (macOS) the Keychain item. Reads no secret into memory beyond the file's JSON check. Throws (unknownLogin) when the file exists but cannot be read or parsed, is behind a link to something missing or holds a login that has ended, or when the Keychain gives no definite answer: only exit 44, item not found, means there is none. A missing `security` is no answer either: every Mac has one, and a host with no Keychain never gets that far. */
+async function hasSubscriptionLogin(env, home) {
   if (env.CLAUDE_CODE_OAUTH_TOKEN) return true;
   const dir = path.isAbsolute(env.CLAUDE_CONFIG_DIR ?? '') ? env.CLAUDE_CONFIG_DIR : path.join(home, '.claude');
-  try { if (JSON.parse(readFileSync(path.join(dir, '.credentials.json'), 'utf8'))?.claudeAiOauth?.accessToken) return true; } catch { /* none */ }
-  if (process.platform === 'darwin' && !env.CLAUDE_CONFIG_DIR) {
-    return spawnSync('security', ['find-generic-password', '-s', 'Claude Code-credentials'], { stdio: 'ignore', timeout: 5000 }).status === 0;   // no -w: existence only
+  let fileUnknown = null;   // a file that says nothing is no answer, but a login in the Keychain still is one
+  const file = path.join(dir, '.credentials.json'), missingTarget = (p) => lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink() && !existsSync(p);
+  try {
+    const login = JSON.parse(readFileSync(file, 'utf8'))?.claudeAiOauth;
+    if (login?.accessToken) return true;
+    if (login?.accessToken === '') fileUnknown = unknownLogin('the login in its credentials file has ended');   // Claude Code blanks the tokens and keeps the entry (2.1.322 to 2.1.334)
+  } catch (e) {
+    if (e.code === 'ENOENT') { if (missingTarget(dir) || missingTarget(file)) fileUnknown = unknownLogin('its credentials file is behind a link to something missing'); }
+    else fileUnknown = unknownLogin(`its credentials file ${e.code ? `cannot be read: ${e.code}` : 'does not parse'}`);   // never e.message: a parse error quotes the file
   }
+  if (process.platform === 'darwin') {
+    // Under CLAUDE_CONFIG_DIR Claude Code names the item after that folder: the first 8 hex digits of its SHA-256 (2.1.322 to 2.1.330).
+    const item = `Claude Code-credentials${env.CLAUDE_CONFIG_DIR ? `-${createHash('sha256').update(env.CLAUDE_CONFIG_DIR.normalize('NFC')).digest('hex').slice(0, 8)}` : ''}`;
+    try {
+      if ((await run('security', ['find-generic-password', '-s', item], { timeoutMs: _deps.keychainTimeoutMs, okCodes: [0, 44] })).code === 0) return true;   // no -w: existence only
+    } catch (e) {
+      const why = e.timedOut ? 'timed out' : typeof e.code === 'number' ? `exited ${e.code}` : e.code ? `failed: ${e.code}` : 'was ended by a signal';
+      throw unknownLogin(`the Keychain lookup ${why}`);
+    }
+  }
+  if (fileUnknown) throw fileUnknown;
   return false;
 }
 
@@ -383,19 +414,20 @@ export async function answerClaudeApiKey({ env = process.env, childEnv = {}, api
   const home = _deps.home();
   try {
     if (apiKey === 'ask') return { skipped: 'apiKey ask: the dialog is left to the session' };
-    let key;
+    let key, tmuxEnv;
+    const inTmux = (name) => tmuxEnv?.split('\n').find((l) => l.startsWith(`${name}=`))?.slice(name.length + 1);
     if (Object.hasOwn(childEnv, 'ANTHROPIC_API_KEY')) key = childEnv.ANTHROPIC_API_KEY;
     else {
-      const tmuxEnv = await _deps.tmuxGlobalEnv();
-      if (tmuxEnv === null) key = env.ANTHROPIC_API_KEY;
-      else { const line = tmuxEnv.split('\n').find((l) => l.startsWith('ANTHROPIC_API_KEY=')); key = line ? line.slice(18) : undefined; }
+      tmuxEnv = await _deps.tmuxGlobalEnv();
+      key = tmuxEnv === null ? env.ANTHROPIC_API_KEY : inTmux('ANTHROPIC_API_KEY');
     }
     if (typeof key !== 'string' || !key.trim()) return { skipped: 'no ANTHROPIC_API_KEY in the agent\'s environment' };
     const norm = normalizeKey(key);
     const file = claudeConfigFile(env, home), real = await configTarget(file);
     const out = { file: tilde(file, home) };
     const linked = Boolean((await lstat(file).catch(() => null))?.isSymbolicLink());
-    return await withLocks(linked ? [`${file}.lock`, `${real}.lock`] : [`${file}.lock`], async () => {
+    // Resolves to null when only the subscription lookup can decide: `security` can take seconds, so it runs with no lock held.
+    const attempt = (subscription) => withLocks(linked ? [`${file}.lock`, `${real}.lock`] : [`${file}.lock`], async () => {
       const { text, mode } = await readConfig(real);
       let cfg = {};
       if (text.trim()) {
@@ -412,7 +444,8 @@ export async function answerClaudeApiKey({ env = process.env, childEnv = {}, api
       if (apiKey === 'approve' || apiKey === 'reject') { answer = apiKey === 'approve' ? 'approved' : 'rejected'; reason = 'requested by the launch'; }
       else if (approved.length) { answer = 'approved'; reason = 'this host already approves API keys'; }
       else if (rejected.length) { answer = 'rejected'; reason = 'this host already rejects API keys (it uses its subscription)'; }
-      else if (_deps.hasSubscription(env, home)) { answer = 'rejected'; reason = 'no answers yet and a subscription login exists'; }
+      else if (subscription === undefined) return null;
+      else if (subscription) { answer = 'rejected'; reason = 'no answers yet and a subscription login exists'; }
       else { answer = 'approved'; reason = 'no answers yet and no subscription login: the key is the only way in'; }
       const next = answer === 'approved'
         ? { ...r, approved: [...approved, norm], rejected: rejected.filter((k) => k !== norm) }
@@ -420,8 +453,20 @@ export async function answerClaudeApiKey({ env = process.env, childEnv = {}, api
       await replaceFile(real, JSON.stringify({ ...cfg, customApiKeyResponses: next }, null, 2), mode);   // Claude Code's own layout: two spaces, no final newline
       return { ...out, answer, changed: true, reason };
     });
+    const subscribed = async () => {
+      // The window inherits the tmux server's token too, and this process may not have it.
+      let tmuxUnknown = null;   // a tmux that does not reply is no answer, but a login on the host still is one
+      if (!Object.hasOwn(childEnv, 'CLAUDE_CODE_OAUTH_TOKEN')) {
+        try { if (tmuxEnv === undefined) tmuxEnv = await _deps.tmuxGlobalEnv(); } catch (e) { tmuxUnknown = e; }
+        if (inTmux('CLAUDE_CODE_OAUTH_TOKEN')) return true;
+      }
+      const login = Boolean(await _deps.hasSubscription(env, home));
+      if (!login && tmuxUnknown) throw tmuxUnknown;
+      return login;
+    };
+    return await attempt() ?? await attempt(await subscribed());
   } catch (e) {
-    _deps.log(`claude API key answer: ${e.code ?? 'error'}`);
-    return { skipped: e.busy ? e.message : `${e.code ?? 'error'}: could not answer the API key question` };
+    _deps.log(`claude API key answer: ${e.unknownLogin ? e.message : e.code ?? 'error'}`);
+    return { skipped: e.busy || e.unknownLogin ? e.message : `${e.code ?? 'error'}: could not answer the API key question` };
   }
 }

@@ -3,11 +3,12 @@
 // .hasTrustDialogAccepted; Codex: config.toml [projects."<root>"] trust_level), and changes nothing else.
 // Everything runs in a temp HOME with fake configs; the git repositories and worktrees are real ones made there.
 // Run: node --test test/trust.test.js
-import { test, describe, before, after } from 'node:test';
+import { test, describe, before, beforeEach, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, rm, symlink, stat, lstat, chmod, utimes, rmdir } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, rm, symlink, stat, lstat, chmod, utimes, rmdir, rename } from 'node:fs/promises';
 import { existsSync, realpathSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -25,6 +26,13 @@ await writeFile(process.env.DROVER_PROFILES, JSON.stringify({
   claude: { models: [], profiles: [{ id: 'claude-skip', label: 'skip permissions', argv: ['--dangerously-skip-permissions'], env: {}, default: true }] },
   codex: { models: [], profiles: [{ id: 'codex-default', label: 'default', argv: [], env: {}, default: true }] },
 }));
+
+// No test here may reach the real security, tmux, claude or codex: stand-ins that record the call come first on PATH
+// for the whole file (a test that wants one puts its own in front), and the last test checks that none was called.
+const GUARD = path.join(T, 'guard'), GUARD_CALLS = path.join(T, 'guard-calls');
+await mkdir(GUARD);
+for (const cmd of ['security', 'tmux', 'claude', 'codex']) await writeFile(path.join(GUARD, cmd), `#!/bin/sh\necho "${cmd} $*" >> '${GUARD_CALLS}'\nexit 99\n`, { mode: 0o755 });
+process.env.PATH = `${GUARD}:${process.env.PATH}`;
 
 const trust = await import('../core/trust.js');
 const launchMod = await import('../core/launch.js');
@@ -516,6 +524,193 @@ describe('Claude Code: ~/.claude.json customApiKeyResponses (the "Detected a cus
     try { assert.ok((await trust.answerClaudeApiKey({ env: NO_ENV, childEnv: {} })).skipped); } finally { trust._deps.tmuxGlobalEnv = async () => tmuxEnv; }
   });
 
+  test('the Keychain lookup (macOS) holds neither the event loop nor the config lock while `security` is slow', async () => {
+    const bin = await freshDir('bin'), saw = path.join(bin, 'saw'), platform = Object.getOwnPropertyDescriptor(process, 'platform'), PATH = process.env.PATH, stub = trust._deps.hasSubscription;
+    const fake = (code) => writeFile(path.join(bin, 'security'), `#!/bin/sh\n[ -d '${CLAUDE}.lock' ] && echo locked > '${saw}' || echo "$*" > '${saw}'\nsleep 0.5\nexit ${code}\n`, { mode: 0o755 });
+    let ticks = 0, timer;
+    try {
+      Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' });
+      process.env.PATH = `${bin}:${PATH}`;
+      trust._deps.hasSubscription = real.sub;
+      for (const [code, answer] of [[0, 'rejected'], [44, 'approved']]) {   // 44: errSecItemNotFound
+        await fake(code);
+        ticks = 0; timer = setInterval(() => { ticks++; }, 10);
+        const r = await run({});
+        clearInterval(timer);
+        assert.deepEqual([r.answer, r.changed], [answer, true]);
+        assert.ok(ticks >= 10, `other work ran during the 500 ms lookup (${ticks} timer ticks)`);
+        assert.equal((await readFile(saw, 'utf8')).trim(), 'find-generic-password -s Claude Code-credentials', 'existence only, and no lock held');
+        await rm(saw);
+        await run({ customApiKeyResponses: { approved: [], rejected: [SUFFIX] } });
+        assert.ok(!existsSync(saw), 'a recorded answer needs no lookup');
+      }
+    } finally { clearInterval(timer); Object.defineProperty(process, 'platform', platform); process.env.PATH = PATH; trust._deps.hasSubscription = stub; }
+  });
+
+  describe('the Keychain lookup (macOS) approves only on a definite "item not found"', () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform'), PATH = process.env.PATH, bound = trust._deps.keychainTimeoutMs;
+    let bin, stub;
+    before(async () => {
+      bin = await freshDir('bin'); stub = trust._deps.hasSubscription;
+      Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' });
+      process.env.PATH = `${bin}:${PATH}`;
+      trust._deps.hasSubscription = real.sub;
+    });
+    after(() => { Object.defineProperty(process, 'platform', platform); process.env.PATH = PATH; trust._deps.hasSubscription = stub; });
+    const fake = (body) => writeFile(path.join(bin, 'security'), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    const undecided = async (why) => {
+      const r = await run({});
+      assert.equal(r.answer, undefined, 'neither approved nor rejected');
+      assert.match(r.skipped, why);
+      assert.equal(await readFile(CLAUDE, 'utf8'), '{}', 'nothing recorded');
+    };
+
+    test('found: rejected', async () => { await fake('exit 0'); assert.equal((await run({})).answer, 'rejected'); assert.deepEqual((await responses()).rejected, [SUFFIX]); });
+    test('exit 44 (item not found): approved', async () => { await fake('exit 44'); assert.equal((await run({})).answer, 'approved'); assert.deepEqual((await responses()).approved, [SUFFIX]); });
+    describe('with a credentials file that does not parse', () => {
+      const creds = path.join(HOME, '.claude', '.credentials.json');
+      beforeEach(async () => { await mkdir(path.dirname(creds), { recursive: true }); await writeFile(creds, '{"claudeAiOauth":'); });
+      after(() => rm(creds, { force: true }));
+      test('a login in the Keychain still rejects', async () => { await fake('exit 0'); assert.equal((await run({})).answer, 'rejected'); assert.deepEqual((await responses()).rejected, [SUFFIX]); });
+      test('none in the Keychain: skipped, nothing recorded (the file may have held one)', async () => { await fake('exit 44'); await undecided(/subscription login.*does not parse/); });
+    });
+    test('under CLAUDE_CONFIG_DIR the item Claude Code keeps for that folder is looked up', async () => {
+      const dir = await freshDir('claude-config'), saw = path.join(bin, 'saw'), file = path.join(dir, '.claude.json');
+      const suffix = createHash('sha256').update(dir).digest('hex').slice(0, 8);
+      for (const [code, answer] of [[0, 'rejected'], [44, 'approved'], [36, undefined]]) {
+        await writeFile(file, '{}');
+        await fake(`echo "$*" > '${saw}'\nexit ${code}`);
+        const r = await trust.answerClaudeApiKey({ env: { CLAUDE_CONFIG_DIR: dir }, childEnv: { ANTHROPIC_API_KEY: KEY } });
+        assert.equal(r.answer, answer, `exit ${code}`);
+        assert.equal((await readFile(saw, 'utf8')).trim(), `find-generic-password -s Claude Code-credentials-${suffix}`);
+      }
+      assert.equal(await readFile(file, 'utf8'), '{}', 'nothing recorded');
+    });
+    for (const code of [1, 36, 51]) test(`exit ${code}: skipped, nothing recorded`, async () => { await fake(`exit ${code}`); await undecided(/subscription login.*exited/); });
+    test('killed by a signal: skipped, nothing recorded', async () => { await fake('kill -9 $$'); await undecided(/subscription login.*signal/); });
+    test('a timeout: skipped, nothing recorded, and the lookup is killed', async () => {
+      const pidFile = path.join(bin, 'pid');
+      await fake(`echo $$ > '${pidFile}'\nexec sleep 30`);
+      trust._deps.keychainTimeoutMs = 1000;
+      try { await undecided(/subscription login.*timed out/); } finally { trust._deps.keychainTimeoutMs = bound; }
+      const pid = Number(await readFile(pidFile, 'utf8')), alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+      for (let i = 0; i < 100 && alive(); i++) await new Promise((r) => setTimeout(r, 20));
+      assert.ok(!alive(), 'the hung `security` is gone');
+    });
+    test('`security` not on PATH: skipped on macOS, approved elsewhere (no Keychain there)', async () => {
+      process.env.PATH = await freshDir('empty');
+      try {
+        await undecided(/subscription login.*ENOENT/);
+        Object.defineProperty(process, 'platform', { ...platform, value: 'linux' });
+        assert.equal((await run({})).answer, 'approved');
+      } finally { process.env.PATH = `${bin}:${PATH}`; Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' }); }
+    });
+  });
+
+  describe('the credentials file approves only when it is absent or holds no login', () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform'), CREDS = path.join(HOME, '.claude', '.credentials.json');
+    const FAKE = 'fake-placeholder-token';
+    let stub;
+    before(async () => {
+      stub = trust._deps.hasSubscription;
+      Object.defineProperty(process, 'platform', { ...platform, value: 'linux' });
+      trust._deps.hasSubscription = real.sub;
+      await mkdir(path.dirname(CREDS), { recursive: true });
+    });
+    beforeEach(() => rm(CREDS, { recursive: true, force: true }));
+    after(async () => { await rm(CREDS, { recursive: true, force: true }); Object.defineProperty(process, 'platform', platform); trust._deps.hasSubscription = stub; });
+    const undecided = async (why) => {
+      const r = await run({});
+      assert.equal(r.answer, undefined, 'neither approved nor rejected');
+      assert.match(r.skipped, why);
+      assert.equal(await readFile(CLAUDE, 'utf8'), '{}', 'nothing recorded');
+      assert.ok(!`${r.skipped}\n${logs.join('\n')}`.includes(FAKE.slice(0, 8)), 'no part of the file in the result or the log');
+    };
+
+    test('absent: approved', async () => { assert.equal((await run({})).answer, 'approved'); assert.deepEqual((await responses()).approved, [SUFFIX]); });
+    test('a login: rejected', async () => { await writeFile(CREDS, JSON.stringify({ claudeAiOauth: { accessToken: FAKE } })); assert.equal((await run({})).answer, 'rejected'); assert.deepEqual((await responses()).rejected, [SUFFIX]); });
+    for (const text of ['{}', 'null', '{"claudeAiOauth":{}}']) test(`${text}, no login in it: approved`, async () => { await writeFile(CREDS, text); assert.equal((await run({})).answer, 'approved'); });
+    for (const [name, text] of [['truncated', `{"claudeAiOauth":{"accessToken":"${FAKE}`], ['malformed', FAKE], ['empty', '']]) test(`${name}: skipped, nothing recorded`, async () => { await writeFile(CREDS, text); await undecided(/subscription login.*does not parse/); });
+    test('a read error: skipped, nothing recorded', async () => { await mkdir(CREDS); await undecided(/subscription login.*EISDIR/); });
+    test('a link to a missing file, or in a folder that is one: skipped, nothing recorded', async () => {
+      await symlink(path.join(T, 'not-mounted', 'credentials.json'), CREDS); await undecided(/subscription login.*missing/);
+      const dir = path.dirname(CREDS), aside = `${dir}-aside`;
+      await rename(dir, aside); await symlink(path.join(T, 'not-mounted'), dir);
+      try { await undecided(/subscription login.*missing/); } finally { await rm(dir); await rename(aside, dir); }
+    });
+    test('a login that has ended (Claude Code blanks its tokens and keeps the entry): skipped, nothing recorded', async () => { await writeFile(CREDS, JSON.stringify({ claudeAiOauth: { accessToken: '', refreshToken: '', expiresAt: 0, scopes: [] } })); await undecided(/subscription login.*ended/); });
+    test('no read permission: skipped, nothing recorded', { skip: process.getuid?.() === 0 && 'root reads it anyway' }, async () => { await writeFile(CREDS, '{}'); await chmod(CREDS, 0); await undecided(/subscription login.*EACCES/); });
+  });
+
+  describe('a subscription token in the tmux server\'s environment is a login: the window inherits it, whoever sets the key', () => {
+    const token = 'fake-' + 'placeholder', platform = Object.getOwnPropertyDescriptor(process, 'platform'), PATH = process.env.PATH;
+    const TOKEN = `CLAUDE_CODE_OAUTH_TOKEN=${token}\n`, own = { ANTHROPIC_API_KEY: KEY };
+    let bin, saw, stub;
+    before(async () => { bin = await freshDir('bin'); saw = path.join(bin, 'saw'); stub = trust._deps.hasSubscription; trust._deps.hasSubscription = real.sub; process.env.PATH = `${bin}:${PATH}`; });
+    after(() => { Object.defineProperty(process, 'platform', platform); process.env.PATH = PATH; trust._deps.hasSubscription = stub; tmuxEnv = null; });
+    // The last two rows have no token the window would see: there the host's own login decides. macOS asks a Keychain
+    // that holds one, exactly once; every other row, and Linux, never runs `security`.
+    for (const [os, noToken, asks] of [['linux', 'approved', null], ['darwin', 'rejected', 'find-generic-password -s Claude Code-credentials']]) test(os, async () => {
+      Object.defineProperty(process, 'platform', { ...platform, value: os });
+      await writeFile(path.join(bin, 'security'), `#!/bin/sh\necho "$*" >> '${saw}'\nexit 0\n`, { mode: 0o755 });
+      for (const [env, childEnv, answer, call] of [[`ANTHROPIC_API_KEY=${KEY}\n${TOKEN}`, {}, 'rejected', null], [TOKEN, own, 'rejected', null],
+        [TOKEN, { ...own, CLAUDE_CODE_OAUTH_TOKEN: '' }, noToken, asks], ['CLAUDE_CODE_OAUTH_TOKEN=\n', own, noToken, asks]]) {
+        tmuxEnv = env; await rm(saw, { force: true });
+        const r = await run({}, { childEnv }), row = env.replaceAll(KEY, 'KEY');
+        assert.equal(r.answer, answer, row);
+        assert.equal(existsSync(saw) ? (await readFile(saw, 'utf8')).trim() : null, call, `calls to security: ${row}`);
+        assert.ok(!`${JSON.stringify(r)}\n${logs.join('\n')}`.includes(token));
+      }
+    });
+  });
+
+  describe('the tmux server\'s environment: no server is an answer, a tmux that does not reply is not', () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform'), PATH = process.env.PATH, bound = trust._deps.tmuxTimeoutMs;
+    const CREDS = path.join(HOME, '.claude', '.credentials.json');
+    let bin, saved;
+    before(async () => {
+      bin = await freshDir('bin'); saved = { ...trust._deps };
+      Object.defineProperty(process, 'platform', { ...platform, value: 'linux' });
+      Object.assign(trust._deps, { tmuxGlobalEnv: real.tmux, hasSubscription: real.sub });
+    });
+    beforeEach(() => { process.env.PATH = `${bin}:${PATH}`; });
+    after(async () => { Object.defineProperty(process, 'platform', platform); process.env.PATH = PATH; Object.assign(trust._deps, saved, { tmuxTimeoutMs: bound }); await rm(CREDS, { force: true }); });
+    const fake = (body) => writeFile(path.join(bin, 'tmux'), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    const undecided = async (why, opts) => {
+      const r = await run({}, opts);
+      assert.equal(r.answer, undefined, 'neither approved nor rejected');
+      assert.match(r.skipped, why);
+      assert.equal(await readFile(CLAUDE, 'utf8'), '{}', 'nothing recorded');
+    };
+
+    for (const [name, body] of [['hangs', 'exec sleep 30'], ['hangs and ignores SIGTERM', 'trap "" TERM\nsleep 3\nexit 1']]) test(`tmux ${name}: skipped, nothing recorded, whoever sets the key; a login on the host still rejects`, async () => {
+      await fake(body); trust._deps.tmuxTimeoutMs = 100;
+      try {
+        await undecided(/subscription login.*tmux.*timed out/);
+        await undecided(/subscription login.*tmux.*timed out/, { env: { ANTHROPIC_API_KEY: KEY }, childEnv: {} });
+        await mkdir(path.dirname(CREDS), { recursive: true }); await writeFile(CREDS, JSON.stringify({ claudeAiOauth: { accessToken: 'fake-' + 'placeholder' } }));
+        assert.equal((await run({})).answer, 'rejected');
+      } finally { trust._deps.tmuxTimeoutMs = bound; await rm(CREDS, { force: true }); }
+    });
+    test('tmux killed by a signal, or printing more than the buffer holds: skipped, nothing recorded', async () => {
+      await fake('kill -9 $$'); await undecided(/subscription login.*tmux.*signal/);
+      await fake('head -c 5000000 /dev/zero'); await undecided(/subscription login.*tmux.*MAXBUFFER/);
+    });
+    test('no server (exit 1), or no tmux at all: the host\'s own login decides, as before', async () => {
+      await fake('echo "no server running" >&2; exit 1');
+      assert.equal((await run({})).answer, 'approved');
+      assert.equal((await run({}, { env: { ANTHROPIC_API_KEY: KEY }, childEnv: {} })).answer, 'approved');
+      process.env.PATH = await freshDir('empty');
+      assert.equal((await run({})).answer, 'approved');
+    });
+  });
+
+  test('an answer recorded while the subscription lookup runs is kept', async () => {
+    const stub = trust._deps.hasSubscription;
+    trust._deps.hasSubscription = async () => { await writeFile(CLAUDE, JSON.stringify({ customApiKeyResponses: { approved: [], rejected: [SUFFIX] } })); return false; };
+    try { assert.deepEqual(await run({}), { file: '~/.claude.json', answer: 'rejected', changed: false, reason: 'already rejected' }); } finally { trust._deps.hasSubscription = stub; }
+  });
+
   test('the key and its suffix appear in no result and no log line', () => {
     const all = seen.join('\n') + '\n' + logs.join('\n');
     assert.ok(seen.length > 5);
@@ -658,4 +853,8 @@ describe('launch.start in tmux', () => {
     assert.equal(r.ok, true); assert.match(r.trust.skipped, /does not parse/);
     assert.equal(await readFile(CLAUDE, 'utf8'), '{"projects": ');
   });
+});
+
+test('no test in this file ran security, tmux, claude or codex past its own stand-in', async () => {
+  assert.equal(existsSync(GUARD_CALLS) ? await readFile(GUARD_CALLS, 'utf8') : '', '');
 });
