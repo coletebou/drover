@@ -24,8 +24,8 @@ CANCEL, QUIT, STOPALL, UNSUBSCRIBE) are a stop, never an answer: the carrier blo
 One event type, `ask`, with a `phase`: `created` (on the asking host), `routed` (the hub's code, with a copy of the ask),
 `sent`, `answered`, `delivered`, `cancelled`, `expired`, `escalated` (a delegate sent the ask on to the owner),
 `inbound` (a reply that answered nothing), `control` (the owner's pause, stop, resume, an SMS opt-in, a delegate turned
-off or on, and the undo of a delegate's policy change), `page` (a heads-up, below). The fold is order-tolerant (dotsync merges the asking host's file with
-the hub's): the first answer, cancel or expiry wins, later replies are follow-ups (so is the part of a reply that
+off or on, and the undo of a delegate's policy change), `page` (a heads-up, below). The fold is order-tolerant (dotsync
+merges the asking host's file with the hub's): the first answer, cancel or expiry wins, later replies are follow-ups (so is the part of a reply that
 answers a question already answered: the session gets it labelled, the first answer standing), one provider message
 counts once. `events.append`
 refuses `type: ask`.
@@ -108,10 +108,13 @@ message board between machines that cannot reach the hub calls it there on their
 - An active delegate can answer an open ask too, on the hub with its own token (web/README.md, "Delegates"). That answer
   is recorded as the delegate's (`source: delegate:<id>`, `channel: delegate`, `untrusted: false`), and the session gets
   it as `[<Delegate> for <owner>, delegate] K7 → b (no)`, never under the owner's `verified` header.
-- A reply from anyone but the owner's own id is `inbound` with `untrusted: true`: never delivered, never acknowledged
-  (no reply to strangers), rate-limited in the log. A webhook call without the right secret or signature is refused
-  (401 or 403) and not recorded at all. The owner's own message that answers no ask is `inbound` too, with
-  `untrusted: false`. A reply relayed by another agent (a chat bot forwarding "he said yes") is never an answer.
+- A reply from anyone else, or from the owner in a group chat, is never delivered and never acknowledged (no reply to
+  strangers). Where a channel sees one (Telegram, and SMS by webhook), it is recorded as `inbound` with
+  `untrusted: true`, at most 30 an hour per channel; iMessage passes on only the one-to-one chat with the owner, and SMS
+  polling asks only for messages from the owner's number, so there it is not recorded. A webhook call without the right
+  secret or signature is refused (401 or 403) and never becomes an ask event. The owner's own message that is neither an
+  answer nor a command is `inbound` too, with `untrusted: false`. A reply relayed by another agent (a chat bot
+  forwarding "he said yes") is never an answer.
 - Trust boundary: no op can plant an answer. `events.append` refuses ask events, and an asking host takes the hub's
   calls only with the hub's signature. Every agent on a host runs as the same user as Drover there, so nothing such a
   process can see or set proves a caller: not `SSH_CONNECTION`, not a process name (a copy of a shell named `sshd`),
