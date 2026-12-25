@@ -1,10 +1,11 @@
 // What a remote bot gets back from the gateway (server/botgate.js, core/bots/tools.js). Grok Bot agents think on
 // xAI's models inside Cursor-hosted VMs, so everything returned leaves the owner's machines for a third party. There
-// is no content filter: a bot sees what the owner's agents see. Every string that goes out is cleaned on the way:
-// secrets redacted (core/native.js redactSecrets), home paths shortened to ~ (any machine's: a hit, a session or a note
-// comes from the whole fleet), long text cut. That holds for the labels a record carries and for the text of a failed
-// call as much as for its prose (cleanLabel, cleanError). Two cleanings: outbound() for what a tool returns, clean()
-// for what is stored, sent to a routine or put to the owner, where only this machine's own home is shortened.
+// is no content filter: a bot sees what the owner's agents see. The text that goes out is cleaned on the way, in one of
+// two ways: outbound() for what a tool returns, labels and the text of a failed call included (cleanLabel, cleanError),
+// and clean() for what is stored, sent to a routine or put to the owner. Both redact secrets (core/native.js
+// redactSecrets), shorten this machine's own home to ~ and cut long text. outbound() also shortens the home paths of
+// other machines and accounts where they can be told from other text: a bare /home/<name> in prose stays, since web
+// routes read the same, and a longer route (/home/settings/profile) is shortened like a path. clean() leaves them all.
 import { redactSecrets } from '../native.js';
 
 const HOME = (process.env.HOME ?? '/nonexistent').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -16,8 +17,8 @@ const OWN_HOME = new RegExp(`${HOME}(?![\\w.-])`, 'g');
 const NAME = String.raw`[\p{L}\p{N}_.@+-]*[\p{L}\p{N}_]`;
 // - under a mount no route has (/var on ostree systems, a WSL drive, the Mac's data volume): always;
 const MOUNTED = String.raw`(?:\/var|\/mnt\/[a-z]|\/System\/Volumes\/Data)\/(?:home|Users)\/${NAME}`;
-// - /Users/<name>, with or without more after it, a name of two or three capitalized words when more follows;
-const MAC = String.raw`\/Users\/${NAME}(?:(?:\\? \p{Lu}[\p{L}\p{N}_.'-]*){1,2}(?=\/[^\s\/]))?`;
+// - /Users/<name>, with or without more after it, a second capitalized word only right before a slash (/Users/Robin Smith/x);
+const MAC = String.raw`\/Users\/${NAME}(?:\\? \p{Lu}[\p{L}\p{N}_.'-]*(?=\/[^\s\/]))?`;
 // - /home/<name>/ and more;
 const LINUX = String.raw`\/home\/${NAME}(?=\/[^\s\/"'\x60)])`;
 // - /home/<name> alone only where the text says it is a folder: cwd=, box-b:, file://, cd, "cwd": (not ?next=).
@@ -79,7 +80,11 @@ export function outbound(value, max = 2000, { hexSafe = false } = {}) {
 }
 
 /** A label an agent chose for a record (a repo, which may be a checkout path; a tag), as a tool returns it. */
-export const cleanLabel = (value, max = 200) => outbound(value, max, { hexSafe: true })?.replace(LEADING_HOME, '~');
+export function cleanLabel(value, max = 200) {
+  const s = outbound(value, max, { hexSafe: true });
+  // Without blanks it may be a path and nothing else; with them it is a sentence, whose words stay.
+  return typeof s === 'string' && !/\s/.test(s) ? s.replace(LEADING_HOME, '~') : s;
+}
 /** The labels of a list field (tags), each cleaned; a missing one is an empty list. */
 export const cleanLabels = (value) => [value ?? []].flat().filter((x) => typeof x === 'string').map((x) => cleanLabel(x));
 
@@ -98,7 +103,7 @@ export function sanitizeSearchHits(hits = []) {
 /** Features from the folded truth file, cleaned. */
 export function sanitizeFeatures(features = []) {
   return features.map((f) => ({
-    fid: f.fid, state: f.state, title: outbound(f.title, 300), repo: cleanLabel(f.repo), notes: outbound(f.notes, 2000), links: (f.links ?? []).map((l) => outbound(l, 300)), created: f.created ?? null, updated: f.updated ?? null,
+    fid: f.fid, state: f.state, title: outbound(f.title, 300), repo: cleanLabel(f.repo) ?? null, notes: outbound(f.notes, 2000), links: (f.links ?? []).map((l) => outbound(l, 300)), created: f.created ?? null, updated: f.updated ?? null,
     ...(f.untrusted ? { untrusted: true, untrustedBy: f.untrustedBy ?? [] } : {}),
   }));
 }

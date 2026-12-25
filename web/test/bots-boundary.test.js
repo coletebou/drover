@@ -56,6 +56,11 @@ describe('what leaves for a bot: home paths of every machine', () => {
     for (const [s, want] of [['cwd=/home/robin', 'cwd=~'], ['cd /home/robin && ls', 'cd ~ && ls'], ['{"cwd":"/home/robin"}', '{"cwd":"~"}'], ['robin@box-b:/home/robin$', 'robin@box-b:~$']]) assert.equal(prose(s), want);
   });
 
+  test('a capitalized word after a Mac home is part of its name only right before a slash', () => {
+    assert.equal(prose('open /Users/Robin Smith/x'), 'open ~/x');
+    assert.equal(prose('see /Users/robin Then Fix/next'), 'see ~ Then Fix/next');
+  });
+
   test('web routes and other text that only looks like a home path stay', () => {
     for (const s of ['https://example.com/home/page', 'https://example.com/home/page/2', 'http://localhost:3000/home/feed', 'src/home/index.js', './home/x', '~/home/x', '/homes/x', '/home/', '/srv/app',
       'GET /home/page 200', 'POST /home/settings/profile', 'GET /Users/42', 'router.push("/home/feed")', "to='/home/feed'", 'open /home/feed now', '/login?next=/home/feed']) assert.equal(prose(s), s);
@@ -112,6 +117,14 @@ describe('what leaves for a bot: labels and errors', () => {
     assert.deepEqual(leaks([shown, listed, searched]), []);
     assert.deepEqual([shown.repo, shown.tags], ['~/code/webapp', ['ci', 'key [redacted]', 'in ~/code']]);
     assert.deepEqual([listed.items[1].repo, listed.items[1].tags], ['webapp', []]);
+  });
+
+  test('a label that is a sentence keeps its words; one that is a path loses the account name', () => {
+    assert.deepEqual(policy.cleanLabels(['/home/page is broken', '/home/robin', '/home/robin/code/webapp']), ['/home/page is broken', '~', '~/code/webapp']);
+  });
+
+  test('a feature without a repo says so: null, not a missing field', () => {
+    assert.equal(policy.sanitizeFeatures([{ fid: 'f1', repo: null }])[0].repo, null);
   });
 
   test('drover_features: a repo recorded as a checkout path is shortened, found by its name as before, and its feature is not moved', async () => {
