@@ -162,13 +162,20 @@ export function markdownBlocks(text) {
   const flush = () => { if (para.length) { blocks.push({ type: 'p', text: para.join('\n') }); para = []; } };
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const fence = line.match(/^\s*(```+|~~~+)\s*([\w+.-]*)\s*$/);
-    if (fence) {
+    // The info string after a fence is free text ("c#", 'js title="x"', "12:20:src/a.ts"); after ``` it has no backtick.
+    const fence = line.match(/^(\s*)(?:(```+)([^`]*)|(~~~+)([^\n]*))$/);
+    const info = (fence?.[3] ?? fence?.[5])?.trim();
+    // Tildes also mark an error ("  ~~~~^^^^", "  ~~~ ^ ~~~"): no info string starts with "^" or "~", and more than three
+    // spaces in they take one word at most.
+    if (fence && (fence[2] || (/^ {0,3}$/.test(fence[1]) && !/^[~^]/.test(info)) || /^[\w+#.-]*$/.test(info))) {
       flush();
+      const open = fence[2] ?? fence[4];
+      // Closed by a bare fence: the same character, at least as many, nothing after it but spaces.
+      const closes = (l) => { const t = l.trim(); return t.length >= open.length && t[0] === open[0] && /^(?:`+|~+)$/.test(t); };
       const body = [];
       let j = i + 1;
-      for (; j < lines.length && !lines[j].trim().startsWith(fence[1]); j++) body.push(lines[j]);
-      blocks.push({ type: 'code', lang: fence[2] ?? '', text: body.join('\n') });
+      for (; j < lines.length && !closes(lines[j]); j++) body.push(lines[j]);
+      blocks.push({ type: 'code', lang: info.split(/\s/)[0], text: body.join('\n') });
       i = j;
       continue;
     }
