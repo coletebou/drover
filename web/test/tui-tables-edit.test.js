@@ -94,3 +94,22 @@ test('PRs: Work › Pulls (the old ids land there); it reads prs.list with its s
   def.keys.o({ ...item, url: null }, a); assert.match(a.toasts.at(-1)[0], /no link/);
 });
 const x = (v) => (Array.isArray(v) ? v[0] : v);
+
+test('a key pressed while a table is empty or still loading keeps the selection on the first row that arrives', async () => {
+  const def = { id: 'demo', title: 'Demo', load: async () => ['a', 'b', 'c'], rows: (d) => d.map((id) => ({ id })), columns: [{ title: 'ID', flex: 1, get: (r) => r.id }], agentKey: (r) => r.id };
+  for (const id of ['j', 'down', 'k', 'up', 'pgdn', 'pgup', 'g', 'home', 'G', 'end']) {
+    const a = app(); a.agentSel = 'c'; a.selectAgent = (k) => { a.agentSel = k; };
+    const v = new TableView(a, def);
+    v.key({ id, name: id });
+    assert.equal(v.sel, 0, `${id} with no rows yet`);
+    assert.equal(a.agentSel, 'c', `${id} with no rows leaves the agent selected elsewhere alone`);
+    await v.load(); v.render(80, 20);
+    assert.equal(v.selected()?.id, 'a', `${id}: a row is selected once the rows arrive`);
+    v.filter = 'no such row'; v.key({ id, name: id }); v.filter = ''; v.render(80, 20);
+    assert.equal(v.selected()?.id, 'a', `${id} under a filter that matches nothing`);
+  }
+  const v = new TableView(app(), def);
+  await v.load();
+  const after = (id) => { v.key({ id, name: id }); return v.sel; };
+  assert.deepEqual(['k', 'j', 'down', 'j', 'up', 'g', 'pgdn', 'pgup', 'end', 'home', 'G'].map(after), [0, 1, 2, 2, 1, 0, 2, 0, 2, 0, 2], 'with rows the keys move as before, within the list');
+});

@@ -94,15 +94,16 @@ export class TableView {
   #key(ev) {
     const n = this.visible().length;
     const page = Math.max(1, (this.listH ?? 10) - 1);
+    const move = (i) => { this.sel = Math.max(0, Math.min(n - 1, i)); return true; };   // 0 with no rows (loading, a filter that matches none)
     const own = this.def.keys?.[ev.id];
     if (own) { own(this.selected(), this.app, this); return true; }
     switch (ev.id) {
-      case 'j': case 'down': this.sel = Math.min(n - 1, this.sel + 1); return true;
-      case 'k': case 'up': this.sel = Math.max(0, this.sel - 1); return true;
-      case 'pgdn': this.sel = Math.min(n - 1, this.sel + page); return true;
-      case 'pgup': this.sel = Math.max(0, this.sel - page); return true;
-      case 'g': case 'home': this.sel = 0; return true;
-      case 'G': case 'end': this.sel = Math.max(0, n - 1); return true;
+      case 'j': case 'down': return move(this.sel + 1);
+      case 'k': case 'up': return move(this.sel - 1);
+      case 'pgdn': return move(this.sel + page);
+      case 'pgup': return move(this.sel - page);
+      case 'g': case 'home': return move(0);
+      case 'G': case 'end': return move(n - 1);
       case '/': this.filtering = true; return true;
       case 'R': case 'C-r': this.refresh(); return true;
       case '[': case ']': if (!this.def.perHost) return false; this.app.cycleHost(ev.id === ']' ? 1 : -1); this.show({ hostChange: true }); return true;
