@@ -51,36 +51,81 @@ const UUIDISH = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 // A segment that reads as a word: lowercase or CamelCase letters, an ALLCAPS word, digits, or a word then digits.
 // Random base64 and base64url segments flip case mid-word and fail this almost always.
 const LEXICAL = /^(?:[a-z]+|[A-Z][a-z]+|[A-Z]+)(?:[A-Z][a-z]+)*\d*$|^\d+$/;
+// Too long for a commit or a date and time (14 digits): a key or an account number, though LEXICAL when it is digits
+// alone or letters and then digits.
+const HEX_KEY = /^[0-9a-f]{15,}$/i;
 /** A long run of short word-like segments joined by - _ or / (memory note names, branches, paths), not a token. */
 const WORDISH = (m) => {
   const parts = m.split(/[-_/]+/).filter(Boolean);
-  return parts.length >= 3 && !/[+=]/.test(m) && parts.every((p) => p.length <= 20 && LEXICAL.test(p)) && parts.some((p) => /[a-z]{3,}/i.test(p) && !/^\d+$/.test(p));
+  return parts.length >= 3 && !/[+=]/.test(m) && parts.every((p) => p.length <= 20 && LEXICAL.test(p) && !HEX_KEY.test(p)) && parts.some((p) => /[a-z]{3,}/i.test(p) && !/^\d+$/.test(p));
 };
 
-// A short commit in a folder name (fix-b71e3f0): up to 12 hex, or 20 after a word of the same segment (agent-<17 hex>).
-const SHORT_SHA = /^[0-9a-f]{7,20}$/;
+// A short commit in a folder name (fix-b71e3f0): 12 hex at most. The one longer form is an agent's worktree folder.
+const SHORT_SHA = /^[0-9a-f]{7,12}$/;
+const AGENT_DIR = /^agent-[0-9a-f]{17}$/;
 const LONG_HEX = /^[0-9a-f-]{32,}$/;
-/** Words joined by - or _, with at most one short commit among them: a file or folder name, not a piece of a token. */
-const pathSegment = (seg) => {
-  let shas = 0;
-  return seg.split(/[-_]+/).every((p, i) => p.length <= 20 && (p === '' || LEXICAL.test(p) || (SHORT_SHA.test(p) && (i > 0 || p.length <= 12) && ++shas === 1)));
+// A folder that names a credential, as a whole word (auth, not author): what comes after it can be the credential,
+// however short. SECRET_WORD has the names that count anywhere in a word.
+const CREDENTIAL_PART = /(?<![A-Za-z0-9])(?:keys?|auth|oauth|pw|pwd|pass|passphrase|otp|pin|sessions?|sid|sig|signatures?|creds?|bearer|jwt|cookies?|hooks?|webhooks?|resets?|invites?|verify|callbacks?|licen[sc]es?)\d*(?![A-Za-z0-9])/i;
+// CamelCase whose every part can be said: a part after the first has 3 letters and a vowel (MenuBarCore, MyApp, not XkVuRw).
+const SAYABLE_CAMEL = /^[A-Za-z][a-z]+(?:(?=[AEIOUY]|[A-Z][a-z]*[aeiouy])[A-Z][a-z]{2,})+\d*$/;
+/**
+ * One word of a file or folder name. Stricter than LEXICAL, which a random key passes when its case or its digits fall
+ * well: with digits a word is short (project2), a long one in a single case has no 4 consonants in a row, and CamelCase
+ * is made of words.
+ */
+const nameWord = (p) => {
+  if (p === '') return true;
+  if (p.length > 20 || !LEXICAL.test(p) || HEX_KEY.test(p)) return false;
+  if (/^\d+$/.test(p)) return true;
+  if (/[a-z][A-Z]/.test(p) && !SAYABLE_CAMEL.test(p)) return false;
+  return p.length <= 12 || (!/\d/.test(p) && !/[^aeiouy]{4}/i.test(p));
 };
+const caseOf = (p) => (/^[a-z]/.test(p) ? 'lower' : /^[A-Z]{2,}\d*$/.test(p) ? 'caps' : 'capitalized');
+/**
+ * Words joined by - or _, with at most one short commit among them: a file or folder name, not a piece of a token. With
+ * a digit in it the words are of one case (fix-3847, Summer2026-Notes): a key that - and _ cut into pieces mixes them.
+ */
+const pathSegment = (seg) => {
+  const parts = seg.split(/[-_]+/), shas = parts.filter((p) => !nameWord(p));
+  if (shas.length > 1 || shas.some((p) => !SHORT_SHA.test(p))) return false;
+  return !/\d/.test(seg) || new Set(parts.filter((p) => /^[a-z]/i.test(p) && !shas.includes(p)).map(caseOf)).size <= 1;
+};
+/** Digits alone, in groups or not, more than a date and time have (14): a card or an account number, not a folder. */
+const longNumber = (seg) => /^[\d_-]{15,}$/.test(seg) && seg.replace(/\D/g, '').length > 14;
 /**
  * A long run holding / (base64 has it too) that reads as a file path, with its secrets out; null when it does not.
- * Every segment has to be a file name, or a long hex token or UUID, which goes alone (it holds no /, so nothing of it is
- * left in the next segment). One segment that is neither (a piece of base64) and the run is a token, whole, as is one
- * with fewer than two words, or one that names a credential (/access_key/<value>): its value can be short.
+ * Every segment has to be a file name, or a long hex token, number or UUID, which goes alone (it holds no /, so nothing
+ * of it is left in the next segment). One segment that is neither (a piece of base64) and the run is a token, whole, as
+ * is one with fewer than two words.
  */
 function redactPath(run, long) {
-  if (!run.includes('/') || /[+=]/.test(run) || SECRET_WORD.test(run)) return null;
+  if (!run.includes('/') || /[+=]/.test(run)) return null;
   const segments = run.split('/');
   let words = 0;
   for (const [i, seg] of segments.entries()) {
-    if (LONG_HEX.test(seg)) segments[i] = long(seg);
-    else if (pathSegment(seg)) { if (/[a-z]{3,}/i.test(seg)) words++; }
+    if (LONG_HEX.test(seg) || longNumber(seg)) segments[i] = UUIDISH.test(seg) ? long(seg) : '[redacted]';
+    else if (AGENT_DIR.test(seg) || pathSegment(seg)) { if (/[a-z]{3,}/i.test(seg)) words++; }
     else return null;
   }
   return words >= 2 ? segments.join('/') : null;
+}
+/**
+ * Whether a long run may be read as a file path, asked of the runs of one text in order. Not when the text from the
+ * last blank to the end of the run names a credential (auth.d/x/<value>), or is a URL (scheme:// or host.name/), where
+ * the path is often the secret itself. Each stretch of text is read once, so the cost stays linear.
+ */
+function pathContext(text) {
+  let end = 0, start = true, barred = false;
+  return (run, at) => {
+    const gap = text.slice(end, at), near = gap.split(/\s/).pop();
+    if (near.length < gap.length) { start = true; barred = false; }
+    end = at + run.length;
+    if (start) { const host = (near + run).split('/', 1)[0]; barred = /^[^~.].*\./.test(host); }
+    start = false;
+    barred ||= /:\/\//.test(near + run.slice(0, 2)) || [near, run].some((t) => SECRET_WORD.test(t) || CREDENTIAL_PART.test(t));
+    return !barred;
+  };
 }
 
 /**
@@ -95,7 +140,8 @@ export function redactSecrets(text, { hexSafe = false } = {}) {
   let s = String(text);
   for (const [re, to] of REDACTIONS) s = s.replace(re, to);
   const long = (m) => (/[A-Za-z]/.test(m) && /\d/.test(m) && !(hexSafe && (UUIDISH.test(m) || WORDISH(m))) ? '[redacted]' : m);
-  return s.replace(LONG_RUN, (m) => redactPath(m, long) ?? long(m));
+  const mayBePath = pathContext(s);
+  return s.replace(LONG_RUN, (m, at) => (mayBePath(m, at) ? redactPath(m, long) : null) ?? long(m));
 }
 
 // A command-line flag that names a secret; its value is the next argv item (--password hunter2). The --flag=value form
