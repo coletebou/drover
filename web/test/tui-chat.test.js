@@ -142,6 +142,14 @@ test('a code fence opens whatever its info string says, so the text after the bl
   assert.deepEqual(rowsText(renderMarkdown('```npm test``` runs it\n\nAfter **bold**', 40)), ['npm test runs it', '', 'After bold'], 'backticks closed on the same line are inline code, not a fence');
 });
 
+test('the tildes that underline an error in a traceback or a compiler message open no code block', () => {
+  const trace = ['  File "total.py", line 4, in rate', '    return a / b', '           ~~^~~', '    print(rate(3, 0))', '          ~~~~^^^^^^'];
+  const rows = renderMarkdown([...trace, 'ZeroDivisionError', '', 'The **fix**'].join('\n'), 60);
+  assert.deepEqual([rowsText(rows)[4], ...rowsText(rows).slice(5)], [trace[4], 'ZeroDivisionError', '', 'The fix']);
+  assert.ok(!rows.flat().some(([, style]) => style === 'code'), 'nothing in it is code');
+  assert.deepEqual(rowsText(renderMarkdown('- step\n\n    ~~~sh\n    # c\n    ~~~\n\nafter **b**', 40)), ['• step', '', '  sh', '  # c', '', 'after b'], 'a one-word tilde fence in a nested block still opens');
+});
+
 test('a long wrapped paragraph keeps every word once, in order: continuation rows do not share their prefix', () => {
   const words = Array.from({ length: 120 }, (_, i) => `w${i}`);
   for (const md of [`- ${words.join(' ')}`, `  ${words.join(' ')}`, `> ${words.join(' ')}`, words.join(' ')]) {
