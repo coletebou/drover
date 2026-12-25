@@ -129,7 +129,7 @@ describe('texts', () => {
   test('several questions are numbered; several asks are listed with their codes', () => {
     const m = askText({ ...a, urgency: 'normal', questions: [{ question: 'One?', options: ['x', 'y'] }, { question: 'Two?', options: [] }] });
     assert.match(m, /1\) One\? {2}a\) x {2}b\) y\n2\) Two\?/);
-    assert.match(m, /Reply like: K7 1b 2 yes/);
+    assert.match(m, /Reply like: K7 1b; 2 yes/);
     const b = batchText([a, { ...a, askId: 'y', code: 'M8', sessionName: 'tg', urgency: 'normal', questions: [{ question: 'Pick?', options: [] }] }]);
     assert.match(b, /^Drover: 2 asks\nK7 · drover-ask on hz-forge \(urgent\): Ship/);
     assert.match(b, /\nM8 · tg on hz-forge: Pick\?/);

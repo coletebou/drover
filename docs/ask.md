@@ -13,11 +13,12 @@ the **hub** (`DROVER_ASK_HUB`, a host alias), sends every text and reads every r
 | `ask.deliver`, `ask.mark` | The hub's own calls to the asking host, over the ssh rpc peer it holds. Refused by MCP, `drover op` and the HTTP API; a `drover rpc` serves them only with the hub's signature, checked against `DROVER_ASK_HUB_KEY` (see trust, below). |
 
 The answer arrives in the asking session as a message: `[Owner via telegram, verified] K7 → b (no)`, the question,
-and the `askId` to check with `ask.get`. The owner replies `K7 b`, `7b`, `b` (one ask open), free text, `1a 2b 3 yes`
-(several questions), taps a Telegram button, or sends `stop`, `resume`, `pause asks 2h`, `status`. Several asks in one
-reply go by code or number with a letter (`K7 b M8 a`, `7b 8a`); after an option a bare number is that answer's words
-(`K7 b 2 a week`) unless a comma ends the option (`7a, 8 Drover`). Over SMS, Twilio's opt-out words alone (STOP, END,
-CANCEL, QUIT, STOPALL, UNSUBSCRIBE) are a stop, never an answer: the carrier blocks Drover's texts after them anyway.
+and the `askId` to check with `ask.get`. The owner replies `K7 b`, `7b`, `b` (one ask open), free text, `1a; 2b; 3 yes`
+(several questions; a `;` or a new line ends an answer's words), taps a Telegram button, or sends `stop`, `resume`,
+`pause asks 2h`, `status`. Several asks in one reply go by code or number with a letter (`K7 b M8 a`, `7b 8a`); after
+an option a bare number is that answer's words (`K7 b 2 a week`) unless a comma ends the option (`7a, 8 Drover`). Over
+SMS, Twilio's opt-out words alone (STOP, END, CANCEL, QUIT, STOPALL, UNSUBSCRIBE) are a stop, never an answer: the
+carrier blocks Drover's texts after them anyway.
 
 ## State: the truth file, no new store
 

@@ -317,9 +317,9 @@ export function askText(a, { channel = 'telegram', reminder = false, escalation 
     lines.push(q.options.length ? `Reply: ${a.code} ${letter(0)}${channel === 'telegram' ? ', tap a button,' : ''} or any text` : `Reply: ${a.code} <your answer>`);
   } else {
     a.questions.forEach((q, i) => lines.push(`${i + 1}) ${q.question}${q.options.length ? `  ${optionLine(q.options)}` : ''}`));
-    const sample = a.questions.map((q, i) => `${i + 1}${q.options.length ? letter(Math.min(1, q.options.length - 1)) : ' yes'}`).join(' ');
+    const sample = a.questions.map((q, i) => `${i + 1}${q.options.length ? letter(Math.min(1, q.options.length - 1)) : ' yes'}`).join('; ');
     // A ; or a line break splits one answer from the next, so a free-text answer does not swallow a later question.
-    lines.push(`Reply like: ${a.code} ${sample} (; or a new line splits answers)`);
+    lines.push(`Reply like: ${a.code} ${sample} (or one answer per line)`);
   }
   if (a.expiresAt && !reminder) lines.push(`Expires ${shortTime(a.expiresAt)}`);
   return forChannel(lines.join('\n'), channel);
@@ -335,7 +335,7 @@ export function batchText(list, { channel = 'telegram' } = {}) {
     lines.push(first);
     a.questions.slice(1).forEach((x, i) => lines.push(`   ${i + 2}) ${x.question}${x.options.length ? `  ${optionLine(x.options)}` : ''}`));
   }
-  lines.push(`Reply like: ${list.slice(0, 2).map((a) => `${a.code} ${a.questions[0].options.length ? 'a' : 'yes'}`).join(' ')}`);
+  lines.push(`Reply like: ${list.slice(0, 2).map((a) => `${a.code} ${a.questions[0].options.length ? 'a' : 'yes'}`).join('; ')}`);
   return forChannel(lines.join('\n'), channel);
 }
 
