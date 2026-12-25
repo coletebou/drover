@@ -80,7 +80,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 :focus-visible { outline: 2px solid var(--steel); outline-offset: 1px; border-radius: var(--r); }
 /* Inside a box that clips its overflow the ring goes inward: drawn outside, its edges would be cut off. */
 .host:focus-visible, .tab:focus-visible, .seg button:focus-visible, .files-side :focus-visible, .space-canvas:focus-visible { outline-offset: -2px; }
-.space-canvas:focus-visible { outline-color: #8db6df; } /* the scene is dark in both schemes, so the dark scheme's --steel */
+.space-canvas:focus-visible { outline-color: #8db6df; border-radius: 10px; } /* the scene is dark in both schemes, so the dark scheme's --steel; the radius is .space-stage's */
 ::selection { background: var(--steel-bg); }
 [hidden] { display: none !important; }
 .muted { color: var(--ink-3); }
@@ -750,7 +750,7 @@ input[type=checkbox] { accent-color: var(--ink-2); width: 16px; height: 16px; }
   .mgr-btn-label, .mgr-btn kbd { display: none; }
   .mgr-overlay { inset: 0; width: auto; height: auto; border-radius: 0; z-index: 35; }
   .mgr-overlay > .mgr { border-radius: 0; border-left-width: 0; border-top: 3px solid var(--lilac); padding-bottom: env(safe-area-inset-bottom, 0px); }
-  .mgr-quick { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; padding-bottom: 2px; }
+  .mgr-quick { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; padding-bottom: 3px; }
   .mgr-quick .chip { flex: none; }
   .mgr-dock .mgr-body { max-height: 40vh; }
   .board-keys { display: none; }
@@ -758,6 +758,7 @@ input[type=checkbox] { accent-color: var(--ink-2); width: 16px; height: 16px; }
   /* One row each, scrolling sideways: the chat keeps the height for turns. */
   .chat-tools, .composer .bar { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
   .chat-tools > *, .composer .bar > * { flex: none; }
+  .composer .bar { padding: 3px; margin: -3px; }   /* room for the focus ring inside the clip; the margin keeps every button where it was */
   /* The bar scrolls sideways here: Dictate leads it so the mic is on screen, not past the right edge. */
   .composer .bar .mic { order: -1; }
   .mgr-head .btn kbd, .drawer-head .btn kbd { display: none; }
@@ -802,8 +803,7 @@ input[type=checkbox] { accent-color: var(--ink-2); width: 16px; height: 16px; }
 .stk-none { padding: 6px 0 2px; }
 .stk { padding: 8px 12px 6px; margin: 0 0 8px; border: 1px solid var(--line); border-left: 3px solid var(--line-2); border-radius: var(--r); background: var(--bg-2); min-width: 0; }
 .stk.attention { border-left-color: var(--amber); }
-.stk-row { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; outline: none; }
-.stk-row:focus-visible { box-shadow: 0 0 0 2px var(--ink-3); border-radius: var(--r); }
+.stk-row { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
 .stk-fail { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin: 6px 0 0 14px; }
 .stk-detail { min-width: 0; max-width: 72ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .stk-actions { display: inline-flex; gap: 2px; flex-wrap: wrap; }
