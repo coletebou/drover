@@ -7,15 +7,17 @@
 // Every path is ~-expanded, normalized and resolved through symlinks; both the
 // path asked for and the real file must sit inside an allowed root, so `..` and
 // a symlink that points out of the roots are both refused. Secret-looking files
-// (auth.json; data files named credentials, with any prefix and one word after it;
-// .env*, keys, ~/.claude/sessions, .git, .ssh) are refused for reading and writing,
-// so an agent cannot pull a token into a transcript through this op. So are their
-// copies under the usual names (.bak*, .old, .new, .tmp, .swp, `~`, a number or
-// date stamp, ` copy`, `-backup`: COPY_MARK). It goes by name only: a secret in a
-// file called notes.md is not noticed. Writes are atomic (temp file + rename onto
-// the real path, mode preserved), refuse when the file changed since it was read
-// (expectSha256), and land in the WAL as a `file-write` event with the path, byte
-// count and hashes, never the content.
+// (auth.json; data files named credentials, with any prefix and one word after it,
+// except example-like words such as credentials-schema.json and verb-prefixed YAML
+// workflows such as rotate-credentials.yml; .env*, keys, ~/.claude/sessions, .git,
+// .ssh) are refused for reading and writing, so an agent cannot pull a token into
+// a transcript through this op. So are their copies under the usual names (.bak*,
+// .old, .new, .tmp, .swp, `~`, a number or date stamp, ` copy`, `-backup`:
+// COPY_MARK). It goes by name only: a secret in a file called notes.md is not
+// noticed. Writes are atomic (temp file + rename onto the real path, mode
+// preserved), refuse when the file changed since it was read (expectSha256), and
+// land in the WAL as a `file-write` event with the path, byte count and hashes,
+// never the content.
 import { readFile, writeFile, stat, readdir, realpath, rename, mkdir, lstat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -52,8 +54,9 @@ const WORKFLOW = /^(rotate|refresh|renew|sync|check|verify|validate|scan|configu
 /**
  * One mark of a copy at the end of a name: `.bak` plus anything short, or a word, number or date stamp after a
  * separator (`.old`, `.swp`, ` copy`, ` 2`, ` (1)`, `-backup`, `.20261201T101500Z`). Only ever run on COPY_TAIL characters.
+ * A dashed stamp (`.2026-12-01T10-15-00Z`) comes off as several marks.
  */
-const COPY_MARK = /(\.bak[^.]{0,20}|[ ._-](copy|bak|backup|old|new|orig|save|local|tmp|temp|disabled|sw[op]|un|\d{1,14}(t\d{4,6}z?)?|\(\d{1,3}\)))$/;
+const COPY_MARK = /(\.bak[^.]{0,20}|[ ._:-](copy|bak|backup|old|new|orig|save|local|tmp|temp|disabled|sw[op]|un|\d{1,14}(t\d{2,6})?z?|\(\d{1,3}\)))$/;
 const COPY_TAIL = 24;
 
 /**
@@ -78,8 +81,8 @@ function originalName(name) {
   return withoutCopyMarks(n);
 }
 
-/** The end of a data file's stem: `aws_credentials`, or `credentials` and one word (`credentials-prod`) that does not say it is a specimen. */
-const CREDENTIAL_STEM = /(^|[ ._-])(credentials?|credentials[._-](?!(example|sample|template)$)[a-z0-9]+)$/;
+/** The end of a data file's stem: `aws_credentials`, or `credentials` and one word (`credentials-prod`) that does not say it is a specimen, a document or a workflow. */
+const CREDENTIAL_STEM = /(^|[ ._-])(credentials?|credentials[._-](?!(example|sample|template|dist|schema|notes?|readme|docs?|policy|rotation|setup|check|helper)$)[a-z0-9]+)$/;
 
 /** `credentials` itself, or auth / credentials data files, also with a copy mark before the extension (`auth 2.json`). */
 function credentialFile(original) {

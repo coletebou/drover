@@ -15,12 +15,15 @@ const CREDENTIAL_FILES = ['credentials', '.credentials', 'credential', 'credenti
   // copies: by hand, by a file manager, by an editor
   'credentials-backup.json', 'credentials 2.json', 'credentials copy.json', 'credentials copy 2.json', 'credentials (1).json', 'Copy of credentials.json', 'auth-backup.json', 'auth 2.json',
   'credentials.json.20261201', 'credentials.json.bak1', 'credentials.json.bak-20261201', 'credentials.json.bak-before-move', 'auth.json.20261201', 'auth.json.tmp', 'auth.json.disabled',
-  'credentials.json.bak-20261201T101500Z', 'credentials.json.20261201T101500Z', 'auth.json.new', 'credentials-prod.json', 'credentials.prod.toml', 'aws_credentials_prod.ini', 'credentials-prod.json.bak',
+  'credentials.json.bak-20261201T101500Z', 'credentials.json.20261201T101500Z', 'credentials.json.2026-12-01T10-15-00Z', 'credentials.json.2026-12-01T10:15:00Z', 'credentials.json.bak-2026-12-01T10-15-00Z',
+  'auth.json.new', 'credentials-test.json', 'credentials-config.json', 'credentials-prod.json', 'credentials.prod.toml', 'aws_credentials_prod.ini', 'credentials-prod.json.bak',
   'credentials.old.toml', 'credentials.local.yaml', 'credentials-backup', 'id_rsa.old', '.netrc.bak',
   '#auth.json#', 'auth.json.swp', '.auth.json.swp', '.auth.json.swo', '.auth.json.un~', '.credentials.json.swp', '.id_ed25519.swp'];
 const ORDINARY_FILES = ['credentials.md', 'credentials.js', 'credentials.sh', 'credentials.test.js', 'credentials.md.bak', 'credentials-2.md', 'credentials-setup.sh', 'show-credentials', 'rotate-credentials.yml',
   'pick-credentials.test.js', 'README.old', 'notes.md.bak', 'notes.txt.bak', 'settings.json.bak', 'settings.json.20261201', 'settings.json.20261201T101500Z', 'settings.local.json', '.notes.md.swp', '#notes.md#',
-  'auth-flow.json', 'authentication.json', 'oauth.json', 'authors.json.bak', 'author 2.json', 'credential-helper.json', 'credentials.example.toml'];
+  'auth-flow.json', 'authentication.json', 'oauth.json', 'authors.json.bak', 'author 2.json', 'credential-helper.json', 'credentials.example.toml',
+  'credentials-notes.txt', 'credentials-readme.txt', 'credentials-schema.json', 'credentials-rotation.yml', 'credentials-setup.yml', 'credentials-check.yml', 'credentials-policy.yaml', 'credentials-helper.json',
+  'credentials.dist.toml', 'settings.json.2026-12-01T10-15-00Z', 'notes.2026-12-01.md'];
 
 describe('files containment', () => {
   let home; const realHome = process.env.HOME; const realAppend = files._deps.appendEvent;
