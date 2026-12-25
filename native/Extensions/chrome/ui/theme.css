@@ -71,3 +71,5 @@ textarea { resize: vertical; width: 100%; }
 .approval-text, .approval-choices button { white-space: pre-wrap; overflow-wrap: anywhere; }
 .approval-choices button { max-width: 100%; }
 .approval-status:empty { display: none; }
+/* The text after a code fence (a path, a title), above its block (ui/markdown.js). */
+.md-info { margin: 0 0 2px; font-family: var(--mono); font-size: var(--fs-0); color: var(--ink-3); overflow-wrap: anywhere; }

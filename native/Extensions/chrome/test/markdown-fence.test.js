@@ -4,20 +4,20 @@ import assert from 'node:assert/strict';
 import { markdownBlocks } from '../lib/chat.js';
 
 test('markdown blocks: a fence with any info string opens a code block, so the text after it stays text', () => {
-  // The language is the info string's first word; the rest (a title, line numbers, a path) is not shown.
+  // The language is the info string's first word; `info` is all of it when it is more than that word.
   for (const [info, lang] of [['c#', 'c#'], ['js title="app.js"', 'js'], ['ts {1,3}', 'ts'], ['12:20:src/app.ts', '12:20:src/app.ts'], [' diff a.txt ', 'diff']]) {
     assert.deepEqual(markdownBlocks(`Before\n\`\`\`${info}\nx = 1\n\`\`\`\nAfter **this**`), [
-      { type: 'p', text: 'Before' }, { type: 'code', lang, text: 'x = 1' }, { type: 'p', text: 'After **this**' },
+      { type: 'p', text: 'Before' }, { type: 'code', lang, info: info.trim(), text: 'x = 1' }, { type: 'p', text: 'After **this**' },
     ], info);
   }
-  assert.deepEqual(markdownBlocks('~~~md `a`\nx\n~~~\nAfter'), [{ type: 'code', lang: 'md', text: 'x' }, { type: 'p', text: 'After' }], 'a tilde fence may have backticks after it');
+  assert.deepEqual(markdownBlocks('~~~md `a`\nx\n~~~\nAfter'), [{ type: 'code', lang: 'md', info: 'md `a`', text: 'x' }, { type: 'p', text: 'After' }], 'a tilde fence may have backticks after it');
   assert.deepEqual(markdownBlocks('```npm test``` passes\nAfter'), [{ type: 'p', text: '```npm test``` passes\nAfter' }], 'inline code is not a fence');
 });
 
 test('markdown blocks: a line separator (U+2028, U+2029) in the info string still opens the block', () => {
   for (const sep of ['\u2028', '\u2029']) {
     for (const f of ['~~~', '```']) {
-      assert.deepEqual(markdownBlocks(`${f}js a${sep}b\nx\n${f}\nAfter`), [{ type: 'code', lang: 'js', text: 'x' }, { type: 'p', text: 'After' }]);
+      assert.deepEqual(markdownBlocks(`${f}js a${sep}b\nx\n${f}\nAfter`), [{ type: 'code', lang: 'js', info: `js a${sep}b`, text: 'x' }, { type: 'p', text: 'After' }]);
     }
   }
 });
@@ -44,7 +44,7 @@ test('markdown blocks: only a bare fence of the same character, at least as long
   assert.deepEqual(markdownBlocks('~~~\n```\n~~~\nAfter'), [{ type: 'code', lang: '', text: '```' }, after]);
   // Never closed: it runs to the end.
   assert.deepEqual(markdownBlocks('```md\nx\n```js a\ny'), [{ type: 'code', lang: 'md', text: 'x\n```js a\ny' }]);
-  assert.deepEqual(markdownBlocks('```js a\r\nx\r\n```\r\nAfter'), [{ type: 'code', lang: 'js', text: 'x' }, after], 'CRLF');
+  assert.deepEqual(markdownBlocks('```js a\r\nx\r\n```\r\nAfter'), [{ type: 'code', lang: 'js', info: 'js a', text: 'x' }, after], 'CRLF');
 });
 
 test('markdown blocks: the tildes under an error in a traceback do not open a code block', () => {
@@ -58,7 +58,24 @@ test('markdown blocks: the tildes under an error in a traceback do not open a co
     assert.deepEqual(markdownBlocks(`${src}\n${mark}\nErr\n\nAfter **b**\n\n- one`), [{ type: 'p', text: `${src}\n${mark}\nErr` }, { type: 'p', text: 'After **b**' }, { type: 'ul', items: ['one'] }], mark);
   }
   // Up to three spaces in, any other info string opens a block; further in (a fence in a list item), one word does.
-  assert.deepEqual(markdownBlocks('   ~~~js title="a"\nx\n~~~\nAfter'), [{ type: 'code', lang: 'js', text: 'x' }, { type: 'p', text: 'After' }]);
+  assert.deepEqual(markdownBlocks('   ~~~js title="a"\nx\n~~~\nAfter'), [{ type: 'code', lang: 'js', info: 'js title="a"', text: 'x' }, { type: 'p', text: 'After' }]);
   assert.deepEqual(markdownBlocks('    ~~~js\nx\n    ~~~\nAfter'), [{ type: 'code', lang: 'js', text: 'x' }, { type: 'p', text: 'After' }]);
-  assert.deepEqual(markdownBlocks('    ```js title="a"\nx\n    ```\nAfter'), [{ type: 'code', lang: 'js', text: 'x' }, { type: 'p', text: 'After' }]);
+  assert.deepEqual(markdownBlocks('    ```js title="a"\nx\n    ```\nAfter'), [{ type: 'code', lang: 'js', info: 'js title="a"', text: 'x' }, { type: 'p', text: 'After' }]);
+});
+
+test('markdown blocks: text after a fence that is more than a language word is kept in `info`, to be shown', () => {
+  for (const [src, info, text] of [
+    ['~~~struck~~~ text', 'struck~~~ text', ''],
+    ['``` is the marker for code', 'is the marker for code', ''],
+    ['~~~ Section ~~~', 'Section ~~~', ''],
+    ['~~~~~ expected x', 'expected x', ''],
+    ['See this:\n\n```12:20:src/app.ts\nq\n```\nDone', '12:20:src/app.ts', 'q'],
+  ]) {
+    const b = markdownBlocks(src).find((x) => x.type === 'code');
+    assert.deepEqual([b.info, b.text], [info, text], src);
+  }
+  // A bare language word, or nothing, is not shown: no `info`.
+  for (const lang of ['js', 'python', 'c++', 'objective-c', '']) {
+    assert.deepEqual(markdownBlocks(`\`\`\`${lang}\nx\n\`\`\``), [{ type: 'code', lang, text: 'x' }], lang);
+  }
 });

@@ -153,7 +153,8 @@ export function inlineSpans(text) {
 
 /**
  * Blocks: headings, fenced code, bullet and numbered lists, quotes, paragraphs (lines joined; a blank line ends one).
- * @returns {({type:'h', level:number, text:string}|{type:'code', lang:string, text:string}|{type:'ul'|'ol', items:string[], start?:number}|{type:'quote', text:string}|{type:'p', text:string})[]}
+ * A code block's `info` is the text after its fence, only when that is more than a language word: it is shown.
+ * @returns {({type:'h', level:number, text:string}|{type:'code', lang:string, info?:string, text:string}|{type:'ul'|'ol', items:string[], start?:number}|{type:'quote', text:string}|{type:'p', text:string})[]}
  */
 export function markdownBlocks(text) {
   const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
@@ -175,7 +176,7 @@ export function markdownBlocks(text) {
       const body = [];
       let j = i + 1;
       for (; j < lines.length && !closes(lines[j]); j++) body.push(lines[j]);
-      blocks.push({ type: 'code', lang: info.split(/\s/)[0], text: body.join('\n') });
+      blocks.push({ type: 'code', lang: info.split(/\s/)[0], ...(/^[\w+.-]*$/.test(info) ? {} : { info }), text: body.join('\n') });
       i = j;
       continue;
     }

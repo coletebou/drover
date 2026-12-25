@@ -20,7 +20,7 @@ export function markdown(text, cls = 'md') {
   return h('div', { class: cls }, markdownBlocks(text).map((b) => {
     switch (b.type) {
       case 'h': return h(`h${Math.min(6, b.level + 2)}`, { class: 'md-h' }, inline(b.text));
-      case 'code': return h('pre', { class: 'md-code' }, h('code', {}, b.text));
+      case 'code': return [b.info ? h('div', { class: 'md-info' }, b.info) : null, h('pre', { class: 'md-code' }, h('code', {}, b.text))];
       case 'ul': return h('ul', {}, b.items.map((x) => h('li', {}, inline(x))));
       case 'ol': return h('ol', b.start && b.start !== 1 ? { start: String(b.start) } : {}, b.items.map((x) => h('li', {}, inline(x))));
       case 'quote': return h('blockquote', {}, inline(b.text));
