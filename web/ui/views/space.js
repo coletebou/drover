@@ -24,7 +24,7 @@ export default {
   mount(root, ctx) {
     let alive = true, raf = 0, last = performance.now(), lastPulse = 0, lastInput = Date.now(), autoPaused = false;
     let lay = null, cam = null, proj = null, hovered = null, localSel = null, showIdle = true, labels = 'auto', drag = null, dirty = true;
-    const canvas = h('canvas', { class: 'space-canvas', tabindex: 0, 'aria-label': 'The fleet in 3D: drag to orbit, scroll to zoom, click an agent to select it, click it again to open it', style: { width: '100%', height: '100%', display: 'block', cursor: 'grab', outline: 'none' } });
+    const canvas = h('canvas', { class: 'space-canvas', tabindex: 0, 'aria-label': 'The fleet in 3D: drag to orbit, scroll to zoom, click an agent to select it, click it again to open it', style: { width: '100%', height: '100%', display: 'block', cursor: 'grab' } });
     const hud = h('div', { class: 'space-hud', style: { position: 'absolute', left: '12px', top: '10px', font: '12px/1.4 var(--mono, ui-monospace, Menlo, monospace)', color: '#c9d1dc', pointerEvents: 'none', textShadow: '0 1px 2px #000' } });
     const help = h('div', { class: 'space-help', style: { position: 'absolute', right: '12px', bottom: '10px', font: '11px/1.5 var(--mono, ui-monospace, Menlo, monospace)', color: '#8a93a3', pointerEvents: 'none', textAlign: 'right' } },
       'drag orbit · shift-drag or WASD pan · wheel zoom · J/K agent · F focus · Enter open · P drift · I idle · L labels · 0 reset');

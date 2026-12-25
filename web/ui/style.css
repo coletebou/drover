@@ -78,6 +78,9 @@ h2 { font-size: var(--fs-3); }
 h3 { font-size: var(--fs-2); font-style: italic; color: var(--ink-2); }
 button, input, select, textarea { font: inherit; color: inherit; }
 :focus-visible { outline: 2px solid var(--steel); outline-offset: 1px; border-radius: var(--r); }
+/* Inside a box that clips its overflow the ring goes inward: drawn outside, its edges would be cut off. */
+.host:focus-visible, .tab:focus-visible, .seg button:focus-visible, .files-side :focus-visible, .space-canvas:focus-visible { outline-offset: -2px; }
+.space-canvas:focus-visible { outline-color: #8db6df; } /* the scene is dark in both schemes, so the dark scheme's --steel */
 ::selection { background: var(--steel-bg); }
 [hidden] { display: none !important; }
 .muted { color: var(--ink-3); }
@@ -127,6 +130,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
   display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 10px; border: 1px solid var(--line); border-radius: var(--r);
   background: var(--bg); color: var(--ink-3); cursor: text;
 }
+.cmd:focus-within { outline: 2px solid var(--steel); outline-offset: 1px; } /* the input's own ring is off: the box draws it */
 .cmd input { flex: 1; border: 0; background: transparent; outline: 0; color: var(--ink); min-width: 0; }
 .cmd input::placeholder { color: var(--ink-4); }
 .cmd kbd { font-size: 12px; padding: 1px 5px; border: 1px solid var(--line-2); border-radius: 3px; color: var(--ink-3); }
@@ -427,7 +431,7 @@ select { padding-right: 24px; }
 /* ----------------------------------------------------------------- palette */
 .palette-bg { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: flex; justify-content: center; align-items: flex-start; padding-top: 12vh; z-index: 20; }
 .palette { width: min(720px, 92vw); background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 6px; box-shadow: 0 24px 60px rgba(0,0,0,.45); overflow: hidden; }
-.palette input { width: 100%; height: 44px; border: 0; border-bottom: 1px solid var(--line); background: transparent; padding: 0 16px; font-size: var(--fs-3); outline: 0; border-radius: 0; }
+.palette input { width: 100%; height: 44px; border: 0; border-bottom: 1px solid var(--line); background: transparent; padding: 0 16px; font-size: var(--fs-3); outline-offset: -2px; border-radius: 0; }
 .palette .results { max-height: 56vh; overflow: auto; }
 .palette .pr { display: grid; grid-template-columns: 70px 1fr auto; gap: 12px; align-items: baseline; padding: 8px 16px; cursor: pointer; border-bottom: 1px solid var(--line); }
 .palette .pr:last-child { border-bottom: 0; }
@@ -485,7 +489,8 @@ iframe.term { width: 100%; height: 70vh; border: 1px solid var(--line-2); border
 #bell { display: inline-flex; align-items: center; gap: 7px; }
 .menu { position: fixed; z-index: 40; display: grid; padding: 4px; background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 6px; box-shadow: 0 16px 40px rgba(0,0,0,.4); max-width: calc(100vw - 16px); }
 .menu button { display: flex; align-items: baseline; justify-content: space-between; gap: 18px; padding: 7px 10px; border: 0; border-radius: var(--r); background: transparent; color: var(--ink); text-align: left; cursor: pointer; font-size: var(--fs-1); }
-.menu button:hover, .menu button:focus-visible { background: var(--bg-3); outline: none; }
+.menu button:hover, .menu button:focus-visible { background: var(--bg-3); }
+.menu button:focus-visible { outline-offset: -2px; }
 .menu button.danger { color: var(--brick); }
 .menu button:disabled { color: var(--ink-4); cursor: default; }
 .menu .mi-label { display: inline-flex; align-items: baseline; gap: 8px; }
@@ -782,7 +787,7 @@ input[type=checkbox] { accent-color: var(--ink-2); width: 16px; height: 16px; }
 .search-results { display: flex; flex-direction: column; gap: 6px; }
 .search-hit { padding: 10px 12px; background: var(--bg-2); border: 1px solid var(--line); border-radius: var(--r); }
 .search-hit[role="button"] { cursor: pointer; }
-.search-hit[role="button"]:hover, .search-hit:focus-visible { background: var(--bg-3); border-color: var(--line-2); outline: none; }
+.search-hit[role="button"]:hover, .search-hit:focus-visible { background: var(--bg-3); border-color: var(--line-2); }
 .search-hit .l1 { display: flex; gap: 8px; align-items: baseline; min-width: 0; }
 .search-hit .l1 .spacer { flex: 1; }
 .search-hit .l1 .trunc { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); font-weight: 500; }
