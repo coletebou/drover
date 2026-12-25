@@ -282,9 +282,102 @@ export function speechFor(group) {
 // Only decision and question belong in "Waiting on you".
 export const ASK_LABELS = { decision: 'needs a decision', question: 'asked you a question', finished: 'finished, no question pending' };
 
-/** About `max` chars from the end of a reply (where the question or the result is), cut on a word. */
+// Markdown's marks at the start of a line: a heading's hashes (a list item can hold one), then quotes, a star bullet, a rule.
+const HEADING = /^([ \t>]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)?)#{1,6}[ \t]+(.*)$/gm;
+const LINE_MARKS = /^[ \t]*(?:>[ \t]*)*(?:(?:[*_][ \t]*){3,}$|\*[ \t]+)?/gm;
+const BLOCK = /\n\s*\n|\n(?=[ \t]*(?:[-+*]|\d{1,9}[.)]|#{1,6})[ \t])/;   // where a paragraph, a list item or a heading starts: no pair crosses it
+const RUNS = /(`+)(?!`)(.{0,1000}?[^`])\1(?!`)|`+|\*+|_+/gs;   // a code span, a stray backtick, a run of stars or underscores
+const LETTER = /[\p{L}\p{N}\p{M}]/u;
+const DIGIT = /\d/;
+const QUOTE = /["']/;
+const CUT_OFF = /^(?:`|\p{L}[\p{L}\p{N}'’-]*(?: |$))/u;   // what follows a ** whose closing mark was cut off: a plain word or code
+const OPENERS_MAX = 64;   // open marks a closing one looks back through: hostile text costs a fixed amount per mark
+
+/** What the characters around a run of * or _ allow it to be: { opens, closes, inWord }. afterPair: the slash before it follows a pair that closed (the second mark of *a*\/*b*). */
+function roleOf(mark, size, before, next, after, afterPair) {
+  const inWord = (LETTER.test(before) || before === '`') && (LETTER.test(next) || next === '`');
+  const strong = mark === '*' && size > 1;
+  if (before === next && !LETTER.test(before) && !/[`()[\]{}]/.test(before)) return { opens: false, closes: false, inWord };   // " * ", "*", /**/
+  const opens = next !== ' ' && !/[,;:)\]}]/.test(next)
+    && !(mark === '*' && next === '/')                        // **/dist
+    && before !== '=' && (before !== '/' || afterPair)        // --exclude=*x, src/**, src/__tests__
+    && !(DIGIT.test(before) && inWord)                        // 2**20
+    && (strong || (!LETTER.test(before) && next !== '.'));    // a*b, foo_bar, *.js
+  const closes = !/[ ([{=/]/.test(before)                     // lib/**
+    && !(/["',]/.test(before) && LETTER.test(next))           // "**kwargs", (a,**kw)
+    && !(next === '/' && !/[\p{L}\p{N}\p{M})?.`]/u.test(before))   // "**/x", !**/x
+    && !(inWord && (DIGIT.test(before) || DIGIT.test(next)))  // x**2
+    && (strong || (!LETTER.test(next)                         // a*b, foo_bar
+      && (mark === '*' ? LETTER.test(before) || !/^[./]\S/.test(after)   // "*.js".x
+        : !/^(?:\.[\p{L}\p{N}]|\/[^*_`])/u.test(after))));    // __init__.py, __tests__/a
+  return { opens, closes, inWord };
+}
+
+/**
+ * One block's text without its inline marks. The rule: a mark left in the text is cosmetic, a character removed can turn
+ * one path or number into another in a question the owner is about to approve. So a run of * or _ goes only when it is
+ * clearly emphasis, paired with a run before it; everything else (globs, 2**20, foo_bar, __init__) stays as written, and
+ * so does all code. One exception: the last ** goes without its pair before a plain word, for a reply cut off inside bold.
+ * single false: marks go two by two only (**bold**, never *italic*), so the odd one of a run always stays.
+ */
+function unmark(s, single = true) {
+  const out = []; const runs = []; const open = [];
+  const last = { ' ': -1, '"': -1, "'": -1, name: -1 };   // where each was last seen outside code; name: a / or _ or .x, as in a file name
+  let at = 0; let previous = null;
+  for (const m of s.matchAll(RUNS)) {
+    const start = m.index, end = start + m[0].length;
+    const between = s.slice(at, start);
+    for (const c of [' ', '"', "'"]) { const i = between.lastIndexOf(c); if (i >= 0) last[c] = at + i; }
+    if (/[/_]|\.\p{L}/u.test(between)) last.name = at;
+    out.push(between); at = end;
+    if (m[0][0] === '`') { out.push(m[2] ?? ''); continue; }
+    const mark = m[0][0], before = s[start - 1] ?? ' ', next = s[end] ?? ' ';
+    const inName = m[0].length === 1 && (mark === '*' ? before === '_' || next === '_'   // *_bak, foo_*: neither mark is emphasis
+      : (next === '*' && s[end + 1] !== '*') || (before === '*' && s[start - 2] !== '*'));
+    const kept = inName ? 1 : single ? 0 : m[0].length % 2, size = m[0].length - kept;   // marks that stay whatever follows, and those a pair may take
+    const afterPair = before === '/' && previous?.end === start - 1 && previous.size === 0 && !previous.kept;
+    const run = { mark, size, kept, before, next, end, slot: out.length, ...roleOf(mark, size, before, next, s.slice(end, end + 2), afterPair) };
+    out.push(''); runs.push(run);
+    if (run.closes) {
+      for (let k = open.length - 1; k >= Math.max(0, open.length - OPENERS_MAX) && run.size; k--) {
+        const size = pairSize(open[k], run, last);
+        if (size < 0) open.splice(k, 1);
+        else if (size) { open[k].size -= size; run.size -= size; open.length = open[k].size ? k + 1 : k; }
+      }
+    }
+    if (run.size && run.opens) open.push(run);
+    if (mark === '_' && (kept || (run.size && !run.opens))) last.name = start;
+    previous = run;
+  }
+  const lastStrong = runs.findLast((run) => run.mark === '*' && run.size > 1);
+  for (const run of runs) {
+    const cutOff = run === lastStrong && run.opens && run.before === ' ' && CUT_OFF.test(s.slice(run.end, run.end + 40));
+    out[run.slot] = run.mark.repeat(cutOff ? run.kept : run.kept + run.size);
+  }
+  return out.join('') + s.slice(at);
+}
+/** How many marks an opening and a closing run take from each other: 0 when they are not clearly one pair, -1 when the two stand around a name, so the opening one pairs with nothing later either. */
+function pairSize(a, b, last) {
+  if (a.mark !== b.mark) return 0;
+  const size = a.size === b.size ? a.size : a.size === 3 || b.size === 3 ? Math.min(a.size, b.size) : 0;   // ***both***, **bold *it***
+  const oneWord = last[' '] < a.end;
+  if ((a.inWord || b.inWord) && !oneWord) return 0;                                     // x**n + y**n
+  if (QUOTE.test(a.before) && last[a.before] >= a.end) return 0;                        // "**foo" "bar**"
+  if (QUOTE.test(b.next) && last[b.next] >= a.end) return 0;                            // **Use "foo**"
+  if (oneWord && size === 1 && a.size === 1 && last.name >= a.end) return -1;           // *foo_bar.js*, _foo_bar_
+  if (oneWord && size === 1 && a.mark === '*' && QUOTE.test(a.before) && a.before === b.next) return -1;   // "*foo*"
+  if (a.mark === '_' && size === 2 && (oneWord || last.name >= a.end)) return oneWord ? -1 : 0;   // __init__, __init__.py and src/__tests__
+  return size;
+}
+
+/** The lines of one block (BLOCK) without their marks (single: unmark). A pair may run over a line end; the lines stay as many as they were. */
+const plainLines = (block, single = true) => unmark(block
+  .replace(HEADING, (_m, lead, title) => lead + title.replace(/(?<=[ \t])#+[ \t]*$/, '')).replace(LINE_MARKS, '')
+  .split('\n').map((l) => l.replace(/\s+/g, ' ').trim()).join(' \n '), single).split('\n');   // a space on both sides: unmark sees a line end as one
+
+/** About `max` chars from the end of a reply (where the question or the result is), cut on a word. Its marks go; foo_bar.js, #12 and a > b stay. */
 export function excerpt(text, max = 200) {
-  const t = String(text ?? '').replace(/```[\s\S]*?```/g, ' [code] ').replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim();
+  const t = String(text ?? '').replace(/```[\s\S]*?```/g, ' [code] ').split(BLOCK).flatMap((block) => plainLines(block)).join(' ').replace(/\s+/g, ' ').trim();
   if (t.length <= max) return t;
   const tail = t.slice(-max);
   const sp = tail.indexOf(' ');
@@ -298,8 +391,16 @@ export function endsWithQuestion(text) {
   return /\?\s*\)?$/.test(last);
 }
 
-/** A reply's meaningful lines, code blocks out and markup off, as endsWithQuestion reads them. */
-const replyLines = (text) => String(text ?? '').replace(/```[\s\S]*?```/g, '').split('\n').map((l) => l.replace(/[*_`>#\s]+$/g, '').replace(/^[#>*\-\s]+/, '').replace(/\*\*|__/g, '').trim()).filter(Boolean);
+/**
+ * A reply's meaningful lines, code blocks out: { bare, shown }. bare has every mark off, as endsWithQuestion reads it: it
+ * only says what a line is. shown is what the owner reads, so its paths and numbers stay as written: only ** and __ pairs
+ * and backticks go, because a lone * or _ in a question is a glob or a name as often as it is italics.
+ */
+const replyLines = (text) => String(text ?? '').replace(/```[\s\S]*?```/g, '').split(BLOCK).flatMap((block) => {
+  const shown = plainLines(block, false);
+  return block.split('\n').map((l, i) => ({ bare: l.replace(/[*_`>#\s]+$/g, '').replace(/^[#>*\-\s]+/, '').replace(/\*\*|__/g, '').trim(), shown: shown[i].replace(/^\s*(?:-\s+)*/, '').trim() }));
+}).filter((l) => l.bare);
+const unnumbered = (l) => l && { bare: l.bare.replace(/^\d+[.)]\s+/, ''), shown: l.shown.replace(/^\d+[.)]\s+/, '') };
 const NOTHING = /^(?:none|nothing(?: yet| right now)?|no|n\/a|nope|not now|-+|—)[\s.!]*(?:[(—–-].*)?$/i;   // the whole rest says nothing is asked
 const clipLine = (s, max = 300) => (s.length > max ? s.slice(0, max - 1) + '…' : s);
 
@@ -314,28 +415,28 @@ export function ownerAsk(text, { owner } = {}) {
   const tail = replyLines(text).slice(-8);
   if (!tail.length) return null;
   const last = tail.at(-1);
-  if (/\?\s*\)?$/.test(last)) return { line: clipLine(last), why: 'question' };
+  if (/\?\s*\)?$/.test(last.bare)) return { line: clipLine(last.shown), why: 'question' };
   const who = `you${owner && /^[\w .'-]{1,40}$/.test(owner) && !/^(the owner|owner|you)$/i.test(owner) ? `|${owner.replace(/[.'-]/g, '\\$&')}` : ''}`;
   const handoff = new RegExp(`^(?:(?:decisions?|questions?|asks?)\\s+for|needs?|waiting\\s+on|blocked\\s+on)\\s+(?:${who})\\b[\\s:.,—–-]*`, 'i');
   // A go is asked for in the imperative, at the start of a line or a clause ("Say go.", "If it looks right, reply yes"):
   // "the user could say yes to it" is prose about saying yes.
   const go = new RegExp(`(?:^|[.!?:;,(]\\s*|[—–-]\\s*)(?:just\\s+|please\\s+)?(?:say|reply(?:\\s+with)?|answer|type)\\s+["“'\`]*(?:go|yes|ok|okay|approve)\\b|^your\\s+call\\b|\\b(?:it'?s|that'?s)\\s+your\\s+call\\b|\\bneed(?:s)?\\s+your\\s+(?:go(?:-ahead)?|ok|okay|approval|decision|sign-?off|answer|input)\\b|\\bwaiting\\s+(?:on|for)\\s+your\\s+(?:go(?:-ahead)?|ok|okay|approval|decision|sign-?off|answer)\\b`, 'i');
   for (let i = tail.length - 1; i >= 0; i--) {
-    const l = tail[i];
+    const l = tail[i].bare;
     const h = l.match(handoff);
     if (h) {
       const rest = l.slice(h[0].length).trim();
       if (rest && NOTHING.test(rest)) continue;
       // A heading with the ask under it: the next line is what is asked.
-      if (!rest) { const next = tail[i + 1]?.replace(/^\d+[.)]\s+/, ''); if (next && !NOTHING.test(next)) return { line: clipLine(next), why: 'handoff' }; continue; }
+      if (!rest) { const next = unnumbered(tail[i + 1]); if (next?.bare && !NOTHING.test(next.bare)) return { line: clipLine(next.shown), why: 'handoff' }; continue; }
       // A heading that introduces a list ("Decisions for you (in NEEDS.md):"): its first item goes with it.
-      const next = tail[i + 1]?.replace(/^\d+[.)]\s+/, '');
-      return { line: clipLine(/:\s*$/.test(l) && next && !NOTHING.test(next) ? `${l} ${next}` : l), why: 'handoff' };
+      const next = unnumbered(tail[i + 1]);
+      return { line: clipLine(/:\s*$/.test(l) && next?.bare && !NOTHING.test(next.bare) ? `${tail[i].shown} ${next.shown}` : tail[i].shown), why: 'handoff' };
     }
     if (go.test(l)) {
       // "Say go." on its own: the question it answers is the line before it.
       const prev = tail[i - 1];
-      return { line: clipLine(l.length < 40 && prev && /\?\s*\)?$/.test(prev) ? `${prev} ${l}` : l), why: 'go' };
+      return { line: clipLine(l.length < 40 && prev && /\?\s*\)?$/.test(prev.bare) ? `${prev.shown} ${tail[i].shown}` : tail[i].shown), why: 'go' };
     }
   }
   return null;
