@@ -7,12 +7,12 @@
 // Every path is ~-expanded, normalized and resolved through symlinks; both the
 // path asked for and the real file must sit inside an allowed root, so `..` and
 // a symlink that points out of the roots are both refused. Secret-looking files
-// (auth.json, credentials, .env*, keys, ~/.claude/sessions, .git, .ssh) are
-// refused for reading and writing, so an agent cannot pull a token into a
-// transcript through this op. Writes are atomic (temp file + rename onto the
-// real path, mode preserved), refuse when the file changed since it was read
-// (expectSha256), and land in the WAL as a `file-write` event with the path,
-// byte count and hashes, never the content.
+// (auth.json, credentials, .env*, keys, copies of those such as auth.json.bak,
+// ~/.claude/sessions, .git, .ssh) are refused for reading and writing, so an
+// agent cannot pull a token into a transcript through this op. Writes are atomic
+// (temp file + rename onto the real path, mode preserved), refuse when the file
+// changed since it was read (expectSha256), and land in the WAL as a `file-write`
+// event with the path, byte count and hashes, never the content.
 import { readFile, writeFile, stat, readdir, realpath, rename, mkdir, lstat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -41,10 +41,27 @@ const SECRET_NAME = [
 ];
 const SECRET_SEGMENT = new Set(['.git', '.ssh', '.gnupg', 'sessions', 'node_modules', 'shell-snapshots', 'statsig']);
 
-export function secretLooking(p) {
+/**
+ * Credential stores that are not `credentials.json`: the bare name (as the AWS CLI
+ * writes it) and data files of any prefix. Files only: a directory called
+ * `credentials` (a skill, say) is ordinary, and so are docs and code about them.
+ */
+const CREDENTIAL_FILE = [
+  /^\.?credentials?$/i,
+  /^(.*[._-])?credentials?\.(json|jsonl|toml|ya?ml|ini|cfg|conf|csv|txt|xml|properties|env|db|sqlite)$/i,
+];
+/** What an editor or a person adds to a copy: `auth.json.bak` holds what auth.json held. */
+const BACKUP_SUFFIX = /(~|\.(bak|old|orig|backup|save))+$/i;
+
+/** Pass dir: true when the path is known to be a directory. */
+export function secretLooking(p, { dir = false } = {}) {
   const parts = p.split(path.sep).filter(Boolean);
   if (parts.some((s) => SECRET_SEGMENT.has(s))) return true;
-  return SECRET_NAME.some((re) => re.test(parts.at(-1) ?? ''));
+  const name = parts.at(-1) ?? '';
+  if (SECRET_NAME.some((re) => re.test(name))) return true;
+  if (dir) return false;
+  const original = name.replace(BACKUP_SUFFIX, '');
+  return [...SECRET_NAME, ...CREDENTIAL_FILE].some((re) => re.test(original));
 }
 
 export function expand(p) {
@@ -79,7 +96,8 @@ export async function resolveAllowed(requested, { forWrite = false } = {}) {
   const p = expand(requested);
   const lexical = allowedPath(p);
   if (!lexical.ok) throw new Error(`outside the editable roots (~/.dotfiles, ~/.claude, ~/.codex, ~/code/*/CLAUDE.md, ~/code/*/AGENTS.md): ${requested}`);
-  if (secretLooking(p)) throw new Error(`refused: ${path.basename(p)} looks like a secret or private state`);
+  const dir = await stat(p).then((s) => s.isDirectory(), () => false);
+  if (secretLooking(p, { dir })) throw new Error(`refused: ${path.basename(p)} looks like a secret or private state`);
   const roots = await realRoots();
   let real;
   if (existsSync(p)) real = await realpath(p);
@@ -91,7 +109,7 @@ export async function resolveAllowed(requested, { forWrite = false } = {}) {
   }
   const realOk = allowedPath(real, { realRoots: roots }).ok || allowedPath(real, { realRoots: { dirs: roots.dirs, code: roots.codeLexical } }).ok;
   if (!realOk) throw new Error(`refused: ${requested} resolves outside the editable roots (${real})`);
-  if (secretLooking(real)) throw new Error(`refused: ${path.basename(real)} looks like a secret or private state`);
+  if (secretLooking(real, { dir })) throw new Error(`refused: ${path.basename(real)} looks like a secret or private state`);
   return { path: p, real, kind: lexical.kind };
 }
 
@@ -138,8 +156,8 @@ export async function list({ dir } = {}) {
   const entries = [];
   for (const name of (await readdir(real)).sort((a, b) => a.localeCompare(b))) {
     const full = path.join(target, name);
-    if (secretLooking(full)) continue;
     let st; try { st = await stat(path.join(real, name)); } catch { continue; }   // dangling link
+    if (secretLooking(full, { dir: st.isDirectory() })) continue;
     const ls = await lstat(path.join(real, name)).catch(() => null);
     entries.push({ name, path: full, type: st.isDirectory() ? 'dir' : 'file', bytes: st.isDirectory() ? null : st.size, mtime: st.mtime.toISOString(), link: Boolean(ls?.isSymbolicLink()) });
   }
@@ -185,7 +203,7 @@ export async function find({ query, limit = 60 } = {}) {
       if (out.length >= lim) return;
       visited++;
       const full = path.join(dir, d.name);
-      if (secretLooking(full) || d.name === 'projects' || d.name === 'file-history' || d.name === 'todos' || d.name === '.cache') continue;
+      if (secretLooking(full, { dir: d.isDirectory() }) || d.name === 'projects' || d.name === 'file-history' || d.name === 'todos' || d.name === '.cache') continue;
       if (d.isDirectory()) { await walk(full, depth + 1); continue; }
       if (!d.isFile()) continue;
       const rel = full.replace(HOME(), '~').toLowerCase();
