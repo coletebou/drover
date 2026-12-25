@@ -17,12 +17,16 @@ const CREDENTIAL_FILES = ['credentials', '.credentials', 'credential', 'credenti
   'credentials.json.20261201', 'credentials.json.bak1', 'credentials.json.bak-20261201', 'credentials.json.bak-before-move', 'auth.json.20261201', 'auth.json.tmp', 'auth.json.disabled',
   'credentials.json.bak-20261201T101500Z', 'credentials.json.20261201T101500Z', 'credentials.json.2026-12-01T10-15-00Z', 'credentials.json.2026-12-01T10:15:00Z', 'credentials.json.bak-2026-12-01T10-15-00Z',
   'auth.json.new', 'credentials-test.json', 'credentials-config.json', 'credentials-prod.json', 'credentials.prod.toml', 'aws_credentials_prod.ini', 'credentials-prod.json.bak',
+  // Windows Explorer, GNOME Files, Firefox, cp --backup=numbered and Emacs, and a long note after .bak
+  'credentials - Copy.json', 'auth - Copy (2).json', 'credentials (copy).json', 'auth (Copy 2).json', 'auth (another copy).json', 'auth (3rd copy).json', 'credentials(1).json', 'credentials_(1).json', 'Copy of auth.json',
+  'auth.json.~1~', 'credentials.json.~12~', 'credentials.json.bak-20261201-before-the-big-migration',
   'credentials.old.toml', 'credentials.local.yaml', 'credentials-backup', 'id_rsa.old', '.netrc.bak',
   '#auth.json#', 'auth.json.swp', '.auth.json.swp', '.auth.json.swo', '.auth.json.un~', '.credentials.json.swp', '.id_ed25519.swp'];
 const ORDINARY_FILES = ['credentials.md', 'credentials.js', 'credentials.sh', 'credentials.test.js', 'credentials.md.bak', 'credentials-2.md', 'credentials-setup.sh', 'show-credentials', 'rotate-credentials.yml',
   'pick-credentials.test.js', 'README.old', 'notes.md.bak', 'notes.txt.bak', 'settings.json.bak', 'settings.json.20261201', 'settings.json.20261201T101500Z', 'settings.local.json', '.notes.md.swp', '#notes.md#',
   'auth-flow.json', 'authentication.json', 'oauth.json', 'authors.json.bak', 'author 2.json', 'credential-helper.json', 'credentials.example.toml',
   'credentials-notes.txt', 'credentials-readme.txt', 'credentials-schema.json', 'credentials-rotation.yml', 'credentials-setup.yml', 'credentials-check.yml', 'credentials-policy.yaml', 'credentials-helper.json',
+  'credentials - Copy.md', 'notes (copy).md', 'Copy of notes.md', 'settings - Copy.json', 'settings(1).json', 'settings.json.~1~',
   'credentials.dist.toml', 'settings.json.2026-12-01T10-15-00Z', 'notes.2026-12-01.md'];
 
 describe('files containment', () => {

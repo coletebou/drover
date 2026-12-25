@@ -54,10 +54,11 @@ const WORKFLOW = /^(rotate|refresh|renew|sync|check|verify|validate|scan|configu
 /**
  * One mark of a copy at the end of a name: `.bak` plus anything short, or a word, number or date stamp after a
  * separator (`.old`, `.swp`, ` copy`, ` 2`, ` (1)`, `-backup`, `.20261201T101500Z`). Only ever run on COPY_TAIL characters.
- * A dashed stamp (`.2026-12-01T10-15-00Z`) comes off as several marks.
+ * A dashed stamp (`.2026-12-01T10-15-00Z`) comes off as several marks. Also ` - Copy` (Windows), ` (copy)` and ` (3rd copy)`
+ * (GNOME), `(1)` with no space (Firefox), and `.~1~` (cp --backup=numbered, Emacs), whose last `~` is off by then.
  */
-const COPY_MARK = /(\.bak[^.]{0,20}|[ ._:-](copy|bak|backup|old|new|orig|save|local|tmp|temp|disabled|sw[op]|un|\d{1,14}(t\d{2,6})?z?|\(\d{1,3}\)))$/;
-const COPY_TAIL = 24;
+const COPY_MARK = /(\.bak[^.]{0,40}|\.~\d{1,5}|( - |[ ._:-])(copy|bak|backup|old|new|orig|save|local|tmp|temp|disabled|sw[op]|un|\d{1,14}(t\d{2,6})?z?)|[ ._:-]?\((\d{1,3}|((another|\d{1,3}[a-z]{2}) )?copy( \d{1,3})?)\))$/;
+const COPY_TAIL = 48;
 
 /**
  * A lowercased name without its copy marks. Each step looks at a bounded tail and takes at least one character off,
@@ -78,7 +79,7 @@ function withoutCopyMarks(name) {
 function originalName(name) {
   let n = name.toLowerCase();
   if (n.length > 2 && n.startsWith('#') && n.endsWith('#')) n = n.slice(1, -1);
-  return withoutCopyMarks(n);
+  return withoutCopyMarks(n.replace(/^copy of /, ''));
 }
 
 /** The end of a data file's stem: `aws_credentials`, or `credentials` and one word (`credentials-prod`) that does not say it is a specimen, a document or a workflow. */
