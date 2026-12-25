@@ -69,3 +69,19 @@ test('sanitize removes escape sequences and controls, so data never drives the t
   assert.equal(sanitize('ab\tc', { tabSize: 8 }), 'ab      c');
   assert.equal(oneLine('  two\n lines\t here '), 'two lines here');
 });
+
+test('sanitize removes a whole escape sequence, never leaving its last bytes as text', () => {
+  assert.equal(sanitize('\x1b[1mok\x1b(B\x1b[m done'), 'ok done', 'what tput sgr0 prints');
+  assert.equal(sanitize('\x1b7saved\x1b8'), 'saved', 'save and restore cursor');
+  for (const c of '78=>MDEHNOZc~|') assert.equal(sanitize(`a\x1b${c}b`), 'ab', `ESC ${c}`);
+  for (const c of ['(B', '(0', ')0', '*B', '+B', '-A', '.A', '/A', '("4', '%G', '#8']) assert.equal(sanitize(`a\x1b${c}b`), 'ab', `ESC ${c}`);
+  for (const c of ['[?25h', '[?2004l', '[0 q', '[>4;2m', '[!p']) assert.equal(sanitize(`a\x1b${c}b`), 'ab', `CSI: ESC ${c}`);
+  for (const c of [']0;t\x07', ']0;t\x1b\\', 'P1$r0m\x1b\\', '_Gi=1\x1b\\', '^pm\x1b\\', 'Xsos\x1b\\', 'ktitle\x1b\\']) assert.equal(sanitize(`a\x1b${c}b`), 'ab', `string: ESC ${JSON.stringify(c)}`);
+  for (const c of ['', '(', '[', '[?25', '[0 ', ']0;t', 'P1$r', '\x1b']) assert.equal(sanitize(`a\x1b${c}`), 'a', `cut off after ESC ${c}`);
+  assert.equal(sanitize('a\x1b\nb'), 'a\nb', 'a line break after a stray ESC stays');
+  assert.equal(sanitize('a\x1b[3\nb'), 'a\nb', 'and after an unfinished sequence');
+  assert.equal(sanitize('a\x1b\tb'), 'a   b');
+  assert.equal(sanitize('a\x1b漢 é'), 'a漢 é');
+  assert.equal(sanitize('press \x1b to quit'), 'press  to quit', 'a stray ESC before a space takes no text with it');
+  assert.equal(sanitize('f(B) = 7 > 8; #8 %G [31m ]0;t'), 'f(B) = 7 > 8; #8 %G [31m ]0;t', 'the same characters without an ESC are text');
+});

@@ -137,9 +137,11 @@ function hardBreak(s, width) {
   return out;
 }
 
-// ESC sequences (CSI, OSC, DCS and the two-byte forms) and the C0 and C1 controls other than tab and newline: text
-// from a transcript or a pane must never reach the terminal as control (an OSC 52 would set the clipboard).
-const ESCAPES = /\x1b\[[0-?]*[ -\/]*[@-~]|\x1b[\]P^_][\s\S]*?(?:\x07|\x1b\\|$)|\x1b[@-Z\\-_]?/g;
+// ESC sequences and the C0 and C1 controls other than tab and newline: text from a transcript or a pane must never
+// reach the terminal as control (an OSC 52 would set the clipboard). In order: CSI; OSC, DCS, PM and APC strings; SOS
+// and tmux's ESC k title, only when ended; ESC with intermediates (charsets: tput sgr0 prints ESC ( B); ESC and one
+// byte (ESC 7, ESC =, ESC M). A sequence cut short goes too. A space after ESC stays text: ESC SP F is all but unused.
+const ESCAPES = /\x1b\[[0-?]*[ -\/]*[@-~]?|\x1b[\]P^_][\s\S]*?(?:\x07|\x1b\\|$)|\x1b[Xk][^\x1b]*\x1b\\|\x1b[!-\/][ -\/]*[0-~]?|\x1b[0-~]?/g;
 const CONTROLS = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
 
 /** s without escape sequences or control characters, tabs expanded to tabSize columns. Keeps newlines. */
