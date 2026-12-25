@@ -20,9 +20,13 @@ const warmers = new Map();  // key -> { every, timer, loader, listeners }
 // from before the change that invalidated it (a docker.stacks read racing a docker.restart): it answers its own caller
 // but is neither stored nor joined by a later read. lastDrop keeps when each prefix was last invalidated, so a copy that
 // was being persisted while it was dropped (the unlink can land before the write) is never hydrated afterwards.
-const gens = new Map();     // key -> generation
+const gens = new Map();     // key -> generation; only a running load compares them, so they are cleared when none is
+let running = 0;            // loads not settled yet, a superseded one (no longer in inflight) included
 const lastDrop = new Map(); // op prefix -> ms of its last invalidation
 const LAST_DROP_MAX = 500;
+// Keys carry the op's args (an events.tail cursor, a session id, a PR number), so most are asked for once: past MEM_MAX
+// the ones read or stored longest ago leave, with their persisted copy.
+export const MEM_MAX = 500;
 let dirReady = false;
 let longLived = false;
 
@@ -54,6 +58,21 @@ function droppedSince(key, ts) {
   return false;
 }
 
+/** Store an entry as the most recently used, and evict past MEM_MAX (never a key being loaded or kept warm). */
+function store(key, entry) {
+  mem.delete(key); mem.set(key, entry);
+  if (mem.size <= MEM_MAX) return;
+  for (const k of mem.keys()) {
+    if (k === key || inflight.has(k) || warmers.has(k)) continue;
+    // The file goes too: invalidate() finds the copies to unlink through mem, so one left behind would outlive a drop.
+    mem.delete(k); unlink(fileFor(k)).catch(() => {});
+    if (mem.size <= MEM_MAX) return;
+  }
+}
+
+/** The entry in memory, now the most recently used. */
+function recall(key) { const e = mem.get(key); if (e) { mem.delete(key); mem.set(key, e); } return e; }
+
 /** Load the persisted copy for a key (used on first access after a restart). */
 async function hydrate(key) {
   try {
@@ -63,7 +82,7 @@ async function hydrate(key) {
     if (d?.key !== key) return null;
     if (droppedSince(key, d.ts)) { unlink(f).catch(() => {}); return null; }
     const entry = { value: d.value, ts: d.ts, ms: d.ms ?? 0, persisted: true };
-    mem.set(key, entry);
+    store(key, entry);
     return entry;
   } catch { return null; }
 }
@@ -77,6 +96,7 @@ async function refresh(key, loader, { persistIt = true } = {}) {
   if (cur && cur.gen === gen) return cur.p;
   const job = { gen, p: null };
   inflight.set(key, job);   // before the loader starts: it may settle at once
+  running++;
   const current = () => (gens.get(key) ?? 0) === gen;
   job.p = (async () => {
     const t0 = Date.now();
@@ -84,7 +104,7 @@ async function refresh(key, loader, { persistIt = true } = {}) {
       const value = await loader();
       const entry = { value, ts: Date.now(), ms: Date.now() - t0 };
       if (!current()) return entry;   // invalidated meanwhile: this caller's answer, not the cache's
-      mem.set(key, entry);
+      store(key, entry);
       if (persistIt) persist(key, entry);
       for (const l of warmers.get(key)?.listeners ?? []) { try { l(value, entry); } catch { /* listener error */ } }
       return entry;
@@ -92,10 +112,13 @@ async function refresh(key, loader, { persistIt = true } = {}) {
       if (!current()) throw e;
       const prev = mem.get(key);
       const entry = { ...(prev ?? { value: undefined, ts: 0 }), error: e.message, errorTs: Date.now() };
-      mem.set(key, entry);
+      store(key, entry);
       if (!prev || prev.value === undefined) throw e;
       return entry;
-    } finally { if (inflight.get(key) === job) inflight.delete(key); }
+    } finally {
+      if (inflight.get(key) === job) inflight.delete(key);
+      if (--running === 0) gens.clear();
+    }
   })();
   return job.p;
 }
@@ -112,7 +135,7 @@ async function refresh(key, loader, { persistIt = true } = {}) {
  */
 export async function get(key, loader, { ttl = 10_000, maxStale = 6 * 3600_000, fresh = false, persist: persistIt = true } = {}) {
   if (fresh) { const e = await refresh(key, loader, { persistIt }); return wrap(e, { hit: false }); }
-  let e = mem.get(key) ?? (await hydrate(key));
+  let e = recall(key) ?? (await hydrate(key));
   const age = e ? Date.now() - e.ts : Infinity;
   if (!e || e.value === undefined || age > maxStale) { e = await refresh(key, loader, { persistIt }); return wrap(e, { hit: false }); }
   if (age > ttl && !longLived) { e = await refresh(key, loader, { persistIt }); return wrap(e, e.error ? { hit: true, stale: true } : { hit: false }); }
