@@ -27,6 +27,13 @@ await writeFile(process.env.DROVER_PROFILES, JSON.stringify({
   codex: { models: [], profiles: [{ id: 'codex-default', label: 'default', argv: [], env: {}, default: true }] },
 }));
 
+// No test here may reach the real security, tmux, claude or codex: stand-ins that record the call come first on PATH
+// for the whole file (a test that wants one puts its own in front), and the last test checks that none was called.
+const GUARD = path.join(T, 'guard'), GUARD_CALLS = path.join(T, 'guard-calls');
+await mkdir(GUARD);
+for (const cmd of ['security', 'tmux', 'claude', 'codex']) await writeFile(path.join(GUARD, cmd), `#!/bin/sh\necho "${cmd} $*" >> '${GUARD_CALLS}'\nexit 99\n`, { mode: 0o755 });
+process.env.PATH = `${GUARD}:${process.env.PATH}`;
+
 const trust = await import('../core/trust.js');
 const launchMod = await import('../core/launch.js');
 const codex = await import('../core/codex.js');
@@ -635,19 +642,67 @@ describe('Claude Code: ~/.claude.json customApiKeyResponses (the "Detected a cus
     test('no read permission: skipped, nothing recorded', { skip: process.getuid?.() === 0 && 'root reads it anyway' }, async () => { await writeFile(CREDS, '{}'); await chmod(CREDS, 0); await undecided(/subscription login.*EACCES/); });
   });
 
-  test('a subscription token in the tmux server\'s environment is a login: the window inherits it, whoever sets the key', async () => {
-    const stub = trust._deps.hasSubscription;
-    trust._deps.hasSubscription = real.sub;
-    const token = 'fake-' + 'placeholder';
-    try {
-      for (const [env, childEnv, answer] of [[`ANTHROPIC_API_KEY=${KEY}\nCLAUDE_CODE_OAUTH_TOKEN=${token}\n`, {}, 'rejected'], [`CLAUDE_CODE_OAUTH_TOKEN=${token}\n`, { ANTHROPIC_API_KEY: KEY }, 'rejected'],
-        [`CLAUDE_CODE_OAUTH_TOKEN=${token}\n`, { ANTHROPIC_API_KEY: KEY, CLAUDE_CODE_OAUTH_TOKEN: '' }, 'approved'], ['CLAUDE_CODE_OAUTH_TOKEN=\n', { ANTHROPIC_API_KEY: KEY }, 'approved']]) {
-        tmuxEnv = env;
-        const r = await run({}, { childEnv });
-        assert.equal(r.answer, answer, env.replaceAll(KEY, 'KEY'));
+  describe('a subscription token in the tmux server\'s environment is a login: the window inherits it, whoever sets the key', () => {
+    const token = 'fake-' + 'placeholder', platform = Object.getOwnPropertyDescriptor(process, 'platform'), PATH = process.env.PATH;
+    const TOKEN = `CLAUDE_CODE_OAUTH_TOKEN=${token}\n`, own = { ANTHROPIC_API_KEY: KEY };
+    let bin, saw, stub;
+    before(async () => { bin = await freshDir('bin'); saw = path.join(bin, 'saw'); stub = trust._deps.hasSubscription; trust._deps.hasSubscription = real.sub; process.env.PATH = `${bin}:${PATH}`; });
+    after(() => { Object.defineProperty(process, 'platform', platform); process.env.PATH = PATH; trust._deps.hasSubscription = stub; tmuxEnv = null; });
+    // The last two rows have no token the window would see: there the host's own login decides. macOS asks a Keychain
+    // that holds one, exactly once; every other row, and Linux, never runs `security`.
+    for (const [os, noToken, asks] of [['linux', 'approved', null], ['darwin', 'rejected', 'find-generic-password -s Claude Code-credentials']]) test(os, async () => {
+      Object.defineProperty(process, 'platform', { ...platform, value: os });
+      await writeFile(path.join(bin, 'security'), `#!/bin/sh\necho "$*" >> '${saw}'\nexit 0\n`, { mode: 0o755 });
+      for (const [env, childEnv, answer, call] of [[`ANTHROPIC_API_KEY=${KEY}\n${TOKEN}`, {}, 'rejected', null], [TOKEN, own, 'rejected', null],
+        [TOKEN, { ...own, CLAUDE_CODE_OAUTH_TOKEN: '' }, noToken, asks], ['CLAUDE_CODE_OAUTH_TOKEN=\n', own, noToken, asks]]) {
+        tmuxEnv = env; await rm(saw, { force: true });
+        const r = await run({}, { childEnv }), row = env.replaceAll(KEY, 'KEY');
+        assert.equal(r.answer, answer, row);
+        assert.equal(existsSync(saw) ? (await readFile(saw, 'utf8')).trim() : null, call, `calls to security: ${row}`);
         assert.ok(!`${JSON.stringify(r)}\n${logs.join('\n')}`.includes(token));
       }
-    } finally { tmuxEnv = null; trust._deps.hasSubscription = stub; }
+    });
+  });
+
+  describe('the tmux server\'s environment: no server is an answer, a tmux that does not reply is not', () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform'), PATH = process.env.PATH, bound = trust._deps.tmuxTimeoutMs;
+    const CREDS = path.join(HOME, '.claude', '.credentials.json');
+    let bin, saved;
+    before(async () => {
+      bin = await freshDir('bin'); saved = { ...trust._deps };
+      Object.defineProperty(process, 'platform', { ...platform, value: 'linux' });
+      Object.assign(trust._deps, { tmuxGlobalEnv: real.tmux, hasSubscription: real.sub });
+    });
+    beforeEach(() => { process.env.PATH = `${bin}:${PATH}`; });
+    after(async () => { Object.defineProperty(process, 'platform', platform); process.env.PATH = PATH; Object.assign(trust._deps, saved, { tmuxTimeoutMs: bound }); await rm(CREDS, { force: true }); });
+    const fake = (body) => writeFile(path.join(bin, 'tmux'), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    const undecided = async (why, opts) => {
+      const r = await run({}, opts);
+      assert.equal(r.answer, undefined, 'neither approved nor rejected');
+      assert.match(r.skipped, why);
+      assert.equal(await readFile(CLAUDE, 'utf8'), '{}', 'nothing recorded');
+    };
+
+    for (const [name, body] of [['hangs', 'exec sleep 30'], ['hangs and ignores SIGTERM', 'trap "" TERM\nsleep 3\nexit 1']]) test(`tmux ${name}: skipped, nothing recorded, whoever sets the key; a login on the host still rejects`, async () => {
+      await fake(body); trust._deps.tmuxTimeoutMs = 100;
+      try {
+        await undecided(/subscription login.*tmux.*timed out/);
+        await undecided(/subscription login.*tmux.*timed out/, { env: { ANTHROPIC_API_KEY: KEY }, childEnv: {} });
+        await mkdir(path.dirname(CREDS), { recursive: true }); await writeFile(CREDS, JSON.stringify({ claudeAiOauth: { accessToken: 'fake-' + 'placeholder' } }));
+        assert.equal((await run({})).answer, 'rejected');
+      } finally { trust._deps.tmuxTimeoutMs = bound; await rm(CREDS, { force: true }); }
+    });
+    test('tmux killed by a signal, or printing more than the buffer holds: skipped, nothing recorded', async () => {
+      await fake('kill -9 $$'); await undecided(/subscription login.*tmux.*signal/);
+      await fake('head -c 5000000 /dev/zero'); await undecided(/subscription login.*tmux.*MAXBUFFER/);
+    });
+    test('no server (exit 1), or no tmux at all: the host\'s own login decides, as before', async () => {
+      await fake('echo "no server running" >&2; exit 1');
+      assert.equal((await run({})).answer, 'approved');
+      assert.equal((await run({}, { env: { ANTHROPIC_API_KEY: KEY }, childEnv: {} })).answer, 'approved');
+      process.env.PATH = await freshDir('empty');
+      assert.equal((await run({})).answer, 'approved');
+    });
   });
 
   test('an answer recorded while the subscription lookup runs is kept', async () => {
@@ -798,4 +853,8 @@ describe('launch.start in tmux', () => {
     assert.equal(r.ok, true); assert.match(r.trust.skipped, /does not parse/);
     assert.equal(await readFile(CLAUDE, 'utf8'), '{"projects": ');
   });
+});
+
+test('no test in this file ran security, tmux, claude or codex past its own stand-in', async () => {
+  assert.equal(existsSync(GUARD_CALLS) ? await readFile(GUARD_CALLS, 'utf8') : '', '');
 });
