@@ -8,6 +8,8 @@
 //  - chatItems turns a list into what a chat shows: consecutive tool-only assistant turns become one group with
 //    a verb line ("Ran 3 commands, read 2 files"), each result under its call (by id, else in order); thinking,
 //    titles, whitespace-only text and (unless asked) meta turns are hidden; user turns name who sent them.
+//  - A headless Codex session lists each streamed piece of a reply as its own turn (delta: true) and then the whole
+//    message: only the whole one is kept and shown (as the macOS app does).
 //  - withReceipts brings a Grok bot thread's read receipts (sessions.transcript receipts) onto turns already shown:
 //    a client that reads only new turns still sees an older message get read or answered.
 import { owner, isOwner } from './owner.js';
@@ -80,7 +82,7 @@ export function mergeTurns(list, incoming) {
   let at = new Map(out.map((t, i) => [turnKey(t), i]));
   const reindex = () => { at = new Map(out.map((t, i) => [turnKey(t), i])); };
   for (const s of incoming ?? []) {
-    if (!s || typeof s !== 'object') continue;
+    if (!s || typeof s !== 'object' || s.delta === true) continue;
     const k = turnKey(s);
     let i = at.get(k);
     if (i !== undefined) {
@@ -246,7 +248,7 @@ export function chatItems(turns, { showMeta = false } = {}) {
   const oldest = () => group?.calls.find((c) => open.has(c)) ?? open.values().next().value;
   for (const raw of turns ?? []) {
     const t = raw?.role === 'tool' ? legacyToolTurn(raw) ?? raw : raw;
-    if (!t) continue;
+    if (!t || t.delta === true) continue;
     const role = t.role;
     if (role === 'assistant') {
       const text = typeof t.text === 'string' ? t.text : '';
