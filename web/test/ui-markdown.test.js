@@ -70,6 +70,16 @@ describe('inline', () => {
     assert.equal(parseInline('www.example.com')[0].href, 'https://www.example.com');
     assert.equal(trimUrl('https://w.example/wiki/A_(b))'), 'https://w.example/wiki/A_(b)');
   });
+  test('a URL in a link label stays text: the link opens its own target, never the one its label names', () => {
+    const link = (v, href = 'https://real.example/b') => [{ t: 'link', href, children: [{ t: 'text', v }] }];
+    assert.deepEqual(parseInline('[https://label.example/a](https://real.example/b)'), link('https://label.example/a'));
+    assert.deepEqual(parseInline('[see www.label.example now](https://real.example/b)'), link('see www.label.example now'));
+    assert.deepEqual(parseInline('[<https://label.example/a>](https://real.example/b)'), link('https://label.example/a'));
+    assert.deepEqual(parseInline('[**https://label.example/a_b_c**](https://real.example/b)'),
+      [{ t: 'link', href: 'https://real.example/b', children: [{ t: 'strong', children: [{ t: 'text', v: 'https://label.example/a_b_c' }] }] }], 'inside emphasis too');
+    assert.deepEqual(parseInline('[https://label.example/a](/relative)'), link('https://label.example/a', 'https://label.example/a'), 'a label whose own target is refused is ordinary text, so its URL still links');
+    assert.deepEqual(kinds('[a](https://real.example/b) https://label.example/a'), ['link', 'text', 'link'], 'a URL after a link is still one');
+  });
   test('only http(s) and mailto become links; anything else stays its text', () => {
     assert.deepEqual(parseInline('[x](javascript:alert(1))'), [{ t: 'text', v: 'x' }]);
     assert.deepEqual(parseInline('[x](file:///etc/passwd)'), [{ t: 'text', v: 'x' }]);
