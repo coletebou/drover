@@ -77,7 +77,8 @@ export function tenantTools(grant, { dispatch, host = events.shortHost(), readEv
     definition('drover_features', 'drover.read', 'Features with fully authorized WAL project and host provenance.', { repo: STR('exact approved checkout path'), state: STR('feature state', { enum: events.FEATURE_STATES }), limit: NUM('default 30, max 100') }, [], async (args) => {
       const repo = args.repo === undefined ? null : a.project(args.repo);
       const list = (await features()).filter((f) => (!repo || f.repo === repo) && (!args.state || f.state === args.state));
-      return { features: sanitizeFeatures(list).slice(0, lim(args.limit, 30, 100)) };
+      // The repo is an approved checkout path here (delegatedFeatures): returned exactly, as the tools take it.
+      return { features: sanitizeFeatures(list).map((f, i) => ({ ...f, repo: list[i].repo })).slice(0, lim(args.limit, 30, 100)) };
     }),
     definition('drover_reflections', 'drover.read', 'Read reflections on the approved gateway host in one exact approved checkout path. show requires an exact id visible in that repo, never an id prefix.', { action: STR('list, search or show', { enum: ['list', 'search', 'show'] }), repo: STR('exact approved checkout path, required for every action'), query: STR('words to find'), id: STR('exact reflection id'), status: STR('status filter'), kind: STR('kind filter'), limit: NUM('default 20, max 50') }, ['action', 'repo'], async (args) => {
       const repo = a.project(args.repo); a.local();

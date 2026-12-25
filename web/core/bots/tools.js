@@ -18,7 +18,7 @@ import { SHARED_BOT, publicBase, botPrefix } from './oauth.js';
 import { accessForGrant } from './access.js';
 import { tenantTools } from './tenant-tools.js';
 import * as askPages from '../ask/ops.js';
-import { sanitizeSearchHits, sanitizeFeatures, sanitizeSession, projectMatches, clean } from './policy.js';
+import { sanitizeSearchHits, sanitizeFeatures, sanitizeSession, projectMatches, clean, cleanLabel, cleanLabels, cleanError } from './policy.js';
 
 const N = grok.NEEDS_OWNER;
 
@@ -331,10 +331,10 @@ export function botTools(grant, { dispatch, host = eventsMod.shortHost(), readEv
       async run(args) {
         const repo = args.repo === undefined ? undefined : repoArg(args.repo);
         const st = await dispatch('events.state', {});
-        let list = sanitizeFeatures(st?.features ?? []);
+        let list = st?.features ?? [];
         if (repo) list = list.filter((f) => projectMatches(repo, f.repo));
         if (args.state) list = list.filter((f) => f.state === args.state);
-        return { features: list.slice(0, Math.max(1, Math.min(100, Number(args.limit) || 30))) };
+        return { features: sanitizeFeatures(list.slice(0, Math.max(1, Math.min(100, Number(args.limit) || 30)))) };
       },
     },
     {
@@ -346,7 +346,7 @@ export function botTools(grant, { dispatch, host = eventsMod.shortHost(), readEv
       }, ['action']), annotations: READ_HINTS,
       async run(args) {
         const lim = Math.max(1, Math.min(50, Number(args.limit) || 20));
-        const view = (x) => ({ id: x.id, kind: x.kind ?? null, status: x.status ?? null, repo: x.repo ?? null, title: clean(x.title, 300), body: clean(x.body ?? x.snippet ?? '', 4000), tags: x.tags ?? [], created_at: x.created_at ?? null, updated_at: x.updated_at ?? null });
+        const view = (x) => ({ id: x.id, kind: x.kind ?? null, status: x.status ?? null, repo: cleanLabel(x.repo) ?? null, title: clean(x.title, 300), body: clean(x.body ?? x.snippet ?? '', 4000), tags: cleanLabels(x.tags), created_at: x.created_at ?? null, updated_at: x.updated_at ?? null });
         const filters = { ...(args.status ? { status: args.status } : {}), ...(args.kind ? { kind: args.kind } : {}) };
         if (args.action === 'show') {
           if (typeof args.id !== 'string' || !args.id.trim()) throw new Error('id is required for show');
@@ -492,5 +492,8 @@ export function botTools(grant, { dispatch, host = eventsMod.shortHost(), readEv
   const notify = tools.find((t) => t.name === NOTIFY_TOOL);
   if (LEGACY_NOTIFY_TOOL) tools.push({ ...notify, name: LEGACY_NOTIFY_TOOL, description: `The earlier name of ${NOTIFY_TOOL}, kept for bots set up with it: ${notify.description}` });
 
-  return tools.filter((t) => scopes.has(t.scope) && (me || !t.self) && (!t.op || hasOp(t.op))).map(({ scope, self, op, run, ...t }) => ({ ...t, run: (_dispatch, args) => run(args) }));
+  return tools.filter((t) => scopes.has(t.scope) && (me || !t.self) && (!t.op || hasOp(t.op))).map(({ scope, self, op, run, ...t }) => ({ ...t, async run(_dispatch, args) {
+    // The message of a failed call reaches the bot as the call's answer (mcp/server.js): it is cleaned like one.
+    try { return await run(args); } catch (e) { throw cleanError(e); }
+  } }));
 }

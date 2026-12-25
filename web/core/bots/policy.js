@@ -1,13 +1,24 @@
 // What a remote bot gets back from the gateway (server/botgate.js, core/bots/tools.js). Grok Bot agents think on
 // xAI's models inside Cursor-hosted VMs, so everything returned leaves the owner's machines for a third party. There
 // is no content filter: a bot sees what the owner's agents see. Every string that goes out is cleaned on the way:
-// secrets redacted (core/native.js redactSecrets), home paths shortened to ~, long text cut.
+// secrets redacted (core/native.js redactSecrets), home paths shortened to ~ (any machine's: a hit, a session or a note
+// comes from the whole fleet), long text cut. That holds for the labels a record carries and for the text of a failed
+// call as much as for its prose (cleanLabel, cleanError).
 import { redactSecrets } from '../native.js';
+
+const HOME_RE = new RegExp(`${(process.env.HOME ?? '/nonexistent').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=/|\\b)`, 'g');
+// Any account's home on any machine: /home/<name>, /Users/<name>, and where those sit under /var (ostree systems), a
+// WSL drive or the Mac's data volume. Not the same words inside a URL or a relative path (example.com/home/page), but a
+// letter in front that is no path's does not hide one: an escaped line break in serialized text, a one-letter flag, a colour.
+const ANY_HOME_RE = /(?:(?<![\p{L}\p{N}_.~-])|(?<=\\[nrt]|\s-[A-Za-z]|\x1b\[[\d;]{0,16}m))(?:\/var|\/mnt\/[a-z]|\/System\/Volumes\/Data)?\/(?:home|Users)\/[\p{L}\p{N}_.@+-]*[\p{L}\p{N}_]/gu;
+// The gateway's own home goes second: it may sit elsewhere (/root), and alone it would leave the rest of a longer name.
+const homesToTilde = (s) => s.replace(ANY_HOME_RE, '~').replace(HOME_RE, '~');
 
 /** The project names a path or a session's project field stands for: its repo directory, worktrees folded in. */
 export function projectOf(value) {
   if (typeof value !== 'string' || !value.trim()) return null;
-  const parts = value.trim().replace(/\\/g, '/').split('/').map((s) => s.trim()).filter(Boolean);
+  // Home paths first: an agent running in a home folder itself is in project ~, not one named after the account.
+  const parts = homesToTilde(value.trim()).replace(/\\/g, '/').split('/').map((s) => s.trim()).filter(Boolean);
   if (!parts.length) return null;
   // <repo>/.claude/worktrees/<slug> belongs to <repo>.
   const wt = parts.lastIndexOf('.claude');
@@ -22,11 +33,10 @@ export function projectMatches(repo, value) {
   return Boolean(name && p) && (name === p || name.startsWith(`${p}-`) || name.startsWith(`${p}.`));
 }
 
-const HOME_RE = new RegExp(`${(process.env.HOME ?? '/nonexistent').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=/|\\b)`, 'g');
 /** A string fit to leave: secrets redacted, home paths as ~, cut to max characters. */
 export function clean(value, max = 2000) {
   if (value === undefined || value === null) return value;
-  const s = redactSecrets(String(value).replace(HOME_RE, '~'));
+  const s = redactSecrets(homesToTilde(String(value)));
   return s.length > max ? `${s.slice(0, max)}…` : s;
 }
 
@@ -36,9 +46,17 @@ export function clean(value, max = 2000) {
  */
 export function cleanId(value, max = 120) {
   if (value === undefined || value === null) return value;
-  const s = redactSecrets(String(value).replace(HOME_RE, '~'), { hexSafe: true });
+  const s = redactSecrets(homesToTilde(String(value)), { hexSafe: true });
   return s.length > max ? `${s.slice(0, max)}…` : s;
 }
+
+/** A label an agent chose for a record (a repo, which may be a checkout path; a tag): cleaned, its word-like names kept. */
+export const cleanLabel = (value, max = 200) => cleanId(value, max);
+/** The labels of a list field (tags), each cleaned; a missing one is an empty list. */
+export const cleanLabels = (value) => [value ?? []].flat().filter((x) => typeof x === 'string').map((x) => cleanLabel(x));
+
+/** What a failed call says to a bot: an adapter's error may name paths, a command's output or a key. Cleaned, a new error. */
+export const cleanError = (e) => new Error(cleanId(e instanceof Error ? e.message : String(e), 2000));
 
 /** Search hits as a bot sees them: what it needs to read a hit and follow it up, cleaned. */
 export function sanitizeSearchHits(hits = []) {
@@ -52,7 +70,7 @@ export function sanitizeSearchHits(hits = []) {
 /** Features from the folded truth file, cleaned. */
 export function sanitizeFeatures(features = []) {
   return features.map((f) => ({
-    fid: f.fid, state: f.state, title: clean(f.title, 300), repo: f.repo, notes: clean(f.notes, 2000), links: (f.links ?? []).map((l) => clean(l, 300)), created: f.created ?? null, updated: f.updated ?? null,
+    fid: f.fid, state: f.state, title: clean(f.title, 300), repo: cleanLabel(f.repo), notes: clean(f.notes, 2000), links: (f.links ?? []).map((l) => clean(l, 300)), created: f.created ?? null, updated: f.updated ?? null,
     ...(f.untrusted ? { untrusted: true, untrustedBy: f.untrustedBy ?? [] } : {}),
   }));
 }
