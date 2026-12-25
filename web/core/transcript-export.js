@@ -89,6 +89,8 @@ export function claudeEntries(d, { sidechain = false } = {}) {
   return [];
 }
 
+// A Codex message's content: blocks, each with its text (Codex writes these), or a plain string.
+const codexText = (c) => (typeof c === 'string' ? c : Array.isArray(c) ? c.map((b) => b?.text ?? '').join('') : '');
 const CODEX_CALLS = new Set(['function_call', 'custom_tool_call', 'local_shell_call', 'web_search_call']);
 const CODEX_OUTPUTS = new Set(['function_call_output', 'custom_tool_call_output', 'local_shell_call_output']);
 
@@ -97,7 +99,7 @@ export function codexEntries(d) {
   if (d?.type !== 'response_item') return [];
   const p = d.payload ?? {}, ts = d.timestamp ?? null;
   if (p.type === 'message') {
-    const txt = (p.content ?? []).map((b) => b?.text ?? '').join('');
+    const txt = codexText(p.content);
     if (p.role === 'user') {
       const head = txt.trimStart();
       if (CODEX_INJECTED.some((x) => head.startsWith(x)) || head.startsWith('<environment_context>')) return [];
@@ -107,7 +109,7 @@ export function codexEntries(d) {
     if (p.role === 'assistant') { const t = txt.trim(); return t ? [{ role: 'assistant', ts, text: t }] : []; }
     return [];   // developer and system messages: instructions, not conversation
   }
-  if (p.type === 'agent_message') { const t = ((p.content ?? []).map((b) => b?.text ?? '').join('') || p.text || '').trim(); return t ? [{ role: 'assistant', ts, text: t }] : []; }
+  if (p.type === 'agent_message') { const t = (codexText(p.content) || p.text || '').trim(); return t ? [{ role: 'assistant', ts, text: t }] : []; }
   if (CODEX_CALLS.has(p.type)) {
     let input = p.input ?? p.action ?? p.arguments ?? null;
     if (p.type === 'function_call' && typeof p.arguments === 'string') { try { input = JSON.parse(p.arguments); } catch { input = p.arguments; } }

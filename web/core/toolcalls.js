@@ -89,27 +89,38 @@ export function resultEntry(toolUseId, content, { isError = false } = {}) {
   return { toolUseId: toolUseId ?? null, isError: Boolean(isError), text: text.length > RESULT_MAX ? text.slice(0, RESULT_MAX) : text, chars: text.length };
 }
 
-// The lines Codex writes above a command's output, up to "Output:". Which ones depends on the tool: shell_command says
-// "Exit code: N", exec_command "Process exited with code N" (or "Process running with session ID N", no code yet).
+// The lines Codex writes above a command's output, up to a line "Output:" (codex-rs/core/src in its public source):
+// shell_command says "Exit code: N", exec_command "Process exited with code N" (or "Process running with session ID N",
+// no code yet), a code-mode script "Script failed". None has a blank line in it.
 const CODEX_HEADER = /^(?:Chunk ID|Wall time|Exit code|Total output lines|Original token count|Process (?:exited|running) with\b)/;
 const CODEX_EXIT = /^(?:Exit code:|Process exited with code) (-?\d+)/;
+const CODEX_HEADER_LINES = 12;   // twice the longest header Codex writes: an "Output:" further down was printed
 
 /**
- * Whether a Codex call's output says it failed: an exit code other than 0 in its header, or in the metadata of the
- * JSON form ({ output, metadata: { exit_code } }). What the command itself printed never counts: a log that quotes
- * "Process exited with code 1" was read by a call that worked.
+ * Whether a Codex call's output says it failed: an exit code other than 0 or "Script failed" in its header, or an exit
+ * code in the JSON form older versions wrote ({ output, metadata: { exit_code } }). Above "Output:" every line is
+ * header, one this code does not know too; without that marker only the known lines at the top are. What the command
+ * itself printed never counts: a log that quotes "Process exited with code 1" was read by a call that worked.
  */
 export function codexOutputFailed(text) {
-  const s = String(text ?? '');
+  const s = String(text ?? '').replace(/^(?:[ \t\r]*\n)+/, '');
   if (s.startsWith('{')) {
-    try { const code = JSON.parse(s)?.metadata?.exit_code; return Number.isInteger(code) && code !== 0; } catch { return false; }
+    try { const d = JSON.parse(s), code = d.metadata?.exit_code; return typeof d.output === 'string' && Number.isInteger(code) && code !== 0; } catch { return false; }
   }
-  for (let from = 0; from < s.length;) {
+  const top = [];
+  let marked = false;
+  for (let from = 0; from < s.length && top.length < CODEX_HEADER_LINES;) {
     const nl = s.indexOf('\n', from), line = s.slice(from, nl < 0 ? s.length : nl);
+    if (line === 'Output:') { marked = true; break; }
+    if (!line) break;
+    top.push(line);
+    from = nl < 0 ? s.length : nl + 1;
+  }
+  if (marked && top[0] === 'Script failed') return true;
+  for (const line of top) {
     const m = line.match(CODEX_EXIT);
     if (m) return Number(m[1]) !== 0;
-    if (nl < 0 || !CODEX_HEADER.test(line)) return false;
-    from = nl + 1;
+    if (!marked && !CODEX_HEADER.test(line)) return false;
   }
   return false;
 }
