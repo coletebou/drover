@@ -1,7 +1,7 @@
 // The "Reply like" sample a text shows, sent back word for word, answers each question (or ask) with its own part.
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { askText, batchText, normalizeQuestions, forChannel, TEXT_LIMITS } from '../core/ask/model.js';
+import { askText, batchText, helpText, normalizeQuestions, forChannel, TEXT_LIMITS } from '../core/ask/model.js';
 import { parseReply } from '../core/ask/parse.js';
 
 const KINDS = { free: [], yesno: ['yes', 'no'], letters: ['red', 'green', 'blue'] };
@@ -33,6 +33,19 @@ describe('the sample reply a text shows', () => {
       const want = (k) => [k === 'free' ? { q: 0, option: null, text: 'yes' } : { q: 0, option: 0, text: '' }];
       assert.deepEqual(parseReply(sample, { asks: list }).answers.map((x) => [x.code, x.answers]), [['K7', want(first)], ['M8', want(second)]], sample);
     }
+  });
+  test('the help text\'s own example answers each question, whatever the first one takes', () => {
+    for (const channel of ['sms', 'telegram', 'imessage']) {
+      const example = /several at once \((.*?)\)/.exec(helpText({ channel, open: 1 }))[1];
+      for (const [first, want] of [['free', { q: 0, option: null, text: 'a' }], ['yesno', { q: 0, option: 0, text: '' }]]) {
+        const got = parseReply(example, { asks: [ask('K7', [first, 'yesno', 'free'])] });
+        assert.deepEqual(got.answers[0]?.answers, [want, { q: 1, option: 1, text: '' }, { q: 2, option: null, text: 'yes' }], example);
+      }
+    }
+  });
+  test('the help text fits an SMS acknowledgement whole', () => {
+    const t = forChannel(helpText({ channel: 'sms', open: 99 }), 'sms');
+    assert.ok(t.length <= 300, `${t.length}`);
   });
   test('an ask of the longest questions allowed still fits one SMS, reminded or escalated', () => {
     const questions = normalizeQuestions({ questions: Array.from({ length: 9 }, () => ({ question: 'q'.repeat(109), options: ['yes', 'nooooo'] })) });

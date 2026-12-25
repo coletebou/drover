@@ -15,7 +15,7 @@
 //
 // One in-process mutex orders every change (a tick, a reply, a create, a cancel), so an ask is never coded, sent or
 // answered twice by this daemon. Network pulls run outside it.
-import { foldAsks, normalizeQuestions, nextCode, askText, batchText, answerWords, whoLabel, forChannel, clip, oneLine, pageText, directPageText, TERMINAL, TEXT_LIMITS, FILE_LIMITS } from './model.js';
+import { foldAsks, normalizeQuestions, nextCode, askText, batchText, answerWords, whoLabel, forChannel, clip, oneLine, pageText, directPageText, helpText, TERMINAL, TEXT_LIMITS, FILE_LIMITS } from './model.js';
 import { uuidv7 } from '../ids.js';
 import { readConfig, mayText, channelOrder, reminderAt, pauseState, rateState } from './policy.js';
 import { parseReply } from './parse.js';
@@ -618,7 +618,7 @@ export class Router {
       return { command: 'undo', undone: u?.changeId ?? null };
     }
     if (c.command === 'help') {
-      await this.ack(msg.channel, `Drover texts you agents' questions here, each with a code like K7. Answer with the code and a letter (K7 b, or 7b), any words (K7 after lunch), several at once (1a 2b 3 yes), or a button. Also: status, pause asks 2h, stop, resume${msg.channel === 'sms' ? ' (after STOP on SMS: START)' : ''}.${open.length ? ` ${open.length} open now: reply status.` : ''}`);
+      await this.ack(msg.channel, helpText({ channel: msg.channel, open: open.length }));
       return { command: 'help' };
     }
     if (c.command === 'status') {

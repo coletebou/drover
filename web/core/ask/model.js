@@ -339,6 +339,11 @@ export function batchText(list, { channel = 'telegram' } = {}) {
   return forChannel(lines.join('\n'), channel);
 }
 
+/** The answer to help: how to reply. An SMS acknowledgement is cut at 300 characters (core/ask/router.js ack). */
+export function helpText({ channel = 'telegram', open = 0 } = {}) {
+  return `Drover texts you agents' questions here, each with a code like K7. Answer with the code and a letter (K7 b, or 7b), any words (K7 after lunch), several at once (1a; 2b; 3 yes), or a button. Also: status, pause asks 2h, stop, resume${channel === 'sms' ? ' (after STOP on SMS: START)' : ''}.${open ? ` ${open} open now: reply status.` : ''}`;
+}
+
 /** "14:05 ET"-style time for texts, in the owner's zone. */
 export function shortTime(iso, tz = 'America/New_York') {
   try { return new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', minute: '2-digit', timeZoneName: 'short' }).format(new Date(iso)); } catch { return String(iso); }
