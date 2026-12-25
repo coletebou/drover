@@ -428,6 +428,33 @@ test('a running Safari context clears a previously mirrored token when the host 
   assert.equal(await manual.text(), 'real');
 });
 
+test('a request made while a sign-out is still being written to storage does not reuse the old connection', async () => {
+  let config = NATIVE_CONFIG;
+  let now = 0;
+  const t = setup({ reply: (m) => m.type === 'config' ? config : { ok: false, error: 'notConfigured' } });
+  t.ctx.Date = { now: () => now };
+  await t.ctx.__droverSafari.ready;
+  const write = t.browser.storage.local.set;
+  let release;
+  const writing = new Promise((started) => {
+    t.browser.storage.local.set = async (obj) => {
+      started();
+      await new Promise((r) => { release = r; });
+      return write(obj);
+    };
+  });
+  config = { ok: true, result: { baseURL: BASE, token: null } };
+  now += 6000;
+  const read = t.ctx.chrome.storage.local.get('settings');
+  await writing; // the shim knows about the sign-out, storage still holds the old token
+  const sent = t.ctx.fetch(`${BASE}/api/op/sessions.message`, { method: 'POST', headers: { authorization: `Bearer ${TOKEN}` }, body: '{}' });
+  await new Promise((r) => setTimeout(r, 5));
+  release();
+  await read;
+  assert.equal((await sent).status, 401);
+  assert.equal(t.fetchCalls.length, 0);
+});
+
 test('a restarted context clears a revoked mirror while preserving a manual connection', async () => {
   const reply = () => ({ ok: true, result: { baseURL: BASE, token: null } });
   for (const seededFromNative of [true, false]) {

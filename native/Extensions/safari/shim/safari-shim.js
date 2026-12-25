@@ -321,6 +321,7 @@
       await ready;
       if (!proxyReady() || url.origin !== nativeCfg.origin) {
         if (url.origin === retiredOrigin && rawLocalGet) {
+          if (seeding) await seeding; // storage may still hold the retired token until the seed has written
           const s = cfg.storage;
           const got = await rawLocalGet(s.key ?? [s.baseUrlField, s.tokenField]);
           const current = s.key ? got?.[s.key] : got;
