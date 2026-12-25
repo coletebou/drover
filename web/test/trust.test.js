@@ -615,6 +615,21 @@ describe('Claude Code: ~/.claude.json customApiKeyResponses (the "Detected a cus
     test('no read permission: skipped, nothing recorded', { skip: process.getuid?.() === 0 && 'root reads it anyway' }, async () => { await writeFile(CREDS, '{}'); await chmod(CREDS, 0); await undecided(/subscription login.*EACCES/); });
   });
 
+  test('a subscription token in the tmux server\'s environment is a login: the window inherits it, whoever sets the key', async () => {
+    const stub = trust._deps.hasSubscription;
+    trust._deps.hasSubscription = real.sub;
+    const token = 'fake-' + 'placeholder';
+    try {
+      for (const [env, childEnv, answer] of [[`ANTHROPIC_API_KEY=${KEY}\nCLAUDE_CODE_OAUTH_TOKEN=${token}\n`, {}, 'rejected'], [`CLAUDE_CODE_OAUTH_TOKEN=${token}\n`, { ANTHROPIC_API_KEY: KEY }, 'rejected'],
+        [`CLAUDE_CODE_OAUTH_TOKEN=${token}\n`, { ANTHROPIC_API_KEY: KEY, CLAUDE_CODE_OAUTH_TOKEN: '' }, 'approved'], ['CLAUDE_CODE_OAUTH_TOKEN=\n', { ANTHROPIC_API_KEY: KEY }, 'approved']]) {
+        tmuxEnv = env;
+        const r = await run({}, { childEnv });
+        assert.equal(r.answer, answer, env.replaceAll(KEY, 'KEY'));
+        assert.ok(!`${JSON.stringify(r)}\n${logs.join('\n')}`.includes(token));
+      }
+    } finally { tmuxEnv = null; trust._deps.hasSubscription = stub; }
+  });
+
   test('an answer recorded while the subscription lookup runs is kept', async () => {
     const stub = trust._deps.hasSubscription;
     trust._deps.hasSubscription = async () => { await writeFile(CLAUDE, JSON.stringify({ customApiKeyResponses: { approved: [], rejected: [SUFFIX] } })); return false; };

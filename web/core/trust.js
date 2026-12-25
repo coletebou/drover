@@ -396,12 +396,12 @@ export async function answerClaudeApiKey({ env = process.env, childEnv = {}, api
   const home = _deps.home();
   try {
     if (apiKey === 'ask') return { skipped: 'apiKey ask: the dialog is left to the session' };
-    let key;
+    let key, tmuxEnv;
+    const inTmux = (name) => tmuxEnv?.split('\n').find((l) => l.startsWith(`${name}=`))?.slice(name.length + 1);
     if (Object.hasOwn(childEnv, 'ANTHROPIC_API_KEY')) key = childEnv.ANTHROPIC_API_KEY;
     else {
-      const tmuxEnv = await _deps.tmuxGlobalEnv();
-      if (tmuxEnv === null) key = env.ANTHROPIC_API_KEY;
-      else { const line = tmuxEnv.split('\n').find((l) => l.startsWith('ANTHROPIC_API_KEY=')); key = line ? line.slice(18) : undefined; }
+      tmuxEnv = await _deps.tmuxGlobalEnv();
+      key = tmuxEnv === null ? env.ANTHROPIC_API_KEY : inTmux('ANTHROPIC_API_KEY');
     }
     if (typeof key !== 'string' || !key.trim()) return { skipped: 'no ANTHROPIC_API_KEY in the agent\'s environment' };
     const norm = normalizeKey(key);
@@ -435,7 +435,15 @@ export async function answerClaudeApiKey({ env = process.env, childEnv = {}, api
       await replaceFile(real, JSON.stringify({ ...cfg, customApiKeyResponses: next }, null, 2), mode);   // Claude Code's own layout: two spaces, no final newline
       return { ...out, answer, changed: true, reason };
     });
-    return await attempt() ?? await attempt(Boolean(await _deps.hasSubscription(env, home)));
+    const subscribed = async () => {
+      // The window inherits the tmux server's token too, and this process may not have it.
+      if (!Object.hasOwn(childEnv, 'CLAUDE_CODE_OAUTH_TOKEN')) {
+        if (tmuxEnv === undefined) tmuxEnv = await _deps.tmuxGlobalEnv();
+        if (inTmux('CLAUDE_CODE_OAUTH_TOKEN')) return true;
+      }
+      return Boolean(await _deps.hasSubscription(env, home));
+    };
+    return await attempt() ?? await attempt(await subscribed());
   } catch (e) {
     _deps.log(`claude API key answer: ${e.unknownLogin ? e.message : e.code ?? 'error'}`);
     return { skipped: e.busy || e.unknownLogin ? e.message : `${e.code ?? 'error'}: could not answer the API key question` };
