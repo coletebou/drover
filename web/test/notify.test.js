@@ -235,12 +235,13 @@ describe('classifyAsk', () => {
     assert.deepEqual(classifyAsk({}), { kind: 'finished', label: 'finished, no question pending', text: '', options: [] });
   });
   test('an excerpt keeps names, paths, globs and numbers as written; only clear Markdown marks go', () => {
-    for (const same of ['Close #138?', 'delete web/test/foo_bar.test.js?', 'Delete "**/*.log"?', 'Raise 2**20 to 2**24?', 'Run it at */5 * * * *?', 'Keep __init__.py, **kwargs and lib/**?', '>=5 nodes?', 'Is (**) or (*) right?', 'Read (**) as (**)?']) assert.equal(excerpt(same), same);
+    for (const same of ['Close #138?', 'delete web/test/foo_bar.test.js?', 'Delete "**/*.log"?', 'Raise 2**20 to 2**24?', 'Run it at */5 * * * *?', 'Keep __init__.py, **kwargs and lib/**?', '>=5 nodes?', 'Is (**) or (*) right?', 'Read (**) as (**)?', 'Is 2**n or m** right?', '#138 is ready, merge?']) assert.equal(excerpt(same), same);
     for (const [src, want] of [
       ['Move `src/__tests__/a_b.js` or `lib/**`?', 'Move src/__tests__/a_b.js or lib/**?'],
       ['**Ready:** merge **PR #12** now?', 'Ready: merge PR #12 now?'],
       ['**Delete `src/**/*.js`?**', 'Delete src/**/*.js?'],
       ['## Done\n> quoted\n* one\n* **two**', 'Done quoted one two'],
+      ['Is `**kwargs**` right?', 'Is **kwargs** right?'],
       ['Pass **opts, not `x**`?', 'Pass **opts, not x**?'],
       ['* * * * * is every minute', '* * * * * is every minute'],
     ]) assert.equal(excerpt(src), want);
