@@ -183,6 +183,27 @@ import Testing
         #expect(t.turns.map(\.isVisible) == [true, true, true, true, true, false], "tool-only and tool_result turns stay visible")
     }
 
+    @Test func antigravityTurnIdsAreNumbers() throws {
+        let json = #"""
+        {"engine":"antigravity","offset":2,"turns":[
+          {"role":"user","ts":"2027-01-15T08:00:00.000Z","text":"do the thing","id":0},
+          {"role":"assistant","ts":"2027-01-15T08:00:10.000Z","text":"On it.","tools":[],"model":"demo-model","id":2}
+        ]}
+        """#
+        let t = try JSONDecoder().decode(Transcript.self, from: Data(json.utf8))
+        #expect(t.turns.map(\.id) == ["0", "2"])
+        #expect(t.turns.map(\.text) == ["do the thing", "On it."])
+    }
+
+    @Test func handoffNamesWhoTheMessageWasFor() throws {
+        let json = #"""
+        {"ok":true,"resolvedFrom":{"given":"demo-build","id":"a","name":"demo-build","gen":1,"state":"dead"},
+         "resolvedTo":{"id":"b","name":"demo-build-2","gen":2,"chain":"demo"},"resolvedWhy":"demo-build is not live (dead)"}
+        """#
+        let d = try JSONDecoder().decode(MessageDelivery.self, from: Data(json.utf8))
+        #expect(d.ok && d.resolvedFrom == "demo-build")
+    }
+
     // MARK: errors
 
     @Test func elsewhereErrors() throws {

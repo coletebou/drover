@@ -129,6 +129,28 @@ public struct Transcript: Sendable, Hashable, Codable {
             self.id = id; self.results = results; self.via = via; self.actor = actor; self.from = from; self.queued = queued; self.pending = pending; self.inReplyTo = inReplyTo
         }
 
+        private enum CodingKeys: String, CodingKey { case role, ts, uuid, text, tools, model, count, meta, id, results, via, actor, from, queued, pending, inReplyTo }
+        /// `id` is a string or a number (an Antigravity turn's step index): kept as a string.
+        public init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            role = try c.decode(TurnRole.self, forKey: .role)
+            ts = try c.decodeIfPresent(DroverTimestamp.self, forKey: .ts)
+            uuid = try c.decodeIfPresent(String.self, forKey: .uuid)
+            text = try c.decodeIfPresent(String.self, forKey: .text)
+            tools = try c.decodeIfPresent([ToolUse].self, forKey: .tools)
+            model = try c.decodeIfPresent(String.self, forKey: .model)
+            count = try c.decodeIfPresent(Int.self, forKey: .count)
+            meta = try c.decodeIfPresent(Bool.self, forKey: .meta)
+            id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? (try? c.decodeIfPresent(Int.self, forKey: .id)).map { String($0) }
+            results = try c.decodeIfPresent([ToolResult].self, forKey: .results)
+            via = try c.decodeIfPresent(String.self, forKey: .via)
+            actor = try c.decodeIfPresent(String.self, forKey: .actor)
+            from = try c.decodeIfPresent(String.self, forKey: .from)
+            queued = try c.decodeIfPresent(Bool.self, forKey: .queued)
+            pending = try c.decodeIfPresent(Bool.self, forKey: .pending)
+            inReplyTo = try c.decodeIfPresent(String.self, forKey: .inReplyTo)
+        }
+
         /// A turn worth a row: text, tool calls or tool results (a tool-only or `tool_result` turn still shows).
         public var isVisible: Bool {
             if meta == true { return false }
@@ -206,7 +228,9 @@ public struct MessageDelivery: Sendable, Hashable, Codable {
         queued = try c.decodeIfPresent(Bool.self, forKey: .queued)
         pending = try c.decodeIfPresent(Bool.self, forKey: .pending)
         turnId = try c.decodeIfPresent(String.self, forKey: .turnId)
-        resolvedFrom = try? c.decodeIfPresent(String.self, forKey: .resolvedFrom)
+        // The daemon sends `{given, id, name, gen, state}`: `given` is the id or name the message was addressed to.
+        let from = try? c.decodeIfPresent(JSONValue.self, forKey: .resolvedFrom)
+        resolvedFrom = from?.stringValue ?? from?["given"]?.stringValue
         resolvedTo = try c.decodeIfPresent(JSONValue.self, forKey: .resolvedTo)
         resolvedWhy = try c.decodeIfPresent(String.self, forKey: .resolvedWhy)
     }
