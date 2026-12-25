@@ -315,6 +315,12 @@ export async function* readNewLines(file, offset, size, { window = READ_WINDOW }
 const MAX_UNPACKED = 2 * 1024 * 1024 * 1024;
 const MAX_LINE = 128 * 1024 * 1024;
 
+/** Whether a transcript's row says it was read to its end: size is -1 while reading, offset 0 on one marked damaged. */
+const wasRead = (row) => Boolean(row && row.size > 0 && row.offset > 0);
+
+/** zlib codes that say the bytes are wrong. Running out of memory says nothing about the file. */
+const badBytes = (code) => /^(ZSTD_|Z_)/.test(code ?? '') && !['ZSTD_error_memory_allocation', 'Z_MEM_ERROR'].includes(code);
+
 /** A compressed transcript that could not be read. damaged: its bytes are at fault (or it is too big), so reading it again gives the same. */
 class UnreadableTranscript extends Error {
   constructor(message, { damaged, cause } = {}) { super(message, { cause }); this.damaged = Boolean(damaged); }
@@ -331,7 +337,9 @@ class UnreadableTranscript extends Error {
 export async function* readCompressedLines(file, offset, size, { window = READ_WINDOW, maxBytes = MAX_UNPACKED, maxLine = MAX_LINE } = {}) {
   if (offset >= size) return;
   let carry = [], carryBytes = 0, pending = [], pendingBytes = 0, total = 0;
-  const src = createReadStream(file), z = zlib.createZstdDecompress();
+  let z;
+  try { z = zlib.createZstdDecompress(); } catch (e) { throw new UnreadableTranscript(e.message, { cause: e }); }   // no memory for it
+  const src = createReadStream(file);
   // pipe() passes no error on: without this a file that cannot be opened is an uncaught error, which ends the process.
   src.on('error', (e) => z.destroy(e));
   const chunks = src.pipe(z)[Symbol.asyncIterator]();
@@ -340,7 +348,7 @@ export async function* readCompressedLines(file, offset, size, { window = READ_W
       let next;
       // Only what reading throws is the file's fault: an error of the caller's, thrown in at a yield, stays as it is.
       try { next = await chunks.next(); }
-      catch (e) { throw new UnreadableTranscript(e.message, { damaged: /^(ZSTD_|Z_)/.test(e.code ?? ''), cause: e }); }
+      catch (e) { throw new UnreadableTranscript(e.message, { damaged: badBytes(e.code), cause: e }); }
       if (next.done) break;
       const chunk = next.value;
       total += chunk.length;
@@ -411,8 +419,15 @@ export class Indexer {
         list = list.concat(got.sources).sort((a, b) => b.mtime_ms - a.mtime_ms);
         for (const s of this.store.sourcesOfKind(oc.KIND)) if (got.failed.has(oc.parseWindowPath(s.path)?.file)) held.add(s.path);
       }
-      run.purged = this.store.purgeMissing(new Set([...list.map((s) => s.path), ...held]));
-      run.purged += this.#purgeShadowed(list);
+      const present = new Set([...list.map((s) => s.path), ...held]);
+      // A plain transcript replaced by its compressed copy keeps what was indexed until that copy has been read
+      // (#dropTwin): it may be damaged, unreadable for now, outside DROVER_SEARCH_DAYS, or this Node may have no zstd.
+      for (const kind of TRANSCRIPTS) {
+        for (const s of this.store.sourcesOfKind(kind)) {
+          if (!present.has(s.path) && !s.path.endsWith('.zst') && existsSync(`${s.path}.zst`) && !wasRead(this.store.source(`${s.path}.zst`))) present.add(s.path);
+        }
+      }
+      run.purged = this.store.purgeMissing(present);
       run.purged += this.#purgeOutOfScope(scope, homes);
       // Reflections first: one quick export, so they are searchable after the first pass even while a large
       // transcript backfill is still reading (and a transcript that fails to read does not keep them out).
@@ -425,10 +440,15 @@ export class Indexer {
         const prev = this.store.source(src.path);
         // A transcript read by an older extractor is read again once, even though the file did not change.
         const stale = Boolean(prev && !prev.skipped && ((TRANSCRIPTS.has(src.kind) && (prev.xv ?? 1) < EXTRACT_VERSION) || (src.kind === oc.KIND && (prev.xv ?? 1) < OPENCLAW_VERSION)));
-        if (prev && !stale && prev.size === src.size && prev.mtime_ms === src.mtime_ms && prev.ino === src.ino) continue;
+        if (prev && !stale && prev.size === src.size && prev.mtime_ms === src.mtime_ms && prev.ino === src.ino) { run.purged += this.#dropTwin(src); continue; }
         run.changed++;
-        try { run.added += await this.#indexSource(src, prev); this.unread.delete(src.path); }
-        catch (e) { this.#unreadable(src, e); }
+        try {
+          // Opened once before anything of it is dropped: a file that cannot be opened now keeps what was indexed.
+          if (TRANSCRIPTS.has(src.kind)) await (await open(src.path, 'r')).close();
+          run.added += await this.#indexSource(src, prev);
+          this.unread.delete(src.path);
+          run.purged += this.#dropTwin(src);
+        } catch (e) { this.#unreadable(src, e); }
         if (Date.now() - lastYield > 40) { await yieldNow(); lastYield = Date.now(); }
       }
       if (this.store.dirty) run.collected = this.store.gcVectors();
@@ -473,28 +493,31 @@ export class Indexer {
   }
 
   /**
-   * Forget a compressed transcript whose plain twin is listed: the plain one is what is read (a session resumed after its
-   * rollout was compressed is unpacked again), and the compressed file, still there, is not missing (purgeMissing).
+   * Forget the other form of a transcript (<name>.jsonl and <name>.jsonl.zst) once the one listed has been read: the
+   * plain copy Codex compressed, or the compressed copy of a session unpacked again to be resumed. Until then the other
+   * keeps answering; while both are in the index a search shows a text once (it is keyed by text and session).
    */
-  #purgeShadowed(list) {
-    const plain = new Set(list.filter((s) => TRANSCRIPTS.has(s.kind)).map((s) => s.path));
-    let n = 0;
-    for (const kind of TRANSCRIPTS) {
-      for (const s of this.store.sourcesOfKind(kind)) if (s.path.endsWith('.zst') && plain.has(s.path.slice(0, -4))) { this.store.purgeSource(s.path); n++; }
-    }
-    return n;
+  #dropTwin(src) {
+    if (!TRANSCRIPTS.has(src.kind)) return 0;
+    const twin = src.path.endsWith('.zst') ? src.path.slice(0, -4) : `${src.path}.zst`;
+    if (!this.store.source(twin) || !wasRead(this.store.source(src.path))) return 0;
+    this.store.purgeSource(twin);
+    return 1;
   }
 
   /**
    * One transcript that could not be read must not end the pass for every other. A damaged compressed one keeps nothing
    * and is marked read as it is, so it is tried again only once the file changes; one that failed to read for another
-   * reason (no permission, too many open files) is tried again next pass. A rollout gone since the listing was
+   * reason (no permission, too many open files, memory) is tried again next pass. A rollout gone since the listing was
    * compressed meanwhile: the next pass lists its .zst. Any other error (the store's) is thrown on.
    */
   #unreadable(src, e) {
     if (src.kind === 'codex' && (e.code ?? e.cause?.code) === 'ENOENT') return;
-    if (!(e instanceof UnreadableTranscript)) throw e;
-    if (e.damaged) { this.store.purgeSource(src.path); this.store.upsertSource({ ...src, offset: 0, xv: EXTRACT_VERSION }); }
+    const fsError = TRANSCRIPTS.has(src.kind) && typeof e.syscall === 'string';
+    if (!(e instanceof UnreadableTranscript) && !fsError) throw e;
+    // What a partial read of a compressed one added goes: it is read again from the start.
+    if (e instanceof UnreadableTranscript) this.store.purgeSource(src.path);
+    if (e.damaged) this.store.upsertSource({ ...src, offset: 0, xv: EXTRACT_VERSION });
     if (this.unread.get(src.path) !== e.message) this.log(`search: ${src.path} not read: ${e.message}`);
     this.unread.set(src.path, e.message);
   }

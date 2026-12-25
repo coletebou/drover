@@ -3,7 +3,8 @@
 // Synthetic rollouts in a temp directory only; the embedder is a stand-in that counts what it is given.
 import { test, describe, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, appendFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, appendFile, chmod, utimes, rm, stat } from 'node:fs/promises';
+import { Transform } from 'node:stream';
 import zlib from 'node:zlib';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -12,6 +13,7 @@ import { Indexer, listSources, readCompressedLines } from '../core/search/indexe
 import { search } from '../core/search/query.js';
 
 const skip = typeof zlib.zstdCompressSync === 'function' ? false : 'this Node has no zstd (22.15+ or 23.8+)';
+const noModes = skip || (process.getuid?.() === 0 ? 'root reads a file whatever its mode says' : false);
 const j = (o) => JSON.stringify(o) + '\n';
 const SID = '019f0000-aaaa-7bbb-8ccc-ddddeeee0001';
 const OTHER = '019f0000-aaaa-7bbb-8ccc-ddddeeee0002';
@@ -35,6 +37,14 @@ const chunks = (s = store) => s.db.prepare('SELECT kind, session_id, project, ro
 const paths = () => store.db.prepare('SELECT DISTINCT path FROM chunks ORDER BY path').all().map((r) => r.path);
 /** What Codex does to a finished rollout: the compressed copy appears, then the plain file goes. */
 const compress = async (file, text) => { await writeFile(`${file}.zst`, pack(text)); await rm(file); };
+/** Run fn with another zlib.createZstdDecompress (undefined: a Node that has none). */
+async function withDecompress(value, fn) {
+  const real = Object.getOwnPropertyDescriptor(zlib, 'createZstdDecompress');
+  Object.defineProperty(zlib, 'createZstdDecompress', { ...real, value });
+  try { return await fn(); } finally { Object.defineProperty(zlib, 'createZstdDecompress', real); }
+}
+/** What the index holds, without where it was read from. */
+const held = () => ({ chunks: chunks(), vectors: store.counts().vectors, embedded: embedder.inputs });
 
 beforeEach(async () => {
   dir = await mkdtemp(path.join(tmpdir(), 'drover-index-zst-'));
@@ -152,13 +162,9 @@ describe('Codex rollouts compressed in place', { skip }, () => {
     await writeFile(`${fileOf(SID)}.zst`, pack(rollout(SID, 'marmot scheduler')));
     await idx.tick({ embed: false });
     await writeFile(`${fileOf(OTHER)}.zst`, pack(rollout(OTHER, 'pelican importer')));
-    const real = Object.getOwnPropertyDescriptor(zlib, 'createZstdDecompress');
-    try {
-      Object.defineProperty(zlib, 'createZstdDecompress', { ...real, value: undefined });
-      await idx.tick({ embed: false });
-      assert.equal(idx.state.lastError, null);
-      assert.deepEqual(paths(), [`${fileOf(SID)}.zst`]);
-    } finally { Object.defineProperty(zlib, 'createZstdDecompress', real); }
+    await withDecompress(undefined, () => idx.tick({ embed: false }));
+    assert.equal(idx.state.lastError, null);
+    assert.deepEqual(paths(), [`${fileOf(SID)}.zst`]);
     await idx.tick({ embed: false });
     assert.equal(paths().length, 2);
   });
@@ -167,5 +173,108 @@ describe('Codex rollouts compressed in place', { skip }, () => {
     await writeFile(`${fileOf(SID)}.zst`, pack(rollout(SID, 'marmot scheduler')));
     assert.deepEqual(await listSources({ codex }), [], 'core/prompts.js reads what it is given as plain lines');
     assert.deepEqual((await listSources({ codex }, { compressed: true })).map((s) => [s.path, s.kind, s.session_id, s.host]), [[`${fileOf(SID)}.zst`, 'codex', SID, undefined]]);
+  });
+
+  // An indexed rollout whose plain file Codex has replaced by a .zst: what was indexed goes only once the .zst was read.
+  describe('indexed plain, then compressed', () => {
+    const text = rollout(SID, 'marmot scheduler');
+    let before;
+    beforeEach(async () => {
+      await writeFile(fileOf(SID), text);
+      await idx.tick();
+      before = held();
+      assert.ok(before.chunks.length >= 3 && before.vectors > 0);
+    });
+
+    test('on a Node with no zstd: chunks and vectors stay, and are handed over once it can be read', async () => {
+      await compress(fileOf(SID), text);
+      await withDecompress(undefined, async () => { await idx.tick(); await idx.tick(); });
+      assert.deepEqual(held(), before);
+      assert.deepEqual(paths(), [fileOf(SID)]);
+      await idx.tick();
+      assert.deepEqual(held(), before);
+      assert.deepEqual(paths(), [`${fileOf(SID)}.zst`]);
+    });
+
+    test('to a .zst that cannot be read yet: they stay, and nothing is embedded again once it can', { skip: noModes }, async () => {
+      await compress(fileOf(SID), text);
+      await chmod(`${fileOf(SID)}.zst`, 0o000);
+      await idx.tick(); await idx.tick();
+      assert.deepEqual(held(), before);
+      assert.equal(idx.state.lastError, null);
+      assert.equal(logs.length, 1, 'said once');
+      await chmod(`${fileOf(SID)}.zst`, 0o600);
+      await idx.tick();
+      assert.deepEqual(held(), before);
+      assert.deepEqual(paths(), [`${fileOf(SID)}.zst`]);
+    });
+
+    test('to a damaged .zst: they stay until it is repaired, or gone', async () => {
+      await compress(fileOf(SID), text);
+      await writeFile(`${fileOf(SID)}.zst`, pack(text).subarray(0, 40));
+      await idx.tick(); await idx.tick();
+      assert.deepEqual(held(), before);
+      assert.deepEqual(paths(), [fileOf(SID)]);
+      await writeFile(`${fileOf(SID)}.zst`, pack(text));
+      await idx.tick();
+      assert.deepEqual(held(), before);
+      assert.deepEqual(paths(), [`${fileOf(SID)}.zst`]);
+      await rm(`${fileOf(SID)}.zst`);
+      await idx.tick();
+      assert.deepEqual(chunks(), [], 'a deleted session is still forgotten');
+    });
+
+    test('to a .zst older than the days this host indexes: they stay', async () => {
+      await compress(fileOf(SID), text);
+      await utimes(`${fileOf(SID)}.zst`, new Date('2020-01-01'), new Date('2020-01-01'));
+      idx.days = 7;
+      await idx.tick(); await idx.tick();
+      assert.deepEqual(held(), before);
+    });
+
+    test('a search made while both copies are in the index shows the session once', async () => {
+      await compress(fileOf(SID), text);
+      const add = store.addChunks.bind(store), found = [];
+      store.addChunks = (rows) => { const n = add(rows); found.push({ paths: paths(), answer: search(store, null, { query: 'marmot scheduler', mode: 'keyword' }) }); return n; };
+      await idx.tick();
+      delete store.addChunks;
+      assert.equal(found.length, 1);
+      assert.deepEqual(found[0].paths, [fileOf(SID), `${fileOf(SID)}.zst`]);
+      const hits = (await found[0].answer).results;
+      assert.equal(new Set(hits.map((h) => h.hash)).size, hits.length);
+      assert.ok(hits.length > 0 && hits.every((h) => h.sessionId === SID && h.copies === undefined));
+      assert.deepEqual(held(), before);
+    });
+
+    test('while memory is short: the .zst is not taken for damaged, and is read next pass', async () => {
+      await compress(fileOf(SID), text);
+      for (const code of ['ZSTD_error_memory_allocation', 'Z_MEM_ERROR']) {
+        await withDecompress(() => new Transform({ transform(c, enc, cb) { cb(Object.assign(new Error('Allocation error'), { code })); } }), () => idx.tick());
+        assert.deepEqual(held(), before);
+      }
+      await withDecompress(() => { throw Object.assign(new Error('Initialization failed'), { code: 'ERR_ZLIB_INITIALIZATION_FAILED' }); }, () => idx.tick());
+      assert.equal(idx.state.lastError, null);
+      await idx.tick();
+      assert.deepEqual(paths(), [`${fileOf(SID)}.zst`]);
+      assert.deepEqual(held(), before);
+    });
+  });
+
+  test('an unpacked plain file that cannot be read leaves the compressed copy\'s chunks, and the pass goes on', { skip: noModes }, async () => {
+    const text = rollout(SID, 'marmot scheduler');
+    await writeFile(`${fileOf(SID)}.zst`, pack(text));
+    await idx.tick();
+    const before = held();
+    await writeFile(fileOf(SID), text);
+    await chmod(fileOf(SID), 0o000);
+    await idx.tick(); await idx.tick();
+    assert.deepEqual(held(), before);
+    assert.deepEqual(paths(), [`${fileOf(SID)}.zst`]);
+    assert.equal(idx.state.lastError, null);
+    assert.equal(logs.length, 1, 'said once');
+    await chmod(fileOf(SID), 0o600);
+    await idx.tick();
+    assert.deepEqual(held(), before);
+    assert.deepEqual(paths(), [fileOf(SID)]);
   });
 });
