@@ -96,6 +96,7 @@ test('sanitize takes no text with a sequence that is not one, or that was cut of
   assert.equal(sanitize('a\x1b]0;t\nreal 1\nreal 2\nreal 3\x07 tail'), 'a\nreal 1\nreal 2\nreal 3 tail', 'an OSC never spans lines, even to a terminator');
   assert.equal(sanitize('\x1bPq#0;2;0;0;0\n#0~~@@vv\n-~~\n\x1b\\after'), 'after', 'an ended DCS does (sixel image data)');
   for (const c of ['_Ga=T;AAAA', '^pm']) assert.equal(sanitize(`a\x1b${c}\nBBBB\n\x1b\\b`), 'ab', `and so does ESC ${c}`);
+  for (const c of ['P1$r', '_q', '^pm']) assert.equal(sanitize(`a\x1b${c}\x07 real 1\nreal 2\n\x1b\\b`), 'a real 1\nreal 2\nb', `ESC ${c} ended by a BEL does not run on to a later ST`);
   assert.equal(sanitize('\x1b[31\x1b[0mred'), 'red', 'a CSI cut off by the next sequence');
   assert.equal(sanitize('ok \x1b[31…'), 'ok …', 'a CSI clipped with an ellipsis');
   assert.equal(sanitize('\x1b[38;5\tb'), '    b', 'a CSI cut off by a tab');

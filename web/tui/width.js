@@ -143,7 +143,7 @@ function hardBreak(s, width) {
 const ESCAPES = new RegExp([
   /\x1b\[[0-?]*[ -\/]*[@-~]/,                                                // CSI
   /\x1b\[[<-?]?[\d;:]* ?(?![ -~])/,                                          // CSI, cut off (by ESC, "…", the end of the line)
-  /\x1b[P^_][^\x1b]*\x1b\\/,                                                 // DCS, PM, APC, ended: over lines too (sixel images)
+  /\x1b[P^_][^\x07\x1b]*\x1b\\/,                                             // DCS, PM, APC, ended: over lines too (sixel images)
   /\x1b[\]P^_][^\x07\x1b\r\n]*(?:\x07|\x1b\\)?/,                             // OSC, and those three cut off: to BEL, ST or the end of the line
   /\x1b[Xk][^\x1b\r\n]*\x1b\\/,                                              // SOS and tmux's ESC k title, only when ended
   /\x1b(?:[(-+\-.\/](?: @|[!"%&]?(?:[0-~]|(?![^\r\n]))))/,                   // charsets (tput sgr0 prints ESC ( B)
