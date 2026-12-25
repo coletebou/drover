@@ -94,7 +94,7 @@ export class TableView {
   #key(ev) {
     const n = this.visible().length;
     const page = Math.max(1, (this.listH ?? 10) - 1);
-    const move = (i) => { this.sel = Math.max(0, Math.min(n - 1, i)); return true; };   // 0 with no rows (loading, a filter that matches none)
+    const move = (i) => { if (n) this.sel = Math.max(0, Math.min(n - 1, i)); return true; };   // no rows (loading, a filter that matches none): no move
     const own = this.def.keys?.[ev.id];
     if (own) { own(this.selected(), this.app, this); return true; }
     switch (ev.id) {

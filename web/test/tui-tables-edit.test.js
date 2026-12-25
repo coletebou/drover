@@ -108,6 +108,13 @@ test('a key pressed while a table is empty or still loading keeps the selection 
     v.filter = 'no such row'; v.key({ id, name: id }); v.filter = ''; v.render(80, 20);
     assert.equal(v.selected()?.id, 'a', `${id} under a filter that matches nothing`);
   }
+  for (const id of ['j', 'k', 'pgdn', 'pgup', 'g', 'G']) {
+    const b = app(); b.agentSel = 'c'; b.selectAgent = (k) => { b.agentSel = k; };
+    const w = new TableView(b, def);
+    w.rowsAll = ['a', 'b', 'c', 'd', 'e'].map((x) => ({ id: x })); w.sel = 3; w.rowsAll = []; w.key({ id, name: id });
+    assert.equal(b.agentSel, 'c', `${id} after the rows went away, before a redraw: not a move, the shared selection stays`);
+    w.render(80, 20); assert.equal(w.sel, 0);
+  }
   const v = new TableView(app(), def);
   await v.load();
   const after = (id) => { v.key({ id, name: id }); return v.sel; };
