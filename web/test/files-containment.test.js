@@ -15,10 +15,12 @@ const CREDENTIAL_FILES = ['credentials', '.credentials', 'credential', 'credenti
   // copies: by hand, by a file manager, by an editor
   'credentials-backup.json', 'credentials 2.json', 'credentials copy.json', 'credentials copy 2.json', 'credentials (1).json', 'Copy of credentials.json', 'auth-backup.json', 'auth 2.json',
   'credentials.json.20261201', 'credentials.json.bak1', 'credentials.json.bak-20261201', 'credentials.json.bak-before-move', 'auth.json.20261201', 'auth.json.tmp', 'auth.json.disabled',
+  'credentials.json.bak-20261201T101500Z', 'credentials.json.20261201T101500Z', 'auth.json.new', 'credentials-prod.json', 'credentials.prod.toml', 'aws_credentials_prod.ini', 'credentials-prod.json.bak',
   'credentials.old.toml', 'credentials.local.yaml', 'credentials-backup', 'id_rsa.old', '.netrc.bak',
   '#auth.json#', 'auth.json.swp', '.auth.json.swp', '.auth.json.swo', '.auth.json.un~', '.credentials.json.swp', '.id_ed25519.swp'];
 const ORDINARY_FILES = ['credentials.md', 'credentials.js', 'credentials.sh', 'credentials.test.js', 'credentials.md.bak', 'credentials-2.md', 'credentials-setup.sh', 'show-credentials', 'rotate-credentials.yml',
-  'pick-credentials.test.js', 'README.old', 'notes.md.bak', 'notes.txt.bak', 'settings.json.bak', 'settings.json.20261201', 'settings.local.json', '.notes.md.swp', '#notes.md#'];
+  'pick-credentials.test.js', 'README.old', 'notes.md.bak', 'notes.txt.bak', 'settings.json.bak', 'settings.json.20261201', 'settings.json.20261201T101500Z', 'settings.local.json', '.notes.md.swp', '#notes.md#',
+  'auth-flow.json', 'authentication.json', 'oauth.json', 'authors.json.bak', 'author 2.json', 'credential-helper.json', 'credentials.example.toml'];
 
 describe('files containment', () => {
   let home; const realHome = process.env.HOME; const realAppend = files._deps.appendEvent;
@@ -81,6 +83,18 @@ describe('files containment', () => {
       assert.ok(read < 500, `files.read took ${Math.round(read)} ms`);
     });
   }
+
+  test('a name far past what a file system allows costs next to nothing, and is just not found', async () => {
+    const MB2 = 2 * 1024 * 1024;
+    const names = ['-2'.repeat(MB2 / 2) + '.json', '.bak'.repeat(MB2 / 4) + 'x', '~'.repeat(MB2) + 'x', 'a'.repeat(MB2)];
+    const t = performance.now();
+    for (const n of names) files.secretLooking(path.join(home, '.claude', n));
+    const took = performance.now() - t;
+    assert.ok(took < 200, `four names took ${Math.round(took)} ms`);
+    await assert.rejects(() => files.read({ path: `~/.claude/${'a'.repeat(300)}.md` }), /^Error: not found: ~/);
+    await assert.rejects(() => files.read({ path: '~/.claude/missing.md' }), /^Error: not found: ~\/\.claude\/missing\.md$/);
+    await refused(() => files.read({ path: `~/.claude/${'a'.repeat(300)}.key` }), /looks like a secret/);
+  });
 
   test('a linked directory inside a root does not open what it points to', async () => {
     await refused(() => files.read({ path: '~/.claude/out/target.md' }), /resolves outside/);

@@ -7,15 +7,15 @@
 // Every path is ~-expanded, normalized and resolved through symlinks; both the
 // path asked for and the real file must sit inside an allowed root, so `..` and
 // a symlink that points out of the roots are both refused. Secret-looking files
-// (auth.json, credentials data files, .env*, keys, ~/.claude/sessions, .git,
-// .ssh) are refused for reading and writing, so an agent cannot pull a token into
-// a transcript through this op. So are their copies under the usual names (.bak*,
-// .old, .tmp, .swp, `~`, a number or date stamp, ` copy`, `-backup`: COPY_MARK).
-// It goes by name only: a secret in a file called notes.md is not
-// noticed. Writes are atomic (temp file + rename onto the real path, mode
-// preserved), refuse when the file changed since it was read (expectSha256), and
-// land in the WAL as a `file-write` event with the path, byte count and hashes,
-// never the content.
+// (auth.json; data files named credentials, with any prefix and one word after it;
+// .env*, keys, ~/.claude/sessions, .git, .ssh) are refused for reading and writing,
+// so an agent cannot pull a token into a transcript through this op. So are their
+// copies under the usual names (.bak*, .old, .new, .tmp, .swp, `~`, a number or
+// date stamp, ` copy`, `-backup`: COPY_MARK). It goes by name only: a secret in a
+// file called notes.md is not noticed. Writes are atomic (temp file + rename onto
+// the real path, mode preserved), refuse when the file changed since it was read
+// (expectSha256), and land in the WAL as a `file-write` event with the path, byte
+// count and hashes, never the content.
 import { readFile, writeFile, stat, readdir, realpath, rename, mkdir, lstat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -51,14 +51,14 @@ const WORKFLOW = /^(rotate|refresh|renew|sync|check|verify|validate|scan|configu
 
 /**
  * One mark of a copy at the end of a name: `.bak` plus anything short, or a word, number or date stamp after a
- * separator (`.old`, `.swp`, ` copy`, ` 2`, ` (1)`, `-backup`, `.20261201`). Only ever run on COPY_TAIL characters.
+ * separator (`.old`, `.swp`, ` copy`, ` 2`, ` (1)`, `-backup`, `.20261201T101500Z`). Only ever run on COPY_TAIL characters.
  */
-const COPY_MARK = /(\.bak[^.]{0,16}|[ ._-](copy|bak|backup|old|orig|save|local|tmp|temp|disabled|sw[op]|un|\d{1,14}|\(\d{1,3}\)))$/;
+const COPY_MARK = /(\.bak[^.]{0,20}|[ ._-](copy|bak|backup|old|new|orig|save|local|tmp|temp|disabled|sw[op]|un|\d{1,14}(t\d{4,6}z?)?|\(\d{1,3}\)))$/;
 const COPY_TAIL = 24;
 
 /**
  * A lowercased name without its copy marks. Each step looks at a bounded tail and takes at least one character off,
- * so the time is linear in the name, which comes from the caller and can be megabytes long.
+ * so the time is linear in the name.
  */
 function withoutCopyMarks(name) {
   let end = name.length;
@@ -78,6 +78,9 @@ function originalName(name) {
   return withoutCopyMarks(n);
 }
 
+/** The end of a data file's stem: `aws_credentials`, or `credentials` and one word (`credentials-prod`) that does not say it is a specimen. */
+const CREDENTIAL_STEM = /(^|[ ._-])(credentials?|credentials[._-](?!(example|sample|template)$)[a-z0-9]+)$/;
+
 /** `credentials` itself, or auth / credentials data files, also with a copy mark before the extension (`auth 2.json`). */
 function credentialFile(original) {
   if (/^credentials?$/.test(original)) return true;
@@ -85,8 +88,11 @@ function credentialFile(original) {
   const ext = original.slice(dot + 1);
   if (dot < 1 || !DATA_EXT.has(ext)) return false;
   const stem = withoutCopyMarks(original.slice(0, dot));
-  return (stem === 'auth' && ext === 'json') || (/(^|[ ._-])credentials?$/.test(stem) && !WORKFLOW.test(original));
+  return (stem === 'auth' && ext === 'json') || (CREDENTIAL_STEM.test(stem) && !WORKFLOW.test(original));
 }
+
+/** No file system in use takes a longer name, and a caller can send megabytes: only this much of the end is judged. */
+const MAX_NAME = 255;
 
 /**
  * Does the path name a secret or private state? Pass dir: true when it is known to be a directory: the rules for
@@ -95,7 +101,7 @@ function credentialFile(original) {
 export function secretLooking(p, { dir = false } = {}) {
   const parts = p.split(path.sep).filter(Boolean);
   if (parts.some((s) => SECRET_SEGMENT.has(s))) return true;
-  const name = parts.at(-1) ?? '';
+  const name = (parts.at(-1) ?? '').slice(-MAX_NAME);
   if (SECRET_NAME.some((re) => re.test(name))) return true;
   if (dir) return false;
   const original = originalName(name);
