@@ -23,10 +23,49 @@ export function shortLabel(raw, max = 26) {
   if (f > 0) s = s.slice(0, f);
   s = s.replace(/^[\s,.;:]+|[\s,.;:]+$/g, '');
   if (!s) s = original;
+  return cutLabel(s, max);
+}
+
+/** Cut to `max` on a word boundary when one is near, never inside a surrogate pair. */
+function cutLabel(s, max) {
   if (s.length <= max) return s;
-  const cut = s.slice(0, max - 1);
+  const cut = s.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, '');
   const sp = cut.lastIndexOf(' ');
   return `${(sp > max / 2 ? cut.slice(0, sp) : cut).replace(/[\s,.;:]+$/, '')}…`;
+}
+
+/**
+ * The short labels of one dialog's options. Options that shorten to the same text ("Ship for iOS" and "Ship for
+ * Android" are both "Ship") get a longer form that tells them apart: the label uncut, else its start and the words
+ * from where they differ, else all of it.
+ */
+function shortLabels(raws, max = 26) {
+  const full = raws.map((r) => String(r ?? '').replace(/\s+/g, ' ').trim());
+  const short = full.map((f) => shortLabel(f, max));
+  const out = [...short];
+  for (const s of new Set(short)) {
+    const same = full.flatMap((_, i) => (short[i] === s ? [i] : []));
+    if (new Set(same.map((i) => full[i])).size < 2) continue;
+    const words = same.map((i) => full[i].split(' '));
+    let at = 0;
+    while (words.every((w) => at < w.length && w[at] === words[0][at])) at++;
+    const others = out.filter((_, i) => !same.includes(i));
+    const forms = [
+      (f) => cutLabel(f, max),
+      (f) => {
+        const rest = f.split(' ').slice(at).join(' ');
+        return at && rest && f.length > max ? `${cutLabel(f, max / 2)} ${cutLabel(rest, max / 2)}` : cutLabel(f, max);
+      },
+      (f) => f,
+    ];
+    const apart = (form) => {
+      const made = new Map(same.map((i) => [full[i], form(full[i])]));
+      return new Set(made.values()).size === made.size && ![...made.values()].some((t) => others.includes(t));
+    };
+    const form = forms.find(apart) ?? forms.at(-1);
+    for (const i of same) out[i] = form(full[i]);
+  }
+  return out;
 }
 
 /** The dialog fields from a raw item (summary waiting item, board strip, alert), validated. */
@@ -57,12 +96,13 @@ export function answerPlan(item, { supported = true } = {}) {
   if (!supported || !f.keys?.length || !f.hash) return { mode: 'none', question: null, buttons: [] };
   const options = f.dialog?.options ?? [];
   const selected = options.find((o) => o.selected);
+  const shorts = shortLabels(options.map((o) => o.label));
   const buttons = f.keys.map((key) => {
     if (/^[1-9]$/.test(key)) {
       const o = options.find((x) => String(x.n) === key);
       if (o) {
         const full = o.label.trim();
-        const short = shortLabel(full);
+        const short = shorts[options.indexOf(o)];
         return { key, title: short ? `${key} ${short}` : key, help: full ? `${key}. ${full}` : `Press ${key}`, label: full ? `Answer ${key}, ${full}` : `Answer ${key}`, selected: o.selected, role: 'option' };
       }
       return { key, title: key, help: `Press ${key}`, label: `Answer ${key}`, selected: false, role: 'option' };

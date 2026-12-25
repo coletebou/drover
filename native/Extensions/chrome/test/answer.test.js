@@ -95,6 +95,27 @@ test('shortLabel', () => {
   }
 });
 
+const optionTitles = (...labels) => answerPlan({ answer: 'keys', hash: 'h1', keys: labels.map((_, i) => String(i + 1)),
+  dialog: { question: 'Which one?', options: labels.map((label, i) => ({ n: i + 1, label })) } }).buttons.map((b) => b.title);
+
+test('two options of one dialog never read the same once shortened', () => {
+  // AskUserQuestion options are the agent's own words: what tells them apart can be the part shortLabel drops.
+  assert.deepEqual(optionTitles('Ship for iOS', 'Ship for Android', 'Stop here'), ['1 Ship for iOS', '2 Ship for Android', '3 Stop here']);
+  assert.deepEqual(optionTitles('Yes', 'Yes, for this session', 'No'), ['1 Yes', '2 Yes, for this session', '3 No']);
+  assert.deepEqual(optionTitles('Postgres (local)', 'Postgres (hosted)'), ['1 Postgres (local)', '2 Postgres (hosted)']);
+  // The same first 26 characters: the part that differs is what shows.
+  assert.deepEqual(optionTitles('Rebase the release branch onto dev', 'Rebase the release branch onto master'), ['1 Rebase the… dev', '2 Rebase the… master']);
+  assert.deepEqual(optionTitles('Update the changelog for the iOS app', 'Update the changelog for the Android app'), ['1 Update the… iOS app', '2 Update the… Android app']);
+  // Labels that stay apart keep their short form.
+  assert.deepEqual(optionTitles('Yes', "Yes, and don't ask again for npm commands", 'No, and tell Claude what to do differently (esc)'), ['1 Yes', "2 Yes, don't ask again", '3 No']);
+  // Nothing tells identical labels apart but the number.
+  assert.deepEqual(optionTitles('Retry', 'Retry'), ['1 Retry', '2 Retry']);
+});
+
+test('a label cut inside an emoji drops the whole emoji', () => {
+  assert.equal(shortLabel(`${'a'.repeat(24)}\u{1F680}${'b'.repeat(9)}`), `${'a'.repeat(24)}…`);
+});
+
 function fakeClient(answers) {
   const calls = [];
   return {
