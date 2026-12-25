@@ -96,6 +96,11 @@ test('codexOutputFailed: a call Codex could not run at all is failed, though its
   assert.equal(codexOutputFailed('notes\nexec_command failed: x'), false, 'not at the start');
 });
 
+test('codexOutputFailed takes millions of blank lines without running out of stack', () => {
+  assert.equal(codexOutputFailed('\n'.repeat(1e7)), false);
+  assert.equal(codexOutputFailed(`${'\n'.repeat(1e7)}Exit code: 1\nOutput:\nx`), true);
+});
+
 test('codexEntries reads a message whose content is a string, and one with no usable content', () => {
   const msg = (role, content) => tx.codexEntries({ type: 'response_item', payload: { type: 'message', role, content } });
   assert.deepEqual(msg('user', 'list files').map((e) => [e.role, e.text]), [['user', 'list files']]);

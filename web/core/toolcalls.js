@@ -105,7 +105,9 @@ const CODEX_HEADER_LINES = 12;   // twice the longest header Codex writes: an "O
  * printed never counts: a log that quotes "Process exited with code 1" was read by a call that worked.
  */
 export function codexOutputFailed(text) {
-  const s = String(text ?? '').replace(/^(?:[ \t\r]*\n)+/, '');
+  const raw = String(text ?? ''), at = raw.search(/\S/);
+  if (at < 0) return false;
+  const s = raw.slice(raw.lastIndexOf('\n', at) + 1);   // from the first line that is not blank
   if (CODEX_NOT_RUN.test(s)) return true;
   if (s.startsWith('{')) {
     try { const d = JSON.parse(s), code = d.metadata?.exit_code ?? d.exit_code; return typeof d.output === 'string' && Number.isInteger(code) && code !== 0; } catch { return false; }
