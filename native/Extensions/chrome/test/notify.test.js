@@ -159,3 +159,20 @@ test('a failed poll does not block the next, and a reset does not wait for a hun
   assert.equal(await hung, null);
   assert.equal(await queued, null);
 });
+
+test('checks asked for while one runs share the next one, which uses the newest settings', async (t) => {
+  const { data, created } = pollHarness(t);
+  const origin = 'http://box-a:7337';
+  let asked = 0, release;
+  const slow = { origin, op: () => { asked++; return new Promise((resolve) => { release = resolve; }); } };
+  const client = { origin, op: async () => { asked++; return { cursor: 'c3', items: [item('n2'), { ...item('n3'), kind: 'finished' }] }; } };
+  const running = pollNotifications(slow, { notify: ALL });
+  await tick();
+  const burst = Array.from({ length: 20 }, () => pollNotifications(client, { notify: ALL }));
+  burst.push(pollNotifications(client, { notify: { ...ALL, finished: false } }));
+  release({ cursor: 'c2', items: [item('n1')] });
+  await Promise.all([running, ...burst]);
+  assert.equal(asked, 2, 'one check running, one for everything asked meanwhile');
+  assert.deepEqual(created, ['drover|local|s|n1', 'drover|local|s|n2']);
+  assert.equal(data[SESSION.NOTIF_CURSOR], 'c3');
+});
