@@ -13,3 +13,36 @@ test('markdown blocks: a fence with any info string opens a code block, so the t
   assert.deepEqual(markdownBlocks('~~~md `a`\nx\n~~~\nAfter'), [{ type: 'code', lang: 'md', text: 'x' }, { type: 'p', text: 'After' }], 'a tilde fence may have backticks after it');
   assert.deepEqual(markdownBlocks('```npm test``` passes\nAfter'), [{ type: 'p', text: '```npm test``` passes\nAfter' }], 'inline code is not a fence');
 });
+
+test('markdown blocks: a line separator (U+2028, U+2029) in the info string still opens the block', () => {
+  for (const sep of ['\u2028', '\u2029']) {
+    for (const f of ['~~~', '```']) {
+      assert.deepEqual(markdownBlocks(`${f}js a${sep}b\nx\n${f}\nAfter`), [{ type: 'code', lang: 'js', text: 'x' }, { type: 'p', text: 'After' }]);
+    }
+  }
+});
+
+test('markdown blocks: a long run of fence characters is read in linear time', () => {
+  const t0 = Date.now();
+  for (const c of ['~', '`']) {
+    for (const end of ['\u2028', '\u2028`', ' x', ' x`']) markdownBlocks(c.repeat(100_000) + end);
+    // A long line inside a block, checked against the closing fence.
+    const line = `${c.repeat(100_000)}${' '.repeat(100_000)}x`;
+    assert.deepEqual(markdownBlocks(`${c.repeat(3)}\n${line}`), [{ type: 'code', lang: '', text: line }]);
+  }
+  assert.ok(Date.now() - t0 < 1500, `took ${Date.now() - t0} ms`);
+});
+
+test('markdown blocks: only a bare fence of the same character, at least as long, closes a block', () => {
+  const after = { type: 'p', text: 'After' };
+  // A fence line with an info string is content.
+  assert.deepEqual(markdownBlocks('```md\n```js a\nx\n```\nAfter'), [{ type: 'code', lang: 'md', text: '```js a\nx' }, after]);
+  // A longer bare fence closes, spaces after it too.
+  assert.deepEqual(markdownBlocks('```\nx\n`````  \nAfter'), [{ type: 'code', lang: '', text: 'x' }, after]);
+  // A shorter fence, or one of the other character, does not.
+  assert.deepEqual(markdownBlocks('````md\n```js\nx\n```\n````\nAfter'), [{ type: 'code', lang: 'md', text: '```js\nx\n```' }, after]);
+  assert.deepEqual(markdownBlocks('~~~\n```\n~~~\nAfter'), [{ type: 'code', lang: '', text: '```' }, after]);
+  // Never closed: it runs to the end.
+  assert.deepEqual(markdownBlocks('```md\nx\n```js a\ny'), [{ type: 'code', lang: 'md', text: 'x\n```js a\ny' }]);
+  assert.deepEqual(markdownBlocks('```js a\r\nx\r\n```\r\nAfter'), [{ type: 'code', lang: 'js', text: 'x' }, after], 'CRLF');
+});

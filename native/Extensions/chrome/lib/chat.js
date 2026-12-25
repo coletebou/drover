@@ -163,12 +163,15 @@ export function markdownBlocks(text) {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     // The info string after a fence is free text ("c#", 'js title="x"', "12:20:src/a.ts"); after ``` it has no backtick.
-    const fence = line.match(/^\s*(?:(```+)([^`]*)|(~~~+)(.*))$/);
+    const fence = line.match(/^\s*(?:(```+)([^`]*)|(~~~+)([^\n]*))$/);
     if (fence) {
       flush();
+      const open = fence[1] ?? fence[3];
+      // Closed by a bare fence: the same character, at least as many, nothing after it but spaces.
+      const closes = (l) => { const t = l.trim(); return t.length >= open.length && t[0] === open[0] && /^(?:`+|~+)$/.test(t); };
       const body = [];
       let j = i + 1;
-      for (; j < lines.length && !lines[j].trim().startsWith(fence[1] ?? fence[3]); j++) body.push(lines[j]);
+      for (; j < lines.length && !closes(lines[j]); j++) body.push(lines[j]);
       blocks.push({ type: 'code', lang: (fence[2] ?? fence[4]).trim().split(/\s/)[0], text: body.join('\n') });
       i = j;
       continue;
