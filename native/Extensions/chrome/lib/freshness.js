@@ -72,7 +72,7 @@ export function isConnectionFailure(err) {
 
 /**
  * Tracks the outcome of the latest request of each op, so one op that keeps timing out is not hidden by the
- * others that work. "Cannot reach" is about the daemon, not the op: any answer ends it, since a one-off op (a send, a
+ * others that work. "Cannot reach" is about the daemon, not the op: any op that succeeds ends it, since a one-off op (a send, a
  * focus) may never run again to clear its own. `failure()` is the newest unresolved connection failure, or null.
  */
 export function createHealth() {
