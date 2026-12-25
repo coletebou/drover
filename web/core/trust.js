@@ -39,8 +39,9 @@
 // cwd is asked about again. A folder written into that array ahead of time starts at the prompt.
 import { readFile, writeFile, rename, stat, lstat, chmod, mkdir, rmdir, realpath, unlink } from 'node:fs/promises';
 import { readFileSync, statSync, realpathSync, existsSync } from 'node:fs';
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import path from 'node:path';
+import { tryRun } from './proc.js';
 
 export const _deps = { home: () => process.env.HOME, log: (m) => console.error(`[trust] ${m}`), now: () => Date.now(), lockWaitMs: 3000,
   /** The tmux server's global environment as text (NAME=value lines), or null when no server is up. Test seam. */
@@ -361,12 +362,12 @@ export async function trustFolder(engine, dir, opts = {}) {
 const normalizeKey = (key) => key.trim().slice(-20);
 
 /** Whether this host has a Claude subscription login: CLAUDE_CODE_OAUTH_TOKEN, a credentials file with claudeAiOauth.accessToken, or (macOS) the Keychain item. Reads no secret into memory beyond the file's JSON check. */
-function hasSubscriptionLogin(env, home) {
+async function hasSubscriptionLogin(env, home) {
   if (env.CLAUDE_CODE_OAUTH_TOKEN) return true;
   const dir = path.isAbsolute(env.CLAUDE_CONFIG_DIR ?? '') ? env.CLAUDE_CONFIG_DIR : path.join(home, '.claude');
   try { if (JSON.parse(readFileSync(path.join(dir, '.credentials.json'), 'utf8'))?.claudeAiOauth?.accessToken) return true; } catch { /* none */ }
   if (process.platform === 'darwin' && !env.CLAUDE_CONFIG_DIR) {
-    return spawnSync('security', ['find-generic-password', '-s', 'Claude Code-credentials'], { stdio: 'ignore', timeout: 5000 }).status === 0;   // no -w: existence only
+    return (await tryRun('security', ['find-generic-password', '-s', 'Claude Code-credentials'], { timeoutMs: 5000 })).code === 0;   // no -w: existence only
   }
   return false;
 }
@@ -395,7 +396,8 @@ export async function answerClaudeApiKey({ env = process.env, childEnv = {}, api
     const file = claudeConfigFile(env, home), real = await configTarget(file);
     const out = { file: tilde(file, home) };
     const linked = Boolean((await lstat(file).catch(() => null))?.isSymbolicLink());
-    return await withLocks(linked ? [`${file}.lock`, `${real}.lock`] : [`${file}.lock`], async () => {
+    // Resolves to null when only the subscription lookup can decide: `security` can take seconds, so it runs with no lock held.
+    const attempt = (subscription) => withLocks(linked ? [`${file}.lock`, `${real}.lock`] : [`${file}.lock`], async () => {
       const { text, mode } = await readConfig(real);
       let cfg = {};
       if (text.trim()) {
@@ -412,7 +414,8 @@ export async function answerClaudeApiKey({ env = process.env, childEnv = {}, api
       if (apiKey === 'approve' || apiKey === 'reject') { answer = apiKey === 'approve' ? 'approved' : 'rejected'; reason = 'requested by the launch'; }
       else if (approved.length) { answer = 'approved'; reason = 'this host already approves API keys'; }
       else if (rejected.length) { answer = 'rejected'; reason = 'this host already rejects API keys (it uses its subscription)'; }
-      else if (_deps.hasSubscription(env, home)) { answer = 'rejected'; reason = 'no answers yet and a subscription login exists'; }
+      else if (subscription === undefined) return null;
+      else if (subscription) { answer = 'rejected'; reason = 'no answers yet and a subscription login exists'; }
       else { answer = 'approved'; reason = 'no answers yet and no subscription login: the key is the only way in'; }
       const next = answer === 'approved'
         ? { ...r, approved: [...approved, norm], rejected: rejected.filter((k) => k !== norm) }
@@ -420,6 +423,7 @@ export async function answerClaudeApiKey({ env = process.env, childEnv = {}, api
       await replaceFile(real, JSON.stringify({ ...cfg, customApiKeyResponses: next }, null, 2), mode);   // Claude Code's own layout: two spaces, no final newline
       return { ...out, answer, changed: true, reason };
     });
+    return await attempt() ?? await attempt(Boolean(await _deps.hasSubscription(env, home)));
   } catch (e) {
     _deps.log(`claude API key answer: ${e.code ?? 'error'}`);
     return { skipped: e.busy ? e.message : `${e.code ?? 'error'}: could not answer the API key question` };

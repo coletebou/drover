@@ -516,6 +516,35 @@ describe('Claude Code: ~/.claude.json customApiKeyResponses (the "Detected a cus
     try { assert.ok((await trust.answerClaudeApiKey({ env: NO_ENV, childEnv: {} })).skipped); } finally { trust._deps.tmuxGlobalEnv = async () => tmuxEnv; }
   });
 
+  test('the Keychain lookup (macOS) holds neither the event loop nor the config lock while `security` is slow', async () => {
+    const bin = await freshDir('bin'), saw = path.join(bin, 'saw'), platform = Object.getOwnPropertyDescriptor(process, 'platform'), PATH = process.env.PATH, stub = trust._deps.hasSubscription;
+    const fake = (code) => writeFile(path.join(bin, 'security'), `#!/bin/sh\n[ -d '${CLAUDE}.lock' ] && echo locked > '${saw}' || echo "$*" > '${saw}'\nsleep 0.5\nexit ${code}\n`, { mode: 0o755 });
+    let ticks = 0, timer;
+    try {
+      Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' });
+      process.env.PATH = `${bin}:${PATH}`;
+      trust._deps.hasSubscription = real.sub;
+      for (const [code, answer] of [[0, 'rejected'], [44, 'approved']]) {   // 44: errSecItemNotFound
+        await fake(code);
+        ticks = 0; timer = setInterval(() => { ticks++; }, 10);
+        const r = await run({});
+        clearInterval(timer);
+        assert.deepEqual([r.answer, r.changed], [answer, true]);
+        assert.ok(ticks >= 10, `other work ran during the 500 ms lookup (${ticks} timer ticks)`);
+        assert.equal((await readFile(saw, 'utf8')).trim(), 'find-generic-password -s Claude Code-credentials', 'existence only, and no lock held');
+        await rm(saw);
+        await run({ customApiKeyResponses: { approved: [], rejected: [SUFFIX] } });
+        assert.ok(!existsSync(saw), 'a recorded answer needs no lookup');
+      }
+    } finally { clearInterval(timer); Object.defineProperty(process, 'platform', platform); process.env.PATH = PATH; trust._deps.hasSubscription = stub; }
+  });
+
+  test('an answer recorded while the subscription lookup runs is kept', async () => {
+    const stub = trust._deps.hasSubscription;
+    trust._deps.hasSubscription = async () => { await writeFile(CLAUDE, JSON.stringify({ customApiKeyResponses: { approved: [], rejected: [SUFFIX] } })); return false; };
+    try { assert.deepEqual(await run({}), { file: '~/.claude.json', answer: 'rejected', changed: false, reason: 'already rejected' }); } finally { trust._deps.hasSubscription = stub; }
+  });
+
   test('the key and its suffix appear in no result and no log line', () => {
     const all = seen.join('\n') + '\n' + logs.join('\n');
     assert.ok(seen.length > 5);
