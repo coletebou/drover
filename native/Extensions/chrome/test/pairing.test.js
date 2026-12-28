@@ -381,6 +381,40 @@ test('pairing: a network blip while waiting is retried; three failed checks in a
   assert.match(text(pairingView(end)), /Is Drover running\?/);
 });
 
+test('pairing: a busy or restarting daemon (408, 429, 5xx) is retried like a network blip; three in a row end it', async () => {
+  for (const status of [408, 429, 500, 502, 503]) {
+    const ok = run({ statuses: [pending(), reply(status, null), reply(status, null), approved()] });
+    assert.equal((await drive(ok)).state, 'paired', `HTTP ${status}`);
+    assert.deepEqual(ok.saved, [TOKEN]);
+  }
+  const bad = run({ statuses: [reply(502, null), reply(502, null), reply(502, null)] });
+  assert.deepEqual((await drive(bad)).error, { kind: ErrorKind.SERVER, message: 'HTTP 502' });
+  assert.equal(bad.d.calls.length, 4);
+});
+
+test('pairing: a browser clock that is off still waits the code\'s whole lifetime', async () => {
+  for (const skew of [5 * 60_000, -5 * 60_000]) {
+    const request = { ...created(), headers: new Headers({ date: new Date(T0).toUTCString() }) };
+    const r = run({ request, statuses: [pending(), approved()] });
+    r.clock.now = T0 + skew; // the daemon's clock reads T0
+    assert.equal((await drive(r)).state, 'paired', `skew ${skew}`);
+    assert.equal(r.updates[1].expiresAt, T0 + skew + TTL);
+    assert.deepEqual(r.tm.calls.map((c) => c.delay), [1500, 1500]);
+  }
+});
+
+test('pairing: a wrong Date header cannot stretch the wait past 15 minutes', async () => {
+  const r = run({ request: { ...created(), headers: new Headers({ date: new Date(0).toUTCString() }) }, statuses: [denied()] });
+  await drive(r);
+  assert.equal(r.updates[1].expiresAt, T0 + 15 * 60_000);
+});
+
+test('pairing: a far-off expiresAt without a Date header cannot stretch the wait past 15 minutes', async () => {
+  const r = run({ request: created({ expiresAt: '2099-01-01T00:00:00.000Z' }), statuses: [denied()] });
+  await drive(r);
+  assert.equal(r.updates[1].expiresAt, T0 + 15 * 60_000);
+});
+
 test('pairing: a refused check ends at once and keeps its kind', async () => {
   const r = run({ statuses: [reply(403, { error: 'bad origin' })] });
   const end = await drive(r);
@@ -477,7 +511,7 @@ test('the token, the widget token and the request id never reach an update, the 
       run({ statuses: [pending(), approved()] }),
       run({ statuses: [denied()] }),
       run({ statuses: [gone()] }),
-      run({ statuses: [reply(500, { error: `leaked ${TOKEN} for ${REQ}` })] }),
+      run({ statuses: Array(3).fill(reply(500, { error: `leaked ${TOKEN} for ${REQ}` })) }), // retried twice, then shown
       run({ statuses: [reply(403, { error: `refused ${WIDGET}` })] }),
       run({ statuses: [approved()], saveToken: async (t) => { throw new Error(`could not write ${t}`); } }),
       run({ request: reply(429, { error: `busy ${TOKEN}` }) }),
