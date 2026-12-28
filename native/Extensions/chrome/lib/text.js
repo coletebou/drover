@@ -4,7 +4,7 @@
 export function truncate(s, max) {
   const t = String(s ?? '').replace(/\s+/g, ' ').trim();
   if (t.length <= max) return t;
-  const cut = t.slice(0, max - 1);
+  const cut = t.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, ''); // never half of a surrogate pair
   if (t[max - 1] === ' ') return `${cut}…`; // the cut already ends on a word
   const sp = cut.lastIndexOf(' ');
   return `${sp > max * 0.6 ? cut.slice(0, sp) : cut}…`;

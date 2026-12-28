@@ -47,8 +47,9 @@ async function run(mine) {
     const { client } = await getClient(settings);
     const raw = await client.op('native.summary');
     const entry = await storeSummary(mine, raw);
-    if (mine === generation && notificationsEnabled(settings)) {
-      try { await pollNotifications(client, settings); } catch { /* older daemon or transient network error */ }
+    if (mine === generation) {
+      // Settings read again: they may have changed during the request, and a waiting check takes the last caller's.
+      try { await checkNotifications(); } catch { /* older daemon or transient network error */ }
     }
     return entry;
   } catch (err) {
