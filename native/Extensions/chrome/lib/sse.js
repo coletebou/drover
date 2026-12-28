@@ -65,6 +65,8 @@ export function createSseParser(onEvent) {
 
 /** Heartbeat limit: the daemon pings every 20 s, so 45 s of silence (not even a ping) means the stream is dead. */
 export const HEARTBEAT_MS = 45_000;
+/** The backoff starts over only after a stream stayed open this long: one that drops right after `hello` still backs off. */
+export const HEALTHY_MS = 10_000;
 
 /**
  * What a failed stream status means: only a refused token or origin (401/403) is terminal, everything else
@@ -76,17 +78,18 @@ export function classifyStreamStatus(status) {
 }
 
 /**
- * Keep an SSE connection open, reconnecting with jittered exponential backoff (1 s doubling to 30 s, reset by an
- * open stream). State callbacks: `retrying` carries `{ attempt, delayMs, reason }` (reason: `http-<status>`,
- * `timeout`, `dropped` or `network`); `error` carries `{ status }` and only comes for 401/403, after which it stops.
+ * Keep an SSE connection open, reconnecting with jittered exponential backoff (1 s doubling to 30 s, reset by a
+ * stream that stayed open for HEALTHY_MS). State callbacks: `retrying` carries `{ attempt, delayMs, reason }`
+ * (reason: `http-<status>`, `timeout`, `dropped` or `network`); `error` carries `{ status }` and only comes for
+ * 401/403, after which it stops.
  * @param {{ request: {url: string, init?: object}, fetch?: Function, onEvent: (event: string, data: any) => void,
  *   onState?: (state: 'connecting'|'open'|'retrying'|'error'|'closed', info?: object) => void,
- *   connectTimeoutMs?: number, heartbeatMs?: number, backoff?: {min: number, max: number}, random?: () => number, setTimer?: Function, clearTimer?: Function }} opts
+ *   connectTimeoutMs?: number, heartbeatMs?: number, backoff?: {min: number, max: number}, random?: () => number, setTimer?: Function, clearTimer?: Function, now?: () => number }} opts
  */
 export function connectStream({
   request, fetch: fetchImpl = globalThis.fetch, onEvent, onState = () => {},
   backoff = { min: 1000, max: 30000 }, random = Math.random, setTimer = setTimeout, clearTimer = clearTimeout,
-  connectTimeoutMs = 15_000, heartbeatMs = HEARTBEAT_MS,
+  connectTimeoutMs = 15_000, heartbeatMs = HEARTBEAT_MS, now = Date.now,
 }) {
   let closed = false;
   let ctrl = null;
@@ -117,6 +120,7 @@ export function connectStream({
     let terminal = false;
     let reason = 'network';
     let silent = false;
+    let openedAt = null;
     state('connecting');
     if (closed) return;
     const arm = (ms) => {
@@ -135,9 +139,9 @@ export function connectStream({
       if (!res.ok || !res.body) { reason = `http-${res.status}`; return; }
 
       arm(heartbeatMs);
+      openedAt = now();
       state('open');
       if (closed) return;
-      attempt = 0;
       const parser = createSseParser((e) => {
         if (closed || signal.aborted) return;
         if (e.retry != null) serverRetry = e.retry;
@@ -164,6 +168,7 @@ export function connectStream({
       watchdog = null;
       if (cancelRead) signal.removeEventListener('abort', cancelRead);
       reader?.releaseLock();
+      if (openedAt !== null && now() - openedAt >= HEALTHY_MS) attempt = 0;
       if (!terminal) scheduleRetry(silent ? 'timeout' : reason);
     }
   }

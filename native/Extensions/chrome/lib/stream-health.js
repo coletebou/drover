@@ -2,7 +2,7 @@
 // Pure. The point is the split between the two kinds of failure:
 //   - 401/403: the daemon refused the token or origin. Terminal until the owner pairs again ("rejected").
 //   - anything else (a 5xx, a restart, a dropped connection, a missed ping): transient. connectStream reconnects
-//     with backoff (1 s doubling to 30 s, reset by an open stream); nothing here may latch that into "stopped".
+//     with backoff (1 s doubling to 30 s, reset by a stream open for 10 s); nothing here may latch that into "stopped".
 import { classifyStreamStatus } from './sse.js';
 
 export const REJECTED_TEXT = 'Token rejected: pair again';

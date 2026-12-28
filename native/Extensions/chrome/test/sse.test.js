@@ -159,19 +159,38 @@ test('connectStream: reconnects with exponential jittered delay, capped', async 
   conn.close();
 });
 
-test('connectStream: backoff resets after a successful open', async () => {
+test('connectStream: backoff resets after a stream that stayed open 10 s', async () => {
   const tm = timers();
   let n = 0;
+  let clock = 0;
   const conn = connectStream({
     request, fetch: async () => { n++; return n === 2 ? okRes('data: x\n\n') : { ok: false, status: 500, body: null }; }, onEvent() {},
+    onState: (s) => { if (s === 'open') clock += 10_000; }, now: () => clock,
     backoff: { min: 1000, max: 30000 }, random: () => 0.5, setTimer: tm.setTimer, clearTimer: tm.clearTimer,
   });
   await until(() => tm.calls.length === 1); tm.calls[0].cb();   // fail 1 -> retry, attempt 1
   await until(() => tm.calls.length === 2); tm.calls[1].cb();   // open, then end
   await until(() => tm.calls.length === 3); tm.calls[2].cb();
   await until(() => tm.calls.length === 4);
-  // fail (750), open then end (reset: 750), then failures grow again (1500, 3000)
+  // fail (750), open for 10 s then end (reset: 750), then failures grow again (1500, 3000)
   assert.deepEqual(tm.calls.map((c) => c.delay), [750, 750, 1500, 3000]);
+  conn.close();
+});
+
+test('connectStream: a stream that opens, says hello and drops before 10 s keeps backing off', async () => {
+  const tm = timers();
+  let clock = 0;
+  const conn = connectStream({
+    request, fetch: async () => okRes('event: hello\ndata: {}\n\n'), onEvent() {},
+    onState: (s) => { if (s === 'open') clock += 9_999; }, now: () => clock,
+    backoff: { min: 1000, max: 5000 }, random: () => 0.5, setTimer: tm.setTimer, clearTimer: tm.clearTimer,
+  });
+  for (let i = 0; i < 4; i++) {
+    await until(() => tm.calls.length === i + 1);
+    tm.calls[i].cb();
+  }
+  await until(() => tm.calls.length === 5);
+  assert.deepEqual(tm.calls.map((c) => c.delay), [750, 1500, 3000, 3750, 3750]);
   conn.close();
 });
 
