@@ -256,7 +256,11 @@ Drover was called apx-web (CLI `apxw`) until 2026-10-15. The compatibility shim 
   never one process per file and never "the file is open" (an open fd is not a lock). The holder's pid is used to match
   the tmux window. A conversation is **busy** while its status is `CASCADE_RUN_STATUS_RUNNING` or `not_fully_idle` is set
   (a background command can still be running inside an otherwise idle turn), **idle** while live and not busy, and
-  `stored` or `ended` once the process is gone. Its tmux window is the pane whose own process is that pid (agy started
+  `stored` or `ended` once the process is gone. On macOS the holder's pid comes from one `lsof` over the presence
+  files. `lsof` exits 1 when any of those files is open nowhere, which is the usual case once most conversations
+  have ended, and still prints the files that are open. That output is read on exit 1 as well as on exit 0, and
+  each name is filed under the path that was asked for, because `lsof` prints the real path (`/private/var` for
+  `/var`). Its tmux window is the pane whose own process is that pid (agy started
   as the window's command, as `launch.start` does), or the pane that pid runs under as its terminal's foreground job
   while the pane shows agy (agy typed into the pane's shell, or started by a launcher), else a lone `agy` pane in its
   cwd. A stopped or background agy job, or an agy started under another program's pane (a coding agent's tool, a
@@ -319,11 +323,15 @@ on the sender shows what is still waiting.
 `sessions.message` (`drover_send`) failed 5 to 7% of the time, mostly on a session that was somewhere else or not
 yet visible. Three things now say or settle what happened:
 
-- **Another host.** A session not found on the host asked whose id, name or id prefix (4+ characters) the board's
-  cached rows show live on another host fails with an error that names that host and session and says to resend
-  with `host` (`elsewhere: [{ host, route, id, name, engine, status, seenAgoS }]`). Only the daemon's in-memory board
-  is read: no ssh is opened to find it. A message forwarded to a host that does not have the session gets the same
-  hint from the front.
+- **Another host.** A `sessions.message` with no `host` that is not found here is sent on when the board's cached
+  rows show that session live on exactly one other host, by its full id or its exact name, and those rows were read
+  within the last two minutes. The result says so in `routedTo`. The two minutes are `asOf`, when the rows were
+  read. A failed refresh keeps the last sessions and stamps `ts` with the failure, so a list up to a day old is not
+  treated as fresh. A row with no read time is not used. Anything less certain stays an error: two candidates, an
+  id prefix, or an old or undated row. That error names the host and session and says to resend with `host`
+  (`elsewhere: [{ host, route, id, name, engine, status, seenAgoS }]`). Only the daemon's in-memory board is read:
+  no ssh is opened to find it. A message forwarded to a host that does not have the session gets the same hint
+  from the front.
 - **A session that just started.** A pid file read half written was skipped, so a name or id prefix missed a session
   started seconds earlier until someone retried. When the registry read skipped a pid file written in the last 10 s,
   the lookup reads the registry once more (250 ms later) before it says not found. The daemon also no longer serves

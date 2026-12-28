@@ -87,7 +87,10 @@ message board between machines that cannot reach the hub calls it there on their
   title, body and files inside the cooldown are one page.
 - **Delivery:** once the text is out, a file that fails is reported (`fileErrors`) and never retried, so the owner
   never gets the same text twice. iMessage's no-receipt error (-32001) is reported as "may have arrived". A call
-  through `drover op` when no daemon answers records the page, and the daemon's next tick sends it.
+  through `drover op` when no daemon answers records the page, and the daemon's next tick sends it. When a daemon
+  is running but answers `unknown op`, it is older code: `ask.page` refuses and records nothing, because that
+  daemon would text the page as a bot's page, by SMS and without its files. The caller tries again after the
+  daemon restarts.
 - **Work:** a work-identity machine never calls it (it refuses), and work-looking words (`DROVER_WORK_CONTEXT`) are
   refused unless the hub sets `DROVER_ASK_WORK_PAGES=on`. That setting is the owner's yes to work messages reaching
   their phone. Asks stay fenced either way.
