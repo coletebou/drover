@@ -234,6 +234,78 @@ describe('classifyAsk', () => {
     assert.equal(excerpt('use `x` in **bold**'), 'use x in bold');
     assert.deepEqual(classifyAsk({}), { kind: 'finished', label: 'finished, no question pending', text: '', options: [] });
   });
+  test('an excerpt loses its Markdown marks and nothing else: names, numbers and commands read as written', () => {
+    const q = 'Should I delete web/test/foo_bar.test.js?';
+    assert.equal(classifyAsk({ text: q }).text, q);
+    assert.equal(excerpt('Rename `max_turns` to `__MAX__`, or merge #117 first?'), 'Rename max_turns to __MAX__, or merge #117 first?');
+    assert.equal(excerpt('Run `npm test > out.log`, 2 * 3 -> 6, src/*.js and lib/*.js'), 'Run npm test > out.log, 2 * 3 -> 6, src/*.js and lib/*.js');
+    assert.equal(excerpt('Keep __init__.py and pkg/__main__.py?'), 'Keep __init__.py and pkg/__main__.py?');
+    assert.equal(excerpt('## Done\n\n> **bold `a_b` and *it*** and _em_, ***both***\n* one\n- two\n***\nend'), 'Done bold a_b and it and em, both one - two end');
+    assert.equal(excerpt('cut **mid mark and `mid code'), 'cut mid mark and mid code', 'a mark without its pair goes too');
+    assert.equal(excerpt('see\n```js\nx_y\n```\nok'), 'see [code] ok');
+    for (const s of ['`', '*', '_', '**a ', '__a ', '> ', '# ', '* ', ' ']) {
+      const t0 = performance.now(); excerpt(s.repeat(Math.ceil(50_000 / s.length))); const ms = performance.now() - t0;
+      assert.ok(ms < 400, `${JSON.stringify(s)} repeated took ${ms.toFixed(0)} ms`);
+    }
+  });
+  test('an excerpt pairs marks as Markdown does: around code spans, across a slash, and never inside a name', () => {
+    const long = `${'long words '.repeat(60)}end?`;
+    for (const [src, want] of [
+      // a code span inside bold or italic keeps its own stars and underscores
+      ['**Delete `src/**/*.js`?**', 'Delete src/**/*.js?'],
+      ['**Remove `web/**`?**', 'Remove web/**?'],
+      ['**Should `**kwargs` stay?**', 'Should **kwargs stay?'],
+      ['*see `*.js` ok*', 'see *.js ok'],
+      ['_see `a_` ok_', 'see a_ ok'],
+      // marks next to a slash, a letter or each other
+      ['**Approve**/**Reject**?', 'Approve/Reject?'],
+      ['Pick **A**/**B**/**C**?', 'Pick A/B/C?'],
+      ['*a*/*b*', 'a/b'],
+      ['_yes_/_no_', 'yes/no'],
+      ['text**bold**text', 'textboldtext'],
+      ['v**1.2**', 'v1.2'],
+      ['___both___', 'both'],
+      ['*Note: 2 * 3 is 6*', 'Note: 2 * 3 is 6'],
+      ['_/api/a_b is down_', '/api/a_b is down'],
+      // names and globs
+      ['Should I delete *.log and build/*?', 'Should I delete *.log and build/*?'],
+      ['grep "*.js" "*.ts"', 'grep "*.js" "*.ts"'],
+      ['Match *.js or `*.ts`?', 'Match *.js or *.ts?'],
+      ['Use _id or `rev_`?', 'Use _id or rev_?'],
+      ['Move src/__tests__/a.js to src/__tests__?', 'Move src/__tests__/a.js to src/__tests__?'],
+      ['文件_测试_版本.txt', '文件_测试_版本.txt'],
+      ['été_à_é.txt', 'été_à_é.txt'],
+      // headings
+      ['#### four ####', 'four'],
+      ['- # h', '- h'],
+      ['1. # t', '1. t'],
+    ]) assert.equal(excerpt(src), want, src);
+    assert.equal(excerpt(`**${long}**`, 2000), long, 'bold of any length');
+    for (const s of ['a*b', '**a `', '`` a ', 'a** ', '*a **b ***c ', '_a/', '- # ', '# a #x', '* * x']) {
+      const t0 = performance.now(); excerpt(s.repeat(Math.ceil(100_000 / s.length))); const ms = performance.now() - t0;
+      assert.ok(ms < 800, `${JSON.stringify(s)} repeated took ${ms.toFixed(0)} ms`);
+    }
+  });
+  test('an excerpt never takes a character out of a path, a glob, a number or a name: what is not clearly emphasis stays as written', () => {
+    for (const same of [
+      'Delete "**/*.log"?', "Run eslint '**/*.ts'?", 'Set --exclude=**/dist?', 'Add "src/**/*.js" and "lib/**"?', 'Raise 2**20 to 2**24?', 'Use 10**6 or 10**9?', 'x**2 + y**2',
+      '2**3**4', 'a**n + b**n', 'Delete **/*test*?', 'find . -name "*foo*"', '--include=*foo*', '"**kwargs" and "**opts"', 'def f(*args, **kwargs):', 'f(a,**kw) or g(b,**kw)', 'Use **kwargs and lib/**?',
+      'Rename __init__ now', '__init__ and __main__', '__init__.py and src/__tests__?', '_foo_bar_ and _baz_qux_', '*a_b.js* or *c_d.js*',
+      'Delete "foo_*" and "*_bak"?', 'Delete "*_bak" and "foo_*"?', 'Delete *_bak and tmp_*?', 'Delete *_bak and tmp_?',
+      'Delete tmp_*/_old_?', 'Delete _a_*___?',   // a star that stays is no closed pair before the slash; an underscore that stays marks a name
+      '*.env*', '_.env_', '**/tmp/build/**', '*cut mid', '_cut mid', 'yes/*no*?', '_Approve_/reject?', '*x*s',
+    ]) assert.equal(excerpt(same), same);
+    for (const [src, want] of [
+      ['**Delete **/*.log?**', 'Delete **/*.log?'], ['**#117 lib/** ok**', '#117 lib/** ok'], ['**Is x**2 right?**', 'Is x**2 right?'],
+      ['(**(beta)**)', '((beta))'], ['`a`**`b`**', 'ab'], ['**API**s', 'APIs'], ['**注意：**内容', '注意：内容'], ['"**Approve** or **Reject**"', '"Approve or Reject"'], ['**foo_bar.js** is old', 'foo_bar.js is old'],
+      // a pair, and a stray backtick, end with their paragraph or list item
+      ['The stray ` tick.\n\n**Ship it now?**\n\nUse the ` key.', 'The stray tick. Ship it now? Use the key.'], ['- a ` b\n- **c**\n- d `', '- a b - c - d'],
+    ]) assert.equal(excerpt(src), want, src);
+    const names = ['**/*.log', 'src/**/*.js', 'lib/**', '*.ts', 'foo_bar.js', '__init__.py', 'foo_*', '*_bak', '2**20', '**/dist', '**kwargs', '*foo*', 'x**2', '_private', 'src/__tests__', 'a_b_', '**', 'build/*'];
+    const wrong = [];
+    for (const [l, r] of [['"', '"'], ["'", "'"], ['=', '']]) for (const a of names) for (const b of names) { const t = `Use ${l}${a}${r} and ${l}${b}${r}?`; if (excerpt(t) !== t) wrong.push(t); }
+    assert.deepEqual(wrong, []);
+  });
   test('askFromLines finds the last reply and a still-pending AskUserQuestion; an answer clears it', () => {
     const L = (o) => JSON.stringify(o);
     const ask = { type: 'assistant', timestamp: 't2', message: { content: [{ type: 'text', text: 'One question first.' }, { type: 'tool_use', id: 'tu1', name: 'AskUserQuestion', input: { questions: [{ question: 'Ship to dev?', options: [{ label: 'Yes' }, { label: 'No' }] }] } }] } };
